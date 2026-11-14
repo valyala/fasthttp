@@ -2467,7 +2467,7 @@ func (h *ResponseHeader) AddBytesKV(key, value []byte) {
 // Use Add for setting multiple header values under the same key.
 func (h *ResponseHeader) Set(key, value string) {
 	h.bufK, h.bufV = initHeaderKV(h.bufK, h.bufV, key, value, h.disableNormalizing)
-	h.SetCanonical(h.bufK, h.bufV)
+	h.setCanonical(h.bufK, h.bufV)
 }
 
 // SetBytesK sets the given 'key: value' header.
@@ -2495,7 +2495,7 @@ func (h *ResponseHeader) SetBytesK(key []byte, value string) {
 // Use AddBytesV for setting multiple header values under the same key.
 func (h *ResponseHeader) SetBytesV(key string, value []byte) {
 	h.bufK = getHeaderKeyBytes(h.bufK, key, h.disableNormalizing)
-	h.SetCanonical(h.bufK, value)
+	h.setCanonical(h.bufK, value)
 }
 
 // SetBytesKV sets the given 'key: value' header.
@@ -2510,11 +2510,12 @@ func (h *ResponseHeader) SetBytesV(key string, value []byte) {
 func (h *ResponseHeader) SetBytesKV(key, value []byte) {
 	h.bufK = append(h.bufK[:0], key...)
 	normalizeHeaderKey(h.bufK, h.disableNormalizing)
-	h.SetCanonical(h.bufK, value)
+	h.setCanonical(h.bufK, value)
 }
 
 // SetCanonical sets the given 'key: value' header assuming that
-// key is in canonical form.
+// key is in canonical form. A key holding bytes that are invalid in a header
+// name is sanitized like in Set.
 //
 // Please note that the Set-Cookie header will not clear previous cookies,
 // use SetCookie instead to reset cookies.
@@ -2522,6 +2523,10 @@ func (h *ResponseHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked response body.
 func (h *ResponseHeader) SetCanonical(key, value []byte) {
+	h.setCanonical(sanitizeCanonicalHeaderKey(&h.bufK, key), value)
+}
+
+func (h *ResponseHeader) setCanonical(key, value []byte) {
 	h.bufV = initHeaderValueBytes(h.bufV, value)
 	if h.setSpecialHeader(key, h.bufV, false) {
 		return
@@ -2707,7 +2712,7 @@ func (h *RequestHeader) AddBytesKV(key, value []byte) {
 // Use Add for setting multiple header values under the same key.
 func (h *RequestHeader) Set(key, value string) {
 	h.bufK, h.bufV = initHeaderKV(h.bufK, h.bufV, key, value, h.disableNormalizing)
-	h.SetCanonical(h.bufK, h.bufV)
+	h.setCanonical(h.bufK, h.bufV)
 }
 
 // SetBytesK sets the given 'key: value' header.
@@ -2735,7 +2740,7 @@ func (h *RequestHeader) SetBytesK(key []byte, value string) {
 // Use AddBytesV for setting multiple header values under the same key.
 func (h *RequestHeader) SetBytesV(key string, value []byte) {
 	h.bufK = getHeaderKeyBytes(h.bufK, key, h.disableNormalizing)
-	h.SetCanonical(h.bufK, value)
+	h.setCanonical(h.bufK, value)
 }
 
 // SetBytesKV sets the given 'key: value' header.
@@ -2750,11 +2755,12 @@ func (h *RequestHeader) SetBytesV(key string, value []byte) {
 func (h *RequestHeader) SetBytesKV(key, value []byte) {
 	h.bufK = append(h.bufK[:0], key...)
 	normalizeHeaderKey(h.bufK, h.disableNormalizing)
-	h.SetCanonical(h.bufK, value)
+	h.setCanonical(h.bufK, value)
 }
 
 // SetCanonical sets the given 'key: value' header assuming that
-// key is in canonical form.
+// key is in canonical form. A key holding bytes that are invalid in a header
+// name is sanitized like in Set.
 //
 // Please note that the Cookie header will not clear previous cookies,
 // delete cookies before calling in order to reset cookies.
@@ -2762,6 +2768,10 @@ func (h *RequestHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked request body.
 func (h *RequestHeader) SetCanonical(key, value []byte) {
+	h.setCanonical(sanitizeCanonicalHeaderKey(&h.bufK, key), value)
+}
+
+func (h *RequestHeader) setCanonical(key, value []byte) {
 	h.bufV = initHeaderValueBytes(h.bufV, value)
 	if h.setSpecialHeader(key, h.bufV, false) {
 		return
@@ -4532,16 +4542,50 @@ func normalizeHeaderKey(b []byte, disableNormalizing bool) {
 	// If the header isn't valid, we don't normalize it.
 	for _, c := range b {
 		if !validHeaderFieldByte(c) {
-			// Neutralise any CR/LF in the key so a header name can't break
-			// the message framing, mirroring the value handling in
-			// initHeaderValueBytes. A valid key holds neither, so only a key
-			// carrying a space or an otherwise invalid byte needs it.
-			removeNewLines(b)
+			sanitizeInvalidHeaderKey(b)
 			return
 		}
 	}
 
 	normalizeHeaderKeyValidated(b, disableNormalizing)
+}
+
+// sanitizeCanonicalHeaderKey returns key, or a sanitized copy in *buf if key
+// holds bytes that could change where peers see the header name or line end.
+func sanitizeCanonicalHeaderKey(buf *[]byte, key []byte) []byte {
+	valid := true
+	for _, c := range key {
+		if !validHeaderFieldByte(c) {
+			valid = false
+			break
+		}
+	}
+	if valid {
+		return key
+	}
+	*buf = append((*buf)[:0], key...)
+	sanitizeInvalidHeaderKey(*buf)
+	return *buf
+}
+
+// sanitizeInvalidHeaderKey keeps delimiters in a name from changing where
+// peers see the header name or line end. Only edge whitespace is structural.
+func sanitizeInvalidHeaderKey(b []byte) {
+	for i, c := range b {
+		switch c {
+		case ':':
+			b[i] = '_'
+		case '\r', '\n':
+			b[i] = ' '
+		}
+	}
+	if b[0] == ' ' || b[0] == '\t' {
+		b[0] = '_'
+	}
+	last := len(b) - 1
+	if b[last] == ' ' || b[last] == '\t' {
+		b[last] = '_'
+	}
 }
 
 func normalizeHeaderKeyValidated(b []byte, disableNormalizing bool) {
