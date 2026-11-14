@@ -1300,6 +1300,10 @@ func (req *Request) MultipartForm() (*multipart.Form, error) {
 //
 // If maxBodySize <= 0, then no limit is applied.
 //
+// A form that is read from a body stream uses the stream up. The request has
+// no body stream and no Content-Encoding afterwards, and is written from the
+// form.
+//
 // Returns ErrNoMultipartForm if request's Content-Type
 // isn't 'multipart/form-data'.
 //
@@ -1338,9 +1342,21 @@ func (req *Request) MultipartFormWithLimit(maxBodySize int) (*multipart.Form, er
 	var drainBodyStream bool
 	if req.bodyStream != nil && hasMediaType(req.Header.ContentType(), strMultipartFormData) {
 		defer func() {
-			if drainBodyStream {
-				copyBodyStream(io.Discard, req.bodyStream) //nolint:errcheck
+			if !drainBodyStream {
+				return
 			}
+			copyBodyStream(io.Discard, req.bodyStream) //nolint:errcheck
+
+			// The stream is used up, and the form is what is left of the
+			// body. Take the stream off the request, with the bytes read
+			// ahead of it and the encoding the form doesn't have, so that
+			// the request is written from the form, as it is when the form
+			// is read along with the request.
+			req.closeBodyStream() //nolint:errcheck
+			if req.body != nil {
+				req.body.Reset()
+			}
+			req.Header.del(strContentEncoding)
 		}()
 	}
 
@@ -1480,6 +1496,52 @@ func (w *multipartFileWriter) Write(p []byte) (int, error) {
 		rest = rest[i+1:]
 	}
 	return w.w.Write(p)
+}
+
+// multipartFormBoundaryWritable reports whether WriteMultipartForm accepts the
+// boundary, which is to say whether mime/multipart does: 1 to 70 bytes of the
+// characters RFC 2046, section 5.1.1 allows, and no space at the end.
+//
+// A form that is parsed as the request is read is marshaled again when the
+// request is written, and the Content-Type of a request can have a boundary
+// that doesn't qualify although net/http reads it, such as "foo;bar" or one
+// with a quote or a backslash in it. Writing such a request would fail, and
+// Body would return the error text as the body, so the body of such a request
+// is kept as it is instead, and written as it came. MultipartForm still parses
+// it from the body when it is asked for.
+func multipartFormBoundaryWritable(boundary string) bool {
+	// SetBoundary only checks the boundary and stores it. A Writer from
+	// NewWriter would also pick a random boundary first, from crypto/rand.
+	var mw multipart.Writer
+	return mw.SetBoundary(boundary) == nil
+}
+
+// preReadMultipartForm reads the body of a multipart/form-data request of known
+// length as a form, and reports whether it did. This way we limit memory usage
+// for large file uploads, since their contents is streamed into temporary files
+// if file size exceeds defaultMaxInMemoryFileSize.
+//
+// The body is left unread, to be kept as it is, when the request has no
+// boundary, has a Content-Encoding, or has a boundary that mime/multipart can't
+// write again, since the form is marshaled again with it when the request is
+// written.
+//
+// The boundary is copied, since Write replaces the Content-Type it is read from.
+func (req *Request) preReadMultipartForm(r *bufio.Reader, contentLength int) (read bool, err error) {
+	req.multipartFormBoundary = string(req.Header.MultipartFormBoundary())
+
+	// The cheap conditions come first: asking SetBoundary about the empty
+	// boundary of a body that isn't multipart allocates an error each time.
+	if req.multipartFormBoundary == "" || len(req.Header.peek(strContentEncoding)) != 0 ||
+		!multipartFormBoundaryWritable(req.multipartFormBoundary) {
+		return false, nil
+	}
+
+	req.multipartForm, err = readMultipartForm(r, req.multipartFormBoundary, contentLength, defaultMaxInMemoryFileSize)
+	if err != nil {
+		req.Reset()
+	}
+	return true, err
 }
 
 // WriteMultipartForm writes the given multipart form f with the given
@@ -1760,16 +1822,8 @@ func (req *Request) ContinueReadBody(r *bufio.Reader, maxBodySize int, preParseM
 		}
 
 		if len(preParseMultipartForm) == 0 || preParseMultipartForm[0] {
-			// Pre-read multipart form data of known length.
-			// This way we limit memory usage for large file uploads, since their contents
-			// is streamed into temporary files if file size exceeds defaultMaxInMemoryFileSize.
-			req.multipartFormBoundary = string(req.Header.MultipartFormBoundary())
-			if req.multipartFormBoundary != "" && len(req.Header.peek(strContentEncoding)) == 0 {
-				req.multipartForm, err = readMultipartForm(r, req.multipartFormBoundary, contentLength, defaultMaxInMemoryFileSize)
-				if err != nil {
-					req.Reset()
-				}
-				return err
+			if read, perr := req.preReadMultipartForm(r, contentLength); read {
+				return perr
 			}
 		}
 	}
@@ -1842,16 +1896,17 @@ func (req *Request) ContinueReadBodyStream(r *bufio.Reader, maxBodySize int, pre
 	contentLength := req.Header.ContentLength()
 	if contentLength > 0 && (maxBodySize <= 0 || contentLength <= maxBodySize) {
 		if len(preParseMultipartForm) == 0 || preParseMultipartForm[0] {
-			// Pre-read multipart form data of known length.
-			// This way we limit memory usage for large file uploads, since their contents
-			// is streamed into temporary files if file size exceeds defaultMaxInMemoryFileSize.
-			req.multipartFormBoundary = b2s(req.Header.MultipartFormBoundary())
-			if req.multipartFormBoundary != "" && len(req.Header.peek(strContentEncoding)) == 0 {
-				req.multipartForm, err = readMultipartForm(r, req.multipartFormBoundary, contentLength, defaultMaxInMemoryFileSize)
-				if err != nil {
-					req.Reset()
-				}
-				return err
+			if read, perr := req.preReadMultipartForm(r, contentLength); read {
+				return perr
+			}
+			// A form with a boundary that mime/multipart can't write again is
+			// kept as it came. It is read into memory instead of left on the
+			// stream, so that reading the form doesn't use up the body of a
+			// request that is written afterwards. A larger body, of which
+			// pre-reading would have moved files to disk, stays on the stream.
+			if contentLength <= defaultMaxInMemoryFileSize && req.multipartFormBoundary != "" &&
+				len(req.Header.peek(strContentEncoding)) == 0 {
+				return req.ReadBody(r, contentLength, maxBodySize)
 			}
 		}
 	}
@@ -2224,8 +2279,10 @@ func releaseBufioWriter(bw *bufio.Writer) {
 
 var bufioWriterPool sync.Pool
 
+// onlyMultipartForm reports whether the parsed multipart form is all the
+// request has for a body, so that the body is marshaled from the form.
 func (req *Request) onlyMultipartForm() bool {
-	return req.multipartForm != nil && (req.body == nil || len(req.body.B) == 0)
+	return req.multipartForm != nil && req.bodyRaw == nil && (req.body == nil || len(req.body.B) == 0)
 }
 
 // Write writes request to w.

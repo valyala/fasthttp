@@ -1195,6 +1195,23 @@ func TestRequestMultipartFormWithLimitGzip(t *testing.T) {
 		if vv := f.Value["foo"]; len(vv) != 1 || vv[0] != strings.Repeat("a", 8*1024) {
 			t.Fatalf("unexpected values: %d", len(vv))
 		}
+
+		// The form is what is left of the gzipped stream, so the request is
+		// written from it, without the Content-Encoding.
+		req.Header.SetMethod(MethodPost)
+		req.SetRequestURI("http://example.org/")
+		var wire bytes.Buffer
+		if _, err := req.WriteTo(&wire); err != nil {
+			t.Fatal(err)
+		}
+		forwarded, err := http.ReadRequest(bufio.NewReader(&wire))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer forwarded.Body.Close()
+		if ce, n := forwarded.Header.Get("Content-Encoding"), len(forwarded.FormValue("foo")); ce != "" || n != 8*1024 {
+			t.Fatalf("net/http read Content-Encoding %q and %d bytes of foo", ce, n)
+		}
 	})
 }
 
@@ -2521,6 +2538,89 @@ func TestCopyZeroAllocWithLimit(t *testing.T) {
 				t.Fatalf("unexpected result for an empty body: %d bytes and error %v", n, err)
 			}
 		})
+	}
+}
+
+func TestRequestMultipartFormBoundaryForwarding(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		params   string
+		boundary string // Boundary used by net/http to read the forwarded request.
+		readForm bool
+	}{
+		{"boundary=back; boundary*=utf-8''front", "front", false},
+		{"boundary=back; BOUNDARY*0=fro; boundary*1=nt", "front", false},
+		{"\u00a0boundary*0=front; boundary=back", "front", false},
+		{"boundary= front", "front", false},
+		{"boundary=front; boundary*hint=back; boundary*1=back", "front", true},
+		{"boundary2=1; boundary=front", "front", true},
+		{`boundary="foo;bar"`, "foo;bar", true},
+		{`boundary="foo\:bar"`, "foo:bar", true},
+		{`boundary="a\"b"`, `a"b`, true},
+	} {
+		// The request is read as a server reads it without and with
+		// StreamRequestBody, and built by a caller that sets the body itself.
+		// With StreamRequestBody a chunked body stays on the stream, which
+		// reading the form uses up.
+		test := func(t *testing.T, mode string) {
+			body := "--" + tc.boundary + "\r\nContent-Disposition: form-data; name=role\r\n\r\nuser\r\n--" + tc.boundary + "--\r\n"
+			raw := fmt.Sprintf("POST / HTTP/1.1\r\nHost: example.org\r\nContent-Type: multipart/form-data; %s\r\nContent-Length: %d\r\n\r\n%s", tc.params, len(body), body)
+			if mode == "chunked" {
+				raw = fmt.Sprintf("POST / HTTP/1.1\r\nHost: example.org\r\nContent-Type: multipart/form-data; %s\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", tc.params, len(body), body)
+			}
+			var req Request
+			br := bufio.NewReader(strings.NewReader(raw))
+			var err error
+			switch mode {
+			case "raw":
+				if err = req.Header.Read(br); err == nil {
+					req.SetBodyRaw([]byte(body))
+				}
+			case "stream", "chunked":
+				if err = req.Header.Read(br); err == nil {
+					err = req.readBodyStream(br, 0, false, true)
+				}
+			default:
+				err = req.Read(br)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			form, err := req.MultipartForm()
+			if tc.readForm {
+				if err != nil || !reflect.DeepEqual(form.Value["role"], []string{"user"}) {
+					t.Fatalf("unexpected form %v, error %v", form, err)
+				}
+			} else if !errors.Is(err, ErrNoMultipartForm) {
+				t.Fatalf("expected ErrNoMultipartForm, got %v", err)
+			}
+			var wire bytes.Buffer
+			_, err = req.WriteTo(&wire)
+			if mode == "chunked" && tc.readForm && !multipartFormBoundaryWritable(tc.boundary) {
+				// The body is gone with the stream, and the form can't be
+				// written with this boundary.
+				if err == nil {
+					t.Fatal("expected an error instead of a request without its body")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			forwarded, err := http.ReadRequest(bufio.NewReader(&wire))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer forwarded.Body.Close()
+			if got := forwarded.FormValue("role"); got != "user" {
+				t.Fatalf("net/http read role %q, expected user", got)
+			}
+		}
+		t.Run(tc.params, func(t *testing.T) { test(t, "") })
+		t.Run(tc.params+"/stream", func(t *testing.T) { test(t, "stream") })
+		t.Run(tc.params+"/chunked", func(t *testing.T) { test(t, "chunked") })
+		t.Run(tc.params+"/raw", func(t *testing.T) { test(t, "raw") })
 	}
 }
 
