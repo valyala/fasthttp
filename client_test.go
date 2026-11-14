@@ -7188,6 +7188,110 @@ func TestClientTLSHandshakeTimeout(t *testing.T) {
 	}
 }
 
+func TestClientTLSHandshakeDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name                                      string
+		readTimeout, writeTimeout, requestTimeout time.Duration
+		want                                      error
+		preconnect                                bool
+	}{
+		{name: "request", requestTimeout: 50 * time.Millisecond, want: ErrTimeout},
+		{name: "read", readTimeout: 50 * time.Millisecond, want: ErrTimeout},
+		{name: "longer write", writeTimeout: time.Minute, requestTimeout: 50 * time.Millisecond, want: ErrTLSHandshakeTimeout},
+		{name: "unused pooled connection", preconnect: true, requestTimeout: 50 * time.Millisecond, want: ErrTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client, peer := net.Pipe()
+			defer peer.Close()
+			go func() {
+				_, _ = io.Copy(io.Discard, peer) // Consume ClientHello without responding.
+			}()
+			hc := HostClient{
+				Addr:                      "localhost:443",
+				IsTLS:                     true,
+				ReadTimeout:               tc.readTimeout,
+				WriteTimeout:              tc.writeTimeout,
+				MaxIdemponentCallAttempts: 1,
+				Dial:                      func(string) (net.Conn, error) { return client, nil },
+			}
+			if tc.preconnect {
+				cc, err := hc.AcquireConn(0, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				hc.ReleaseConn(cc)
+			}
+			var req Request
+			req.SetRequestURI("https://localhost/")
+			req.SetTimeout(tc.requestTimeout)
+			done := make(chan error, 1)
+			go func() { done <- hc.Do(&req, nil) }()
+			select {
+			case err := <-done:
+				if err != tc.want {
+					t.Fatalf("got %v, want %v", err, tc.want)
+				}
+			case <-time.After(2 * time.Second):
+				peer.Close()
+				t.Fatalf("TLS handshake exceeded timeout (returned %v after closing peer)", <-done)
+			}
+		})
+	}
+}
+
+func TestClientQueuedTLSHandshakeDeadline(t *testing.T) {
+	t.Parallel()
+
+	// The connection dialed for a request that waited for a free one gets the
+	// rest of the timeout of that request, so it gives the slot back in time.
+	client, peer := net.Pipe()
+	defer peer.Close()
+	go func() {
+		_, _ = io.Copy(io.Discard, peer) // Consume ClientHello without responding.
+	}()
+	hc := &HostClient{
+		Addr:               "localhost:443",
+		IsTLS:              true,
+		WriteTimeout:       time.Minute,
+		MaxConns:           1,
+		MaxConnWaitTimeout: time.Minute,
+		Dial:               func(string) (net.Conn, error) { return client, nil },
+	}
+	hc.connsLock.Lock()
+	hc.connsCount = 1
+	hc.connsLock.Unlock()
+
+	acquired := make(chan error, 1)
+	go func() {
+		_, err := hc.AcquireConn(100*time.Millisecond, false)
+		acquired <- err
+	}()
+	for i := 0; ; i++ {
+		hc.connsLock.Lock()
+		queued := hc.connsWait != nil && hc.connsWait.len() > 0
+		hc.connsLock.Unlock()
+		if queued {
+			break
+		}
+		if i > 1000 {
+			t.Fatal("waiter never queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	hc.decConnsCount() // The busy connection is closed.
+	if err := <-acquired; err != ErrTimeout && err != ErrTLSHandshakeTimeout {
+		t.Fatalf("unexpected error %v", err)
+	}
+	for i := 0; hc.ConnsCount() != 0; i++ {
+		if i > 2000 {
+			t.Fatal("the TLS handshake outlived the request that waited for it")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestClientConfigureClientFailed(t *testing.T) {
 	t.Parallel()
 
