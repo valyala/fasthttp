@@ -519,11 +519,7 @@ func (c *Client) DoDeadline(req *Request, resp *Response, deadline time.Time) er
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 func (c *Client) DoRedirects(req *Request, resp *Response, maxRedirectsCount int) error {
-	if c.DisablePathNormalizing {
-		req.URI().DisablePathNormalizing = true
-	}
-	_, _, err := doRequestFollowRedirects(req, resp, req.URI().String(), maxRedirectsCount, c)
-	return err
+	return doRedirects(req, resp, maxRedirectsCount, c, c.DisablePathNormalizing)
 }
 
 // Do performs the given http request and fills the given http response.
@@ -1321,6 +1317,32 @@ func doRequestFollowRedirectsBuffer(req *Request, dst []byte, url string, c clie
 	return statusCode, body, err
 }
 
+func doRedirects(req *Request, resp *Response, maxRedirectsCount int, c clientDoer, disablePathNormalizing bool) error {
+	if timeout := req.timeout; timeout > 0 {
+		c = &deadlineClient{client: c, deadline: time.Now().Add(timeout)}
+		defer func() { req.timeout = timeout }()
+	}
+	if disablePathNormalizing {
+		req.URI().DisablePathNormalizing = true
+	}
+	_, _, err := doRequestFollowRedirects(req, resp, req.URI().String(), maxRedirectsCount, c)
+	return err
+}
+
+// deadlineClient gives each request the time remaining before deadline.
+type deadlineClient struct {
+	client   clientDoer
+	deadline time.Time
+}
+
+func (c *deadlineClient) Do(req *Request, resp *Response) error {
+	req.timeout = time.Until(c.deadline)
+	if req.timeout <= 0 {
+		return ErrTimeout
+	}
+	return c.client.Do(req, resp)
+}
+
 func doRequestFollowRedirects(
 	req *Request, resp *Response, url string, maxRedirectsCount int, c clientDoer,
 ) (statusCode int, body []byte, err error) {
@@ -1718,11 +1740,7 @@ func (c *HostClient) DoDeadline(req *Request, resp *Response, deadline time.Time
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 func (c *HostClient) DoRedirects(req *Request, resp *Response, maxRedirectsCount int) error {
-	if c.DisablePathNormalizing {
-		req.URI().DisablePathNormalizing = true
-	}
-	_, _, err := doRequestFollowRedirects(req, resp, req.URI().String(), maxRedirectsCount, c)
-	return err
+	return doRedirects(req, resp, maxRedirectsCount, c, c.DisablePathNormalizing)
 }
 
 // Do performs the given http request and sets the corresponding response.
