@@ -709,6 +709,10 @@ type RequestCtx struct {
 	handlerDeadlineSet      atomic.Bool
 	handlerReadDeadlineSet  bool
 	handlerWriteDeadlineSet atomic.Bool
+
+	// Set by NewVHostPathRewriter when it ends the path with a slash that the
+	// client didn't send, so that FS redirects instead of serving the index.
+	pathRewriteAddedSlash bool
 }
 
 // EarlyHints allows the server to hint to the browser what resources a page would need

@@ -64,6 +64,12 @@ func TestNewVHostPathRewriter(t *testing.T) {
 	if string(path) != expectedPath {
 		t.Fatalf("unexpected path %q. Expecting %q", path, expectedPath)
 	}
+
+	ctx.Request.Reset()
+	ctx.Request.SetRequestURI("https://aaa.bbb.cc/one")
+	if path := f(&ctx); string(path) != "/aaa.bbb.cc/" {
+		t.Fatalf("fully stripped path = %q, want /aaa.bbb.cc/", path)
+	}
 }
 
 func TestNewVHostPathRewriterMaliciousHost(t *testing.T) {
@@ -96,6 +102,7 @@ func TestNewVHostPathRewriterEndToEnd(t *testing.T) {
 	for name, body := range map[string]string{
 		"root-private.txt":                    "ROOT-PRIVATE-MARKER",
 		"example.com/public.txt":              "PUBLIC-MARKER",
+		"example.com/index.html":              "INDEX-MARKER",
 		"example.com/%2e%2e/literal-name.txt": "LITERAL-NAME-MARKER",
 	} {
 		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o600); err != nil {
@@ -111,28 +118,50 @@ func TestNewVHostPathRewriterEndToEnd(t *testing.T) {
 		CleanStop:   stop,
 	}
 	server := &Server{Handler: fs.NewRequestHandler(), Logger: TestLogger{t}}
+	// A PathRewrite that wraps the rewriter gets the same redirect.
+	mountRewrite := NewVHostPathRewriter(1)
+	mountFS := &FS{
+		Root:        root,
+		PathRewrite: func(ctx *RequestCtx) []byte { return mountRewrite(ctx) },
+		IndexNames:  []string{"index.html"},
+		CleanStop:   stop,
+	}
+	mountServer := &Server{Handler: mountFS.NewRequestHandler(), Logger: TestLogger{t}}
 
 	for _, tc := range []struct {
-		name       string
-		host       string
-		path       string
-		wantStatus int
-		wantBody   string
+		name         string
+		host         string
+		path         string
+		wantStatus   int
+		wantBody     string
+		mount        bool
+		wantLocation string
 	}{
-		{"normal vhost file", "example.com", "/public.txt", StatusOK, "PUBLIC-MARKER"},
-		{"root file is isolated", "example.com", "/root-private.txt", StatusNotFound, "Cannot open requested path"},
-		{"dot host", ".", "/root-private.txt", StatusNotFound, "Cannot open requested path"},
-		{"double dot host", "..", "/root-private.txt", StatusNotFound, "Cannot open requested path"},
-		{"encoded dot host", "%252e", "/root-private.txt", StatusNotFound, "Cannot open requested path"},
-		{"encoded parent path", "example.com", "/%252e%252e/root-private.txt", StatusNotFound, "Cannot open requested path"},
-		{"nested encoded parent path", "example.com", "/safe/%252e%252e/%252e%252e/root-private.txt", StatusNotFound, "Cannot open requested path"},
-		{"backslash parent path", "example.com", "/a/..%5c../root-private.txt", StatusNotFound, "Cannot open requested path"},
-		{"literal encoded name", "example.com", "/%252e%252e/literal-name.txt", StatusOK, "LITERAL-NAME-MARKER"},
+		{"normal vhost file", "example.com", "/public.txt", StatusOK, "PUBLIC-MARKER", false, ""},
+		{"root file is isolated", "example.com", "/root-private.txt", StatusNotFound, "Cannot open requested path", false, ""},
+		{"host names a root file", "root-private.txt", "/", StatusNotFound, "Cannot open requested path", false, ""},
+		{"slash after a public file", "example.com", "/public.txt/", StatusNotFound, "Cannot open requested path", false, ""},
+		{"dot host", ".", "/root-private.txt", StatusNotFound, "Cannot open requested path", false, ""},
+		{"double dot host", "..", "/root-private.txt", StatusNotFound, "Cannot open requested path", false, ""},
+		{"encoded dot host", "%252e", "/root-private.txt", StatusNotFound, "Cannot open requested path", false, ""},
+		{"encoded parent path", "example.com", "/%252e%252e/root-private.txt", StatusNotFound, "Cannot open requested path", false, ""},
+		{"nested encoded parent path", "example.com", "/safe/%252e%252e/%252e%252e/root-private.txt", StatusNotFound, "Cannot open requested path", false, ""},
+		{"backslash parent path", "example.com", "/a/..%5c../root-private.txt", StatusNotFound, "Cannot open requested path", false, ""},
+		{"literal encoded name", "example.com", "/%252e%252e/literal-name.txt", StatusOK, "LITERAL-NAME-MARKER", false, ""},
+		{"mount point without slash", "example.com", "/static?q=1", StatusFound, "", true, "http://example.com/static/?q=1"},
+		{"mount point with slash", "example.com", "/static/", StatusOK, "INDEX-MARKER", true, ""},
+		{"mount root", "example.com", "/", StatusOK, "INDEX-MARKER", true, ""},
+		{"cached mount point without slash", "example.com", "/static", StatusFound, "", true, "http://example.com/static/"},
+		{"mount host names a root file", "root-private.txt", "/static", StatusNotFound, "Cannot open requested path", true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rw := &readWriter{}
 			fmt.Fprintf(&rw.r, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", tc.path, tc.host)
-			if err := server.ServeConn(rw); err != nil {
+			s := server
+			if tc.mount {
+				s = mountServer
+			}
+			if err := s.ServeConn(rw); err != nil {
 				t.Fatalf("ServeConn() error: %v", err)
 			}
 
@@ -143,7 +172,10 @@ func TestNewVHostPathRewriterEndToEnd(t *testing.T) {
 			if got := response.StatusCode(); got != tc.wantStatus {
 				t.Fatalf("status = %d, want %d; body = %q", got, tc.wantStatus, response.Body())
 			}
-			if got := string(response.Body()); got != tc.wantBody {
+			if got := string(response.Header.Peek(HeaderLocation)); got != tc.wantLocation {
+				t.Fatalf("Location = %q, want %q", got, tc.wantLocation)
+			}
+			if got := string(response.Body()); tc.wantLocation == "" && got != tc.wantBody {
 				t.Fatalf("body = %q, want %q", got, tc.wantBody)
 			}
 		})
