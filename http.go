@@ -2314,27 +2314,6 @@ func (req *Request) Write(w *bufio.Writer) error {
 			req.Header.SetHostBytes(host)
 		}
 		req.Header.SetRequestURIBytes(req.requestURIFromURI())
-
-		// Like net/http, only fill in Authorization from the userinfo
-		// if it hasn't been set already.
-		if len(req.uri.username) > 0 && len(req.Header.peek(strAuthorization)) == 0 {
-			// RequestHeader.SetBytesKV only uses RequestHeader.bufKV.key
-			// So we are free to use RequestHeader.bufKV.value as a scratch pad for
-			// the base64 encoding.
-			nl := len(req.uri.username) + len(req.uri.password) + 1
-			nb := nl + len(strBasicSpace)
-			tl := nb + base64.StdEncoding.EncodedLen(nl)
-			if tl > cap(req.Header.bufV) {
-				req.Header.bufV = make([]byte, 0, tl)
-			}
-			buf := req.Header.bufV[:0]
-			buf = append(buf, req.uri.username...)
-			buf = append(buf, strColon...)
-			buf = append(buf, req.uri.password...)
-			buf = append(buf, strBasicSpace...)
-			base64.StdEncoding.Encode(buf[nb:tl], buf[:nl])
-			req.Header.SetBytesKV(strAuthorization, buf[nl:tl])
-		}
 	}
 
 	if req.bodyStream != nil {
@@ -2371,7 +2350,7 @@ func (req *Request) Write(w *bufio.Writer) error {
 		if len(body) > 0 && !req.Header.noDefaultContentType && len(req.Header.ContentType()) == 0 {
 			req.Header.SetContentTypeBytes(strDefaultContentType)
 		}
-		if err = req.Header.Write(w); err != nil {
+		if err = req.writeHeader(w); err != nil {
 			return err
 		}
 		if err = writeBufferedBodyChunked(w, body); err != nil {
@@ -2379,7 +2358,7 @@ func (req *Request) Write(w *bufio.Writer) error {
 		}
 		return req.Header.writeTrailer(w)
 	}
-	if err = req.Header.Write(w); err != nil {
+	if err = req.writeHeader(w); err != nil {
 		return err
 	}
 	if hasBody {
@@ -2391,6 +2370,67 @@ func (req *Request) Write(w *bufio.Writer) error {
 		return fmt.Errorf("non-zero body for non-post request: body=%q", body)
 	}
 	return err
+}
+
+// writeHeader adds URL credentials only while serializing this request.
+func (req *Request) writeHeader(w *bufio.Writer) error {
+	if req.parsedURI && len(req.uri.username) > 0 {
+		return req.writeHeaderWithBasicAuth(w)
+	}
+	return req.Header.Write(w)
+}
+
+func (req *Request) writeHeaderWithBasicAuth(w *bufio.Writer) error {
+	h := &req.Header
+	first, repeated := -1, false
+	for i := range h.h {
+		if !bytes.Equal(h.h[i].key, strAuthorization) {
+			continue
+		}
+		if first >= 0 {
+			repeated = true
+			break
+		}
+		if len(h.h[i].value) != 0 {
+			return h.Write(w)
+		}
+		first = i
+	}
+
+	var kv *argsKV
+	switch {
+	case first < 0:
+		h.h, kv = allocArg(h.h)
+		kv.key = append(kv.key[:0], strAuthorization...)
+		kv.value = kv.value[:0]
+		defer func() { h.h = releaseArg(h.h) }()
+	case repeated:
+		// Like net/http, the credentials replace every Authorization field
+		// when the first one is empty.
+		all := h.h
+		defer func() { h.h = all }()
+		h.h = append(make([]argsKV, 0, len(all)), all[:first+1]...)
+		for i := first + 1; i < len(all); i++ {
+			if !bytes.Equal(all[i].key, strAuthorization) {
+				h.h = append(h.h, all[i])
+			}
+		}
+		kv = &h.h[first]
+	default:
+		kv = &h.h[first]
+	}
+	kv.value = req.basicAuth(kv.value)
+	defer func() { kv.value = kv.value[:0] }()
+	return h.Write(w)
+}
+
+func (req *Request) basicAuth(dst []byte) []byte {
+	h := &req.Header
+	h.bufV = append(h.bufV[:0], req.uri.username...)
+	h.bufV = append(h.bufV, ':')
+	h.bufV = append(h.bufV, req.uri.password...)
+	dst = append(dst, strBasicSpace...)
+	return base64.StdEncoding.AppendEncode(dst, h.bufV)
 }
 
 // WriteGzip writes response with gzipped body to w.
@@ -2964,7 +3004,7 @@ func (req *Request) writeBodyStream(w *bufio.Writer) error {
 		req.Header.SetContentLength(-1)
 	}
 	req.Header.written = true
-	if err = req.Header.Write(w); err == nil {
+	if err = req.writeHeader(w); err == nil {
 		if contentLength >= 0 {
 			err = writeBodyFixedSize(w, req.bodyStream, int64(contentLength), &req.bodyStreamWriter)
 		} else if err = writeBodyChunked(w, req.bodyStream); err == nil {

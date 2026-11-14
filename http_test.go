@@ -3072,16 +3072,28 @@ func TestRequestWriteEmptyPathWithQuery(t *testing.T) {
 func TestRequestWriteURLAuthKeepsAuthorization(t *testing.T) {
 	t.Parallel()
 
-	cases := map[string]string{
-		"":                       "Basic dXNlcjpwYXNz",
-		"Bearer token":           "Bearer token",
-		"Basic b3RoZXI6c2VjcmV0": "Basic b3RoZXI6c2VjcmV0",
+	peekAll := func(h *RequestHeader) []string {
+		all := h.PeekAll(HeaderAuthorization)
+		values := make([]string, 0, len(all))
+		for _, v := range all {
+			values = append(values, string(v))
+		}
+		return values
 	}
-	for auth, expected := range cases {
+	for _, tc := range []struct{ auth, expected []string }{
+		{[]string{""}, []string{"Basic dXNlcjpwYXNz"}},
+		{[]string{"Bearer token"}, []string{"Bearer token"}},
+		{[]string{"Basic b3RoZXI6c2VjcmV0"}, []string{"Basic b3RoZXI6c2VjcmV0"}},
+		// Like net/http, the credentials replace every field when the first
+		// one is empty.
+		{[]string{"", "Bearer token"}, []string{"Basic dXNlcjpwYXNz"}},
+		{[]string{"Bearer token", ""}, []string{"Bearer token", ""}},
+	} {
+		auth, expected := tc.auth, tc.expected
 		var req Request
 		req.SetRequestURI("http://user:pass@example.com/foo")
-		if auth != "" {
-			req.Header.Set(HeaderAuthorization, auth)
+		for _, v := range auth {
+			req.Header.Add(HeaderAuthorization, v)
 		}
 		var w bytes.Buffer
 		bw := bufio.NewWriter(&w)
@@ -3092,11 +3104,15 @@ func TestRequestWriteURLAuthKeepsAuthorization(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
+		if got := peekAll(&req.Header); !reflect.DeepEqual(got, auth) {
+			t.Fatalf("Write changed Authorization from %q to %q", auth, got)
+		}
+
 		var req1 Request
 		if err := req1.Read(bufio.NewReader(&w)); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if got := req1.Header.PeekAll(HeaderAuthorization); len(got) != 1 || string(got[0]) != expected {
+		if got := peekAll(&req1.Header); !reflect.DeepEqual(got, expected) {
 			t.Fatalf("unexpected %q header %q with %q set. Expecting %q", HeaderAuthorization, got, auth, expected)
 		}
 	}
