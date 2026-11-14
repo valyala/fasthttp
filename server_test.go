@@ -9670,6 +9670,179 @@ func TestServerTimeoutHandlerKeepAliveDeadlineCleared(t *testing.T) {
 	})
 }
 
+func TestServerWriteTimeoutAfterHandlerDeadline(t *testing.T) {
+	t.Parallel()
+
+	s := &Server{
+		WriteTimeout: 10 * time.Millisecond,
+		Handler: func(ctx *RequestCtx) {
+			if err := ctx.SetWriteDeadline(time.Time{}); err != nil {
+				t.Error(err)
+			}
+		},
+	}
+	server, client := net.Pipe()
+	defer client.Close()
+	done := make(chan error, 1)
+	go func() { done <- s.ServeConn(server) }()
+
+	if err := client.SetDeadline(time.Now().Add(testTimeout(time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	var resp Response
+	if err := resp.Read(bufio.NewReader(client)); err != nil {
+		t.Fatal(err)
+	}
+	// Leave the error response unread so the write can only finish by timing out.
+	if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nInvalid Header\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected a malformed request error")
+		}
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("ServeConn blocked writing the error response")
+	}
+}
+
+func TestServerWriteTimeoutAfterIdle(t *testing.T) {
+	t.Parallel()
+
+	// The write timeout of a response that the server writes before the
+	// handler runs starts at that response, not at the previous one.
+	const writeTimeout = 100 * time.Millisecond
+	for _, handlerDeadline := range []bool{false, true} {
+		for name, tc := range map[string]struct{ request, want string }{
+			"continue": {
+				"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n",
+				"HTTP/1.1 100 Continue\r\n",
+			},
+			"error": {"GET / HTTP/1.1\r\nInvalid Header\r\n\r\n", "HTTP/1.1 400 Bad Request\r\n"},
+		} {
+			t.Run(fmt.Sprintf("%s/handlerDeadline=%v", name, handlerDeadline), func(t *testing.T) {
+				t.Parallel()
+
+				s := &Server{
+					WriteTimeout: writeTimeout,
+					Handler: func(ctx *RequestCtx) {
+						if !handlerDeadline {
+							return
+						}
+						if err := ctx.SetWriteDeadline(time.Time{}); err != nil {
+							t.Error(err)
+						}
+					},
+					// The time that the error handler takes doesn't count either.
+					ErrorHandler: func(ctx *RequestCtx, err error) {
+						time.Sleep(2 * writeTimeout)
+						defaultErrorHandler(ctx, err)
+					},
+				}
+				server, client := net.Pipe()
+				defer client.Close()
+				go s.ServeConn(server) //nolint:errcheck
+
+				if err := client.SetDeadline(time.Now().Add(testTimeout(time.Second))); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				br := bufio.NewReader(client)
+				var resp Response
+				if err := resp.Read(br); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(2 * writeTimeout)
+				if _, err := io.WriteString(client, tc.request); err != nil {
+					t.Fatal(err)
+				}
+				if line, err := br.ReadString('\n'); err != nil || line != tc.want {
+					t.Fatalf("response line = %q, %v; want %q", line, err, tc.want)
+				}
+			})
+		}
+	}
+}
+
+type writeDeadlineRecorder struct {
+	readWriter
+
+	deadlines []time.Time
+}
+
+func (c *writeDeadlineRecorder) SetWriteDeadline(t time.Time) error {
+	c.deadlines = append(c.deadlines, t)
+	return nil
+}
+
+func TestServerKeepsWriteDeadlineOfOthers(t *testing.T) {
+	t.Parallel()
+
+	const malformed = "GET / HTTP/1.1\r\nInvalid Header\r\n\r\n"
+	handlerDeadline := time.Now().Add(time.Hour)
+	for name, tc := range map[string]struct {
+		server   *Server
+		requests string
+		want     func(deadlines []time.Time) bool
+	}{
+		// Without a write timeout the deadline belongs to the ServeConn caller.
+		"error response": {
+			server:   &Server{},
+			requests: malformed,
+			want:     func(deadlines []time.Time) bool { return len(deadlines) == 0 },
+		},
+		"expect handler": {
+			server: &Server{
+				WriteTimeout: time.Minute,
+				ExpectHandler: func(ctx *RequestCtx) int {
+					if err := ctx.SetWriteDeadline(handlerDeadline); err != nil {
+						t.Error(err)
+					}
+					return StatusContinue
+				},
+			},
+			requests: "POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\nx",
+			want: func(deadlines []time.Time) bool {
+				for _, d := range deadlines {
+					if !d.IsZero() && !d.Equal(handlerDeadline) {
+						return false
+					}
+				}
+				return len(deadlines) > 0 && deadlines[0].Equal(handlerDeadline)
+			},
+		},
+		// The timeout of a request config doesn't carry over to a request
+		// whose headers can't be read.
+		"request config": {
+			server: &Server{
+				HeaderReceived: func(*RequestHeader) RequestConfig {
+					return RequestConfig{WriteTimeout: time.Minute}
+				},
+			},
+			requests: "GET / HTTP/1.1\r\nHost: a\r\n\r\n" + malformed,
+			want: func(deadlines []time.Time) bool {
+				return len(deadlines) == 2 && !deadlines[0].IsZero() && deadlines[1].IsZero()
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := &writeDeadlineRecorder{}
+			c.r.WriteString(tc.requests)
+			tc.server.Handler = func(ctx *RequestCtx) {}
+			tc.server.ServeConn(c) //nolint:errcheck
+			if !tc.want(c.deadlines) {
+				t.Fatalf("the server set write deadlines %v", c.deadlines)
+			}
+		})
+	}
+}
+
 func TestServerPipelinedWriteDeadline(t *testing.T) {
 	t.Parallel()
 

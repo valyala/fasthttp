@@ -2594,7 +2594,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 	if maxRequestBodySize <= 0 {
 		maxRequestBodySize = DefaultMaxRequestBodySize
 	}
-	writeTimeout := s.WriteTimeout
+	var writeTimeout time.Duration
 	previousWriteTimeout := time.Duration(0)
 
 	ctx := s.acquireCtx(c)
@@ -2617,6 +2617,8 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 	)
 	for {
 		connRequestNum++
+		// The write timeout that HeaderReceived returns holds for one request.
+		writeTimeout = s.WriteTimeout
 
 		if connRequestNum == 1 {
 			// Apply ReadTimeout to the first request byte.
@@ -2787,7 +2789,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 
 				if err == nil {
 					if err = ctx.Request.parseURI(); err != nil {
-						bw = s.writeErrorResponse(bw, ctx, serverName, err)
+						bw = s.writeErrorResponse(bw, ctx, serverName, err, writeTimeout, previousWriteTimeout)
 						break
 					}
 				}
@@ -2831,7 +2833,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			}
 
 			if err != nil {
-				bw = s.writeErrorResponse(bw, ctx, serverName, err)
+				bw = s.writeErrorResponse(bw, ctx, serverName, err, writeTimeout, previousWriteTimeout)
 			}
 			break
 		}
@@ -2867,6 +2869,16 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 					bw = acquireWriter(ctx)
 				}
 
+				// The deadline of the previous response may have expired while
+				// the connection was idle, and a handler may have removed it.
+				// A deadline that ExpectHandler set is kept.
+				if !ctx.handlerWriteDeadlineSet.Load() {
+					if err = startWriteTimeout(c, writeTimeout, previousWriteTimeout); err != nil {
+						break
+					}
+					previousWriteTimeout = writeTimeout
+				}
+
 				// Send 'HTTP/1.1 100 Continue' response.
 				_, err = bw.Write(strResponseContinue)
 				if err != nil {
@@ -2896,7 +2908,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 					br = nil
 				}
 				if err != nil {
-					bw = s.writeErrorResponse(bw, ctx, serverName, err)
+					bw = s.writeErrorResponse(bw, ctx, serverName, err, writeTimeout, previousWriteTimeout)
 					break
 				}
 			}
@@ -3638,7 +3650,22 @@ func defaultErrorHandler(ctx *RequestCtx, err error) {
 	}
 }
 
-func (s *Server) writeErrorResponse(bw *bufio.Writer, ctx *RequestCtx, serverName string, err error) *bufio.Writer {
+// startWriteTimeout sets the deadline of a write that starts now. Without a
+// timeout it removes the deadline that the server set for the previous
+// response, and leaves a deadline that the server didn't set.
+func startWriteTimeout(c net.Conn, timeout, previousTimeout time.Duration) error {
+	switch {
+	case timeout > 0:
+		return c.SetWriteDeadline(time.Now().Add(timeout))
+	case previousTimeout > 0:
+		return c.SetWriteDeadline(zeroTime)
+	}
+	return nil
+}
+
+func (s *Server) writeErrorResponse(
+	bw *bufio.Writer, ctx *RequestCtx, serverName string, err error, writeTimeout, previousWriteTimeout time.Duration,
+) *bufio.Writer {
 	errorHandler := defaultErrorHandler
 	if s.ErrorHandler != nil {
 		errorHandler = s.ErrorHandler
@@ -3652,6 +3679,13 @@ func (s *Server) writeErrorResponse(bw *bufio.Writer, ctx *RequestCtx, serverNam
 	ctx.SetConnectionClose()
 	if bw == nil {
 		bw = acquireWriter(ctx)
+	}
+
+	// The deadline of the previous response may have expired while the
+	// connection was idle. The timeout starts after the error handler, which
+	// may take a while, unless the handler set a deadline itself.
+	if !ctx.handlerWriteDeadlineSet.Load() {
+		startWriteTimeout(ctx.c, writeTimeout, previousWriteTimeout) //nolint:errcheck
 	}
 
 	writeResponse(ctx, bw) //nolint:errcheck
