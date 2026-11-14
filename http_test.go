@@ -2853,6 +2853,76 @@ func TestRequestWriteRequestURINoHost(t *testing.T) {
 	}
 }
 
+func TestRequestWriteAfterInvalidHost(t *testing.T) {
+	t.Parallel()
+
+	const target = "/public/page?id=1"
+	var req Request
+	req.Header.SetHost("shop.example:x")
+	req.SetRequestURI(target)
+	req.URI()
+
+	var buf bytes.Buffer
+	bw := bufio.NewWriter(&buf)
+	if err := req.Write(bw); err == nil {
+		t.Error("expected invalid host error")
+	}
+	if bw.Buffered() != 0 || buf.Len() != 0 {
+		t.Error("wrote part of an invalid request")
+	}
+	if got := string(req.RequestURI()); got != target {
+		t.Fatalf("request target changed to %q", got)
+	}
+
+	// A copy of the uri is as unusable in another request.
+	var dst Request
+	dst.SetURI(req.URI())
+	if err := dst.Write(bw); err == nil || bw.Buffered() != 0 {
+		t.Errorf("expected invalid host error after SetURI, got %v", err)
+	}
+
+	// The rest of the uri was parsed, so replacing the host is enough.
+	const want = "GET " + target + " HTTP/1.1\r\nHost: shop.example\r\n\r\n"
+	req.URI().SetHost("shop.example")
+	if err := req.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != want {
+		t.Fatalf("wrote %q, want %q", buf.String(), want)
+	}
+
+	// A request target that can't be parsed has to be replaced as a whole.
+	req.Reset()
+	buf.Reset()
+	req.Header.SetHost("shop.example")
+	req.SetRequestURI("/public/\x00")
+	req.URI().SetHost("shop.example")
+	if err := req.Write(bw); err == nil {
+		t.Error("expected invalid uri error after SetHost")
+	}
+	if err := req.URI().Parse(nil, []byte("http://shop.example:x"+target)); err == nil {
+		t.Error("expected invalid host error from Parse")
+	}
+	if err := req.Write(bw); err == nil {
+		t.Error("expected invalid host error after a failed Parse")
+	}
+	if err := req.URI().Parse(nil, []byte("http://shop.example"+target)); err != nil {
+		t.Fatal(err)
+	}
+	if err := req.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != want {
+		t.Fatalf("wrote %q, want %q", buf.String(), want)
+	}
+}
+
 func TestRequestWriteEmptyPathWithQuery(t *testing.T) {
 	t.Parallel()
 

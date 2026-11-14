@@ -5256,6 +5256,81 @@ func TestClientStreamingRedirectsReuseConnection(t *testing.T) {
 	}
 }
 
+func TestClientsRejectInvalidURI(t *testing.T) {
+	t.Parallel()
+
+	dial := func(string) (net.Conn, error) {
+		return nil, errors.New("unexpected dial")
+	}
+	hc := &HostClient{Addr: "localhost:80", Dial: dial}
+	c := &Client{Dial: dial}
+	pc := &PipelineClient{Addr: "localhost:80", Dial: dial}
+	for name, do := range map[string]func(*Request, *Response) error{
+		"client":   c.Do,
+		"host":     hc.Do,
+		"pipeline": pc.Do,
+		"pipeline deadline": func(req *Request, resp *Response) error {
+			return pc.DoDeadline(req, resp, time.Now().Add(time.Second))
+		},
+		"redirects": func(req *Request, resp *Response) error {
+			return hc.DoRedirects(req, resp, 1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var req Request
+			req.Header.SetHost("shop.example:x")
+			req.SetRequestURI("/public/page?id=1")
+			if err := do(&req, nil); err == nil || !strings.Contains(err.Error(), "invalid port") {
+				t.Fatalf("expected invalid port error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestPipelineClientKeepsRequestTarget(t *testing.T) {
+	t.Parallel()
+
+	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
+	s := &Server{
+		Handler: func(ctx *RequestCtx) {
+			ctx.Write(ctx.Request.Header.RequestURI()) //nolint:errcheck
+		},
+	}
+	go s.Serve(ln) //nolint:errcheck
+
+	pc := &PipelineClient{
+		Addr: "example.com:80",
+		Dial: func(string) (net.Conn, error) { return ln.Dial() },
+	}
+	// Checking the URI before queueing must not rebuild a request target
+	// that Request.Write would send as it is.
+	for _, tc := range []struct{ method, target string }{
+		{MethodGet, "/art/a%2Fb"},
+		{MethodGet, "http://example.com/resource"},
+		{MethodOptions, "*"},
+	} {
+		for name, do := range map[string]func(*Request, *Response) error{
+			"do": pc.Do,
+			"timeout": func(req *Request, resp *Response) error {
+				return pc.DoTimeout(req, resp, time.Second)
+			},
+		} {
+			var req Request
+			var resp Response
+			req.Header.SetMethod(tc.method)
+			req.Header.SetHost("example.com")
+			req.Header.SetRequestURI(tc.target)
+			if err := do(&req, &resp); err != nil {
+				t.Fatalf("%s %s %q: %v", name, tc.method, tc.target, err)
+			}
+			if got := string(resp.Body()); got != tc.target {
+				t.Fatalf("%s %s: request target = %q, want %q", name, tc.method, got, tc.target)
+			}
+		}
+	}
+}
+
 func TestClientDoRedirectsAllowsNilResponse(t *testing.T) {
 	t.Parallel()
 

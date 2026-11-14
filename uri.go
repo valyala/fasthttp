@@ -58,6 +58,13 @@ type URI struct {
 	password        []byte
 	parsedQueryArgs bool
 
+	// parseErr is set while the uri is unusable because parsing it failed.
+	// It is copied with the uri, so that a Request returns it for a copy too.
+	parseErr error
+	// hostFailed is set when the host alone made parsing fail. The rest of
+	// the uri is parsed then, so replacing the host makes the uri usable.
+	hostFailed bool
+
 	// Preserve an explicit empty query through parsing and updates. An empty
 	// fragment in a redirect prevents inheritance of the original fragment.
 	forceQuery bool
@@ -95,6 +102,8 @@ func (u *URI) CopyTo(dst *URI) {
 
 	u.queryArgs.CopyTo(&dst.queryArgs)
 	dst.parsedQueryArgs = u.parsedQueryArgs
+	dst.parseErr = u.parseErr
+	dst.hostFailed = u.hostFailed
 	dst.forceQuery = u.forceQuery
 	dst.forceHash = u.forceHash
 	dst.DisablePathNormalizing = u.DisablePathNormalizing
@@ -261,6 +270,8 @@ func (u *URI) Reset() {
 	u.host = u.host[:0]
 	u.queryArgs.Reset()
 	u.parsedQueryArgs = false
+	u.parseErr = nil
+	u.hostFailed = false
 	u.forceQuery = false
 	u.forceHash = false
 	u.DisablePathNormalizing = false
@@ -285,12 +296,22 @@ func (u *URI) Host() []byte {
 func (u *URI) SetHost(host string) {
 	u.host = append(u.host[:0], host...)
 	lowercaseBytes(u.host)
+	u.hostReplaced()
 }
 
 // SetHostBytes sets host for the uri.
 func (u *URI) SetHostBytes(host []byte) {
 	u.host = append(u.host[:0], host...)
 	lowercaseBytes(u.host)
+	u.hostReplaced()
+}
+
+// hostReplaced makes the uri usable again if the host alone made parsing fail.
+func (u *URI) hostReplaced() {
+	if u.hostFailed {
+		u.hostFailed = false
+		u.parseErr = nil
+	}
 }
 
 // maxMemoizedHostLen bounds the authority memo; a real authority is far
@@ -307,7 +328,8 @@ var ErrorInvalidURI = errors.New("fasthttp: invalid uri")
 // If host is non-empty, a uri starting with "/" is an origin-form request
 // target and uses the supplied host.
 func (u *URI) Parse(host, uri []byte) error {
-	return u.parse(host, uri, false)
+	u.parseErr = u.parse(host, uri, false)
+	return u.parseErr
 }
 
 func (u *URI) parse(host, uri []byte, isTLS bool) error {
@@ -362,6 +384,7 @@ func (u *URI) parse(host, uri []byte, isTLS bool) error {
 		}
 	}
 
+	var hostErr error
 	if len(host) != 0 && bytes.Equal(host, u.hostRaw) {
 		u.host = append(u.host[:0], u.hostParsed...)
 	} else {
@@ -375,14 +398,18 @@ func (u *URI) parse(host, uri []byte, isTLS bool) error {
 		u.host = append(u.host, host...)
 		parsedHost, err := parseHost(u.host)
 		if err != nil {
+			// The path and the query are still parsed, so that nothing of
+			// the uri is lost when the caller replaces the host.
 			u.hostRaw = u.hostRaw[:0]
-			return err
-		}
-		u.host = parsedHost
-		lowercaseBytes(u.host)
-		u.hostParsed = u.hostParsed[:0]
-		if memo {
-			u.hostParsed = append(u.hostParsed, u.host...)
+			u.hostFailed = true
+			hostErr = err
+		} else {
+			u.host = parsedHost
+			lowercaseBytes(u.host)
+			u.hostParsed = u.hostParsed[:0]
+			if memo {
+				u.hostParsed = append(u.hostParsed, u.host...)
+			}
 		}
 	}
 
@@ -397,7 +424,7 @@ func (u *URI) parse(host, uri []byte, isTLS bool) error {
 	if queryIndex < 0 && fragmentIndex < 0 {
 		u.pathOriginal = append(u.pathOriginal, b...)
 		u.path = normalizePath(u.path, u.pathOriginal)
-		return nil
+		return hostErr
 	}
 
 	if queryIndex >= 0 {
@@ -413,7 +440,7 @@ func (u *URI) parse(host, uri []byte, isTLS bool) error {
 			u.forceHash = len(u.hash) == 0
 		}
 		u.forceQuery = len(u.queryString) == 0
-		return nil
+		return hostErr
 	}
 
 	// fragmentIndex >= 0 && queryIndex < 0
@@ -423,7 +450,7 @@ func (u *URI) parse(host, uri []byte, isTLS bool) error {
 	u.hash = append(u.hash, b[fragmentIndex+1:]...)
 	u.forceHash = len(u.hash) == 0
 
-	return nil
+	return hostErr
 }
 
 func validUserinfo(userinfo []byte) bool {

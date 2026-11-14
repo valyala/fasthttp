@@ -78,7 +78,7 @@ func TestNewVHostPathRewriterMaliciousHost(t *testing.T) {
 
 		f := NewVHostPathRewriter(0)
 		path := f(&ctx)
-		expectedPath := "/invalid-host/"
+		expectedPath := "/invalid-host/foo/bar/baz"
 		if string(path) != expectedPath {
 			t.Fatalf("unexpected path %q for host %q. Expecting %q", path, host, expectedPath)
 		}

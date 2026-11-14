@@ -124,11 +124,7 @@ func DoDeadline(req *Request, resp *Response, deadline time.Time) error {
 // The response body size is not limited. Use a Client or HostClient with a
 // positive MaxResponseBodySize when requesting untrusted servers.
 func DoRedirects(req *Request, resp *Response, maxRedirectsCount int) error {
-	if defaultClient.DisablePathNormalizing {
-		req.URI().DisablePathNormalizing = true
-	}
-	_, _, err := doRequestFollowRedirects(req, resp, req.URI().String(), maxRedirectsCount, &defaultClient, time.Time{})
-	return err
+	return defaultClient.DoRedirects(req, resp, maxRedirectsCount)
 }
 
 // Get returns the status code and body of url.
@@ -522,11 +518,7 @@ func (c *Client) DoDeadline(req *Request, resp *Response, deadline time.Time) er
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 func (c *Client) DoRedirects(req *Request, resp *Response, maxRedirectsCount int) error {
-	if c.DisablePathNormalizing {
-		req.URI().DisablePathNormalizing = true
-	}
-	_, _, err := doRequestFollowRedirects(req, resp, req.URI().String(), maxRedirectsCount, c, time.Time{})
-	return err
+	return doRedirects(req, resp, maxRedirectsCount, c, c.DisablePathNormalizing)
 }
 
 // Do performs the given http request and fills the given http response.
@@ -549,10 +541,10 @@ func (c *Client) DoRedirects(req *Request, resp *Response, maxRedirectsCount int
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 func (c *Client) Do(req *Request, resp *Response) error {
-	uri := req.URI()
-	if uri == nil {
-		return ErrorInvalidURI
+	if err := req.parseURI(); err != nil {
+		return err
 	}
+	uri := &req.uri
 
 	host := uri.Host()
 
@@ -1331,6 +1323,17 @@ func doRequestFollowRedirectsBuffer(
 	return statusCode, body, err
 }
 
+func doRedirects(req *Request, resp *Response, maxRedirectsCount int, c clientDoer, disablePathNormalizing bool) error {
+	if err := req.parseURI(); err != nil {
+		return err
+	}
+	if disablePathNormalizing {
+		req.uri.DisablePathNormalizing = true
+	}
+	_, _, err := doRequestFollowRedirects(req, resp, req.uri.String(), maxRedirectsCount, c, time.Time{})
+	return err
+}
+
 func doRequestFollowRedirects(
 	req *Request, resp *Response, url string, maxRedirectsCount int, c clientDoer, deadline time.Time,
 ) (statusCode int, body []byte, err error) {
@@ -1738,11 +1741,7 @@ func (c *HostClient) DoDeadline(req *Request, resp *Response, deadline time.Time
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 func (c *HostClient) DoRedirects(req *Request, resp *Response, maxRedirectsCount int) error {
-	if c.DisablePathNormalizing {
-		req.URI().DisablePathNormalizing = true
-	}
-	_, _, err := doRequestFollowRedirects(req, resp, req.URI().String(), maxRedirectsCount, c, time.Time{})
-	return err
+	return doRedirects(req, resp, maxRedirectsCount, c, c.DisablePathNormalizing)
 }
 
 // Do performs the given http request and sets the corresponding response.
@@ -1888,7 +1887,10 @@ func (c *HostClient) doNonNilReqResp(req *Request, resp *Response) (bool, error)
 	req.secureErrorLogMessage = c.SecureErrorLogMessage
 	req.Header.secureErrorLogMessage = c.SecureErrorLogMessage
 
-	if c.IsTLS != req.URI().isHTTPS() {
+	if err := req.parseURI(); err != nil {
+		return false, err
+	}
+	if c.IsTLS != req.uri.isHTTPS() {
 		return false, ErrHostClientRedirectToDifferentScheme
 	}
 
@@ -1910,7 +1912,7 @@ func (c *HostClient) doNonNilReqResp(req *Request, resp *Response) (bool, error)
 	resp.StreamBody = customStreamBody
 	resp.Header.noDefaultContentType = customNoDefaultContentType
 
-	req.URI().DisablePathNormalizing = c.DisablePathNormalizing
+	req.uri.DisablePathNormalizing = c.DisablePathNormalizing
 
 	userAgentOld := req.Header.UserAgent()
 	if len(userAgentOld) == 0 {
@@ -3015,6 +3017,25 @@ func (c *PipelineClient) DoDeadline(req *Request, resp *Response, deadline time.
 	return c.getConnClient().DoDeadline(req, resp, deadline)
 }
 
+// checkRequestURI fails before queueing: a write error closes the pipelined
+// connection.
+//
+// Request.Write sends the request target as the caller set it when the Host
+// header is set and the URI hasn't been parsed. Such a request is checked
+// without making Write rebuild its target.
+func (c *pipelineConnClient) checkRequestURI(req *Request) error {
+	keepTarget := len(req.Header.Host()) != 0 && !req.parsedURI && !c.DisablePathNormalizing
+	if err := req.parseURI(); err != nil {
+		return err
+	}
+	if keepTarget {
+		req.parsedURI = false
+	} else if c.DisablePathNormalizing {
+		req.uri.DisablePathNormalizing = true
+	}
+	return nil
+}
+
 func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline time.Time) error {
 	timeout := time.Until(deadline)
 	if timeout <= 0 {
@@ -3024,12 +3045,12 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 		return err
 	}
 
+	if err := c.checkRequestURI(req); err != nil {
+		return err
+	}
+
 	chs := c.acquirePipelineConnChannels()
 	defer c.releasePipelineConnChannels(chs)
-
-	if c.DisablePathNormalizing {
-		req.URI().DisablePathNormalizing = true
-	}
 
 	userAgentOld := req.Header.UserAgent()
 	if len(userAgentOld) == 0 {
@@ -3175,12 +3196,12 @@ func (c *pipelineConnClient) Do(req *Request, resp *Response) error {
 		return err
 	}
 
+	if err := c.checkRequestURI(req); err != nil {
+		return err
+	}
+
 	chs := c.acquirePipelineConnChannels()
 	defer c.releasePipelineConnChannels(chs)
-
-	if c.DisablePathNormalizing {
-		req.URI().DisablePathNormalizing = true
-	}
 
 	userAgentOld := req.Header.UserAgent()
 	if len(userAgentOld) == 0 {

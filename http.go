@@ -78,7 +78,6 @@ type Request struct {
 	// Group bool members in order to reduce Request object size.
 	parsedURI      bool
 	parsedPostArgs bool
-	uriParseErr    error
 
 	// KeepBodyBuffer controls whether the request body buffer is kept
 	// across Reset() and ResetBody() calls instead of returning it to requestBodyPool.
@@ -220,14 +219,12 @@ func (req *Request) Host() []byte {
 func (req *Request) SetRequestURI(requestURI string) {
 	req.Header.SetRequestURI(requestURI)
 	req.parsedURI = false
-	req.uriParseErr = nil
 }
 
 // SetRequestURIBytes sets RequestURI.
 func (req *Request) SetRequestURIBytes(requestURI []byte) {
 	req.Header.SetRequestURIBytes(requestURI)
 	req.parsedURI = false
-	req.uriParseErr = nil
 }
 
 // RequestURI returns request's URI.
@@ -237,7 +234,7 @@ func (req *Request) SetRequestURIBytes(requestURI []byte) {
 // return an empty value. Use req.URI().RequestURI() when the parsed URI and its
 // host must remain available.
 func (req *Request) RequestURI() []byte {
-	if req.parsedURI {
+	if req.parsedURI && req.parseURI() == nil {
 		requestURI := req.requestURIFromURI()
 		req.SetRequestURIBytes(requestURI)
 	}
@@ -1165,7 +1162,6 @@ func (req *Request) copyToSkipBody(dst *Request) {
 
 	req.uri.CopyTo(&dst.uri)
 	dst.parsedURI = req.parsedURI
-	dst.uriParseErr = req.uriParseErr
 
 	req.postArgs.CopyTo(&dst.postArgs)
 	dst.parsedPostArgs = req.parsedPostArgs
@@ -1227,6 +1223,11 @@ func swapResponseBody(a, b *Response) {
 }
 
 // URI returns request URI.
+//
+// If the request URI or the Host header can't be parsed, Write and the clients
+// return the parse error until the URI is replaced, for example with
+// SetRequestURI or URI().Parse. If only the host is invalid, replacing it with
+// URI().SetHost is enough.
 func (req *Request) URI() *URI {
 	req.parseURI() //nolint:errcheck
 	return &req.uri
@@ -1236,26 +1237,26 @@ func (req *Request) URI() *URI {
 // Use this method if a single URI may be reused across multiple requests.
 // Otherwise, you can just use SetRequestURI() and it will be parsed as new URI.
 // The URI is copied and can be safely modified later.
+//
+// A URI that failed to parse is as unusable in the request: see URI.
 func (req *Request) SetURI(newURI *URI) {
 	if newURI != nil {
 		newURI.CopyTo(&req.uri)
 		req.parsedURI = true
-		req.uriParseErr = nil
 		return
 	}
 	req.uri.Reset()
 	req.parsedURI = false
-	req.uriParseErr = nil
 }
 
 func (req *Request) parseURI() error {
-	if req.parsedURI {
-		return req.uriParseErr
+	if !req.parsedURI {
+		req.parsedURI = true
+		req.uri.parseErr = req.uri.parse(req.Header.Host(), req.Header.RequestURI(), req.isTLS)
 	}
-
-	req.parsedURI = true
-	req.uriParseErr = req.uri.parse(req.Header.Host(), req.Header.RequestURI(), req.isTLS)
-	return req.uriParseErr
+	// The uri holds the error: a caller that replaces the uri through URI()
+	// clears it, and SetURI and CopyTo copy it along with the uri.
+	return req.uri.parseErr
 }
 
 // PostArgs returns POST arguments.
@@ -1590,7 +1591,6 @@ func (req *Request) resetSkipHeader() {
 	req.ResetBody()
 	req.uri.Reset()
 	req.parsedURI = false
-	req.uriParseErr = nil
 	req.postArgs.Reset()
 	req.parsedPostArgs = false
 	req.isTLS = false
@@ -2235,8 +2235,10 @@ func (req *Request) onlyMultipartForm() bool {
 // See also WriteTo.
 func (req *Request) Write(w *bufio.Writer) error {
 	if len(req.Header.Host()) == 0 || req.parsedURI {
-		uri := req.URI()
-		host := uri.Host()
+		if err := req.parseURI(); err != nil {
+			return err
+		}
+		host := req.uri.Host()
 		if len(req.Header.Host()) == 0 {
 			if len(host) == 0 {
 				return errRequestHostRequired
@@ -2249,20 +2251,20 @@ func (req *Request) Write(w *bufio.Writer) error {
 
 		// Like net/http, only fill in Authorization from the userinfo
 		// if it hasn't been set already.
-		if len(uri.username) > 0 && len(req.Header.peek(strAuthorization)) == 0 {
+		if len(req.uri.username) > 0 && len(req.Header.peek(strAuthorization)) == 0 {
 			// RequestHeader.SetBytesKV only uses RequestHeader.bufKV.key
 			// So we are free to use RequestHeader.bufKV.value as a scratch pad for
 			// the base64 encoding.
-			nl := len(uri.username) + len(uri.password) + 1
+			nl := len(req.uri.username) + len(req.uri.password) + 1
 			nb := nl + len(strBasicSpace)
 			tl := nb + base64.StdEncoding.EncodedLen(nl)
 			if tl > cap(req.Header.bufV) {
 				req.Header.bufV = make([]byte, 0, tl)
 			}
 			buf := req.Header.bufV[:0]
-			buf = append(buf, uri.username...)
+			buf = append(buf, req.uri.username...)
 			buf = append(buf, strColon...)
-			buf = append(buf, uri.password...)
+			buf = append(buf, req.uri.password...)
 			buf = append(buf, strBasicSpace...)
 			base64.StdEncoding.Encode(buf[nb:tl], buf[:nl])
 			req.Header.SetBytesKV(strAuthorization, buf[nl:tl])
