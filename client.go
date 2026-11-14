@@ -126,7 +126,7 @@ func DoRedirects(req *Request, resp *Response, maxRedirectsCount int) error {
 	if defaultClient.DisablePathNormalizing {
 		req.URI().DisablePathNormalizing = true
 	}
-	_, _, err := doRequestFollowRedirects(req, resp, req.URI().String(), maxRedirectsCount, &defaultClient)
+	_, _, err := doRequestFollowRedirects(req, resp, req.URI().String(), maxRedirectsCount, &defaultClient, time.Time{})
 	return err
 }
 
@@ -522,7 +522,7 @@ func (c *Client) DoRedirects(req *Request, resp *Response, maxRedirectsCount int
 	if c.DisablePathNormalizing {
 		req.URI().DisablePathNormalizing = true
 	}
-	_, _, err := doRequestFollowRedirects(req, resp, req.URI().String(), maxRedirectsCount, c)
+	_, _, err := doRequestFollowRedirects(req, resp, req.URI().String(), maxRedirectsCount, c, time.Time{})
 	return err
 }
 
@@ -1143,7 +1143,7 @@ type clientDoer interface {
 func clientGetURL(dst []byte, url string, c clientDoer) (statusCode int, body []byte, err error) {
 	req := AcquireRequest()
 
-	statusCode, body, err = doRequestFollowRedirectsBuffer(req, dst, url, c)
+	statusCode, body, err = doRequestFollowRedirectsBuffer(req, dst, url, c, time.Time{})
 
 	ReleaseRequest(req)
 	return statusCode, body, err
@@ -1173,24 +1173,25 @@ func clientGetURLDeadline(dst []byte, url string, deadline time.Time, c clientDo
 	}
 	ch = chv.(chan clientURLResponse) //nolint:forcetypeassert
 
-	// Note that the request continues execution on ErrTimeout until
-	// client-specific ReadTimeout exceeds. This helps limiting load
-	// on slow hosts by MaxConns* concurrent requests.
-	//
-	// Without this 'hack' the load on slow host could exceed MaxConns*
-	// concurrent requests, since timed out requests on client side
-	// usually continue execution on the host.
-
+	// A custom dialer or transport may ignore the timeout. Keep the worker
+	// independent of dst once the caller has returned.
 	var mu sync.Mutex
 	var timedout, responded bool
 
 	go func() {
 		req := AcquireRequest()
 
-		statusCodeCopy, bodyCopy, errCopy := doRequestFollowRedirectsBuffer(req, nil, url, c)
+		statusCodeCopy, bodyCopy, errCopy := doRequestFollowRedirectsBuffer(req, nil, url, c, deadline)
 		mu.Lock()
 		if !timedout {
-			bodyCopy = append(dst[:0], bodyCopy...)
+			// The transport gets the same deadline, so it may report its own
+			// timeout (dial, TLS handshake, ...) before the caller's timer
+			// fires. Report expiry of the caller's deadline consistently.
+			if errCopy != nil && !time.Now().Before(deadline) {
+				statusCodeCopy, bodyCopy, errCopy = 0, dst, ErrTimeout
+			} else {
+				bodyCopy = append(dst[:0], bodyCopy...)
+			}
 			ch <- clientURLResponse{
 				statusCode: statusCodeCopy,
 				body:       bodyCopy,
@@ -1244,7 +1245,7 @@ func clientPostURL(dst []byte, url string, postArgs *Args, c clientDoer) (status
 		}
 	}
 
-	statusCode, body, err = doRequestFollowRedirectsBuffer(req, dst, url, c)
+	statusCode, body, err = doRequestFollowRedirectsBuffer(req, dst, url, c, time.Time{})
 
 	return statusCode, body, err
 }
@@ -1298,7 +1299,11 @@ func responseBodyDrainSize(maxBodySize int) int {
 	return maxResponseBodyDrainSize
 }
 
-func doRequestFollowRedirectsBuffer(req *Request, dst []byte, url string, c clientDoer) (statusCode int, body []byte, err error) {
+// A non-zero deadline limits each request in the redirect chain to the time
+// remaining before it.
+func doRequestFollowRedirectsBuffer(
+	req *Request, dst []byte, url string, c clientDoer, deadline time.Time,
+) (statusCode int, body []byte, err error) {
 	req.SetRequestURI(url)
 	resp := AcquireResponse()
 	bodyBuf := resp.bodyBuffer()
@@ -1309,7 +1314,7 @@ func doRequestFollowRedirectsBuffer(req *Request, dst []byte, url string, c clie
 	forceResponseBodyBuffering := req.forceResponseBodyBuffering
 	req.forceResponseBodyBuffering = true
 
-	statusCode, _, err = doRequestFollowRedirects(req, resp, url, DefaultMaxRedirectsCount, c)
+	statusCode, _, err = doRequestFollowRedirects(req, resp, url, DefaultMaxRedirectsCount, c, deadline)
 	req.forceResponseBodyBuffering = forceResponseBodyBuffering
 
 	body = bodyBuf.B
@@ -1322,7 +1327,7 @@ func doRequestFollowRedirectsBuffer(req *Request, dst []byte, url string, c clie
 }
 
 func doRequestFollowRedirects(
-	req *Request, resp *Response, url string, maxRedirectsCount int, c clientDoer,
+	req *Request, resp *Response, url string, maxRedirectsCount int, c clientDoer, deadline time.Time,
 ) (statusCode int, body []byte, err error) {
 	if resp == nil {
 		resp = AcquireResponse()
@@ -1345,6 +1350,13 @@ func doRequestFollowRedirects(
 		// it is built again from the userinfo of the next one on a redirect.
 		authFromUserinfo := len(req.uri.username) > 0 && len(req.Header.peek(strAuthorization)) == 0
 
+		if !deadline.IsZero() {
+			// Give each request only the time left for the whole chain.
+			if req.timeout = time.Until(deadline); req.timeout <= 0 {
+				err = ErrTimeout
+				break
+			}
+		}
 		if err = c.Do(req, resp); err != nil {
 			break
 		}
@@ -1721,7 +1733,7 @@ func (c *HostClient) DoRedirects(req *Request, resp *Response, maxRedirectsCount
 	if c.DisablePathNormalizing {
 		req.URI().DisablePathNormalizing = true
 	}
-	_, _, err := doRequestFollowRedirects(req, resp, req.URI().String(), maxRedirectsCount, c)
+	_, _, err := doRequestFollowRedirects(req, resp, req.URI().String(), maxRedirectsCount, c, time.Time{})
 	return err
 }
 
