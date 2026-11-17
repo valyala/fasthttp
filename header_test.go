@@ -2112,7 +2112,7 @@ func TestHeaderSwapAllFields(t *testing.T) {
 		return &RequestHeader{
 			header: header{contentLength: 1}, method: []byte("a"), requestURI: []byte("b"), host: []byte("c"),
 			userAgent: []byte("d"), rawHeaders: []byte("e"), disableSpecialHeader: true, cookiesCollected: true,
-			userAgentSet: true,
+			userAgentSet: true, connectProtocol: []byte("f"),
 		}
 	})
 	testHeaderSwapAllFields(t, (*ResponseHeader).Swap, func() *ResponseHeader {

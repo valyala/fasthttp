@@ -112,6 +112,8 @@ type RequestHeader struct {
 	host       []byte
 	userAgent  []byte
 
+	connectProtocol []byte
+
 	// stores an immutable copy of headers as they were received from the
 	// wire.
 	rawHeaders []byte
@@ -184,6 +186,8 @@ func (h *ResponseHeader) SetStatusMessage(statusMessage []byte) {
 }
 
 // SetProtocol sets response protocol bytes.
+//
+// HTTP/2 and HTTP/3 serialize as HTTP/1.1.
 func (h *ResponseHeader) SetProtocol(protocol []byte) {
 	h.protocol = initHeaderValueBytes(h.protocol, protocol)
 }
@@ -1506,6 +1510,8 @@ func (h *header) Protocol() []byte {
 }
 
 // SetProtocol sets HTTP request protocol.
+//
+// HTTP/2 and HTTP/3 serialize as HTTP/1.1.
 func (h *RequestHeader) SetProtocol(protocol string) {
 	h.protocol = initHeaderValueString(h.protocol, protocol)
 	h.noHTTP11 = !bytes.Equal(h.protocol, strHTTP11)
@@ -1826,6 +1832,7 @@ func (h *RequestHeader) resetSkipNormalize() {
 	h.contentType = h.contentType[:0]
 	h.userAgent = h.userAgent[:0]
 	h.userAgentSet = false
+	h.connectProtocol = h.connectProtocol[:0]
 	h.trailer = h.trailer[:0]
 	h.mulHeader = h.mulHeader[:0]
 
@@ -1898,6 +1905,7 @@ func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 	dst.userAgent = append(dst.userAgent, h.userAgent...)
 	dst.userAgentSet = h.userAgentSet
 	dst.disableSpecialHeader = h.disableSpecialHeader
+	dst.connectProtocol = append(dst.connectProtocol, h.connectProtocol...)
 	dst.cookiesCollected = h.cookiesCollected
 	dst.rawHeaders = append(dst.rawHeaders, h.rawHeaders...)
 }
@@ -1914,6 +1922,7 @@ func (h *RequestHeader) Swap(other *RequestHeader) {
 	h.requestURI, other.requestURI = other.requestURI, h.requestURI
 	h.host, other.host = other.host, h.host
 	h.userAgent, other.userAgent = other.userAgent, h.userAgent
+	h.connectProtocol, other.connectProtocol = other.connectProtocol, h.connectProtocol
 	h.rawHeaders, other.rawHeaders = other.rawHeaders, h.rawHeaders
 	h.disableSpecialHeader, other.disableSpecialHeader = other.disableSpecialHeader, h.disableSpecialHeader
 	h.cookiesCollected, other.cookiesCollected = other.cookiesCollected, h.cookiesCollected
@@ -2086,14 +2095,16 @@ func (h *RequestHeader) VisitAllCookie(f func(key, value []byte)) {
 // behavior and can cause panics.
 func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 	return func(yield func([]byte, []byte) bool) {
-		if host := h.Host(); len(host) > 0 && !yield(strHost, host) {
+		// With special headers disabled these live in h.h, as AppendBytes
+		// writes them.
+		if host := h.Host(); !h.disableSpecialHeader && len(host) > 0 && !yield(strHost, host) {
 			return
 		}
-		if len(h.contentLengthBytes) > 0 && !yield(strContentLength, h.contentLengthBytes) {
+		if !h.disableSpecialHeader && len(h.contentLengthBytes) > 0 && !yield(strContentLength, h.contentLengthBytes) {
 			return
 		}
 
-		if contentType := h.ContentType(); len(contentType) > 0 && !yield(strContentType, contentType) {
+		if contentType := h.ContentType(); !h.disableSpecialHeader && len(contentType) > 0 && !yield(strContentType, contentType) {
 			return
 		}
 
@@ -2327,7 +2338,9 @@ func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 		}
 	case 'd':
 		if caseInsensitiveCompare(strDate, key) {
-			// Date is managed automatically.
+			// Kept as a field, as a parsed response holds it; on the wire the
+			// default Date replaces it unless NoDefaultDate.
+			h.h = setArgBytes(h.h, key, value, argsHasValue)
 			return true
 		}
 	}
@@ -3591,7 +3604,7 @@ func (h *ResponseHeader) appendStatusLine(dst []byte) []byte {
 			return append(dst, line...)
 		}
 	}
-	return formatStatusLine(dst, h.Protocol(), statusCode, h.StatusMessage())
+	return formatStatusLine(dst, h.wireProtocol(), statusCode, h.StatusMessage())
 }
 
 // AppendBytes appends response header representation to dst and returns
@@ -3660,7 +3673,7 @@ func (h *ResponseHeader) AppendBytes(dst []byte) []byte {
 		if h.mustSkipContentLengthOnWire() && caseInsensitiveCompare(kv.key, strTransferEncoding) {
 			continue
 		}
-		if h.noDefaultDate || !bytes.Equal(kv.key, strDate) {
+		if h.noDefaultDate || !caseInsensitiveCompare(kv.key, strDate) {
 			dst = appendHeaderLine(dst, kv.key, kv.value)
 		}
 	}
@@ -3754,7 +3767,7 @@ func (h *RequestHeader) AppendBytes(dst []byte) []byte {
 	dst = append(dst, ' ')
 	dst = append(dst, h.RequestURI()...)
 	dst = append(dst, ' ')
-	dst = append(dst, h.Protocol()...)
+	dst = append(dst, h.wireProtocol()...)
 	dst = append(dst, '\r', '\n')
 
 	if len(h.userAgent) > 0 && !h.disableSpecialHeader {
