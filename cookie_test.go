@@ -2,6 +2,8 @@ package fasthttp
 
 import (
 	"bufio"
+	"bytes"
+	"math/rand/v2"
 	"net/http"
 	"strings"
 	"testing"
@@ -706,6 +708,120 @@ func TestParseRequestCookiesSkipsInvalidQuotedValues(t *testing.T) {
 	testParseRequestCookies(t, `session="abc; admin=true`, "admin=true")
 	testParseRequestCookies(t, `session=abc"; admin=true`, "admin=true")
 	testParseRequestCookies(t, `session="abc\"; admin=true`, "admin=true")
+}
+
+// trimCookieArgBytewise makes cookieScannerBytewise, which is in
+// fuzz_parsers_test.go, scan as nextRaw does.
+func trimCookieArgBytewise(_, src []byte, skipQuotes bool) []byte {
+	return trimCookieArgNoCopy(src, skipQuotes)
+}
+
+// cookiePartsFollow reports whether key or val changes with the bytes of src,
+// which is to say whether one of them is a part of src and not a copy.
+func cookiePartsFollow(src, key, val []byte) bool {
+	k, v := bytes.Clone(key), bytes.Clone(val)
+	for i := range src {
+		src[i] ^= 0xff
+	}
+	follow := !bytes.Equal(k, key) || !bytes.Equal(v, val)
+	for i := range src {
+		src[i] ^= 0xff
+	}
+	return follow
+}
+
+func TestCookieScannerMatchesBytewise(t *testing.T) {
+	t.Parallel()
+
+	var src []byte
+	var reused []argsKV
+	var walk func(n int)
+	walk = func(n int) {
+		for _, raw := range []bool{false, true} {
+			s := cookieScanner{b: src}
+			old := cookieScannerBytewise{b: src}
+			arg := decodeCookieArg
+			if raw {
+				arg = trimCookieArgBytewise
+			}
+			var k, v, wantK, wantV []byte
+			for i := 0; ; i++ {
+				var more bool
+				if raw {
+					more = s.nextRaw(&k, &v)
+				} else {
+					more = s.next(&k, &v)
+				}
+				wantMore := old.scan(&wantK, &wantV, arg)
+				if more != wantMore {
+					t.Fatalf("raw=%v, cookie %d of %q: got more=%v, want %v", raw, i, src, more, wantMore)
+				}
+				if more && (!bytes.Equal(k, wantK) || !bytes.Equal(v, wantV)) {
+					t.Fatalf("raw=%v, cookie %d of %q: got %q=%q, want %q=%q", raw, i, src, k, v, wantK, wantV)
+				}
+				if !more {
+					break
+				}
+				// nextRaw hands out parts of what it scans, which Cookie.ParseBytes
+				// copies. next has to copy: parseRequestCookies keeps what it
+				// returns for as long as the request lives.
+				inSrc := raw && len(k)+len(v) > 0
+				if follow := cookiePartsFollow(src, k, v); follow != inSrc {
+					t.Fatalf("raw=%v, cookie %d of %q: %q=%q is in the scanned bytes: %v, want %v",
+						raw, i, src, k, v, follow, inSrc)
+				}
+			}
+		}
+		reused = parseRequestCookies(reused[:0], src)
+		if want := parseRequestCookiesBytewise(src); !sameCookies(reused, want) {
+			t.Fatalf("parseRequestCookies(%q) = %q, want %q",
+				src, appendRequestCookieBytes(nil, reused), appendRequestCookieBytes(nil, want))
+		}
+		if n == 0 {
+			return
+		}
+		for _, c := range []byte("a=; \t\"\\") {
+			src = append(src, c)
+			walk(n - 1)
+			src = src[:len(src)-1]
+		}
+	}
+	walk(7)
+}
+
+func TestValidCookieValueMatchesBytewise(t *testing.T) {
+	t.Parallel()
+
+	// Every byte in every position of values up to three words long, among
+	// bytes that can't match.
+	buf := make([]byte, 24)
+	for n := 0; n <= len(buf); n++ {
+		for pos := 0; pos < n; pos++ {
+			for c := range 256 {
+				for i := range buf[:n] {
+					buf[i] = 'a'
+				}
+				buf[pos] = byte(c)
+				if got, want := validCookieValue(buf[:n]), validCookieValueBytewise(buf[:n]); got != want {
+					t.Fatalf("validCookieValue(%q) = %v, want %v", buf[:n], got, want)
+				}
+			}
+		}
+	}
+
+	// Mixes of the rejected bytes, their neighbours and the lane values that
+	// borrow or carry in word arithmetic.
+	alphabet := []byte("\"#!;:<\\[]\x00\x01\x7f\x80\xffa")
+	r := rand.New(rand.NewPCG(1, 2))
+	for range 200000 {
+		v := buf[:r.IntN(len(buf)+1)]
+		for i := range v {
+			v[i] = alphabet[r.IntN(len(alphabet))]
+		}
+		if got, want := validCookieValue(v), validCookieValueBytewise(v); got != want {
+			t.Fatalf("validCookieValue(%q) = %v, want %v", v, got, want)
+		}
+	}
 }
 
 func testParseRequestCookies(t *testing.T, s, expectedS string) {

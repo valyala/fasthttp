@@ -75,6 +75,22 @@ func TestAnyByteIsCTL(t *testing.T) {
 	})
 }
 
+func TestAnyCookieValueStop(t *testing.T) {
+	t.Parallel()
+
+	swarTestWords(t, func(word [8]byte, w uint64) {
+		exp := false
+		for _, c := range word {
+			if c == '"' || c == ';' || c == '\\' {
+				exp = true
+			}
+		}
+		if got := anyCookieValueStop(w); got != exp {
+			t.Fatalf("unexpected anyCookieValueStop(%q): %v. Expecting %v", word[:], got, exp)
+		}
+	})
+}
+
 func TestLowercaseWord(t *testing.T) {
 	t.Parallel()
 
