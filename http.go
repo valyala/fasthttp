@@ -2575,6 +2575,13 @@ func (resp *Response) brotliBody(level int) {
 }
 
 func (resp *Response) gzipBody(level int) {
+	resp.gzipBodyInline(level, false)
+}
+
+// gzipBodyInline is gzipBody, except that with inline set a body that isn't
+// streamed is compressed on the calling goroutine while an inline slot is
+// free.
+func (resp *Response) gzipBodyInline(level int, inline bool) {
 	if len(resp.Header.ContentEncoding()) > 0 {
 		// It looks like the body is already compressed.
 		// Do not compress it again.
@@ -2604,7 +2611,7 @@ func (resp *Response) gzipBody(level int) {
 			return
 		}
 		w := responseBodyPool.Get()
-		w.B = AppendGzipBytesLevel(w.B, bodyBytes, level)
+		w.B = appendGzipBytesLevel(w.B, bodyBytes, level, inline)
 
 		// Hack: swap resp.body with w.
 		if resp.body != nil {
@@ -2618,6 +2625,12 @@ func (resp *Response) gzipBody(level int) {
 }
 
 func (resp *Response) deflateBody(level int) {
+	resp.deflateBodyInline(level, false)
+}
+
+// deflateBodyInline is deflateBody, on the calling goroutine under the
+// conditions gzipBodyInline gives.
+func (resp *Response) deflateBodyInline(level int, inline bool) {
 	if len(resp.Header.ContentEncoding()) > 0 {
 		// It looks like the body is already compressed.
 		// Do not compress it again.
@@ -2647,7 +2660,7 @@ func (resp *Response) deflateBody(level int) {
 			return
 		}
 		w := responseBodyPool.Get()
-		w.B = AppendDeflateBytesLevel(w.B, bodyBytes, level)
+		w.B = appendDeflateBytesLevel(w.B, bodyBytes, level, inline)
 
 		// Hack: swap resp.body with w.
 		if resp.body != nil {
