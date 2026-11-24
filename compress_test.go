@@ -412,6 +412,10 @@ var inlineCodecs = []struct {
 		"deflate", CompressDefaultCompression, CompressBestSpeed,
 		appendDeflateBytesLevel, AppendDeflateBytesLevel, writeDeflateNow, AppendInflateBytes,
 	},
+	{
+		"brotli", CompressBrotliDefaultCompression, CompressBrotliBestSpeed,
+		appendBrotliBytesLevel, AppendBrotliBytesLevel, writeBrotliNow, AppendUnbrotliBytes,
+	},
 }
 
 func TestCompressInlineMatchesStackless(t *testing.T) {
@@ -436,6 +440,18 @@ func TestCompressInlineMatchesStackless(t *testing.T) {
 			stacklessWriteDeflate(&compressCtx{w: &workerDf, p: src, level: level})
 			if !bytes.Equal(inlineDf.b, workerDf.b) {
 				t.Fatalf("level %d: deflate inline and on a worker differ for %d bytes", level, len(src))
+			}
+		}
+	}
+	for level := CompressBrotliNoCompression; level <= CompressBrotliBestCompression; level++ {
+		for _, s := range compressTestcases {
+			src := []byte(s)
+
+			var inlineBr, workerBr byteSliceWriter
+			writeBrotliNow(&inlineBr, src, level)
+			stacklessWriteBrotli(&compressCtx{w: &workerBr, p: src, level: level})
+			if !bytes.Equal(inlineBr.b, workerBr.b) {
+				t.Fatalf("level %d: brotli inline and on a worker differ for %d bytes", level, len(src))
 			}
 		}
 	}
@@ -569,7 +585,7 @@ func TestCompressHandlerInlineCompression(t *testing.T) {
 	}
 	// The encodings a server with InlineCompression set compresses on the
 	// serving goroutine.
-	inlined := map[string]bool{"gzip": true, "deflate": true}
+	inlined := map[string]bool{"gzip": true, "deflate": true, "br": true}
 
 	for _, hc := range []struct {
 		name      string

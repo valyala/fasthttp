@@ -367,11 +367,12 @@ type compressCtx struct {
 //
 // The workers also bound how many compressors are in use at a time, each
 // holding about a megabyte of state: every algorithm has its own pool of
-// GOMAXPROCS workers. The inline slots, GOMAXPROCS of them shared by gzip
-// and deflate, add at most that many more, and a compression that finds
-// them all taken waits for a worker as it would without them, so the bound
-// stays O(GOMAXPROCS). Like the worker pools, the number of slots is fixed
-// from GOMAXPROCS on first use and doesn't follow later changes to it.
+// GOMAXPROCS workers. The inline slots, GOMAXPROCS of them shared by gzip,
+// deflate and brotli, add at most that many more, and a compression that
+// finds them all taken waits for a worker as it would without them, so the
+// bound stays O(GOMAXPROCS). Like the worker pools, the number of slots is
+// fixed from GOMAXPROCS on first use and doesn't follow later changes to
+// it.
 var inlineCompressSlots compressSlots
 
 type compressSlots struct {

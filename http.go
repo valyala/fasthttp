@@ -2532,6 +2532,12 @@ func (resp *Response) WriteDeflateLevel(w *bufio.Writer, level int) error {
 }
 
 func (resp *Response) brotliBody(level int) {
+	resp.brotliBodyInline(level, false)
+}
+
+// brotliBodyInline is brotliBody, on the calling goroutine under the
+// conditions gzipBodyInline gives.
+func (resp *Response) brotliBodyInline(level int, inline bool) {
 	if len(resp.Header.ContentEncoding()) > 0 {
 		// It looks like the body is already compressed.
 		// Do not compress it again.
@@ -2561,7 +2567,7 @@ func (resp *Response) brotliBody(level int) {
 			return
 		}
 		w := responseBodyPool.Get()
-		w.B = AppendBrotliBytesLevel(w.B, bodyBytes, level)
+		w.B = appendBrotliBytesLevel(w.B, bodyBytes, level, inline)
 
 		// Hack: swap resp.body with w.
 		if resp.body != nil {

@@ -325,3 +325,10 @@ func createIncompressibleBody(bodySize int) []byte {
 	rng.Read(b)
 	return b
 }
+
+func BenchmarkAppendBrotliBytesLevel(b *testing.B) {
+	benchmarkCompress(b, []compressBenchLevel{
+		{"speed", CompressBrotliBestSpeed},
+		{"default", CompressBrotliDefaultCompression},
+	}, appendBrotliBytesLevel)
+}

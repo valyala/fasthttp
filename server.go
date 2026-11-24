@@ -410,17 +410,19 @@ type Server struct {
 	// Compresses responses on the goroutine serving the request if set to
 	// true, instead of handing them to a worker goroutine.
 	//
-	// CompressHandler and its variants then gzip or deflate a response
-	// body that isn't streamed on the serving goroutine while one of
-	// GOMAXPROCS slots is free, and leave it to a worker otherwise. That
-	// saves two goroutine switches per response, which shows on a server
-	// with idle CPUs and not on a saturated one.
+	// CompressHandler and its variants then gzip, deflate or brotli a
+	// response body that isn't streamed on the serving goroutine while
+	// one of GOMAXPROCS slots is free, and leave it to a worker otherwise.
+	// That saves two goroutine switches per response, which shows on a
+	// server with idle CPUs and not on a saturated one.
 	//
 	// The price is stack. A goroutine serving requests over plain TCP has
-	// 4 KB of it. Compressing grows that to 8 KB, which the goroutine
+	// 4 KB of it. Gzip and deflate grow that to 8 KB, which the goroutine
 	// keeps for as long as its connection lives. One serving over TLS, or
 	// running handlers that need 8 KB themselves, as those of frameworks
-	// with deep middleware chains do, has the 8 KB anyway.
+	// with deep middleware chains do, has the 8 KB anyway. Brotli takes
+	// any of them to 16 KB while it compresses, and GC brings that back to
+	// 8 KB.
 	//
 	// By default responses are compressed on worker goroutines.
 	InlineCompression bool
@@ -663,7 +665,7 @@ func CompressHandlerBrotliLevel(h RequestHandler, brotliLevel, otherLevel int) R
 		inline := ctx.s != nil && ctx.s.InlineCompression
 		switch {
 		case ctx.Request.Header.HasAcceptEncodingBytes(strBr):
-			ctx.Response.brotliBody(brotliLevel)
+			ctx.Response.brotliBodyInline(brotliLevel, inline)
 		case ctx.Request.Header.HasAcceptEncodingBytes(strGzip):
 			ctx.Response.gzipBodyInline(otherLevel, inline)
 		case ctx.Request.Header.HasAcceptEncodingBytes(strDeflate):
