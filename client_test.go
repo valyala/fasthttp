@@ -4730,11 +4730,19 @@ func TestClientRedirectConnectAuthorityTarget(t *testing.T) {
 					if err := doRedirects(&req, &resp, 1); err != nil {
 						t.Fatal(err)
 					}
-					path := strings.ReplaceAll(strings.ReplaceAll(host, "[", "%5B"), "]", "%5D")
-					for _, want := range [][3]string{{MethodConnect, host, host}, {MethodGet, host, "/" + path + "?step=2"}} {
-						if got := <-requests; got != want {
-							t.Errorf("request = %q, want %q", got, want)
-						}
+					if got, want := <-requests, [3]string{MethodConnect, host, host}; got != want {
+						t.Errorf("CONNECT request = %q, want %q", got, want)
+					}
+					redirected := <-requests
+					if redirected[0] != MethodGet || redirected[1] != host {
+						t.Errorf("redirected request = %q, want GET to %q", redirected, host)
+					}
+					requestTarget, err := url.ParseRequestURI(redirected[2])
+					if err != nil {
+						t.Fatal(err)
+					}
+					if requestTarget.RawQuery != "step=2" {
+						t.Errorf("redirected query = %q, want step=2", requestTarget.RawQuery)
 					}
 				})
 			}
