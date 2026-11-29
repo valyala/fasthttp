@@ -2053,6 +2053,36 @@ func TestResponseReadSkipBodyThenReadBodyMarksClose(t *testing.T) {
 	}
 }
 
+func TestResponseSkipBodyStreamEOFMarksClose(t *testing.T) {
+	t.Parallel()
+
+	// With SkipBody left on, ReadBody hands back a stream instead of reading
+	// the EOF-delimited body itself. Reaching EOF through that stream still
+	// means the peer closed, so the flag must be set before ReadBody returns.
+	const raw = "HTTP/1.0 200 OK\r\nConnection: upgrade\r\nConnection: keep-alive\r\n\r\nbody until eof"
+	var resp Response
+	resp.SkipBody = true
+	resp.StreamBody = true
+	r := bufio.NewReader(strings.NewReader(raw))
+	if err := resp.Read(r); err != nil {
+		t.Fatal(err)
+	}
+	if err := resp.ReadBody(r, 0); err != nil {
+		t.Fatal(err)
+	}
+	if stream := resp.BodyStream(); stream == nil {
+		t.Fatal("expected a body stream")
+	} else if _, err := io.Copy(io.Discard, stream); err != nil {
+		t.Fatal(err)
+	}
+	if err := resp.CloseBodyStream(); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.ConnectionClose() {
+		t.Fatal("streamed EOF body did not mark the connection close")
+	}
+}
+
 func TestResponseDiscardBodyIdentityMarksClose(t *testing.T) {
 	t.Parallel()
 

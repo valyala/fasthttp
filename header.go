@@ -51,7 +51,11 @@ type header struct {
 	// Connection field. A bare close is consumed into the flag, so there is
 	// no field left to inspect after the canonical spelling is deleted, but
 	// the close must still survive that delete.
-	nonCanonicalClose    bool
+	nonCanonicalClose bool
+	// parserClose records a close the parser requires for framing, such as
+	// conflicting message lengths. It does not belong to any Connection
+	// field, so editing or deleting those fields cannot clear it.
+	parserClose          bool
 	noDefaultContentType bool
 
 	// written is set while a streamed body is written: the header block is
@@ -213,12 +217,30 @@ func (h *header) SetConnectionClose() {
 	h.canonicalClose = true
 }
 
+// setParserClose records a close the parser requires for framing. It is kept
+// apart from the field-owned close flags so that edits to Connection do not
+// drop a decision that came from the message itself.
+func (h *header) setParserClose() {
+	h.connectionClose = true
+	h.parserClose = true
+}
+
+// canonicalConnectionKey reports whether key is the canonical Connection
+// spelling after the header's normalization setting is applied. With
+// normalization on, any casing is stored canonically and must be recorded as
+// a canonical close so the matching Del can clear it.
+func canonicalConnectionKey(key []byte, disableNormalizing bool) bool {
+	return bytes.Equal(key, strConnection) ||
+		(!disableNormalizing && caseInsensitiveCompare(key, strConnection))
+}
+
 // ResetConnectionClose clears 'Connection: close' header if it exists.
 func (h *header) ResetConnectionClose() {
 	if h.connectionClose {
 		h.connectionClose = false
 		h.canonicalClose = false
 		h.nonCanonicalClose = false
+		h.parserClose = false
 		for i := 0; i < len(h.h); i++ {
 			if caseInsensitiveCompare(h.h[i].key, strConnection) {
 				val := removeHeaderValue(nil, h.h[i].value, strClose)
@@ -1567,6 +1589,7 @@ func (h *ResponseHeader) resetSkipNormalize() {
 	h.connectionClose = false
 	h.canonicalClose = false
 	h.nonCanonicalClose = false
+	h.parserClose = false
 
 	h.statusCode = 0
 	h.statusMessage = h.statusMessage[:0]
@@ -1601,6 +1624,7 @@ func (h *RequestHeader) resetSkipNormalize() {
 	h.connectionClose = false
 	h.canonicalClose = false
 	h.nonCanonicalClose = false
+	h.parserClose = false
 
 	h.contentLength = 0
 	h.contentLengthBytes = h.contentLengthBytes[:0]
@@ -1630,6 +1654,7 @@ func (h *header) copyTo(dst *header) {
 	dst.connectionClose = h.connectionClose
 	dst.canonicalClose = h.canonicalClose
 	dst.nonCanonicalClose = h.nonCanonicalClose
+	dst.parserClose = h.parserClose
 	dst.noDefaultContentType = h.noDefaultContentType
 	dst.contentLength = h.contentLength
 	dst.contentLengthBytes = append(dst.contentLengthBytes, h.contentLengthBytes...)
@@ -2035,7 +2060,7 @@ func (h *RequestHeader) del(key []byte) {
 		// read from another spelling lives only in nonCanonicalClose and has
 		// no field to delete, so it survives every spelling removal.
 		h.connectionClose = closeField || noHTTP11Close ||
-			(canonicalClose && !canonicalDelete) || h.nonCanonicalClose
+			(canonicalClose && !canonicalDelete) || h.nonCanonicalClose || h.parserClose
 		return
 	}
 	h.h = delAllArgs(h.h, b2s(key))
@@ -2070,7 +2095,7 @@ func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 		case caseInsensitiveCompare(strConnection, key):
 			if hasHeaderValue(value, strClose) {
 				h.connectionClose = true
-				if bytes.Equal(key, strConnection) {
+				if canonicalConnectionKey(key, h.disableNormalizing) {
 					h.canonicalClose = true
 				} else if !hasOtherHeaderValue(value, strClose) {
 					h.nonCanonicalClose = true
@@ -2172,7 +2197,7 @@ func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
 		case caseInsensitiveCompare(strConnection, key):
 			if hasHeaderValue(value, strClose) {
 				h.connectionClose = true
-				if bytes.Equal(key, strConnection) {
+				if canonicalConnectionKey(key, h.disableNormalizing) {
 					h.canonicalClose = true
 				} else if !hasOtherHeaderValue(value, strClose) {
 					h.nonCanonicalClose = true
@@ -2529,7 +2554,7 @@ func (h *RequestHeader) AddBytesKV(key, value []byte) {
 	if h.disableSpecialHeader && caseInsensitiveCompare(key, strConnection) &&
 		hasHeaderValue(value, strClose) {
 		h.connectionClose = true
-		if bytes.Equal(key, strConnection) {
+		if canonicalConnectionKey(key, h.disableNormalizing) {
 			h.canonicalClose = true
 		}
 	}
@@ -2606,12 +2631,6 @@ func (h *RequestHeader) SetCanonical(key, value []byte) {
 	if h.setSpecialHeader(key, h.bufV, false) {
 		return
 	}
-	// A parser-required close from conflicting framing has no field to
-	// inspect, so remember whether a close field was there before the replace.
-	hadCloseField := hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH)
-	// A close held only by the flag, with neither a canonical close nor a
-	// field, came from the parser and must survive a field replacement.
-	parserClose := h.connectionClose && !h.canonicalClose && !hadCloseField
 	h.setNonSpecial(key, h.bufV)
 	if connection {
 		// setNonSpecial replaces only the field with this exact key. With
@@ -2621,7 +2640,7 @@ func (h *RequestHeader) SetCanonical(key, value []byte) {
 		closeField := hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH)
 		noHTTP11Close := h.noHTTP11 && !hasConnectionKeepAliveValue(h.h) &&
 			!hasConnectionKeepAliveValue(h.trailerH)
-		canonicalKey := bytes.Equal(key, strConnection)
+		canonicalKey := canonicalConnectionKey(key, h.disableNormalizing)
 		closeValue := hasHeaderValue(h.bufV, strClose)
 		switch {
 		case canonicalKey && closeValue:
@@ -2632,7 +2651,7 @@ func (h *RequestHeader) SetCanonical(key, value []byte) {
 			// the close it owned. A differently cased field or a parser
 			// decision has no such field and must survive.
 			h.connectionClose = closeField || noHTTP11Close ||
-				h.nonCanonicalClose || parserClose
+				h.nonCanonicalClose || h.parserClose
 			h.canonicalClose = false
 		case closeValue:
 			// With special processing off the field is kept as-is, so the
@@ -2640,7 +2659,7 @@ func (h *RequestHeader) SetCanonical(key, value []byte) {
 			h.connectionClose = true
 		default:
 			h.connectionClose = closeField || noHTTP11Close ||
-				h.canonicalClose || h.nonCanonicalClose || parserClose
+				h.canonicalClose || h.nonCanonicalClose || h.parserClose
 		}
 	}
 }
@@ -3940,7 +3959,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 		s.key = trimTrailingSpace(s.key)
 
 		if len(s.key) == 0 {
-			h.connectionClose = true
+			h.setParserClose()
 			return 0, fmt.Errorf("invalid header key %q", s.key)
 		}
 
@@ -3949,12 +3968,12 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 		// the connection.
 		disableNormalizing := h.disableNormalizing
 		if s.keyHasSpace {
-			h.connectionClose = true
+			h.setParserClose()
 			disableNormalizing = true
 		}
 
 		if !s.valueValid {
-			h.connectionClose = true
+			h.setParserClose()
 			return 0, fmt.Errorf("invalid header value %q", s.value)
 		}
 
@@ -3970,7 +3989,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 			}
 			if caseInsensitiveCompare(s.key, strContentLength) {
 				if contentLengthSeen {
-					h.connectionClose = true
+					h.setParserClose()
 					return 0, ErrDuplicateContentLength
 				}
 				contentLengthSeen = true
@@ -3978,7 +3997,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 				contentLength, err := parseContentLength(s.value)
 				if err != nil {
 					h.contentLength = -2
-					h.connectionClose = true
+					h.setParserClose()
 					return 0, err
 				}
 				if h.contentLength != -1 {
@@ -4016,7 +4035,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 					continue
 				}
 				if transferEncodingSeen {
-					h.connectionClose = true
+					h.setParserClose()
 					if h.secureErrorLogMessage {
 						return 0, ErrUnsupportedTransferEncoding
 					}
@@ -4024,7 +4043,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 				}
 				transferEncodingSeen = true
 				if !caseInsensitiveCompare(s.value, strChunked) {
-					h.connectionClose = true
+					h.setParserClose()
 					if h.secureErrorLogMessage {
 						return 0, ErrUnsupportedTransferEncoding
 					}
@@ -4037,7 +4056,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 			if caseInsensitiveCompare(s.key, strTrailer) {
 				err := h.addParsedTrailers(s.value, &trailers)
 				if err != nil {
-					h.connectionClose = true
+					h.setParserClose()
 					return 0, err
 				}
 				continue
@@ -4047,7 +4066,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 	}
 
 	if s.err != nil {
-		h.connectionClose = true
+		h.setParserClose()
 		return 0, s.err
 	}
 
@@ -4060,11 +4079,11 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 		// in the errata to RFC 2616.
 		// Therefore, we do not include `Transfer-Encoding: identity` in the header.
 		// See: https://github.com/valyala/fasthttp/issues/1909
-		h.connectionClose = true
+		h.setParserClose()
 	}
-	if h.noHTTP11 && !h.connectionClose {
+	if h.noHTTP11 && !h.connectionClose && !hasConnectionKeepAliveValue(h.h) {
 		// close connection for non-http/1.1 response unless 'Connection: keep-alive' is set.
-		h.connectionClose = !hasConnectionKeepAliveValue(h.h)
+		h.setParserClose()
 	}
 
 	return s.r, nil
@@ -4087,17 +4106,17 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 		key := s.key
 		s.key = trimTrailingSpace(s.key)
 		if len(s.key) != len(key) {
-			h.connectionClose = true
+			h.setParserClose()
 			return 0, 0, fmt.Errorf("invalid header key %q", key)
 		}
 
 		if len(s.key) == 0 {
-			h.connectionClose = true
+			h.setParserClose()
 			return 0, 0, fmt.Errorf("invalid header key %q", s.key)
 		}
 
 		if !s.valueValid {
-			h.connectionClose = true
+			h.setParserClose()
 			return 0, 0, fmt.Errorf("invalid header value %q", s.value)
 		}
 
@@ -4110,7 +4129,7 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 			if caseInsensitiveCompare(s.key, strContentLength) {
 				isContentLength = true
 				if contentLengthSeen {
-					h.connectionClose = true
+					h.setParserClose()
 					return 0, 0, ErrDuplicateContentLength
 				}
 				contentLengthSeen = true
@@ -4118,7 +4137,7 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 				contentLength, err = parseContentLength(s.value)
 				if err != nil {
 					h.contentLength = -2
-					h.connectionClose = true
+					h.setParserClose()
 					return 0, 0, err
 				}
 			}
@@ -4130,11 +4149,11 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 				// even if Content-Length is present, and the connection to be
 				// closed afterwards.
 				if h.noHTTP11 {
-					h.connectionClose = true
+					h.setParserClose()
 					return 0, 0, ErrUnsupportedTransferEncoding
 				}
 				if transferEncodingSeen {
-					h.connectionClose = true
+					h.setParserClose()
 					if h.secureErrorLogMessage {
 						return 0, 0, ErrUnsupportedTransferEncoding
 					}
@@ -4150,7 +4169,7 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 			// way it does when special headers are processed.
 			if caseInsensitiveCompare(s.key, strConnection) && hasHeaderValue(s.value, strClose) {
 				h.connectionClose = true
-				if bytes.Equal(s.key, strConnection) {
+				if canonicalConnectionKey(s.key, disableNormalizing) {
 					h.canonicalClose = true
 				}
 			}
@@ -4179,7 +4198,7 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 			if caseInsensitiveCompare(s.key, strContentType) {
 				if contentTypeSeen {
 					if !bytes.Equal(h.contentType, s.value) {
-						h.connectionClose = true
+						h.setParserClose()
 						return 0, 0, errors.New("conflicting content-type headers")
 					}
 					continue
@@ -4198,7 +4217,7 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 			if caseInsensitiveCompare(s.key, strConnection) {
 				if hasHeaderValue(s.value, strClose) {
 					h.connectionClose = true
-					if bytes.Equal(s.key, strConnection) {
+					if canonicalConnectionKey(s.key, disableNormalizing) {
 						h.canonicalClose = true
 					} else if !hasOtherHeaderValue(s.value, strClose) {
 						h.nonCanonicalClose = true
@@ -4217,7 +4236,7 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 				isChunked := caseInsensitiveCompare(s.value, strChunked)
 
 				if !isIdentity && !isChunked {
-					h.connectionClose = true
+					h.setParserClose()
 					if h.secureErrorLogMessage {
 						return 0, 0, ErrUnsupportedTransferEncoding
 					}
@@ -4233,7 +4252,7 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 			if caseInsensitiveCompare(s.key, strTrailer) {
 				err := h.addParsedTrailers(s.value, &trailers)
 				if err != nil {
-					h.connectionClose = true
+					h.setParserClose()
 					return 0, 0, err
 				}
 				continue
@@ -4243,7 +4262,7 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 	}
 
 	if s.err != nil {
-		h.connectionClose = true
+		h.setParserClose()
 		return 0, 0, s.err
 	}
 
@@ -4255,11 +4274,11 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 		// an attempt at request smuggling, so the connection must be closed
 		// after responding to it.
 		// See https://www.rfc-editor.org/rfc/rfc9112#section-6.3
-		h.connectionClose = true
+		h.setParserClose()
 	}
-	if h.noHTTP11 && !h.connectionClose {
+	if h.noHTTP11 && !h.connectionClose && !hasConnectionKeepAliveValue(h.h) {
 		// close connection for non-http/1.1 request unless 'Connection: keep-alive' is set.
-		h.connectionClose = !hasConnectionKeepAliveValue(h.h)
+		h.setParserClose()
 	}
 	return s.r, s.rawSaved, nil
 }

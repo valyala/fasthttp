@@ -1039,6 +1039,46 @@ func TestRequestHeaderCanonicalDeleteClearsSetterClose(t *testing.T) {
 	}
 }
 
+func TestRequestHeaderLowercaseCloseDeletedWithNormalizationOn(t *testing.T) {
+	t.Parallel()
+
+	const raw = "GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\n\r\n"
+	var h RequestHeader
+	if err := h.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatal(err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("expected close before delete")
+	}
+	h.Del("Connection")
+	if h.ConnectionClose() {
+		t.Fatal("lowercase close read with normalization on survived the canonical delete")
+	}
+	if wire := string(h.Header()); strings.Contains(wire, "Connection: close") {
+		t.Fatalf("close still on the wire: %q", wire)
+	}
+
+	clientConn, serverConn := net.Pipe()
+	go serveReusableResponse(serverConn)
+	hc := &HostClient{
+		Addr: "example.com:80",
+		Dial: func(string) (net.Conn, error) { return clientConn, nil },
+	}
+	var req Request
+	req.SetRequestURI("http://example.com/")
+	if err := req.Header.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Del("Connection")
+	var resp Response
+	if err := hc.Do(&req, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if n := hc.IdleConnsCount(); n != 1 {
+		t.Fatalf("idle connections = %d, want 1", n)
+	}
+}
+
 func TestRequestHeaderDelKeepAliveOnlyPreservesClose(t *testing.T) {
 	t.Parallel()
 
@@ -1244,6 +1284,50 @@ func TestRequestHeaderParserCloseSurvivesCanonicalReplace(t *testing.T) {
 	h.Set("Connection", "upgrade")
 	if h.ConnectionClose() != before {
 		t.Fatalf("ConnectionClose() = %v after replace, want %v", h.ConnectionClose(), before)
+	}
+
+	// The same decision must survive deleting a spelling that is not there.
+	var deleted RequestHeader
+	deleted.DisableSpecialHeader()
+	deleted.DisableNormalizing()
+	if err := deleted.Read(bufio.NewReader(strings.NewReader(
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	deleted.Del("Connection")
+	if !deleted.ConnectionClose() {
+		t.Fatal("deleting an absent Connection spelling cleared the parser-required close")
+	}
+}
+
+func TestRequestHeaderParserCloseSurvivesFieldCloseEditAndDelete(t *testing.T) {
+	t.Parallel()
+
+	// Conflicting framing requires a close regardless of the Connection
+	// field, so editing or deleting that field must not drop the decision.
+	for _, tc := range []struct {
+		name string
+		edit func(*RequestHeader)
+	}{
+		{name: "replace field", edit: func(h *RequestHeader) { h.Set("Connection", "upgrade") }},
+		{name: "delete absent spelling", edit: func(h *RequestHeader) { h.Del("Connection") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var h RequestHeader
+			h.DisableSpecialHeader()
+			h.DisableNormalizing()
+			if err := h.Read(bufio.NewReader(strings.NewReader(
+				"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"))); err != nil {
+				t.Fatal(err)
+			}
+			if !h.ConnectionClose() {
+				t.Fatal("parser did not mark the connection close")
+			}
+			tc.edit(&h)
+			if !h.ConnectionClose() {
+				t.Fatalf("%s cleared the parser-required close", tc.name)
+			}
+		})
 	}
 }
 

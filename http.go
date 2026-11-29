@@ -1997,10 +1997,12 @@ func (resp *Response) ReadBody(r *bufio.Reader, maxBodySize int) (err error) {
 	bodyBuf.Reset()
 
 	contentLength := resp.Header.ContentLength()
-	if contentLength == -2 && !resp.mustSkipBody() {
+	if contentLength == -2 && !resp.headResponse && !resp.isConnectTunnel() &&
+		!resp.Header.mustSkipContentLength() {
 		// With no declared length the body is delimited by EOF, so the peer
 		// has closed the connection. It cannot be pooled again, even with an
-		// explicit keep-alive. Set the flag before the streamed path returns.
+		// explicit keep-alive. Set the flag before the streamed path returns,
+		// since a caller with SkipBody may only read it through BodyStream.
 		resp.Header.SetConnectionClose()
 	}
 	if resp.StreamBody {
