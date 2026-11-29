@@ -2738,8 +2738,11 @@ func (h *RequestHeader) peekAll(key []byte) [][]byte {
 		}
 	case HeaderCookie:
 		if h.cookiesCollected {
-			if len(h.cookies) > 0 {
-				h.mulHeader = append(h.mulHeader, appendRequestCookieBytes(nil, h.cookies))
+			// One value per cookie: joined, a later cookie reads as part
+			// of the one before it — the same flaw #2599 fixed for
+			// Set-Cookie on the response side.
+			for i := range h.cookies {
+				h.mulHeader = append(h.mulHeader, appendRequestCookieBytes(nil, h.cookies[i:i+1]))
 			}
 		} else {
 			h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.h, key)

@@ -4706,6 +4706,27 @@ func TestRequestHeaderPeekAll(t *testing.T) {
 	expectRequestHeaderAll(t, h, HeaderTrailer, [][]byte{s2b("Foo")})
 }
 
+func TestRequestHeaderPeekAllCookie(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	h.Add(HeaderCookie, "a=1")
+	h.Add(HeaderCookie, "b=2")
+	expectRequestHeaderAll(t, &h, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+
+	var parsed RequestHeader
+	br := bufio.NewReader(bytes.NewBufferString("GET / HTTP/1.1\r\nHost: example.com\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n"))
+	if err := parsed.Read(br); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// Reading a cookie collects them; PeekAll must still return one
+	// value per Cookie line, as it does for Set-Cookie (#2599).
+	if got := parsed.Cookie("a"); string(got) != "1" {
+		t.Fatalf("unexpected Cookie(a): %q", got)
+	}
+	expectRequestHeaderAll(t, &parsed, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+}
+
 func TestRequestHeaderPeekCanonical(t *testing.T) {
 	t.Parallel()
 
