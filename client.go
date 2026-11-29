@@ -3804,7 +3804,8 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 
 	closeConn := resetConnection || req.ConnectionClose() || resp.ConnectionClose() ||
 		resp.StatusCode() == StatusSwitchingProtocols || resp.isConnectTunnel()
-	if customSkipBody && !isHead && !resp.Header.mustSkipContentLength() && resp.Header.ContentLength() != 0 {
+	if customSkipBody && !isHead && !resp.isConnectTunnel() &&
+		!resp.Header.mustSkipContentLength() && resp.Header.ContentLength() != 0 {
 		// The body of this response was left unread on the connection,
 		// so the next response read from it would start inside that body.
 		closeConn = true

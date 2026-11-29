@@ -996,12 +996,16 @@ func TestRequestHeaderDisableSpecialHeaderAddClose(t *testing.T) {
 func TestRequestHeaderCanonicalDeleteClearsSetterClose(t *testing.T) {
 	t.Parallel()
 
-	// A bare close consumed by the setter must be tied to the canonical
-	// spelling, whether it came from Set, Add or a parsed lowercase field.
-	make := func(by string) RequestHeader {
-		var h RequestHeader
-		h.Read(bufio.NewReader(strings.NewReader(
-			"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")))
+	// A bare close set through the canonical spelling is tied to that field
+	// and goes away with it. A bare close parsed from a different spelling
+	// has no field to remove, so deleting the canonical spelling keeps it.
+	build := func(t *testing.T, by string) *RequestHeader {
+		t.Helper()
+		h := &RequestHeader{}
+		if err := h.Read(bufio.NewReader(strings.NewReader(
+			"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))); err != nil {
+			t.Fatal(err)
+		}
 		switch by {
 		case "set":
 			h.Set("Connection", "close")
@@ -1009,19 +1013,28 @@ func TestRequestHeaderCanonicalDeleteClearsSetterClose(t *testing.T) {
 			h.Add("Connection", "close")
 		case "read":
 			h.DisableNormalizing()
-			h.Read(bufio.NewReader(strings.NewReader(
-				"GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\n\r\n")))
+			if err := h.Read(bufio.NewReader(strings.NewReader(
+				"GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\n\r\n"))); err != nil {
+				t.Fatal(err)
+			}
 		}
 		return h
 	}
-	for _, by := range []string{"set", "add", "read"} {
-		h := make(by)
+	for _, tc := range []struct {
+		by   string
+		want bool
+	}{
+		{by: "set", want: false},
+		{by: "add", want: false},
+		{by: "read", want: true},
+	} {
+		h := build(t, tc.by)
 		if !h.ConnectionClose() {
-			t.Fatalf("%s: expected close before delete", by)
+			t.Fatalf("%s: expected close before delete", tc.by)
 		}
 		h.Del("Connection")
-		if h.ConnectionClose() {
-			t.Fatalf("%s: canonical delete left the close set", by)
+		if got := h.ConnectionClose(); got != tc.want {
+			t.Fatalf("%s: ConnectionClose() = %v after delete, want %v", tc.by, got, tc.want)
 		}
 	}
 }
@@ -1057,6 +1070,31 @@ func TestRequestHeaderDelCanonicalThenLowercaseWithSpecialHeaders(t *testing.T) 
 	h.Del("connection")
 	if h.ConnectionClose() {
 		t.Fatal("close survived deleting both fields")
+	}
+}
+
+func TestRequestHeaderDelCanonicalKeepsLowercaseParsedClose(t *testing.T) {
+	t.Parallel()
+
+	// The lowercase bare close is consumed into the flag, while the canonical
+	// "upgrade, close" stays as a field. Deleting that field must not drop the
+	// close that came from the lowercase spelling, or HostClient would pool a
+	// connection the peer asked to close.
+	var h RequestHeader
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\nCONNECTION: upgrade, close\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("expected the parsed close")
+	}
+	h.Del("CONNECTION")
+	if !h.ConnectionClose() {
+		t.Fatal("deleting the canonical field cleared the lowercase close")
+	}
+	if wire := string(h.Header()); !strings.Contains(wire, "Connection: close") {
+		t.Fatalf("close missing from the wire: %q", wire)
 	}
 }
 
@@ -1182,6 +1220,30 @@ func TestRequestHeaderDisableSpecialHeaderSetOtherSpellingKeepsExplicitClose(t *
 	}
 	if n := hc.IdleConnsCount(); n != 0 {
 		t.Fatalf("idle connections = %d, want 0 (explicit close survives)", n)
+	}
+}
+
+func TestRequestHeaderParserCloseSurvivesCanonicalReplace(t *testing.T) {
+	t.Parallel()
+
+	// Conflicting framing makes the parser close the connection even though
+	// no Connection field carries the decision. The built-in server saves it
+	// before the handler runs; a caller reading ConnectionClose after
+	// replacing the field must see the same value.
+	var h RequestHeader
+	h.DisableSpecialHeader()
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("parser did not mark the connection close")
+	}
+	before := h.ConnectionClose()
+	h.Set("Connection", "upgrade")
+	if h.ConnectionClose() != before {
+		t.Fatalf("ConnectionClose() = %v after replace, want %v", h.ConnectionClose(), before)
 	}
 }
 

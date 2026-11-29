@@ -2028,6 +2028,68 @@ func TestResponseSkipBody(t *testing.T) {
 	}
 }
 
+func TestResponseReadSkipBodyThenReadBodyMarksClose(t *testing.T) {
+	t.Parallel()
+
+	// With no declared length the body ends at EOF, so the peer has closed.
+	// Connection: upgrade and keep-alive keep the header parser from marking
+	// that close on its own; reading the body is what reveals it.
+	const raw = "HTTP/1.0 200 OK\r\nConnection: upgrade\r\nConnection: keep-alive\r\n\r\nbody until eof"
+	var resp Response
+	resp.SkipBody = true
+	r := bufio.NewReader(strings.NewReader(raw))
+	if err := resp.Read(r); err != nil {
+		t.Fatal(err)
+	}
+	if resp.ConnectionClose() {
+		t.Fatal("skipped body marked the connection closed before reading it")
+	}
+	resp.SkipBody = false
+	if err := resp.ReadBody(r, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.ConnectionClose() {
+		t.Fatal("reading the EOF-delimited body did not mark the connection close")
+	}
+}
+
+func TestResponseDiscardBodyIdentityMarksClose(t *testing.T) {
+	t.Parallel()
+
+	const raw = "HTTP/1.0 200 OK\r\nConnection: upgrade\r\nConnection: keep-alive\r\n\r\nbody until eof"
+	var resp Response
+	if err := resp.Header.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.NewReader("body until eof")
+	if err := resp.discardBody(bufio.NewReader(body), 0); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.ConnectionClose() {
+		t.Fatal("draining the EOF-delimited body did not mark the connection close")
+	}
+}
+
+func TestResponseHeadSkipBodyKeepsNoClose(t *testing.T) {
+	t.Parallel()
+
+	// A HEAD response has no body, so skipping one does not drain an
+	// EOF-delimited body and must not mark the connection closed.
+	const raw = "HTTP/1.1 200 OK\r\nConnection: upgrade\r\n\r\n"
+	var resp Response
+	resp.SkipBody = true
+	br := bufio.NewReader(strings.NewReader(raw))
+	if err := resp.readLimitBody(br, 0, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := resp.discardBody(br, 0); err != nil {
+		t.Fatal(err)
+	}
+	if resp.ConnectionClose() {
+		t.Fatal("HEAD with SkipBody marked the connection closed")
+	}
+}
+
 func TestRequestNoContentLength(t *testing.T) {
 	t.Parallel()
 

@@ -46,7 +46,12 @@ type header struct {
 	// Connection option or an explicit SetConnectionClose call, as opposed to
 	// a differently cased field or HTTP/1.0 default framing. A delete of an
 	// unrelated spelling must not drop that decision.
-	canonicalClose       bool
+	canonicalClose bool
+	// nonCanonicalClose records a close seen on a differently cased
+	// Connection field. A bare close is consumed into the flag, so there is
+	// no field left to inspect after the canonical spelling is deleted, but
+	// the close must still survive that delete.
+	nonCanonicalClose    bool
 	noDefaultContentType bool
 
 	// written is set while a streamed body is written: the header block is
@@ -213,6 +218,7 @@ func (h *header) ResetConnectionClose() {
 	if h.connectionClose {
 		h.connectionClose = false
 		h.canonicalClose = false
+		h.nonCanonicalClose = false
 		for i := 0; i < len(h.h); i++ {
 			if caseInsensitiveCompare(h.h[i].key, strConnection) {
 				val := removeHeaderValue(nil, h.h[i].value, strClose)
@@ -1560,6 +1566,7 @@ func (h *ResponseHeader) resetSkipNormalize() {
 	h.noHTTP11 = false
 	h.connectionClose = false
 	h.canonicalClose = false
+	h.nonCanonicalClose = false
 
 	h.statusCode = 0
 	h.statusMessage = h.statusMessage[:0]
@@ -1593,6 +1600,7 @@ func (h *RequestHeader) resetSkipNormalize() {
 	h.noHTTP11 = false
 	h.connectionClose = false
 	h.canonicalClose = false
+	h.nonCanonicalClose = false
 
 	h.contentLength = 0
 	h.contentLengthBytes = h.contentLengthBytes[:0]
@@ -1621,6 +1629,7 @@ func (h *header) copyTo(dst *header) {
 	dst.noHTTP11 = h.noHTTP11
 	dst.connectionClose = h.connectionClose
 	dst.canonicalClose = h.canonicalClose
+	dst.nonCanonicalClose = h.nonCanonicalClose
 	dst.noDefaultContentType = h.noDefaultContentType
 	dst.contentLength = h.contentLength
 	dst.contentLengthBytes = append(dst.contentLengthBytes, h.contentLengthBytes...)
@@ -2008,41 +2017,25 @@ func (h *RequestHeader) del(key []byte) {
 	// behind. With the default settings the close was consumed into the flag
 	// and no field was stored at all.
 	if caseInsensitiveCompare(strConnection, key) {
-		// Track what the delete actually removes. Deleting a spelling that is
-		// not present, or one that only held keep-alive, must not change a
-		// close stored elsewhere.
-		deletedClose := false
-		for i := range h.h {
-			if bytes.Equal(h.h[i].key, key) &&
-				hasHeaderValue(h.h[i].value, strClose) {
-				deletedClose = true
-			}
-		}
+		// Deleting a spelling that is not present, or one that only held
+		// keep-alive, must not change a close stored under another spelling.
 		canonicalDelete := bytes.Equal(key, strConnection)
+		canonicalClose := h.canonicalClose
 		h.h = delAllArgs(h.h, b2s(key))
 		h.trailerH = delAllArgs(h.trailerH, b2s(key))
 		if canonicalDelete {
-			// Deleting the canonical spelling drops the separately stored
-			// close even when it was consumed during parsing and no field
-			// was present for it.
+			// Deleting the canonical spelling drops the close that field
+			// owned, even when it was consumed into the flag at parse time.
 			h.canonicalClose = false
 		}
 		closeField := hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH)
 		noHTTP11Close := h.noHTTP11 && !hasConnectionKeepAliveValue(h.h) &&
 			!hasConnectionKeepAliveValue(h.trailerH)
-		switch {
-		case closeField || noHTTP11Close:
-			// A surviving close field, or the HTTP/1.0 default with the last
-			// keep-alive gone.
-			h.connectionClose = true
-		case h.canonicalClose && !canonicalDelete:
-			// The canonical close is stored separately; a different spelling
-			// is unrelated to it.
-			h.connectionClose = true
-		case deletedClose || canonicalDelete:
-			h.connectionClose = false
-		}
-		// Anything else is a no-op delete: leave the flag untouched.
+		// Recompute from the sources that survive the delete. A bare close
+		// read from another spelling lives only in nonCanonicalClose and has
+		// no field to delete, so it survives every spelling removal.
+		h.connectionClose = closeField || noHTTP11Close ||
+			(canonicalClose && !canonicalDelete) || h.nonCanonicalClose
 		return
 	}
 	h.h = delAllArgs(h.h, b2s(key))
@@ -2079,6 +2072,8 @@ func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 				h.connectionClose = true
 				if bytes.Equal(key, strConnection) {
 					h.canonicalClose = true
+				} else if !hasOtherHeaderValue(value, strClose) {
+					h.nonCanonicalClose = true
 				}
 				if hasOtherHeaderValue(value, strClose) {
 					h.setNonSpecial(key, value)
@@ -2179,6 +2174,8 @@ func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
 				h.connectionClose = true
 				if bytes.Equal(key, strConnection) {
 					h.canonicalClose = true
+				} else if !hasOtherHeaderValue(value, strClose) {
+					h.nonCanonicalClose = true
 				}
 				if hasOtherHeaderValue(value, strClose) {
 					h.setNonSpecial(key, value)
@@ -2609,6 +2606,12 @@ func (h *RequestHeader) SetCanonical(key, value []byte) {
 	if h.setSpecialHeader(key, h.bufV, false) {
 		return
 	}
+	// A parser-required close from conflicting framing has no field to
+	// inspect, so remember whether a close field was there before the replace.
+	hadCloseField := hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH)
+	// A close held only by the flag, with neither a canonical close nor a
+	// field, came from the parser and must survive a field replacement.
+	parserClose := h.connectionClose && !h.canonicalClose && !hadCloseField
 	h.setNonSpecial(key, h.bufV)
 	if connection {
 		// setNonSpecial replaces only the field with this exact key. With
@@ -2618,17 +2621,26 @@ func (h *RequestHeader) SetCanonical(key, value []byte) {
 		closeField := hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH)
 		noHTTP11Close := h.noHTTP11 && !hasConnectionKeepAliveValue(h.h) &&
 			!hasConnectionKeepAliveValue(h.trailerH)
-		// A close set through SetConnectionClose is not tied to any field, so
-		// replacing a differently spelled Connection value must not drop it.
-		if h.canonicalClose && !bytes.Equal(key, strConnection) {
+		canonicalKey := bytes.Equal(key, strConnection)
+		closeValue := hasHeaderValue(h.bufV, strClose)
+		switch {
+		case canonicalKey && closeValue:
 			h.connectionClose = true
-		} else {
-			h.connectionClose = closeField || noHTTP11Close
-		}
-		if bytes.Equal(key, strConnection) {
-			// Replacing the canonical close with a non-close value removes
-			// the stored decision; a different spelling cannot do that.
-			h.canonicalClose = hasHeaderValue(h.bufV, strClose)
+			h.canonicalClose = true
+		case canonicalKey:
+			// Replacing the canonical field with a non-close value drops
+			// the close it owned. A differently cased field or a parser
+			// decision has no such field and must survive.
+			h.connectionClose = closeField || noHTTP11Close ||
+				h.nonCanonicalClose || parserClose
+			h.canonicalClose = false
+		case closeValue:
+			// With special processing off the field is kept as-is, so the
+			// close follows that field rather than the flag-only spelling.
+			h.connectionClose = true
+		default:
+			h.connectionClose = closeField || noHTTP11Close ||
+				h.canonicalClose || h.nonCanonicalClose || parserClose
 		}
 	}
 }
@@ -4188,6 +4200,8 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 					h.connectionClose = true
 					if bytes.Equal(s.key, strConnection) {
 						h.canonicalClose = true
+					} else if !hasOtherHeaderValue(s.value, strClose) {
+						h.nonCanonicalClose = true
 					}
 					if hasOtherHeaderValue(s.value, strClose) {
 						h.h = appendArgNormalized(h.h, s.key, s.value, disableNormalizing)
