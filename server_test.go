@@ -4303,6 +4303,7 @@ func TestServeConnBufferedBodyWithTrailer(t *testing.T) {
 func TestServeConnTimeoutErrorWithResponseBufferedBodyWithTrailer(t *testing.T) {
 	t.Parallel()
 
+	var lastTimeoutResp *Response
 	handler := func(ctx *RequestCtx) {
 		var resp Response
 		if err := resp.Header.AddTrailer("Foo"); err != nil {
@@ -4311,6 +4312,7 @@ func TestServeConnTimeoutErrorWithResponseBufferedBodyWithTrailer(t *testing.T) 
 		resp.Header.Set("Foo", "testfoo")
 		resp.SetBodyString("data")
 		ctx.TimeoutErrorWithResponse(&resp)
+		lastTimeoutResp = ctx.LastTimeoutErrorResponse()
 	}
 
 	for _, tc := range []struct {
@@ -4339,6 +4341,10 @@ func TestServeConnTimeoutErrorWithResponseBufferedBodyWithTrailer(t *testing.T) 
 		case <-ch:
 		case <-time.After(time.Second):
 			t.Fatal("timeout")
+		}
+
+		if lastTimeoutResp == nil || lastTimeoutResp.StatusCode() != StatusOK {
+			t.Fatalf("unexpected status code on LastTimeoutErrorResponse: got %v, expecting %v", lastTimeoutResp.StatusCode(), StatusOK)
 		}
 
 		wire := rw.w.String()
@@ -5443,6 +5449,60 @@ func TestServerMiddlewareSeesStatusCodeAfterResponseCopy(t *testing.T) {
 	}
 	if middlewareStatusCode != StatusOK {
 		t.Fatalf("middleware saw status code %d. Expecting %d", middlewareStatusCode, StatusOK)
+	}
+}
+
+func TestServerMiddlewareSeesStatusCodeAfterDialErrorFallback(t *testing.T) {
+	t.Parallel()
+
+	hc := &HostClient{
+		Addr: "127.0.0.1:1",
+		Dial: func(addr string) (net.Conn, error) {
+			return nil, errors.New("dial failed")
+		},
+	}
+
+	var statusImmediatelyAfterDialError int
+	wrapped := func(ctx *RequestCtx) {
+		ctx.Request.SetRequestURI("http://127.0.0.1:1/foo")
+		err := hc.Do(&ctx.Request, &ctx.Response)
+		if err == nil {
+			t.Fatal("expected dial error")
+		}
+		statusImmediatelyAfterDialError = ctx.Response.StatusCode()
+		ctx.SuccessString("text/plain", "cached")
+	}
+
+	var middlewareStatusCode int
+	s := &Server{
+		Handler: func(ctx *RequestCtx) {
+			wrapped(ctx)
+			middlewareStatusCode = ctx.Response.StatusCode()
+		},
+	}
+
+	rw := &readWriter{}
+	rw.r.WriteString("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if statusImmediatelyAfterDialError != 0 {
+		t.Fatalf("status immediately after dial error: got %d, expecting 0", statusImmediatelyAfterDialError)
+	}
+	if middlewareStatusCode != StatusOK {
+		t.Fatalf("middleware saw status code %d, expecting %d", middlewareStatusCode, StatusOK)
+	}
+
+	var resp Response
+	if err := resp.Read(bufio.NewReader(&rw.w)); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if statusCode := resp.StatusCode(); statusCode != StatusOK {
+		t.Fatalf("unexpected response status code: %d. Expecting %d", statusCode, StatusOK)
+	}
+	if string(resp.Body()) != "cached" {
+		t.Fatalf("unexpected response body: %q. Expecting %q", resp.Body(), "cached")
 	}
 }
 

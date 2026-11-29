@@ -133,3 +133,47 @@ func TestLBClientRemoveClientsCallbackPanic(t *testing.T) {
 		t.Fatalf("unexpected error after panicking RemoveClients: %v", err)
 	}
 }
+
+type bodyOnlyBalancingClient struct {
+	body string
+}
+
+func (b *bodyOnlyBalancingClient) DoDeadline(_ *Request, resp *Response, _ time.Time) error {
+	resp.SetBodyString(b.body)
+	return nil
+}
+
+func (b *bodyOnlyBalancingClient) PendingRequests() int {
+	return 0
+}
+
+func TestLBClientSuccessfulBalancingClientDefaultsStatusCode(t *testing.T) {
+	t.Parallel()
+
+	var healthCheckStatusCode int
+	lbc := &LBClient{
+		Clients: []BalancingClient{
+			&bodyOnlyBalancingClient{body: "cached"},
+		},
+		HealthCheck: func(req *Request, resp *Response, err error) bool {
+			healthCheckStatusCode = resp.StatusCode()
+			return err == nil && resp.StatusCode() == StatusOK
+		},
+	}
+
+	var req Request
+	var resp Response
+	if err := lbc.Do(&req, &resp); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if healthCheckStatusCode != StatusOK {
+		t.Fatalf("HealthCheck saw status code %d, expecting %d", healthCheckStatusCode, StatusOK)
+	}
+	if statusCode := resp.StatusCode(); statusCode != StatusOK {
+		t.Fatalf("caller saw status code %d, expecting %d", statusCode, StatusOK)
+	}
+	if string(resp.Body()) != "cached" {
+		t.Fatalf("unexpected body: %q, expecting %q", resp.Body(), "cached")
+	}
+}

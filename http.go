@@ -359,6 +359,7 @@ func (resp *Response) SetBodyStream(bodyStream io.Reader, bodySize int) {
 	resp.ResetBody()
 	resp.bodyStream = bodyStream
 	resp.Header.SetContentLength(bodySize)
+	resp.restoreServerDefaultStatus()
 }
 
 // IsBodyStream returns true if body is set via SetBodyStream*.
@@ -872,18 +873,26 @@ func (resp *Response) BodyWriteTo(w io.Writer) error {
 	return err
 }
 
+func (resp *Response) restoreServerDefaultStatus() {
+	if resp.Header.serverResponse && resp.Header.statusCode == 0 {
+		resp.Header.statusCode = StatusOK
+	}
+}
+
 // AppendBody appends p to response body.
 //
 // It is safe re-using p after the function returns.
 func (resp *Response) AppendBody(p []byte) {
 	resp.closeBodyStream(nil)  //nolint:errcheck
 	resp.bodyBuffer().Write(p) //nolint:errcheck
+	resp.restoreServerDefaultStatus()
 }
 
 // AppendBodyString appends s to response body.
 func (resp *Response) AppendBodyString(s string) {
 	resp.closeBodyStream(nil)        //nolint:errcheck
 	resp.bodyBuffer().WriteString(s) //nolint:errcheck
+	resp.restoreServerDefaultStatus()
 }
 
 // SetBody sets response body.
@@ -894,6 +903,7 @@ func (resp *Response) SetBody(body []byte) {
 	bodyBuf := resp.bodyBuffer()
 	bodyBuf.Reset()
 	bodyBuf.Write(body) //nolint:errcheck
+	resp.restoreServerDefaultStatus()
 }
 
 // SetBodyString sets response body.
@@ -902,6 +912,7 @@ func (resp *Response) SetBodyString(body string) {
 	bodyBuf := resp.bodyBuffer()
 	bodyBuf.Reset()
 	bodyBuf.WriteString(body) //nolint:errcheck
+	resp.restoreServerDefaultStatus()
 }
 
 // ResetBody resets response body.
@@ -924,6 +935,7 @@ func (resp *Response) ResetBody() {
 func (resp *Response) SetBodyRaw(body []byte) {
 	resp.ResetBody()
 	resp.bodyRaw = body
+	resp.restoreServerDefaultStatus()
 }
 
 // SetBodyRaw sets response body, but without copying it.
@@ -992,6 +1004,7 @@ func (resp *Response) SwapBody(body []byte) []byte {
 
 	oldBody := bb.B
 	bb.B = body
+	resp.restoreServerDefaultStatus()
 	return oldBody
 }
 

@@ -1849,6 +1849,7 @@ func (ctx *RequestCtx) TimeoutErrorWithCode(msg string, statusCode int) {
 // from pending goroutines instead of using this function.
 func (ctx *RequestCtx) TimeoutErrorWithResponse(resp *Response) {
 	respCopy := &Response{}
+	respCopy.Header.setServerDefaultStatus()
 	resp.CopyTo(respCopy)
 	ctx.timeoutResponse = respCopy
 	ctx.deadlineUpdatesDisabled.Store(true)

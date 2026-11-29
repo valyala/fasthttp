@@ -190,6 +190,9 @@ type lbClient struct {
 
 func (c *lbClient) DoDeadline(req *Request, resp *Response, deadline time.Time) error {
 	err := c.c.DoDeadline(req, resp, deadline)
+	if err == nil && resp.Header.StatusCode() == 0 {
+		resp.Header.SetStatusCode(StatusOK)
+	}
 	if !c.isHealthy(req, resp, err) && c.incPenalty() {
 		// Penalize the client returning error, so the next requests
 		// are routed to another clients.
