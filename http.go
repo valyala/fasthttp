@@ -1909,13 +1909,15 @@ var errTooManyInterimResponses = errors.New("fasthttp: too many 1xx informationa
 //
 // io.EOF is returned if r is closed before reading the first header byte.
 func (resp *Response) ReadLimitBody(r *bufio.Reader, maxBodySize int) error {
-	return resp.readLimitBody(r, maxBodySize, false, false)
+	return resp.readLimitBody(r, maxBodySize, false, false, false)
 }
 
-// readLimitBody is ReadLimitBody for a response to a known request. head and
-// connect tell whether that request was HEAD or CONNECT; they replace
-// whatever the previous request that used resp left behind.
-func (resp *Response) readLimitBody(r *bufio.Reader, maxBodySize int, head, connect bool) error {
+// readLimitBody is ReadLimitBody for a response whose request may be known.
+// head and connect tell whether that request was HEAD or CONNECT; they replace
+// whatever the previous request that used resp left behind. knownMethod is
+// false when the caller can't tell, as in ReadLimitBody, where SkipBody may
+// stand for a HEAD request.
+func (resp *Response) readLimitBody(r *bufio.Reader, maxBodySize int, head, connect, knownMethod bool) error {
 	resp.headResponse = head
 	resp.connectResponse = connect
 	resp.resetSkipHeader()
@@ -1943,10 +1945,11 @@ func (resp *Response) readLimitBody(r *bufio.Reader, maxBodySize int, head, conn
 		if err != nil {
 			return err
 		}
-	} else if resp.Header.ContentLength() == -2 && !resp.headResponse &&
+	} else if knownMethod && resp.Header.ContentLength() == -2 && !resp.headResponse &&
 		!resp.isConnectTunnel() && !resp.Header.mustSkipContentLength() {
 		// Only SkipBody keeps this body from being read. It still ends at EOF,
-		// so the connection can't be reused, as in ReadBody.
+		// so the connection can't be reused, as in ReadBody. Without a known
+		// method SkipBody may mark a HEAD response, which has no body at all.
 		resp.Header.SetConnectionClose()
 	}
 
