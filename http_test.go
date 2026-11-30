@@ -524,6 +524,9 @@ func TestResponseBufferedBodyWithTrailer(t *testing.T) {
 	for _, body := range []string{"", "data"} {
 		var resp1 Response
 		resp1.SetBodyString(body)
+		// An unset protocol must still read as HTTP/1.1 so the trailer is
+		// serialized as chunked rather than a plain Content-Length body.
+		resp1.Header.SetProtocol(nil)
 		if err := resp1.Header.AddTrailer("Foo"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}

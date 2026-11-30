@@ -53,6 +53,7 @@ type header struct {
 	// the close must still survive that delete.
 	nonCanonicalClose     bool
 	nonCanonicalCloseKeys [][]byte
+	closeKeyBuf           []byte
 	// parserClose records a close the parser requires for framing, such as
 	// conflicting message lengths. It does not belong to any Connection
 	// field, so editing or deleting those fields cannot clear it.
@@ -203,8 +204,7 @@ func (h *ResponseHeader) SetStatusMessage(statusMessage []byte) {
 // SetProtocol sets response protocol bytes.
 func (h *ResponseHeader) SetProtocol(protocol []byte) {
 	h.protocol = initHeaderValueBytes(h.protocol, protocol)
-	h.noHTTP11 = !bytes.Equal(h.protocol, strHTTP11)
-	h.protocolChanged()
+	h.protocolChanged(false)
 }
 
 // SetLastModified sets 'Last-Modified' header to the given value.
@@ -259,7 +259,9 @@ func (h *header) addNonCanonicalCloseKey(key []byte) {
 			return
 		}
 	}
-	h.nonCanonicalCloseKeys = append(h.nonCanonicalCloseKeys, append([]byte(nil), key...))
+	start := len(h.closeKeyBuf)
+	h.closeKeyBuf = append(h.closeKeyBuf, key...)
+	h.nonCanonicalCloseKeys = append(h.nonCanonicalCloseKeys, h.closeKeyBuf[start:])
 }
 
 func (h *header) removeNonCanonicalCloseKey(key []byte) bool {
@@ -272,12 +274,12 @@ func (h *header) removeNonCanonicalCloseKey(key []byte) bool {
 	return false
 }
 
-func copyCloseKeys(dst, src [][]byte) [][]byte {
-	dst = dst[:0]
-	for _, key := range src {
-		dst = append(dst, append([]byte(nil), key...))
+func (h *header) copyCloseKeysFrom(src *header) {
+	h.nonCanonicalCloseKeys = h.nonCanonicalCloseKeys[:0]
+	h.closeKeyBuf = h.closeKeyBuf[:0]
+	for _, key := range src.nonCanonicalCloseKeys {
+		h.addNonCanonicalCloseKey(key)
 	}
-	return dst
 }
 
 // ResetConnectionClose clears 'Connection: close' header if it exists.
@@ -287,6 +289,7 @@ func (h *header) ResetConnectionClose() {
 		h.canonicalClose = false
 		h.nonCanonicalClose = false
 		h.nonCanonicalCloseKeys = h.nonCanonicalCloseKeys[:0]
+		h.closeKeyBuf = h.closeKeyBuf[:0]
 		h.parserClose = false
 		h.http10Close = false
 		for i := 0; i < len(h.h); i++ {
@@ -1357,27 +1360,39 @@ func (h *header) Protocol() []byte {
 
 // protocolChanged drops the HTTP/1.0 default close when the message is
 // upgraded to HTTP/1.1. A close from framing or a Connection field is kept.
-func (h *header) protocolChanged() {
-	if h.noHTTP11 || !h.http10Close {
+func (h *header) protocolChanged(restoreHTTP10Close bool) {
+	// Protocol() returns HTTP/1.1 for an unset protocol, matching the status
+	// line, so SetProtocol(nil) must not turn IsHTTP11 false.
+	h.noHTTP11 = !bytes.Equal(h.Protocol(), strHTTP11)
+	if h.noHTTP11 {
+		// Returning to HTTP/1.0 restores the default close for requests.
+		// Responses do not carry a default close on a setter change: callers
+		// may set the protocol before adding their own Connection field, and
+		// a synthesized close would appear in All() in the meantime.
+		if restoreHTTP10Close && !hasConnectionKeepAliveValue(h.h) &&
+			!hasConnectionKeepAliveValue(h.trailerH) {
+			h.http10Close = true
+			h.connectionClose = true
+		}
 		return
 	}
-	h.http10Close = false
-	h.connectionClose = hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH) ||
-		h.canonicalClose || h.nonCanonicalClose || h.parserClose
+	if h.http10Close {
+		h.http10Close = false
+		h.connectionClose = hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH) ||
+			h.canonicalClose || h.nonCanonicalClose || h.parserClose
+	}
 }
 
 // SetProtocol sets HTTP request protocol.
 func (h *RequestHeader) SetProtocol(protocol string) {
 	h.protocol = initHeaderValueString(h.protocol, protocol)
-	h.noHTTP11 = !bytes.Equal(h.protocol, strHTTP11)
-	h.protocolChanged()
+	h.protocolChanged(true)
 }
 
 // SetProtocolBytes sets HTTP request protocol.
 func (h *RequestHeader) SetProtocolBytes(protocol []byte) {
 	h.protocol = initHeaderValueBytes(h.protocol, protocol)
-	h.noHTTP11 = !bytes.Equal(h.protocol, strHTTP11)
-	h.protocolChanged()
+	h.protocolChanged(true)
 }
 
 // RequestURI returns RequestURI from the first HTTP request line.
@@ -1651,6 +1666,7 @@ func (h *ResponseHeader) resetSkipNormalize() {
 	h.canonicalClose = false
 	h.nonCanonicalClose = false
 	h.nonCanonicalCloseKeys = h.nonCanonicalCloseKeys[:0]
+	h.closeKeyBuf = h.closeKeyBuf[:0]
 	h.parserClose = false
 	h.http10Close = false
 
@@ -1688,6 +1704,7 @@ func (h *RequestHeader) resetSkipNormalize() {
 	h.canonicalClose = false
 	h.nonCanonicalClose = false
 	h.nonCanonicalCloseKeys = h.nonCanonicalCloseKeys[:0]
+	h.closeKeyBuf = h.closeKeyBuf[:0]
 	h.parserClose = false
 	h.http10Close = false
 
@@ -1719,7 +1736,7 @@ func (h *header) copyTo(dst *header) {
 	dst.connectionClose = h.connectionClose
 	dst.canonicalClose = h.canonicalClose
 	dst.nonCanonicalClose = h.nonCanonicalClose
-	dst.nonCanonicalCloseKeys = copyCloseKeys(dst.nonCanonicalCloseKeys, h.nonCanonicalCloseKeys)
+	dst.copyCloseKeysFrom(h)
 	dst.parserClose = h.parserClose
 	dst.http10Close = h.http10Close
 	dst.noDefaultContentType = h.noDefaultContentType
@@ -2654,11 +2671,19 @@ func (h *RequestHeader) AddBytesKV(key, value []byte) {
 	// With special processing off, setSpecialHeader does not see the
 	// Connection field, so an appended close would leave the flag stale and
 	// HostClient could pool a connection the peer asked to close.
-	if h.disableSpecialHeader && caseInsensitiveCompare(key, strConnection) &&
-		hasHeaderValue(value, strClose) {
-		h.connectionClose = true
-		if canonicalConnectionKey(key, h.disableNormalizing) {
-			h.canonicalClose = true
+	if h.disableSpecialHeader && caseInsensitiveCompare(key, strConnection) {
+		switch {
+		case hasHeaderValue(value, strClose):
+			h.connectionClose = true
+			if canonicalConnectionKey(key, h.disableNormalizing) {
+				h.canonicalClose = true
+			}
+		case hasHeaderValue(value, strKeepAlive) && h.http10Close:
+			// Restoring keep-alive removes the HTTP/1.0 default reason, but
+			// any independent close still has to hold.
+			h.http10Close = false
+			h.connectionClose = hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH) ||
+				h.canonicalClose || h.nonCanonicalClose || h.parserClose
 		}
 	}
 }
