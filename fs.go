@@ -1747,20 +1747,42 @@ func (h *fsHandler) sendError(ctx *RequestCtx, msg string, statusCode int) {
 }
 
 // resetResponse resets the response for an error. With KeepHeadersOnError
-// only the body and the headers describing the file are removed.
+// only the body, the headers describing the file and the state a response
+// read into ctx.Response left (HEAD, status line) are removed.
 func (h *fsHandler) resetResponse(ctx *RequestCtx) {
+	resp := &ctx.Response
 	if !h.keepHeadersOnError {
-		ctx.Response.Reset()
+		resp.Reset()
 		return
 	}
-	ctx.Response.ResetBody()
-	hdr := &ctx.Response.Header
-	for _, k := range [...]string{
-		HeaderContentType, HeaderContentEncoding, HeaderContentLength,
-		HeaderContentRange, HeaderETag, HeaderLastModified,
-	} {
-		hdr.Del(k)
+	resp.ResetBody()
+	resp.SkipBody = false
+	resp.headResponse = false
+	resp.connectResponse = false
+	hdr := &resp.Header
+	hdr.statusMessage = hdr.statusMessage[:0]
+	hdr.protocol = hdr.protocol[:0]
+	hdr.noHTTP11 = false
+	hdr.contentType = hdr.contentType[:0]
+	hdr.contentEncoding = hdr.contentEncoding[:0]
+	hdr.contentLength = 0
+	hdr.contentLengthBytes = hdr.contentLengthBytes[:0]
+	// In any spelling, as normalizing may be disabled, and keeping the order
+	// of the other fields, which Del does not.
+	n := 0
+	for i := range hdr.h {
+		if !isFileHeader(hdr.h[i].key) {
+			hdr.h[n], hdr.h[i] = hdr.h[i], hdr.h[n]
+			n++
+		}
 	}
+	hdr.h = hdr.h[:n]
+}
+
+func isFileHeader(key []byte) bool {
+	return caseInsensitiveCompare(key, strContentRange) ||
+		caseInsensitiveCompare(key, strETag) ||
+		caseInsensitiveCompare(key, strLastModified)
 }
 
 // redirectToDir redirects the request for a directory to the same path with

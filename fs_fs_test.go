@@ -1813,6 +1813,65 @@ func TestFSKeepHeadersOnError(t *testing.T) {
 	}
 }
 
+func TestFSKeepHeadersOnErrorWire(t *testing.T) {
+	t.Parallel()
+
+	h := (&FS{FS: fstest.MapFS{}, KeepHeadersOnError: true, SkipCache: true}).NewRequestHandler()
+	serve := func(t *testing.T, setup func(*Response)) string {
+		t.Helper()
+		var ctx RequestCtx
+		ctx.Init(&Request{}, nil, TestLogger{t: t})
+		ctx.Request.SetRequestURI("/missing")
+		setup(&ctx.Response)
+		h(&ctx)
+		s := ctx.Response.String()
+		if !strings.HasPrefix(s, "HTTP/1.1 404 Not Found\r\n") || !strings.HasSuffix(s, "\r\n\r\nCannot open requested path") {
+			t.Fatalf("unexpected response:\n%s", s)
+		}
+		return s
+	}
+
+	t.Run("after an upstream HEAD response", func(t *testing.T) {
+		t.Parallel()
+
+		serve(t, func(resp *Response) {
+			br := bufio.NewReader(strings.NewReader("HTTP/1.0 200 Upstream OK\r\nContent-Length: 5\r\nX-Upstream: 1\r\n\r\n"))
+			if err := resp.readLimitBody(br, 0, true, false); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	t.Run("file headers in any spelling", func(t *testing.T) {
+		t.Parallel()
+
+		s := serve(t, func(resp *Response) {
+			resp.Header.DisableNormalizing()
+			resp.Header.Set("etag", `"caller"`)
+			resp.Header.Set("last-modified", "Mon, 02 Jan 2006 15:04:05 GMT")
+			resp.Header.Set("content-range", "bytes 0-1/3")
+		})
+		for _, k := range []string{"etag", "last-modified", "content-range"} {
+			if strings.Contains(s, "\r\n"+k+":") {
+				t.Errorf("%s sent on the error:\n%s", k, s)
+			}
+		}
+	})
+
+	t.Run("order of the other fields", func(t *testing.T) {
+		t.Parallel()
+
+		s := serve(t, func(resp *Response) {
+			resp.Header.Set(HeaderETag, `"caller"`)
+			resp.Header.Add(HeaderVia, "1.1 first")
+			resp.Header.Add(HeaderVia, "1.1 second")
+		})
+		if first, second := strings.Index(s, "\r\nVia: 1.1 first\r\n"), strings.Index(s, "\r\nVia: 1.1 second\r\n"); first < 0 || second < first {
+			t.Errorf("Via values out of order:\n%s", s)
+		}
+	})
+}
+
 // streamFS hands out files without Seek and ReadAt, so FS streams them and
 // can't seek or rewind them. With failReopen only the first Open succeeds.
 type streamFS struct {

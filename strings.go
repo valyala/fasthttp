@@ -64,6 +64,7 @@ var (
 	strProxyAuthorization = []byte(HeaderProxyAuthorization)
 	strWWWAuthenticate    = []byte(HeaderWWWAuthenticate)
 	strVary               = []byte(HeaderVary)
+	strETag               = []byte(HeaderETag)
 
 	strCookieExpires        = []byte("expires")
 	strCookieDomain         = []byte("domain")
