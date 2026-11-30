@@ -1716,8 +1716,10 @@ func TestClientConnectTunnelResponseHasNoBody(t *testing.T) {
 						return
 					}
 					// The tunnel is established: the response ends at its
-					// header and the connection stays open.
-					if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+					// header and the connection stays open. Connection:
+					// Upgrade keeps the identity framing from looking like a
+					// close on its own.
+					if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\nConnection: Upgrade\r\n\r\n")); err != nil {
 						t.Error(err)
 						return
 					}
@@ -1751,9 +1753,56 @@ func TestClientConnectTunnelResponseHasNoBody(t *testing.T) {
 			if resp.StatusCode() != StatusOK || len(resp.Body()) != 0 {
 				t.Fatalf("%s (SkipBody=%v): got status %d body %q", name, skipBody, resp.StatusCode(), resp.Body())
 			}
+			if resp.ConnectionClose() {
+				t.Fatalf("%s (SkipBody=%v): successful CONNECT reported ConnectionClose()", name, skipBody)
+			}
 		}
 		close(release)
 		ln.Close()
+	}
+}
+
+func TestPipelineClientSkipBodyIdentityMarksClose(t *testing.T) {
+	t.Parallel()
+
+	ln := fasthttputil.NewInmemoryListener()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				var req Request
+				if err := req.Read(bufio.NewReader(conn)); err != nil {
+					return
+				}
+				// No declared length: the body ends at EOF. Connection:
+				// upgrade with keep-alive keeps the parser from closing on
+				// its own, so only the drain can reveal the close.
+				_, _ = conn.Write([]byte("HTTP/1.0 200 OK\r\nConnection: upgrade\r\nConnection: keep-alive\r\n\r\nbody until eof"))
+			}()
+		}
+	}()
+	defer ln.Close()
+
+	c := &PipelineClient{
+		Addr: "example.com",
+		Dial: func(string) (net.Conn, error) { return ln.Dial() },
+	}
+	var req Request
+	var resp Response
+	resp.SkipBody = true
+	req.SetRequestURI("http://example.com/")
+	if err := c.Do(&req, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.ConnectionClose() {
+		t.Fatal("drained EOF-delimited body did not mark the connection close")
+	}
+	if len(resp.Body()) != 0 {
+		t.Fatalf("SkipBody response has a %d byte body", len(resp.Body()))
 	}
 }
 
