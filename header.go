@@ -1673,11 +1673,17 @@ func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 	dst.userAgent = append(dst.userAgent, h.userAgent...)
 	dst.userAgentSet = h.userAgentSet
 	dst.cookiesCollected = h.cookiesCollected
-	dst.cookieLines = append(dst.cookieLines[:0], h.cookieLines...)
-	if h.cookieLines != nil && dst.cookieLines == nil {
-		// Appending an empty slice to a nil destination loses the
-		// distinction between an empty grouping and an unknown one.
-		dst.cookieLines = []int{}
+	if h.cookieLines == nil {
+		// The source grouping is unknown: the copy must not keep
+		// whatever the destination held before.
+		dst.cookieLines = nil
+	} else {
+		dst.cookieLines = append(dst.cookieLines[:0], h.cookieLines...)
+		if dst.cookieLines == nil {
+			// Appending an empty slice to a nil destination loses the
+			// distinction between an empty grouping and an unknown one.
+			dst.cookieLines = []int{}
+		}
 	}
 	dst.rawHeaders = append(dst.rawHeaders, h.rawHeaders...)
 }
@@ -2475,7 +2481,15 @@ func (h *RequestHeader) DelCookie(key string) {
 	h.collectCookies()
 	before := len(h.cookies)
 	h.cookies = delAllArgs(h.cookies, key)
-	if len(h.cookies) != before {
+	switch {
+	case len(h.cookies) == 0:
+		// Nothing left to regroup: the grouping is empty, not
+		// unknown. Reuse the buffer when there is one.
+		h.cookieLines = h.cookieLines[:0]
+		if h.cookieLines == nil {
+			h.cookieLines = []int{}
+		}
+	case len(h.cookies) != before:
 		// delAllArgs reorders what is left, so the per-line grouping
 		// no longer holds; PeekAll falls back to the single joined value.
 		h.cookieLines = nil
@@ -2497,6 +2511,11 @@ func (h *RequestHeader) DelAllCookies() {
 	h.collectCookies()
 	h.cookies = h.cookies[:0]
 	h.cookieLines = h.cookieLines[:0]
+	if h.cookieLines == nil {
+		// All cookies are gone: the grouping is empty, not unknown,
+		// so later Adds start a new line instead of falling back.
+		h.cookieLines = []int{}
+	}
 }
 
 // Add adds the given 'key: value' header.

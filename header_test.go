@@ -4771,6 +4771,40 @@ func TestRequestHeaderPeekAllCookie(t *testing.T) {
 	expectRequestHeaderAll(t, &src, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
 	expectRequestHeaderAll(t, &dst, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
 
+	// Copying to a destination that previously held a cookie keeps
+	// the source grouping: the copy does not inherit the old one.
+	var csrc RequestHeader
+	csrc.SetCookie("x", "1")
+	csrc.DelCookie("x") // Clears the only cookie.
+	var cdst RequestHeader
+	cdst.Add(HeaderCookie, "old=1")
+	csrc.CopyTo(&cdst)
+	csrc.Add(HeaderCookie, "a=1")
+	csrc.Add(HeaderCookie, "b=2")
+	cdst.Add(HeaderCookie, "a=1")
+	cdst.Add(HeaderCookie, "b=2")
+	expectRequestHeaderAll(t, &csrc, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+	expectRequestHeaderAll(t, &cdst, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+
+	// Clearing all cookies leaves a known-empty grouping: the lines
+	// added afterwards are counted fresh, whichever way the cookies
+	// were cleared.
+	var clear1 RequestHeader
+	clear1.Add(HeaderCookie, "x=1")
+	clear1.DelCookie("x") // Removes the last cookie.
+	clear1.Add(HeaderCookie, "a=1")
+	clear1.Add(HeaderCookie, "b=2")
+	expectRequestHeaderAll(t, &clear1, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+
+	var clear2 RequestHeader
+	clear2.Add(HeaderCookie, "a=1")
+	clear2.Add(HeaderCookie, "b=2")
+	clear2.DelCookie("a")
+	clear2.DelAllCookies()
+	clear2.Add(HeaderCookie, "a=1")
+	clear2.Add(HeaderCookie, "b=2")
+	expectRequestHeaderAll(t, &clear2, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+
 	// Deleting the whole Cookie header resets the counts: the lines
 	// added afterwards are counted fresh.
 	var delh RequestHeader
