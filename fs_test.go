@@ -2776,35 +2776,43 @@ func TestFSNotModifiedKeepsHandlerHeaders(t *testing.T) {
 		GenerateETag: true,
 		CleanStop:    stop,
 	}).NewRequestHandler()
-	h := func(ctx *RequestCtx) {
-		ctx.Response.Header.Set(HeaderCacheControl, "no-cache")
-		ctx.Response.Header.Set(HeaderVary, "Origin")
-		ctx.Response.Header.Set(HeaderETag, `"handler"`)
-		fsHandler(ctx)
-	}
 	acceptGzip := func(req *Request) {
 		req.Header.Set(HeaderAcceptEncoding, "gzip")
 	}
 
-	ok := testFSETagRequest(t, h, acceptGzip)
-	notModified := testFSETagRequest(t, h, func(req *Request) {
-		acceptGzip(req)
-		req.Header.SetBytesV(HeaderIfNoneMatch, ok.Header.Peek(HeaderETag))
-	})
-	if notModified.StatusCode() != StatusNotModified {
-		t.Fatalf("unexpected status code: %d. Expecting %d", notModified.StatusCode(), StatusNotModified)
-	}
-	// The 304 carries the same lines as the 200, without duplicates.
-	for name, want := range map[string]string{
-		HeaderCacheControl: "no-cache",
-		HeaderVary:         "Origin,Accept-Encoding",
-		HeaderETag:         string(ok.Header.Peek(HeaderETag)),
-	} {
-		for _, resp := range []*Response{ok, notModified} {
-			if got := resp.Header.PeekAll(name); len(got) != 1 || string(got[0]) != want {
-				t.Fatalf("unexpected %s in %d response: %q. Expecting %q", name, resp.StatusCode(), got, want)
+	for _, disableNormalizing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disableNormalizing=%t", disableNormalizing), func(t *testing.T) {
+			h := func(ctx *RequestCtx) {
+				if disableNormalizing {
+					ctx.Response.Header.DisableNormalizing()
+				}
+				ctx.Response.Header.Set(HeaderCacheControl, "no-cache")
+				ctx.Response.Header.Set(HeaderVary, "Origin")
+				ctx.Response.Header.Set(HeaderETag, `"handler"`)
+				fsHandler(ctx)
 			}
-		}
+
+			ok := testFSETagRequest(t, h, acceptGzip)
+			notModified := testFSETagRequest(t, h, func(req *Request) {
+				acceptGzip(req)
+				req.Header.SetBytesV(HeaderIfNoneMatch, ok.Header.Peek(HeaderETag))
+			})
+			if notModified.StatusCode() != StatusNotModified {
+				t.Fatalf("unexpected status code: %d. Expecting %d", notModified.StatusCode(), StatusNotModified)
+			}
+			// The 304 carries the same lines as the 200, without duplicates.
+			for name, want := range map[string]string{
+				HeaderCacheControl: "no-cache",
+				HeaderVary:         "Origin,Accept-Encoding",
+				HeaderETag:         string(ok.Header.Peek(HeaderETag)),
+			} {
+				for _, resp := range []*Response{ok, notModified} {
+					if got := resp.Header.PeekAll(name); len(got) != 1 || string(got[0]) != want {
+						t.Fatalf("unexpected %s in %d response: %q. Expecting %q", name, resp.StatusCode(), got, want)
+					}
+				}
+			}
+		})
 	}
 }
 

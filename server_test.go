@@ -695,6 +695,32 @@ func TestRequestCtxNotModified(t *testing.T) {
 	}
 }
 
+func TestRequestCtxNotModifiedClosesBodyStreamFirst(t *testing.T) {
+	t.Parallel()
+
+	var ctx RequestCtx
+	h := &ctx.Response.Header
+	h.Set(HeaderVary, "Origin")
+	h.Set("X-Discard", "1")
+	ctx.SetBodyStream(&closeHookReader{Reader: strings.NewReader("hello"), close: func() { h.Del(HeaderVary) }}, 5)
+	ctx.NotModified()
+
+	if resp := ctx.Response.String(); strings.Contains(resp, "X-Discard") || strings.Contains(resp, "Vary") {
+		t.Fatalf("unexpected response %q", resp)
+	}
+}
+
+type closeHookReader struct {
+	io.Reader
+
+	close func()
+}
+
+func (r *closeHookReader) Close() error {
+	r.close()
+	return nil
+}
+
 func TestServerResponseServerHeader(t *testing.T) {
 	t.Parallel()
 

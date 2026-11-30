@@ -1737,7 +1737,10 @@ func (ctx *RequestCtx) IfModifiedSince(lastModified time.Time) bool {
 // must carry those the 200 response would. Date is written by the server.
 // See https://www.rfc-editor.org/rfc/rfc9110#section-15.4.5
 func (ctx *RequestCtx) NotModified() {
-	h := &ctx.Response.Header
+	resp := &ctx.Response
+	// Closing the body stream may change the headers, so close it before they are picked.
+	resp.closeBodyStream(nil) //nolint:errcheck
+	h := &resp.Header
 	n := 0
 	for i := range h.h {
 		if isNotModifiedHeader(h.h[i].key) {
@@ -1747,9 +1750,11 @@ func (ctx *RequestCtx) NotModified() {
 			n++
 		}
 	}
-	ctx.Response.Reset()
+	disableNormalizing := h.disableNormalizing
+	resp.Reset()
 	// Reset only truncates h.h, so the fields moved to its front are still there.
 	h.h = h.h[:n]
+	h.disableNormalizing = disableNormalizing
 	ctx.SetStatusCode(StatusNotModified)
 }
 
