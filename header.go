@@ -51,8 +51,8 @@ type header struct {
 	// Connection field. A bare close is consumed into the flag, so there is
 	// no field left to inspect after the canonical spelling is deleted, but
 	// the close must still survive that delete.
-	nonCanonicalClose    bool
-	nonCanonicalCloseKey []byte
+	nonCanonicalClose     bool
+	nonCanonicalCloseKeys [][]byte
 	// parserClose records a close the parser requires for framing, such as
 	// conflicting message lengths. It does not belong to any Connection
 	// field, so editing or deleting those fields cannot clear it.
@@ -203,6 +203,8 @@ func (h *ResponseHeader) SetStatusMessage(statusMessage []byte) {
 // SetProtocol sets response protocol bytes.
 func (h *ResponseHeader) SetProtocol(protocol []byte) {
 	h.protocol = initHeaderValueBytes(h.protocol, protocol)
+	h.noHTTP11 = !bytes.Equal(h.protocol, strHTTP11)
+	h.protocolChanged()
 }
 
 // SetLastModified sets 'Last-Modified' header to the given value.
@@ -220,8 +222,9 @@ func (h *header) ConnectionClose() bool {
 // exposed under the canonical Connection name. With exact-case lookup, a close
 // read from a differently cased field belongs to that spelling, not to the
 // canonical one.
-func (h *header) synthesizedClose() bool {
-	return h.connectionClose && (h.canonicalClose || h.parserClose || h.http10Close)
+func (h *header) synthesizedClose(includeFieldClose bool) bool {
+	return h.connectionClose && (h.canonicalClose || h.parserClose || h.http10Close ||
+		(includeFieldClose && h.nonCanonicalClose))
 }
 
 // SetConnectionClose sets 'Connection: close' header.
@@ -247,13 +250,43 @@ func canonicalConnectionKey(key []byte, disableNormalizing bool) bool {
 		(!disableNormalizing && caseInsensitiveCompare(key, strConnection))
 }
 
+// addNonCanonicalCloseKey records a spelling that owns a flag-only close.
+// Several differently cased fields can each contribute one, so every spelling
+// is kept rather than only the last one seen.
+func (h *header) addNonCanonicalCloseKey(key []byte) {
+	for _, existing := range h.nonCanonicalCloseKeys {
+		if bytes.Equal(existing, key) {
+			return
+		}
+	}
+	h.nonCanonicalCloseKeys = append(h.nonCanonicalCloseKeys, append([]byte(nil), key...))
+}
+
+func (h *header) removeNonCanonicalCloseKey(key []byte) bool {
+	for i, existing := range h.nonCanonicalCloseKeys {
+		if bytes.Equal(existing, key) {
+			h.nonCanonicalCloseKeys = append(h.nonCanonicalCloseKeys[:i], h.nonCanonicalCloseKeys[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func copyCloseKeys(dst, src [][]byte) [][]byte {
+	dst = dst[:0]
+	for _, key := range src {
+		dst = append(dst, append([]byte(nil), key...))
+	}
+	return dst
+}
+
 // ResetConnectionClose clears 'Connection: close' header if it exists.
 func (h *header) ResetConnectionClose() {
 	if h.connectionClose {
 		h.connectionClose = false
 		h.canonicalClose = false
 		h.nonCanonicalClose = false
-		h.nonCanonicalCloseKey = h.nonCanonicalCloseKey[:0]
+		h.nonCanonicalCloseKeys = h.nonCanonicalCloseKeys[:0]
 		h.parserClose = false
 		h.http10Close = false
 		for i := 0; i < len(h.h); i++ {
@@ -1617,7 +1650,7 @@ func (h *ResponseHeader) resetSkipNormalize() {
 	h.connectionClose = false
 	h.canonicalClose = false
 	h.nonCanonicalClose = false
-	h.nonCanonicalCloseKey = h.nonCanonicalCloseKey[:0]
+	h.nonCanonicalCloseKeys = h.nonCanonicalCloseKeys[:0]
 	h.parserClose = false
 	h.http10Close = false
 
@@ -1654,7 +1687,7 @@ func (h *RequestHeader) resetSkipNormalize() {
 	h.connectionClose = false
 	h.canonicalClose = false
 	h.nonCanonicalClose = false
-	h.nonCanonicalCloseKey = h.nonCanonicalCloseKey[:0]
+	h.nonCanonicalCloseKeys = h.nonCanonicalCloseKeys[:0]
 	h.parserClose = false
 	h.http10Close = false
 
@@ -1686,7 +1719,7 @@ func (h *header) copyTo(dst *header) {
 	dst.connectionClose = h.connectionClose
 	dst.canonicalClose = h.canonicalClose
 	dst.nonCanonicalClose = h.nonCanonicalClose
-	dst.nonCanonicalCloseKey = append(dst.nonCanonicalCloseKey, h.nonCanonicalCloseKey...)
+	dst.nonCanonicalCloseKeys = copyCloseKeys(dst.nonCanonicalCloseKeys, h.nonCanonicalCloseKeys)
 	dst.parserClose = h.parserClose
 	dst.http10Close = h.http10Close
 	dst.noDefaultContentType = h.noDefaultContentType
@@ -2039,13 +2072,17 @@ func (h *ResponseHeader) del(key []byte) {
 		if canonicalDelete {
 			h.canonicalClose = false
 		}
-		if bytes.Equal(key, h.nonCanonicalCloseKey) {
-			h.nonCanonicalClose = false
-			h.nonCanonicalCloseKey = h.nonCanonicalCloseKey[:0]
+		if h.removeNonCanonicalCloseKey(key) {
+			h.nonCanonicalClose = len(h.nonCanonicalCloseKeys) > 0
 		}
 		closeField := hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH)
 		noHTTP11Close := h.noHTTP11 && !hasConnectionKeepAliveValue(h.h) &&
 			!hasConnectionKeepAliveValue(h.trailerH)
+		if noHTTP11Close {
+			// Remember that this close came from the HTTP/1.0 default so a
+			// later protocol upgrade can drop it.
+			h.http10Close = true
+		}
 		h.connectionClose = closeField || noHTTP11Close || h.parserClose ||
 			(canonicalClose && !canonicalDelete) || h.nonCanonicalClose
 		return
@@ -2107,15 +2144,19 @@ func (h *RequestHeader) del(key []byte) {
 			// owned, even when it was consumed into the flag at parse time.
 			h.canonicalClose = false
 		}
-		if bytes.Equal(key, h.nonCanonicalCloseKey) {
-			// The deleted spelling is the one that owned the flag-only close.
-			// A different spelling must leave it alone.
-			h.nonCanonicalClose = false
-			h.nonCanonicalCloseKey = h.nonCanonicalCloseKey[:0]
+		if h.removeNonCanonicalCloseKey(key) {
+			// Only the spelling deleted here loses its close; a different
+			// spelling that also carried one must leave the flag set.
+			h.nonCanonicalClose = len(h.nonCanonicalCloseKeys) > 0
 		}
 		closeField := hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH)
 		noHTTP11Close := h.noHTTP11 && !hasConnectionKeepAliveValue(h.h) &&
 			!hasConnectionKeepAliveValue(h.trailerH)
+		if noHTTP11Close {
+			// Remember that this close came from the HTTP/1.0 default so a
+			// later protocol upgrade can drop it.
+			h.http10Close = true
+		}
 		// Recompute from the sources that survive the delete. A bare close
 		// read from another spelling lives only in nonCanonicalClose and has
 		// no field to delete, so it survives a different spelling's removal.
@@ -2159,7 +2200,7 @@ func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 					h.canonicalClose = true
 				} else if !hasOtherHeaderValue(value, strClose) {
 					h.nonCanonicalClose = true
-					h.nonCanonicalCloseKey = append(h.nonCanonicalCloseKey[:0], key...)
+					h.addNonCanonicalCloseKey(key)
 				}
 				if hasOtherHeaderValue(value, strClose) {
 					h.setNonSpecial(key, value)
@@ -2262,7 +2303,7 @@ func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
 					h.canonicalClose = true
 				} else if !hasOtherHeaderValue(value, strClose) {
 					h.nonCanonicalClose = true
-					h.nonCanonicalCloseKey = append(h.nonCanonicalCloseKey[:0], key...)
+					h.addNonCanonicalCloseKey(key)
 				}
 				if hasOtherHeaderValue(value, strClose) {
 					h.setNonSpecial(key, value)
@@ -2702,6 +2743,11 @@ func (h *RequestHeader) SetCanonical(key, value []byte) {
 		closeField := hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH)
 		noHTTP11Close := h.noHTTP11 && !hasConnectionKeepAliveValue(h.h) &&
 			!hasConnectionKeepAliveValue(h.trailerH)
+		if noHTTP11Close {
+			// Remember that this close came from the HTTP/1.0 default so a
+			// later protocol upgrade can drop it.
+			h.http10Close = true
+		}
 		canonicalKey := canonicalConnectionKey(key, h.disableNormalizing)
 		closeValue := hasHeaderValue(h.bufV, strClose)
 		switch {
@@ -2800,7 +2846,7 @@ func (h *ResponseHeader) peek(key []byte) []byte {
 		if v := peekArgBytes(h.h, key); len(v) > 0 {
 			return v
 		}
-		if h.synthesizedClose() {
+		if h.synthesizedClose(true) {
 			return strClose
 		}
 		return nil
@@ -2827,7 +2873,7 @@ func (h *RequestHeader) peek(key []byte) []byte {
 		if v := peekArgBytes(h.h, key); len(v) > 0 {
 			return v
 		}
-		if h.synthesizedClose() {
+		if h.synthesizedClose(!h.disableSpecialHeader) {
 			return strClose
 		}
 		return nil
@@ -2876,7 +2922,7 @@ func (h *RequestHeader) peekAll(key []byte) [][]byte {
 	case HeaderConnection:
 		origLen := len(h.mulHeader)
 		h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.h, key)
-		if h.synthesizedClose() && (len(h.mulHeader) == origLen || !hasConnectionCloseValue(h.h)) {
+		if h.synthesizedClose(!h.disableSpecialHeader) && (len(h.mulHeader) == origLen || !hasConnectionCloseValue(h.h)) {
 			h.mulHeader = append(h.mulHeader, strClose)
 		}
 	case HeaderContentLength:
@@ -2933,7 +2979,7 @@ func (h *ResponseHeader) peekAll(key []byte) [][]byte {
 	case HeaderConnection:
 		origLen := len(h.mulHeader)
 		h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.h, key)
-		if h.synthesizedClose() && (len(h.mulHeader) == origLen || !hasConnectionCloseValue(h.h)) {
+		if h.synthesizedClose(true) && (len(h.mulHeader) == origLen || !hasConnectionCloseValue(h.h)) {
 			h.mulHeader = append(h.mulHeader, strClose)
 		}
 	case HeaderContentLength:
@@ -4075,7 +4121,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 						h.canonicalClose = true
 					} else if !hasOtherHeaderValue(s.value, strClose) {
 						h.nonCanonicalClose = true
-						h.nonCanonicalCloseKey = append(h.nonCanonicalCloseKey[:0], s.key...)
+						h.addNonCanonicalCloseKey(s.key)
 					}
 					if hasOtherHeaderValue(s.value, strClose) {
 						h.h = appendArgNormalized(h.h, s.key, s.value, disableNormalizing)
@@ -4290,7 +4336,7 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 						h.canonicalClose = true
 					} else if !hasOtherHeaderValue(s.value, strClose) {
 						h.nonCanonicalClose = true
-						h.nonCanonicalCloseKey = append(h.nonCanonicalCloseKey[:0], s.key...)
+						h.addNonCanonicalCloseKey(s.key)
 					}
 					if hasOtherHeaderValue(s.value, strClose) {
 						h.h = appendArgNormalized(h.h, s.key, s.value, disableNormalizing)
