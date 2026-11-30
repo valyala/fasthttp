@@ -2054,7 +2054,7 @@ func TestHeaderSwapAllFields(t *testing.T) {
 		return &RequestHeader{
 			header: header{contentLength: 1}, method: []byte("a"), requestURI: []byte("b"), host: []byte("c"),
 			userAgent: []byte("d"), rawHeaders: []byte("e"), disableSpecialHeader: true, cookiesCollected: true,
-			userAgentSet: true,
+			cookieLines: []int{1, 1}, userAgentSet: true,
 		}
 	})
 	testHeaderSwapAllFields(t, (*ResponseHeader).Swap, func() *ResponseHeader {
@@ -4725,6 +4725,37 @@ func TestRequestHeaderPeekAllCookie(t *testing.T) {
 		t.Fatalf("unexpected Cookie(a): %q", got)
 	}
 	expectRequestHeaderAll(t, &parsed, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+
+	// One line holding two cookies stays one value, before and after
+	// the cookies are collected: the semicolon separates cookies
+	// inside the line, it does not start a new one.
+	var single RequestHeader
+	br = bufio.NewReader(bytes.NewBufferString("GET / HTTP/1.1\r\nHost: example.com\r\nCookie: a=1; b=2\r\n\r\n"))
+	if err := single.Read(br); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	expectRequestHeaderAll(t, &single, HeaderCookie, [][]byte{s2b("a=1; b=2")})
+	if got := single.Cookie("a"); string(got) != "1" {
+		t.Fatalf("unexpected Cookie(a): %q", got)
+	}
+	expectRequestHeaderAll(t, &single, HeaderCookie, [][]byte{s2b("a=1; b=2")})
+
+	// A cookie set after collection joins the last line.
+	parsed.SetCookie("c", "3")
+	expectRequestHeaderAll(t, &parsed, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2; c=3")})
+
+	// Deleting a cookie drops the per-line grouping (the remaining
+	// cookies are reordered), so PeekAll falls back to one joined value.
+	var three RequestHeader
+	br = bufio.NewReader(bytes.NewBufferString("GET / HTTP/1.1\r\nHost: example.com\r\nCookie: a=1\r\nCookie: b=2\r\nCookie: c=3\r\n\r\n"))
+	if err := three.Read(br); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := three.Cookie("a"); string(got) != "1" {
+		t.Fatalf("unexpected Cookie(a): %q", got)
+	}
+	three.DelCookie("b")
+	expectRequestHeaderAll(t, &three, HeaderCookie, [][]byte{s2b("a=1; c=3")})
 }
 
 func TestRequestHeaderPeekCanonical(t *testing.T) {

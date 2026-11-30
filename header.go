@@ -116,6 +116,11 @@ type RequestHeader struct {
 
 	disableSpecialHeader bool
 	cookiesCollected     bool
+	// cookieLines records, for each Cookie header line collectCookies
+	// parsed, how many cookies that line held, so PeekAll can return one
+	// value per line after collection. It is nil when the grouping is
+	// unknown (for example after DelCookie shuffled the cookies).
+	cookieLines []int
 	// userAgentSet tells an empty User-Agent value from none.
 	userAgentSet bool
 }
@@ -1602,6 +1607,7 @@ func (h *RequestHeader) resetSkipNormalize() {
 	h.trailerH = h.trailerH[:0]
 	h.cookies = h.cookies[:0]
 	h.cookiesCollected = false
+	h.cookieLines = h.cookieLines[:0]
 	h.written = false
 
 	h.rawHeaders = h.rawHeaders[:0]
@@ -1667,6 +1673,7 @@ func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 	dst.userAgent = append(dst.userAgent, h.userAgent...)
 	dst.userAgentSet = h.userAgentSet
 	dst.cookiesCollected = h.cookiesCollected
+	dst.cookieLines = append(dst.cookieLines[:0], h.cookieLines...)
 	dst.rawHeaders = append(dst.rawHeaders, h.rawHeaders...)
 }
 
@@ -1685,6 +1692,7 @@ func (h *RequestHeader) Swap(other *RequestHeader) {
 	h.rawHeaders, other.rawHeaders = other.rawHeaders, h.rawHeaders
 	h.disableSpecialHeader, other.disableSpecialHeader = other.disableSpecialHeader, h.disableSpecialHeader
 	h.cookiesCollected, other.cookiesCollected = other.cookiesCollected, h.cookiesCollected
+	h.cookieLines, other.cookieLines = other.cookieLines, h.cookieLines
 	h.userAgentSet, other.userAgentSet = other.userAgentSet, h.userAgentSet
 }
 
@@ -2170,7 +2178,12 @@ func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
 			return true
 		case caseInsensitiveCompare(strCookie, key):
 			h.collectCookies()
+			before := len(h.cookies)
 			h.cookies = parseRequestCookies(h.cookies, value)
+			// One Add/Set call is one Cookie line worth of cookies.
+			if h.cookieLines != nil {
+				h.cookieLines = append(h.cookieLines, len(h.cookies)-before)
+			}
 			return true
 		}
 	case 't':
@@ -2362,7 +2375,22 @@ func (h *RequestHeader) SetCookie(key, value string) {
 	// ';' separates cookies in a Cookie header, so strip it like Cookie does.
 	h.bufK = removeSemicolons(initHeaderValueString(h.bufK, key))
 	h.bufV = removeSemicolons(initHeaderValueString(h.bufV, value))
+	before := len(h.cookies)
 	h.cookies = setArgBytes(h.cookies, h.bufK, h.bufV, argsHasValue)
+	switch {
+	case len(h.cookies) > before:
+		// A new cookie joins the last line, when the grouping is known.
+		if h.cookieLines != nil {
+			if len(h.cookieLines) == 0 {
+				h.cookieLines = append(h.cookieLines, 1)
+			} else {
+				h.cookieLines[len(h.cookieLines)-1]++
+			}
+		}
+	case len(h.cookies) < before:
+		// setArg dropped duplicate keys: the grouping no longer holds.
+		h.cookieLines = nil
+	}
 }
 
 // SetCookieBytesK sets 'key: value' cookies.
@@ -2435,6 +2463,9 @@ func (h *ResponseHeader) DelCookieBytes(key []byte) {
 func (h *RequestHeader) DelCookie(key string) {
 	h.collectCookies()
 	h.cookies = delAllArgs(h.cookies, key)
+	// delAllArgs reorders what is left, so the per-line grouping no
+	// longer holds; PeekAll falls back to the single joined value.
+	h.cookieLines = nil
 }
 
 // DelCookieBytes removes cookie under the given key.
@@ -2451,6 +2482,7 @@ func (h *ResponseHeader) DelAllCookies() {
 func (h *RequestHeader) DelAllCookies() {
 	h.collectCookies()
 	h.cookies = h.cookies[:0]
+	h.cookieLines = h.cookieLines[:0]
 }
 
 // Add adds the given 'key: value' header.
@@ -2738,11 +2770,20 @@ func (h *RequestHeader) peekAll(key []byte) [][]byte {
 		}
 	case HeaderCookie:
 		if h.cookiesCollected {
-			// One value per cookie: joined, a later cookie reads as part
-			// of the one before it — the same flaw #2599 fixed for
-			// Set-Cookie on the response side.
-			for i := range h.cookies {
-				h.mulHeader = append(h.mulHeader, appendRequestCookieBytes(nil, h.cookies[i:i+1]))
+			// One value per Cookie line, as before collection: a line
+			// holding several cookies stays one value, so a caller
+			// asking for the line gets what was sent. Only when the
+			// grouping is unknown (a mutation shuffled the cookies)
+			// fall back to the single joined value.
+			if n := cookieLinesTotal(h.cookieLines); n == len(h.cookies) {
+				for i, j := 0, 0; i < len(h.cookieLines); i++ {
+					if count := h.cookieLines[i]; count > 0 {
+						h.mulHeader = append(h.mulHeader, appendRequestCookieBytes(nil, h.cookies[j:j+count]))
+					}
+					j += h.cookieLines[i]
+				}
+			} else if len(h.cookies) > 0 {
+				h.mulHeader = append(h.mulHeader, appendRequestCookieBytes(nil, h.cookies))
 			}
 		} else {
 			h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.h, key)
@@ -4191,15 +4232,31 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 	return s.r, s.rawSaved, nil
 }
 
+func cookieLinesTotal(lines []int) int {
+	n := 0
+	for _, count := range lines {
+		n += count
+	}
+	return n
+}
+
 func (h *RequestHeader) collectCookies() {
 	if h.cookiesCollected {
 		return
 	}
 
+	h.cookieLines = h.cookieLines[:0]
+	if h.cookieLines == nil {
+		// A known-empty grouping, not an unknown one: later Adds
+		// start a new line instead of falling back.
+		h.cookieLines = []int{}
+	}
 	for i, n := 0, len(h.h); i < n; i++ {
 		kv := &h.h[i]
 		if caseInsensitiveCompare(kv.key, strCookie) {
+			before := len(h.cookies)
 			h.cookies = parseRequestCookies(h.cookies, kv.value)
+			h.cookieLines = append(h.cookieLines, len(h.cookies)-before)
 			tmp := *kv
 			copy(h.h[i:], h.h[i+1:])
 			n--
