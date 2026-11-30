@@ -4756,6 +4756,39 @@ func TestRequestHeaderPeekAllCookie(t *testing.T) {
 	}
 	three.DelCookie("b")
 	expectRequestHeaderAll(t, &three, HeaderCookie, [][]byte{s2b("a=1; c=3")})
+
+	// Copying a header keeps the empty grouping known: adding the
+	// same two lines to the original and to the copy gives two values
+	// on both.
+	var src RequestHeader
+	src.Cookie("missing") // Collects on an empty header.
+	var dst RequestHeader
+	src.CopyTo(&dst)
+	src.Add(HeaderCookie, "a=1")
+	src.Add(HeaderCookie, "b=2")
+	dst.Add(HeaderCookie, "a=1")
+	dst.Add(HeaderCookie, "b=2")
+	expectRequestHeaderAll(t, &src, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+	expectRequestHeaderAll(t, &dst, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+
+	// Deleting the whole Cookie header resets the counts: the lines
+	// added afterwards are counted fresh.
+	var delh RequestHeader
+	delh.Add(HeaderCookie, "a=1")
+	delh.Add(HeaderCookie, "b=2")
+	delh.Del(HeaderCookie)
+	delh.Add(HeaderCookie, "a=1")
+	delh.Add(HeaderCookie, "b=2")
+	expectRequestHeaderAll(t, &delh, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+
+	// Deleting a name that is not there removes nothing, so the
+	// grouping stays: PeekAll is the same before and after.
+	var miss RequestHeader
+	miss.Add(HeaderCookie, "a=1")
+	miss.Add(HeaderCookie, "b=2")
+	expectRequestHeaderAll(t, &miss, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+	miss.DelCookie("missing")
+	expectRequestHeaderAll(t, &miss, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
 }
 
 func TestRequestHeaderPeekCanonical(t *testing.T) {
