@@ -1340,6 +1340,26 @@ func TestResponseHTTP10DefaultCloseClearedWhenUpgraded(t *testing.T) {
 	if got.Close {
 		t.Fatal("serialized HTTP/1.1 response reports Close = true")
 	}
+
+	// A response parsed as HTTP/1.0 without keep-alive owns the default
+	// close. A round trip through HTTP/1.1 must bring it back, otherwise the
+	// server waits for another request on a socket the peer expects to close.
+	var round ResponseHeader
+	if err := round.Read(bufio.NewReader(strings.NewReader(
+		"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if !round.ConnectionClose() {
+		t.Fatal("parsed HTTP/1.0 response should close by default")
+	}
+	round.SetProtocol([]byte("HTTP/1.1"))
+	if round.ConnectionClose() {
+		t.Fatal("upgrade should drop the HTTP/1.0 default close")
+	}
+	round.SetProtocol([]byte("HTTP/1.0"))
+	if !round.ConnectionClose() {
+		t.Fatal("response downgrade did not restore the HTTP/1.0 default close")
+	}
 }
 
 func TestConnectionClosePeekWithNormalizationOff(t *testing.T) {
@@ -1388,24 +1408,21 @@ func TestCloseKeyBuffersAreReused(t *testing.T) {
 	if err := src.Read(br); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 10; i++ {
-		dst.Reset()
-		src.CopyTo(&dst)
-	}
 	if allocs := testing.AllocsPerRun(100, func() {
 		dst.Reset()
+		dst.DisableNormalizing()
 		src.CopyTo(&dst)
 	}); allocs != 0 {
 		t.Fatalf("CopyTo allocations = %v, want 0", allocs)
 	}
 
 	var h RequestHeader
-	h.DisableNormalizing()
 	readSR := strings.NewReader(raw)
 	readBR := bufio.NewReader(readSR)
 	var readErr error
 	if allocs := testing.AllocsPerRun(100, func() {
 		h.Reset()
+		h.DisableNormalizing()
 		readSR.Reset(raw)
 		readBR.Reset(readSR)
 		readErr = h.Read(readBR)
@@ -1414,6 +1431,29 @@ func TestCloseKeyBuffersAreReused(t *testing.T) {
 	}
 	if readErr != nil {
 		t.Fatal(readErr)
+	}
+}
+
+func TestCloseKeyBufferDoesNotGrowOnRepeatedEdits(t *testing.T) {
+	var h RequestHeader
+	h.DisableNormalizing()
+	for i := 0; i < 100; i++ {
+		h.Set("connection", "close")
+		h.Del("connection")
+	}
+	if got := len(h.closeKeyBuf); got != 0 {
+		t.Fatalf("closeKeyBuf length after repeated edits = %d, want 0", got)
+	}
+	if got := len(h.nonCanonicalCloseKeys); got != 0 {
+		t.Fatalf("close keys after repeated edits = %d, want 0", got)
+	}
+	capAfterWarmup := cap(h.closeKeyBuf)
+	for i := 0; i < 100; i++ {
+		h.Set("connection", "close")
+		h.Del("connection")
+	}
+	if cap(h.closeKeyBuf) != capAfterWarmup {
+		t.Fatalf("closeKeyBuf capacity grew from %d to %d", capAfterWarmup, cap(h.closeKeyBuf))
 	}
 }
 
@@ -1624,6 +1664,21 @@ func TestRequestHeaderDisableSpecialHeaderAddKeepAliveClearsHTTP10Close(t *testi
 	if wire := string(h.Header()); strings.Contains(wire, "Connection: close") {
 		t.Fatalf("request still writes close: %q", wire)
 	}
+
+	// Add sanitizes the value before storing it. A trailing newline must not
+	// hide keep-alive from the option check.
+	h.Del("Connection")
+	if !h.ConnectionClose() {
+		t.Fatal("deleting keep-alive should restore the default close again")
+	}
+	h.Add("Connection", "keep-alive\n")
+	if h.ConnectionClose() {
+		t.Fatal("sanitized keep-alive value did not clear the default close")
+	}
+	if got := string(h.Peek("Connection")); got != "keep-alive " {
+		t.Fatalf("Peek(Connection) = %q, want the sanitized value", got)
+	}
+
 	// A separate close field is an independent reason and must survive.
 	h.Add("Connection", "close")
 	if !h.ConnectionClose() {

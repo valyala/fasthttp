@@ -61,7 +61,10 @@ type header struct {
 	// http10Close is the default close for HTTP/1.0 messages without
 	// keep-alive. It is not a framing decision, so changing the protocol to
 	// HTTP/1.1 drops it.
-	http10Close          bool
+	http10Close bool
+	// hadHTTP10Default remembers that this message owned the HTTP/1.0
+	// default close before an upgrade, so a round trip can restore it.
+	hadHTTP10Default     bool
 	noDefaultContentType bool
 
 	// written is set while a streamed body is written: the header block is
@@ -268,10 +271,24 @@ func (h *header) removeNonCanonicalCloseKey(key []byte) bool {
 	for i, existing := range h.nonCanonicalCloseKeys {
 		if bytes.Equal(existing, key) {
 			h.nonCanonicalCloseKeys = append(h.nonCanonicalCloseKeys[:i], h.nonCanonicalCloseKeys[i+1:]...)
+			h.compactCloseKeys()
 			return true
 		}
 	}
 	return false
+}
+
+// compactCloseKeys reclaims the space left by deleted keys so a repeated
+// set/delete cycle does not grow closeKeyBuf without bound.
+func (h *header) compactCloseKeys() {
+	dst := h.closeKeyBuf[:0]
+	for i, key := range h.nonCanonicalCloseKeys {
+		start := len(dst)
+		dst = dst[:len(dst)+len(key)]
+		copy(dst[start:], key)
+		h.nonCanonicalCloseKeys[i] = dst[start:]
+	}
+	h.closeKeyBuf = dst
 }
 
 func (h *header) copyCloseKeysFrom(src *header) {
@@ -292,6 +309,7 @@ func (h *header) ResetConnectionClose() {
 		h.closeKeyBuf = h.closeKeyBuf[:0]
 		h.parserClose = false
 		h.http10Close = false
+		h.hadHTTP10Default = false
 		for i := 0; i < len(h.h); i++ {
 			if caseInsensitiveCompare(h.h[i].key, strConnection) {
 				val := removeHeaderValue(nil, h.h[i].value, strClose)
@@ -1369,14 +1387,16 @@ func (h *header) protocolChanged(restoreHTTP10Close bool) {
 		// Responses do not carry a default close on a setter change: callers
 		// may set the protocol before adding their own Connection field, and
 		// a synthesized close would appear in All() in the meantime.
-		if restoreHTTP10Close && !hasConnectionKeepAliveValue(h.h) &&
-			!hasConnectionKeepAliveValue(h.trailerH) {
+		if (restoreHTTP10Close || h.hadHTTP10Default) &&
+			!hasConnectionKeepAliveValue(h.h) && !hasConnectionKeepAliveValue(h.trailerH) {
 			h.http10Close = true
 			h.connectionClose = true
 		}
 		return
 	}
 	if h.http10Close {
+		// Remember the default so a later downgrade can bring it back.
+		h.hadHTTP10Default = true
 		h.http10Close = false
 		h.connectionClose = hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH) ||
 			h.canonicalClose || h.nonCanonicalClose || h.parserClose
@@ -1669,6 +1689,7 @@ func (h *ResponseHeader) resetSkipNormalize() {
 	h.closeKeyBuf = h.closeKeyBuf[:0]
 	h.parserClose = false
 	h.http10Close = false
+	h.hadHTTP10Default = false
 
 	h.statusCode = 0
 	h.statusMessage = h.statusMessage[:0]
@@ -1707,6 +1728,7 @@ func (h *RequestHeader) resetSkipNormalize() {
 	h.closeKeyBuf = h.closeKeyBuf[:0]
 	h.parserClose = false
 	h.http10Close = false
+	h.hadHTTP10Default = false
 
 	h.contentLength = 0
 	h.contentLengthBytes = h.contentLengthBytes[:0]
@@ -1739,6 +1761,7 @@ func (h *header) copyTo(dst *header) {
 	dst.copyCloseKeysFrom(h)
 	dst.parserClose = h.parserClose
 	dst.http10Close = h.http10Close
+	dst.hadHTTP10Default = h.hadHTTP10Default
 	dst.noDefaultContentType = h.noDefaultContentType
 	dst.contentLength = h.contentLength
 	dst.contentLengthBytes = append(dst.contentLengthBytes, h.contentLengthBytes...)
@@ -2672,16 +2695,19 @@ func (h *RequestHeader) AddBytesKV(key, value []byte) {
 	// Connection field, so an appended close would leave the flag stale and
 	// HostClient could pool a connection the peer asked to close.
 	if h.disableSpecialHeader && caseInsensitiveCompare(key, strConnection) {
+		// initHeaderKV sanitized h.bufK and h.bufV; the caller's slices may
+		// still hold a newline that is no longer on the wire.
 		switch {
-		case hasHeaderValue(value, strClose):
+		case hasHeaderValue(h.bufV, strClose):
 			h.connectionClose = true
-			if canonicalConnectionKey(key, h.disableNormalizing) {
+			if canonicalConnectionKey(h.bufK, h.disableNormalizing) {
 				h.canonicalClose = true
 			}
-		case hasHeaderValue(value, strKeepAlive) && h.http10Close:
+		case hasHeaderValue(h.bufV, strKeepAlive) && h.http10Close:
 			// Restoring keep-alive removes the HTTP/1.0 default reason, but
 			// any independent close still has to hold.
 			h.http10Close = false
+			h.hadHTTP10Default = false
 			h.connectionClose = hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH) ||
 				h.canonicalClose || h.nonCanonicalClose || h.parserClose
 		}
