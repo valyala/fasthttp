@@ -1783,6 +1783,7 @@ func TestFSKeepHeadersOnError(t *testing.T) {
 				resp.Set(HeaderContentEncoding, "gzip")
 				resp.Set(HeaderETag, `"caller"`)
 				resp.Set(HeaderLastModified, "Mon, 02 Jan 2006 15:04:05 GMT")
+				ctx.Response.SetBodyStream(strings.NewReader("caller"), 6)
 				h(&ctx)
 
 				if status, body := ctx.Response.StatusCode(), string(ctx.Response.Body()); status != tc.status || body != tc.body {
@@ -1800,10 +1801,13 @@ func TestFSKeepHeadersOnError(t *testing.T) {
 				if ct := string(resp.ContentType()); ct != "text/plain; charset=utf-8" {
 					t.Errorf("Content-Type %q", ct)
 				}
-				for _, k := range []string{HeaderContentEncoding, HeaderETag, HeaderLastModified} {
+				for _, k := range []string{HeaderContentEncoding, HeaderContentLength, HeaderETag, HeaderLastModified} {
 					if v := resp.Peek(k); len(v) > 0 {
 						t.Errorf("%s %q describes the file, not the error", k, v)
 					}
+				}
+				if cl := resp.ContentLength(); cl != 0 {
+					t.Errorf("ContentLength %d is the caller's", cl)
 				}
 				if cr := string(resp.Peek(HeaderContentRange)); cr != tc.contentRange {
 					t.Errorf("Content-Range %q, want %q", cr, tc.contentRange)
@@ -1822,11 +1826,16 @@ func TestFSKeepHeadersOnErrorWire(t *testing.T) {
 		var ctx RequestCtx
 		ctx.Init(&Request{}, nil, TestLogger{t: t})
 		ctx.Request.SetRequestURI("/missing")
+		// As under Server.NoDefaultContentType: the error names its type anyway.
+		ctx.Response.Header.SetNoDefaultContentType(true)
 		setup(&ctx.Response)
 		h(&ctx)
 		s := ctx.Response.String()
-		if !strings.HasPrefix(s, "HTTP/1.1 404 Not Found\r\n") || !strings.HasSuffix(s, "\r\n\r\nCannot open requested path") {
-			t.Fatalf("unexpected response:\n%s", s)
+		var got Response
+		err := got.Read(bufio.NewReader(strings.NewReader(s)))
+		if err != nil || !strings.HasPrefix(s, "HTTP/1.1 404 Not Found\r\n") || string(got.Body()) != "Cannot open requested path" ||
+			!strings.Contains(s, "\r\nContent-Type: text/plain; charset=utf-8\r\n") {
+			t.Fatalf("unexpected response (%v):\n%s", err, s)
 		}
 		return s
 	}
@@ -1834,12 +1843,39 @@ func TestFSKeepHeadersOnErrorWire(t *testing.T) {
 	t.Run("after an upstream HEAD response", func(t *testing.T) {
 		t.Parallel()
 
-		serve(t, func(resp *Response) {
+		s := serve(t, func(resp *Response) {
 			br := bufio.NewReader(strings.NewReader("HTTP/1.0 200 Upstream OK\r\nContent-Length: 5\r\nX-Upstream: 1\r\n\r\n"))
 			if err := resp.readLimitBody(br, 0, true, false); err != nil {
 				t.Fatal(err)
 			}
+			resp.SkipBody = true
+			if err := resp.Header.SetTrailer("X-Trace"); err != nil {
+				t.Fatal(err)
+			}
+			resp.Header.Set("X-Trace", "1")
 		})
+		// Sent as HTTP/1.0 the trailer would be left out.
+		if !strings.HasSuffix(s, "\r\n0\r\nX-Trace: 1\r\n\r\n") {
+			t.Errorf("trailer not sent:\n%s", s)
+		}
+	})
+
+	t.Run("after an upstream CONNECT response", func(t *testing.T) {
+		t.Parallel()
+
+		var resp *Response
+		serve(t, func(r *Response) {
+			resp = r
+			br := bufio.NewReader(strings.NewReader("HTTP/1.1 200 Connection Established\r\n\r\n"))
+			if err := r.readLimitBody(br, 0, false, true); err != nil {
+				t.Fatal(err)
+			}
+		})
+		// A handler answering 200 after FS, as a fallback does, sends its body.
+		resp.SetStatusCode(StatusOK)
+		if s := resp.String(); !strings.HasSuffix(s, "\r\n\r\nCannot open requested path") {
+			t.Errorf("200 without its body:\n%s", s)
+		}
 	})
 
 	t.Run("file headers in any spelling", func(t *testing.T) {
@@ -1868,6 +1904,35 @@ func TestFSKeepHeadersOnErrorWire(t *testing.T) {
 		})
 		if first, second := strings.Index(s, "\r\nVia: 1.1 first\r\n"), strings.Index(s, "\r\nVia: 1.1 second\r\n"); first < 0 || second < first {
 			t.Errorf("Via values out of order:\n%s", s)
+		}
+	})
+
+	t.Run("order after a streamed body", func(t *testing.T) {
+		t.Parallel()
+
+		s := serve(t, func(resp *Response) {
+			resp.SetBodyStream(strings.NewReader("file"), -1)
+			resp.Header.Add(HeaderVia, "1.1 first")
+			resp.Header.Add(HeaderVia, "1.1 second")
+		})
+		if first, second := strings.Index(s, "\r\nVia: 1.1 first\r\n"), strings.Index(s, "\r\nVia: 1.1 second\r\n"); first < 0 || second < first {
+			t.Errorf("Via values out of order:\n%s", s)
+		}
+	})
+
+	t.Run("file headers as trailers", func(t *testing.T) {
+		t.Parallel()
+
+		s := serve(t, func(resp *Response) {
+			if err := resp.Header.SetTrailer("ETag, Last-Modified, X-Trace"); err != nil {
+				t.Fatal(err)
+			}
+			resp.Header.Set(HeaderETag, `"caller"`)
+			resp.Header.Set(HeaderLastModified, "Mon, 02 Jan 2006 15:04:05 GMT")
+			resp.Header.Set("X-Trace", "1")
+		})
+		if !strings.Contains(s, "\r\nTrailer: X-Trace\r\n") || !strings.HasSuffix(s, "\r\n0\r\nX-Trace: 1\r\n\r\n") {
+			t.Errorf("want only X-Trace announced and sent:\n%s", s)
 		}
 	})
 }

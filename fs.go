@@ -535,9 +535,9 @@ type FS struct {
 	// KeepHeadersOnError keeps the response headers set before FS when it
 	// answers with an error status, such as 403 for a directory without an
 	// index or 416 for a range it can't serve, as a PathNotFound handler
-	// already gets them. Only the headers that would describe the file are
-	// removed: Content-Type, Content-Encoding, Content-Length, Content-Range,
-	// ETag and Last-Modified.
+	// already gets them. Only the fields that would describe the file or its
+	// framing are removed, also as trailers: Content-Type, Content-Encoding,
+	// Content-Length, Transfer-Encoding, Content-Range, ETag and Last-Modified.
 	//
 	// By default error responses are reset like RequestCtx.Error does, which
 	// also drops headers such as Set-Cookie or Vary set before FS.
@@ -1740,6 +1740,10 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 
 // sendError is RequestCtx.Error, unless KeepHeadersOnError is set.
 func (h *fsHandler) sendError(ctx *RequestCtx, msg string, statusCode int) {
+	if !h.keepHeadersOnError {
+		ctx.Error(msg, statusCode)
+		return
+	}
 	h.resetResponse(ctx)
 	ctx.SetStatusCode(statusCode)
 	ctx.SetContentTypeBytes(defaultContentType)
@@ -1747,8 +1751,8 @@ func (h *fsHandler) sendError(ctx *RequestCtx, msg string, statusCode int) {
 }
 
 // resetResponse resets the response for an error. With KeepHeadersOnError
-// only the body, the headers describing the file and the state a response
-// read into ctx.Response left (HEAD, status line) are removed.
+// it removes only the body, the fields describing it, the status line and
+// the HEAD, CONNECT and SkipBody flags; Connection: close stays, whoever set it.
 func (h *fsHandler) resetResponse(ctx *RequestCtx) {
 	resp := &ctx.Response
 	if !h.keepHeadersOnError {
@@ -1767,22 +1771,40 @@ func (h *fsHandler) resetResponse(ctx *RequestCtx) {
 	hdr.contentEncoding = hdr.contentEncoding[:0]
 	hdr.contentLength = 0
 	hdr.contentLengthBytes = hdr.contentLengthBytes[:0]
-	// In any spelling, as normalizing may be disabled, and keeping the order
-	// of the other fields, which Del does not.
+	hdr.h = dropBodyFields(hdr.h)
+	hdr.trailerH = dropBodyFields(hdr.trailerH)
 	n := 0
-	for i := range hdr.h {
-		if !isFileHeader(hdr.h[i].key) {
-			hdr.h[n], hdr.h[i] = hdr.h[i], hdr.h[n]
+	for i := range hdr.trailer {
+		if !describesBody(hdr.trailer[i]) {
+			hdr.trailer[n], hdr.trailer[i] = hdr.trailer[i], hdr.trailer[n]
 			n++
 		}
 	}
-	hdr.h = hdr.h[:n]
+	hdr.trailer = hdr.trailer[:n]
 }
 
-func isFileHeader(key []byte) bool {
+// dropBodyFields removes the fields describesBody names in any spelling, as
+// normalizing may be disabled, keeping the order of the others, which Del
+// does not.
+func dropBodyFields(args []argsKV) []argsKV {
+	n := 0
+	for i := range args {
+		if !describesBody(args[i].key) {
+			args[n], args[i] = args[i], args[n]
+			n++
+		}
+	}
+	return args[:n]
+}
+
+// describesBody reports whether key describes the file or its framing.
+// Transfer-Encoding is one: SetContentLength would remove it later by moving
+// the last field into its place.
+func describesBody(key []byte) bool {
 	return caseInsensitiveCompare(key, strContentRange) ||
 		caseInsensitiveCompare(key, strETag) ||
-		caseInsensitiveCompare(key, strLastModified)
+		caseInsensitiveCompare(key, strLastModified) ||
+		caseInsensitiveCompare(key, strTransferEncoding)
 }
 
 // redirectToDir redirects the request for a directory to the same path with
