@@ -3597,7 +3597,7 @@ func (c *pipelineConnClient) reader(
 		// reader API with a buffered stream instead of leaving bytes in br.
 		streamBody := w.resp.StreamBody
 		w.resp.StreamBody = false
-		err = w.resp.readLimitBody(br, c.MaxResponseBodySize, w.req.Header.IsHead(), isConnect)
+		err = w.resp.readLimitBody(br, c.MaxResponseBodySize, w.req.Header.IsHead(), isConnect, true)
 		w.resp.StreamBody = streamBody
 		// A body skipped by the caller still has to be consumed: left on the
 		// connection, it would be read as the start of the next pipelined
@@ -3815,7 +3815,7 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 	}
 
 	br := hc.AcquireReader(conn)
-	err = resp.readLimitBody(br, hc.MaxResponseBodySize, isHead, req.Header.IsConnect())
+	err = resp.readLimitBody(br, hc.MaxResponseBodySize, isHead, req.Header.IsConnect(), true)
 	if err != nil {
 		hc.ReleaseReader(br)
 		hc.CloseConn(cc)

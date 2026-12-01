@@ -1845,7 +1845,7 @@ func TestFSKeepHeadersOnErrorWire(t *testing.T) {
 
 		s := serve(t, func(resp *Response) {
 			br := bufio.NewReader(strings.NewReader("HTTP/1.0 200 Upstream OK\r\nContent-Length: 5\r\nX-Upstream: 1\r\n\r\n"))
-			if err := resp.readLimitBody(br, 0, true, false); err != nil {
+			if err := resp.readLimitBody(br, 0, true, false, true); err != nil {
 				t.Fatal(err)
 			}
 			resp.SkipBody = true
@@ -1867,7 +1867,7 @@ func TestFSKeepHeadersOnErrorWire(t *testing.T) {
 		serve(t, func(r *Response) {
 			resp = r
 			br := bufio.NewReader(strings.NewReader("HTTP/1.1 200 Connection Established\r\n\r\n"))
-			if err := r.readLimitBody(br, 0, false, true); err != nil {
+			if err := r.readLimitBody(br, 0, false, true, true); err != nil {
 				t.Fatal(err)
 			}
 		})
