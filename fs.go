@@ -537,7 +537,8 @@ type FS struct {
 	// index or 416 for a range it can't serve, as a PathNotFound handler
 	// already gets them. Only the fields that would describe the file or its
 	// framing are removed, also as trailers: Content-Type, Content-Encoding,
-	// Content-Length, Transfer-Encoding, Content-Range, ETag and Last-Modified.
+	// Content-Length, Transfer-Encoding, Content-Range, ETag, Last-Modified
+	// and the digests Content-Digest, Repr-Digest and Digest.
 	//
 	// By default error responses are reset like RequestCtx.Error does, which
 	// also drops headers such as Set-Cookie or Vary set before FS.
@@ -1759,6 +1760,12 @@ func (h *fsHandler) resetResponse(ctx *RequestCtx) {
 		resp.Reset()
 		return
 	}
+	// The size check of Reset: ResetBody alone pools a buffer of any size.
+	if !resp.preserveBodyBuffer && !resp.KeepBodyBuffer {
+		if limit := int(atomic.LoadInt64(&responseBodyPoolSizeLimit)); limit >= 0 {
+			resp.ReleaseBody(limit)
+		}
+	}
 	resp.ResetBody()
 	resp.SkipBody = false
 	resp.headResponse = false
@@ -1797,14 +1804,17 @@ func dropBodyFields(args []argsKV) []argsKV {
 	return args[:n]
 }
 
-// describesBody reports whether key describes the file or its framing.
-// Transfer-Encoding is one: SetContentLength would remove it later by moving
-// the last field into its place.
+// describesBody reports whether key describes the replaced body or its
+// framing. Transfer-Encoding is one: SetContentLength would remove it later
+// by moving the last field into its place.
 func describesBody(key []byte) bool {
 	return caseInsensitiveCompare(key, strContentRange) ||
 		caseInsensitiveCompare(key, strETag) ||
 		caseInsensitiveCompare(key, strLastModified) ||
-		caseInsensitiveCompare(key, strTransferEncoding)
+		caseInsensitiveCompare(key, strTransferEncoding) ||
+		caseInsensitiveCompare(key, s2b("Content-Digest")) ||
+		caseInsensitiveCompare(key, s2b("Repr-Digest")) ||
+		caseInsensitiveCompare(key, s2b("Digest"))
 }
 
 // redirectToDir redirects the request for a directory to the same path with

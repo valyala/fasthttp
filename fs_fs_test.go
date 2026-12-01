@@ -1935,6 +1935,57 @@ func TestFSKeepHeadersOnErrorWire(t *testing.T) {
 			t.Errorf("want only X-Trace announced and sent:\n%s", s)
 		}
 	})
+
+	t.Run("digest as header", func(t *testing.T) {
+		t.Parallel()
+
+		s := serve(t, func(resp *Response) {
+			resp.Header.Set("Content-Digest", "sha-256=:caller=:")
+			resp.Header.Set("Repr-Digest", "sha-256=:caller=:")
+			resp.Header.Set("Digest", "SHA-256=caller")
+		})
+		if strings.Contains(s, "Digest:") {
+			t.Errorf("digest of the replaced body sent:\n%s", s)
+		}
+	})
+
+	t.Run("digest as trailer", func(t *testing.T) {
+		t.Parallel()
+
+		s := serve(t, func(resp *Response) {
+			if err := resp.Header.SetTrailer("Content-Digest, X-Trace"); err != nil {
+				t.Fatal(err)
+			}
+			resp.Header.Set("Content-Digest", "sha-256=:caller=:")
+			resp.Header.Set("X-Trace", "1")
+		})
+		if !strings.Contains(s, "\r\nTrailer: X-Trace\r\n") || !strings.HasSuffix(s, "\r\n0\r\nX-Trace: 1\r\n\r\n") {
+			t.Errorf("want only X-Trace announced and sent:\n%s", s)
+		}
+	})
+}
+
+// Not parallel: SetBodySizePoolLimit is global.
+func TestFSKeepHeadersOnErrorOversizedBody(t *testing.T) {
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	SetBodySizePoolLimit(-1, 1024)
+	t.Cleanup(func() { SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit)) })
+
+	h := (&FS{FS: fstest.MapFS{}, KeepHeadersOnError: true, SkipCache: true}).NewRequestHandler()
+	payload := bytes.Repeat([]byte("x"), 2048)
+	// Under -race sync.Pool drops a quarter of its puts, so one round may not see a reuse.
+	for range 8 {
+		var ctx RequestCtx
+		ctx.Init(&Request{}, nil, TestLogger{t: t})
+		ctx.Request.SetRequestURI("/missing")
+		ctx.Response.SetBody(payload)
+		oversized := ctx.Response.body
+		h(&ctx)
+		if ctx.Response.body == oversized {
+			t.Fatalf("the %d byte buffer of the discarded body went back to the pool", cap(oversized.B))
+		}
+	}
 }
 
 // streamFS hands out files without Seek and ReadAt, so FS streams them and
