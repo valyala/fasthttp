@@ -281,9 +281,14 @@ type proxyInfo struct {
 
 func addrAndAuth(pu *url.URL, authCache *sync.Map) (proxyAddr, auth string) {
 	// Only the host is dialed: a proxy URL may end in a path, most often the
-	// trailing slash of http://proxy:8080/.
+	// trailing slash of http://proxy:8080/. Without a port, dial port 80, as
+	// net/http does for an http:// proxy URL.
+	proxyAddr = pu.Host
+	if pu.Port() == "" {
+		proxyAddr = net.JoinHostPort(pu.Hostname(), "80")
+	}
 	if pu.User == nil {
-		return pu.Host, auth
+		return proxyAddr, auth
 	}
 	if authCache != nil {
 		if v, ok := authCache.Load(pu); ok {
@@ -298,7 +303,7 @@ func addrAndAuth(pu *url.URL, authCache *sync.Map) (proxyAddr, auth string) {
 	}
 	info := &proxyInfo{
 		auth: base64.StdEncoding.EncodeToString([]byte(credentials)),
-		addr: pu.Host,
+		addr: proxyAddr,
 	}
 	if authCache != nil {
 		authCache.Store(pu, info)

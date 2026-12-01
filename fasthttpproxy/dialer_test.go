@@ -7,7 +7,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -475,6 +477,36 @@ func TestHTTPProxyURLWithPath(t *testing.T) {
 			}
 			conn.Close()
 		})
+	}
+}
+
+func TestHTTPProxyURLWithoutPort(t *testing.T) {
+	t.Parallel()
+
+	// net/http dials port 80 for an http:// proxy URL without a port, and
+	// HTTP_PROXY is often set that way.
+	tests := []struct {
+		proxy string
+		addr  string
+	}{
+		{"http://127.0.0.1", "127.0.0.1:80"},
+		{"http://127.0.0.1/", "127.0.0.1:80"},
+		{"http://127.0.0.1:", "127.0.0.1:80"},
+		{"http://user:pass@proxy.example.com", "proxy.example.com:80"},
+		{"http://[::1]", "[::1]:80"},
+		{"http://proxy.example.com:3128", "proxy.example.com:3128"},
+	}
+	for _, tt := range tests {
+		pu, err := url.Parse(tt.proxy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Without and with the auth cache of dial functions that pick the proxy per dial.
+		for _, authCache := range []*sync.Map{nil, {}} {
+			if addr, _ := addrAndAuth(pu, authCache); addr != tt.addr {
+				t.Errorf("proxy %q: dialing %q, want %q", tt.proxy, addr, tt.addr)
+			}
+		}
 	}
 }
 
