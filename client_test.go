@@ -7727,7 +7727,9 @@ func TestDialTimeout(t *testing.T) {
 					return nil, errors.New("timeout")
 				},
 			},
-			requestTimeout: time.Millisecond,
+			// HostClient.Do returns ErrTimeout without dialing once the deadline passed, so 1ms can
+			// expire before Dial on a busy runner. 100ms is still far below the 1s Dial takes.
+			requestTimeout: 100 * time.Millisecond,
 			shouldFailFast: false,
 		},
 		{
@@ -7755,7 +7757,7 @@ func TestDialTimeout(t *testing.T) {
 					return nil, errors.New("timeout")
 				},
 			},
-			requestTimeout: time.Millisecond,
+			requestTimeout: 100 * time.Millisecond,
 			shouldFailFast: false,
 		},
 	}
@@ -7769,11 +7771,11 @@ func TestDialTimeout(t *testing.T) {
 			}
 			if tt.shouldFailFast {
 				if time.Since(start) > time.Second {
-					t.Fatal("expected timeout after a millisecond")
+					t.Fatalf("expected timeout after a millisecond, got %v after %v", err, time.Since(start))
 				}
 			} else {
 				if time.Since(start) < time.Second {
-					t.Fatal("expected timeout after a second")
+					t.Fatalf("expected timeout after a second, got %v after %v", err, time.Since(start))
 				}
 			}
 		})
