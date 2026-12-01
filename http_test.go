@@ -1879,6 +1879,27 @@ func TestResponseWriteSkipBodyOmitsTrailer(t *testing.T) {
 	}
 }
 
+// Response.Read doesn't know the request method, so SkipBody may mark a HEAD
+// response. It has no body, so the connection stays reusable.
+func TestResponseReadSkipBodyConnectionUpgradeKeepsConnection(t *testing.T) {
+	t.Parallel()
+
+	for _, read := range []func(*Response, *bufio.Reader) error{
+		(*Response).Read,
+		func(resp *Response, br *bufio.Reader) error { return resp.ReadLimitBody(br, 1024) },
+	} {
+		var resp Response
+		resp.SkipBody = true
+		br := bufio.NewReader(bytes.NewBufferString("HTTP/1.1 200 OK\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"))
+		if err := read(&resp, br); err != nil {
+			t.Fatal(err)
+		}
+		if resp.ConnectionClose() {
+			t.Fatal("unexpected 'Connection: close' on a HEAD response read with SkipBody")
+		}
+	}
+}
+
 func TestResponseSkipBody(t *testing.T) {
 	t.Parallel()
 
