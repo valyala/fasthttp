@@ -362,6 +362,9 @@ func parseIPv4Octet(b []byte) (byte, int, error) {
 	if len(b) == 0 {
 		return 0, 0, errEmptyInt
 	}
+	if len(b) > 1 && b[0] == '0' {
+		return 0, 0, errIPv4LeadingZero
+	}
 
 	var (
 		octet  byte
@@ -375,9 +378,6 @@ func parseIPv4Octet(b []byte) (byte, int, error) {
 				return 0, parsed, errUnexpectedFirstChar
 			}
 			return 0, parsed, errUnexpectedTrailingChar
-		}
-		if i > 0 && octet == 0 && parsed == 0 {
-			return 0, parsed, errIPv4LeadingZero
 		}
 		parsed = parsed*10 + int(k)
 		if octet > 25 || (octet == 25 && k > 5) {
