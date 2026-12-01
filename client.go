@@ -2931,6 +2931,8 @@ type pipelineWork struct {
 	t        *time.Timer
 	done     chan struct{}
 	reqCopy  Request
+
+	isUpgrade bool
 }
 
 // DoTimeout performs the given request and waits for response during
@@ -3474,7 +3476,8 @@ func (c *pipelineConnClient) writer(
 		w.resp.ParseNetConn(conn)
 		// w.req belongs to the caller once w reaches the reader, so check it
 		// now.
-		isConnect := w.req.Header.IsConnect()
+		w.isUpgrade = w.req.Header.ConnectionUpgrade()
+		waitForResponse := w.req.Header.IsConnect() || w.isUpgrade
 
 		if writeTimeout > 0 {
 			// Set Deadline every time, since golang has fixed the performance issue
@@ -3523,7 +3526,7 @@ func (c *pipelineConnClient) writer(
 			}
 		}
 
-		if isConnect {
+		if waitForResponse {
 			// A 2xx response turns the connection into a tunnel, so nothing
 			// may follow CONNECT until its response is known. Otherwise
 			// queued requests, credentials included, would reach the tunnel
@@ -3628,12 +3631,12 @@ func (c *pipelineConnClient) reader(
 		// The writer waits after sending CONNECT. Let it go on only if the
 		// connection is still HTTP; for a tunnel the worker stops it, and the
 		// queued requests are sent on a new connection.
-		tunnel := w.resp.isConnectTunnel()
-		if isConnect && !tunnel {
+		closeConn := w.resp.isConnectTunnel() || (w.isUpgrade && w.resp.ConnectionClose())
+		if (isConnect || w.isUpgrade) && !closeConn {
 			connectCh <- struct{}{}
 		}
 		w.done <- struct{}{}
-		if tunnel {
+		if closeConn {
 			return nil
 		}
 	}
