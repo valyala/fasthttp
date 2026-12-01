@@ -1249,6 +1249,27 @@ func TestRequestHeaderPeekExactCaseWithSpecialHeadersOff(t *testing.T) {
 	if vals := h.PeekAll("Connection"); len(vals) != 0 {
 		t.Fatalf("PeekAll(Connection) = %q, want none for the absent spelling", vals)
 	}
+
+	// A keep-alive set followed by an explicit close must not resurrect the
+	// HTTP/1.0 default as a canonical close under exact-case lookup.
+	var setter RequestHeader
+	setter.DisableSpecialHeader()
+	setter.DisableNormalizing()
+	setter.SetProtocol("HTTP/1.0")
+	setter.Set("connection", "keep-alive")
+	setter.Add("connection", "close")
+	if !setter.ConnectionClose() {
+		t.Fatal("explicit lowercase close was lost")
+	}
+	if got := setter.Peek("Connection"); got != nil {
+		t.Fatalf("setter Peek(Connection) = %q, want nil for the absent spelling", got)
+	}
+	if vals := setter.PeekAll("Connection"); len(vals) != 0 {
+		t.Fatalf("setter PeekAll(Connection) = %q, want none for the absent spelling", vals)
+	}
+	if got := string(setter.Peek("connection")); got != "keep-alive" {
+		t.Fatalf("setter Peek(connection) = %q, want the first stored field", got)
+	}
 }
 
 func TestRequestHeaderTwoCloseSpellingsSurviveOneDelete(t *testing.T) {
@@ -1437,7 +1458,7 @@ func TestCloseKeyBuffersAreReused(t *testing.T) {
 func TestCloseKeyBufferDoesNotGrowOnRepeatedEdits(t *testing.T) {
 	var h RequestHeader
 	h.DisableNormalizing()
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		h.Set("connection", "close")
 		h.Del("connection")
 	}
@@ -1448,7 +1469,7 @@ func TestCloseKeyBufferDoesNotGrowOnRepeatedEdits(t *testing.T) {
 		t.Fatalf("close keys after repeated edits = %d, want 0", got)
 	}
 	capAfterWarmup := cap(h.closeKeyBuf)
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		h.Set("connection", "close")
 		h.Del("connection")
 	}

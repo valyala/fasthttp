@@ -1387,7 +1387,8 @@ func (h *header) protocolChanged(restoreHTTP10Close bool) {
 		// Responses do not carry a default close on a setter change: callers
 		// may set the protocol before adding their own Connection field, and
 		// a synthesized close would appear in All() in the meantime.
-		if (restoreHTTP10Close || h.hadHTTP10Default) &&
+		if bytes.Equal(h.Protocol(), strHTTP10) &&
+			(restoreHTTP10Close || h.hadHTTP10Default) &&
 			!hasConnectionKeepAliveValue(h.h) && !hasConnectionKeepAliveValue(h.trailerH) {
 			h.http10Close = true
 			h.connectionClose = true
@@ -2819,6 +2820,11 @@ func (h *RequestHeader) SetCanonical(key, value []byte) {
 		default:
 			h.connectionClose = closeField || noHTTP11Close ||
 				h.canonicalClose || h.nonCanonicalClose || h.parserClose
+		}
+		if !h.connectionClose {
+			// A keep-alive field removed the HTTP/1.0 default; do not keep
+			// synthesizing a canonical close that is no longer on the wire.
+			h.http10Close = false
 		}
 	}
 }

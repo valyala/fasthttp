@@ -2195,6 +2195,7 @@ func TestConvertRequestProtocolVersion(t *testing.T) {
 		wantMajor, wantMinor int
 	}{
 		{"HTTP/2", "HTTP/2.0", 2, 0},
+		{"HTTP/2.0", "HTTP/2.0", 2, 0},
 		{"HTTP/1.0", "HTTP/1.0", 1, 0},
 		{"HTTP/1.1", "HTTP/1.1", 1, 1},
 	} {
@@ -2211,6 +2212,11 @@ func TestConvertRequestProtocolVersion(t *testing.T) {
 		if r.Proto != tc.wantProto || r.ProtoMajor != tc.wantMajor || r.ProtoMinor != tc.wantMinor {
 			t.Errorf("%s -> %q %d.%d, want %q %d.%d",
 				tc.protocol, r.Proto, r.ProtoMajor, r.ProtoMinor, tc.wantProto, tc.wantMajor, tc.wantMinor)
+		}
+		if strings.HasPrefix(tc.protocol, "HTTP/2") {
+			if got := r.Header.Get("Connection"); got != "" {
+				t.Errorf("%s request has Connection header %q", tc.protocol, got)
+			}
 		}
 	}
 }
