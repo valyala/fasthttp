@@ -114,6 +114,8 @@ func TestParseIPv4(t *testing.T) {
 	testParseIPv4(t, nil, "b.1.2.3", false)
 	testParseIPv4(t, nil, "1.2.3.b", false)
 	testParseIPv4(t, nil, "1.2.3.456", false)
+	testParseIPv4(t, nil, "010.1.2.3", false)
+	testParseIPv4(t, nil, "1.2.3.00", false)
 }
 
 func testParseIPv4(t *testing.T, dst net.IP, ipStr string, isValid bool) {

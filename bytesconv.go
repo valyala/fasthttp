@@ -309,6 +309,7 @@ func ParseUint(buf []byte) (int, error) {
 var (
 	errEmptyInt               = errors.New("empty integer")
 	errIPv4PartTooLarge       = errors.New("ip part cannot exceed 255")
+	errIPv4LeadingZero        = errors.New("ip part cannot have a leading zero")
 	errUnexpectedFirstChar    = errors.New("unexpected first char found: expecting 0-9")
 	errUnexpectedTrailingChar = errors.New("unexpected trailing char found: expecting 0-9")
 	errTooLongInt             = errors.New("too long int")
@@ -374,6 +375,9 @@ func parseIPv4Octet(b []byte) (byte, int, error) {
 				return 0, parsed, errUnexpectedFirstChar
 			}
 			return 0, parsed, errUnexpectedTrailingChar
+		}
+		if i > 0 && octet == 0 && parsed == 0 {
+			return 0, parsed, errIPv4LeadingZero
 		}
 		parsed = parsed*10 + int(k)
 		if octet > 25 || (octet == 25 && k > 5) {
