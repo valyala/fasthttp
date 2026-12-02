@@ -57,17 +57,22 @@ func NewFunc(f func(ctx any)) func(ctx any) bool {
 // Unlike f, the returned stackless wrapper doesn't use stack space
 // on the goroutine that calls it. See NewFunc for the conditions under which
 // this saves stack space.
+//
+// Calling the returned wrapper recursively from inside f can deadlock: with a
+// single worker (for example, GOMAXPROCS(1)), the recursive call waits for the
+// worker that is already running f even if the queue has room.
 func NewBlockingFunc(f func(ctx any)) func(ctx any) {
 	n := runtime.GOMAXPROCS(-1)
-	dispatch, _ := newBlockingFunc(f, n, n*2048)
+	dispatch, _ := newBlockingFunc(f, n, n*2048, nil)
 	return dispatch
 }
 
 // newBlockingFunc creates a blocking stackless wrapper with the given worker
 // count and queue size. The returned stop function closes the worker channel
 // so worker goroutines exit; stop can only be called once no dispatch calls
-// are running, otherwise a blocked send will panic.
-func newBlockingFunc(f func(ctx any), workers, queueSize int) (dispatch func(ctx any), stop func()) {
+// are running, otherwise a blocked send will panic. If non-nil, onFull is
+// called when a dispatch encounters a full queue before blocking on the send.
+func newBlockingFunc(f func(ctx any), workers, queueSize int, onFull func()) (dispatch func(ctx any), stop func()) {
 	if f == nil {
 		// developer sanity-check
 		panic("BUG: f cannot be nil")
@@ -87,7 +92,16 @@ func newBlockingFunc(f func(ctx any), workers, queueSize int) (dispatch func(ctx
 		once.Do(onceInit)
 		fw := getFuncWork()
 		fw.ctx = ctx
-		funcWorkCh <- fw
+		if onFull != nil {
+			select {
+			case funcWorkCh <- fw:
+			default:
+				onFull()
+				funcWorkCh <- fw
+			}
+		} else {
+			funcWorkCh <- fw
+		}
 		<-fw.done
 		putFuncWork(fw)
 	}

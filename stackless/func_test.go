@@ -125,6 +125,7 @@ func TestNewBlockingFuncHighLoad(t *testing.T) {
 		active      atomic.Int32
 		maxActive   atomic.Int32
 		entered     = make(chan struct{}, callers)
+		queueFull   = make(chan struct{}, callers)
 		release     = make(chan struct{})
 		releaseOnce sync.Once
 	)
@@ -149,7 +150,9 @@ func TestNewBlockingFuncHighLoad(t *testing.T) {
 
 		item := ctx.(*workItem) //nolint:forcetypeassert
 		item.out = item.in * 2
-	}, workers, queueSize)
+	}, workers, queueSize, func() {
+		queueFull <- struct{}{}
+	})
 
 	items := make([]workItem, callers)
 	var wg sync.WaitGroup
@@ -159,21 +162,30 @@ func TestNewBlockingFuncHighLoad(t *testing.T) {
 		stop()
 	}()
 
-	for i := range callers {
+	// First occupy all worker slots so the queue starts empty while workers are blocked.
+	for i := range workers {
 		item := &items[i]
 		item.in = i + 1
 		wg.Go(func() {
 			dispatch(item)
 		})
 	}
-
-	// Wait until all worker slots are occupied and remaining callers fill
-	// and block on the bounded queue, then release and verify concurrency
-	// never exceeded the worker limit.
 	for range workers {
 		<-entered
 	}
-	time.Sleep(20 * time.Millisecond)
+
+	// Launch the remaining callers so queueSize items fill the queue and the rest
+	// attempt to dispatch while the queue is full.
+	for i := workers; i < callers; i++ {
+		item := &items[i]
+		item.in = i + 1
+		wg.Go(func() {
+			dispatch(item)
+		})
+	}
+	for range callers - workers - queueSize {
+		<-queueFull
+	}
 	if got := maxActive.Load(); got != workers {
 		t.Fatalf("max concurrent workers while saturated = %d; want %d", got, workers)
 	}
