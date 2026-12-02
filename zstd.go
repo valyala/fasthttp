@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"runtime"
 	"slices"
 	"sync"
 
@@ -166,62 +165,11 @@ func WriteZstdLevel(w io.Writer, p []byte, level int) (int, error) {
 var (
 	stacklessWriteZstdOnce sync.Once
 	stacklessWriteZstdFunc func(ctx any)
-	zstdFuncWorkPool       sync.Pool
 )
-
-type zstdFuncWork struct {
-	ctx  any
-	done chan struct{}
-}
-
-func getZstdFuncWork() *zstdFuncWork {
-	v := zstdFuncWorkPool.Get()
-	if v == nil {
-		return &zstdFuncWork{
-			done: make(chan struct{}, 1),
-		}
-	}
-	return v.(*zstdFuncWork) //nolint:forcetypeassert
-}
-
-func putZstdFuncWork(fw *zstdFuncWork) {
-	fw.ctx = nil
-	zstdFuncWorkPool.Put(fw)
-}
-
-func newBlockingZstdFunc(f func(ctx any), workers, queueSize int) (dispatch func(ctx any), stop func()) {
-	if workers < 1 {
-		workers = 1
-	}
-	if queueSize < 1 {
-		queueSize = 1
-	}
-	workCh := make(chan *zstdFuncWork, queueSize)
-	for range workers {
-		go func() {
-			for fw := range workCh {
-				f(fw.ctx)
-				fw.done <- struct{}{}
-			}
-		}()
-	}
-	dispatch = func(ctx any) {
-		fw := getZstdFuncWork()
-		fw.ctx = ctx
-		workCh <- fw
-		<-fw.done
-		putZstdFuncWork(fw)
-	}
-	stop = func() {
-		close(workCh)
-	}
-	return dispatch, stop
-}
 
 func stacklessWriteZstd(ctx any) {
 	stacklessWriteZstdOnce.Do(func() {
-		workers := runtime.GOMAXPROCS(-1)
-		stacklessWriteZstdFunc, _ = newBlockingZstdFunc(nonblockingWriteZstd, workers, workers*2048)
+		stacklessWriteZstdFunc = stackless.NewBlockingFunc(nonblockingWriteZstd)
 	})
 	stacklessWriteZstdFunc(ctx)
 }

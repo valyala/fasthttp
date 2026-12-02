@@ -2,6 +2,7 @@ package stackless
 
 import (
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -86,5 +87,107 @@ func TestNewFuncMulti(t *testing.T) {
 	}
 	if got2 := n2.Load(); got2 != uint64(5*iterations) {
 		t.Fatalf("unexpected n2: %d. Expecting %d", got2, 5*iterations)
+	}
+}
+
+func TestNewBlockingFuncSimple(t *testing.T) {
+	t.Parallel()
+
+	var n atomic.Uint64
+	f := NewBlockingFunc(func(ctx any) {
+		n.Add(uint64(ctx.(int))) //nolint:forcetypeassert
+	})
+
+	iterations := 4 * 1024
+	for range iterations {
+		f(2)
+	}
+	if got := n.Load(); got != uint64(2*iterations) {
+		t.Fatalf("unexpected n: %d. Expecting %d", got, 2*iterations)
+	}
+}
+
+func TestNewBlockingFuncHighLoad(t *testing.T) {
+	t.Parallel()
+
+	const (
+		workers   = 2
+		queueSize = 2
+		callers   = 16
+	)
+
+	type workItem struct {
+		in  int
+		out int
+	}
+
+	var (
+		active      atomic.Int32
+		maxActive   atomic.Int32
+		entered     = make(chan struct{}, callers)
+		release     = make(chan struct{})
+		releaseOnce sync.Once
+	)
+	closeRelease := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
+
+	dispatch, stop := newBlockingFunc(func(ctx any) {
+		cur := active.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer active.Add(-1)
+
+		entered <- struct{}{}
+		<-release
+
+		item := ctx.(*workItem) //nolint:forcetypeassert
+		item.out = item.in * 2
+	}, workers, queueSize)
+
+	items := make([]workItem, callers)
+	var wg sync.WaitGroup
+	defer func() {
+		closeRelease()
+		wg.Wait()
+		stop()
+	}()
+
+	for i := range callers {
+		item := &items[i]
+		item.in = i + 1
+		wg.Go(func() {
+			dispatch(item)
+		})
+	}
+
+	// Wait until all worker slots are occupied and remaining callers fill
+	// and block on the bounded queue, then release and verify concurrency
+	// never exceeded the worker limit.
+	for range workers {
+		<-entered
+	}
+	time.Sleep(20 * time.Millisecond)
+	if got := maxActive.Load(); got != workers {
+		t.Fatalf("max concurrent workers while saturated = %d; want %d", got, workers)
+	}
+
+	closeRelease()
+	wg.Wait()
+
+	for i, item := range items {
+		want := (i + 1) * 2
+		if item.out != want {
+			t.Fatalf("caller %d: out = %d; want %d", i, item.out, want)
+		}
+	}
+	if got := maxActive.Load(); got > workers {
+		t.Fatalf("max concurrent workers = %d; exceeded limit %d", got, workers)
 	}
 }

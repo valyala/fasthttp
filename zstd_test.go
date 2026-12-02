@@ -10,9 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/valyala/bytebufferpool"
@@ -549,115 +547,5 @@ func TestWriteZstdLevelMultiBlock(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestZstdWriteHighLoadWaitsForWorkerSlot(t *testing.T) {
-	// Warm up stacklessWriteZstdOnce so stacklessWriteZstdFunc can be swapped
-	// deterministically without racing against sync.Once initialization.
-	_ = AppendZstdBytes(nil, []byte("warmup"))
-
-	const (
-		workers   = 2
-		queueSize = 2
-		callers   = 16
-	)
-
-	var (
-		active    atomic.Int32
-		maxActive atomic.Int32
-		entered   = make(chan struct{}, callers)
-		release   = make(chan struct{})
-	)
-
-	dispatch, stop := newBlockingZstdFunc(func(ctx any) {
-		cur := active.Add(1)
-		for {
-			prev := maxActive.Load()
-			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
-				break
-			}
-		}
-		defer active.Add(-1)
-
-		entered <- struct{}{}
-		<-release
-		nonblockingWriteZstd(ctx)
-	}, workers, queueSize)
-
-	origDispatch := stacklessWriteZstdFunc
-	t.Cleanup(func() {
-		stacklessWriteZstdFunc = origDispatch
-		stop()
-	})
-	stacklessWriteZstdFunc = dispatch
-
-	errs := make(chan error, callers)
-	var wg sync.WaitGroup
-	for i := range callers {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			payload := bytes.Repeat(fmt.Appendf(nil, "high-load-zstd-payload-%02d-", id), 32)
-
-			switch id % 3 {
-			case 0:
-				prefix := []byte("prefix:")
-				got := AppendZstdBytes(prefix, payload)
-				if !bytes.Equal(got[:len(prefix)], prefix) || len(got) == len(prefix) {
-					errs <- fmt.Errorf("caller %d: AppendZstdBytes returned invalid output (len=%d)", id, len(got))
-					return
-				}
-				decoded, err := AppendUnzstdBytes(nil, got[len(prefix):])
-				if err != nil || !bytes.Equal(decoded, payload) {
-					errs <- fmt.Errorf("caller %d: AppendZstdBytes round-trip mismatch: err=%v", id, err)
-				}
-			case 1:
-				var buf bytes.Buffer
-				n, err := WriteZstdLevel(&buf, payload, CompressZstdDefault)
-				if err != nil || n != len(payload) || buf.Len() == 0 {
-					errs <- fmt.Errorf("caller %d: WriteZstdLevel(*bytes.Buffer) = (%d, %v, len=%d)", id, n, err, buf.Len())
-					return
-				}
-				decoded, err := AppendUnzstdBytes(nil, buf.Bytes())
-				if err != nil || !bytes.Equal(decoded, payload) {
-					errs <- fmt.Errorf("caller %d: WriteZstdLevel(*bytes.Buffer) decode mismatch: err=%v", id, err)
-				}
-			default:
-				var bb bytebufferpool.ByteBuffer
-				n, err := WriteZstdLevel(&bb, payload, CompressZstdBestSpeed)
-				if err != nil || n != len(payload) || len(bb.B) == 0 {
-					errs <- fmt.Errorf("caller %d: WriteZstdLevel(*ByteBuffer) = (%d, %v, len=%d)", id, n, err, len(bb.B))
-					return
-				}
-				decoded, err := AppendUnzstdBytes(nil, bb.B)
-				if err != nil || !bytes.Equal(decoded, payload) {
-					errs <- fmt.Errorf("caller %d: WriteZstdLevel(*ByteBuffer) decode mismatch: err=%v", id, err)
-				}
-			}
-		}(i)
-	}
-
-	// Wait until all worker slots are occupied and additional callers have
-	// saturated the queue, then release and verify concurrency never exceeded workers.
-	for range workers {
-		<-entered
-	}
-	time.Sleep(20 * time.Millisecond)
-	if got := maxActive.Load(); got != workers {
-		close(release)
-		wg.Wait()
-		t.Fatalf("max concurrent workers while saturated = %d; want %d", got, workers)
-	}
-
-	close(release)
-	wg.Wait()
-	close(errs)
-
-	for err := range errs {
-		t.Fatal(err)
-	}
-	if got := maxActive.Load(); got > workers {
-		t.Fatalf("max concurrent workers = %d; exceeded limit %d", got, workers)
 	}
 }
