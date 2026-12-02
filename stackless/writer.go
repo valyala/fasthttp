@@ -91,10 +91,6 @@ func (w *writer) Reset(dstW io.Writer) {
 }
 
 func (w *writer) do(op op) error {
-	prevLen := 0
-	if w.xw.bb != nil {
-		prevLen = len(w.xw.bb.B)
-	}
 	w.op = op
 	if !stacklessWriterFunc(w) {
 		switch op {
@@ -114,13 +110,6 @@ func (w *writer) do(op op) error {
 	}
 	err := w.err
 	if err != nil {
-		if op != opWrite || w.n == 0 {
-			if prevLen == 0 {
-				w.xw.Reset()
-			} else if w.xw.bb != nil && len(w.xw.bb.B) > prevLen {
-				w.xw.bb.B = w.xw.bb.B[:prevLen]
-			}
-		}
 		return err
 	}
 	if w.xw.bb != nil && len(w.xw.bb.B) > 0 {

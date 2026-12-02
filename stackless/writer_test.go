@@ -178,79 +178,6 @@ func TestWriterHighLoad(t *testing.T) {
 	}
 }
 
-type failingPartialWriter struct {
-	dst       io.Writer
-	failWrite bool
-	failFlush bool
-	err       error
-}
-
-func (f *failingPartialWriter) Write(p []byte) (int, error) {
-	if f.failWrite {
-		_, _ = f.dst.Write([]byte("stale-partial"))
-		return 0, f.err
-	}
-	return f.dst.Write(p)
-}
-
-func (f *failingPartialWriter) Flush() error {
-	if f.failFlush {
-		_, _ = f.dst.Write([]byte("stale-flush"))
-		return f.err
-	}
-	return nil
-}
-
-func (f *failingPartialWriter) Close() error {
-	return nil
-}
-
-func (f *failingPartialWriter) Reset(w io.Writer) {
-	f.dst = w
-}
-
-func TestWriterErrorDiscardsPartialBuffer(t *testing.T) {
-	sentinel := errors.New("encode failed")
-	var dst bytes.Buffer
-	var inner *failingPartialWriter
-	w := NewWriter(&dst, func(dst io.Writer) Writer {
-		inner = &failingPartialWriter{dst: dst, failWrite: true, err: sentinel}
-		return inner
-	})
-
-	sw, ok := w.(*writer)
-	if !ok {
-		t.Fatalf("unexpected writer type %T", w)
-	}
-
-	if _, err := w.Write([]byte("bad")); err != sentinel {
-		t.Fatalf("Write returned %v; want %v", err, sentinel)
-	}
-	if sw.xw.bb != nil {
-		t.Fatalf("internal buffer retained after Write error: %q", sw.xw.bb.B)
-	}
-
-	inner.failWrite = false
-	inner.failFlush = true
-	if err := w.Flush(); err != sentinel {
-		t.Fatalf("Flush returned %v; want %v", err, sentinel)
-	}
-	if sw.xw.bb != nil {
-		t.Fatalf("internal buffer retained after Flush error: %q", sw.xw.bb.B)
-	}
-
-	inner.failFlush = false
-	if _, err := w.Write([]byte("clean")); err != nil {
-		t.Fatalf("Write after recovery returned %v", err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatalf("Close returned %v", err)
-	}
-	if got := dst.String(); got != "clean" {
-		t.Fatalf("dst = %q; want %q", got, "clean")
-	}
-}
-
 type preambleWriter struct {
 	dst io.Writer
 }
@@ -410,5 +337,64 @@ func TestWriterPartialWriteErrorPreservesAcceptedPrefix(t *testing.T) {
 	}
 	if got := dst.String(); got != "abcd" {
 		t.Fatalf("dst = %q; want %q", got, "abcd")
+	}
+}
+
+type bufferedRejectWriter struct {
+	dst io.Writer
+	buf bytes.Buffer
+	err error
+}
+
+func (b *bufferedRejectWriter) Write(p []byte) (int, error) {
+	if bytes.Equal(p, []byte("bad")) {
+		if b.buf.Len() > 0 {
+			_, _ = b.dst.Write(b.buf.Bytes())
+			b.buf.Reset()
+		}
+		return 0, b.err
+	}
+	return b.buf.Write(p)
+}
+
+func (b *bufferedRejectWriter) Flush() error {
+	if b.buf.Len() == 0 {
+		return nil
+	}
+	_, err := b.dst.Write(b.buf.Bytes())
+	b.buf.Reset()
+	return err
+}
+
+func (b *bufferedRejectWriter) Close() error {
+	return b.Flush()
+}
+
+func (b *bufferedRejectWriter) Reset(w io.Writer) {
+	b.dst = w
+	b.buf.Reset()
+}
+
+func TestWriterWriteErrorPreservesBufferedEarlierWrite(t *testing.T) {
+	sentinel := errors.New("rejected write")
+	var dst bytes.Buffer
+	w := NewWriter(&dst, func(dst io.Writer) Writer {
+		return &bufferedRejectWriter{dst: dst, err: sentinel}
+	})
+
+	if n, err := w.Write([]byte("one")); n != 3 || err != nil {
+		t.Fatalf("Write(\"one\") = (%d, %v); want (3, nil)", n, err)
+	}
+	if n, err := w.Write([]byte("bad")); n != 0 || !errors.Is(err, sentinel) {
+		t.Fatalf("Write(\"bad\") = (%d, %v); want (0, %v)", n, err, sentinel)
+	}
+	if n, err := w.Write([]byte("two")); n != 3 || err != nil {
+		t.Fatalf("Write(\"two\") = (%d, %v); want (3, nil)", n, err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close returned %v", err)
+	}
+	if got := dst.String(); got != "onetwo" {
+		t.Fatalf("dst = %q; want %q", got, "onetwo")
 	}
 }
