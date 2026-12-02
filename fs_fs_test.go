@@ -1786,7 +1786,13 @@ func TestFSKeepHeadersOnError(t *testing.T) {
 				resp.Set(HeaderContentEncoding, "gzip")
 				resp.Set(HeaderETag, `"caller"`)
 				resp.Set(HeaderLastModified, "Mon, 02 Jan 2006 15:04:05 GMT")
-				ctx.Response.SetBodyStream(strings.NewReader("caller"), 6)
+				size := 6
+				if tc.method == MethodHead {
+					size = -1
+				}
+				ctx.Response.SetBodyStream(strings.NewReader("caller"), size)
+				resp.Add(HeaderVia, "1.1 first")
+				resp.Add(HeaderVia, "1.1 second")
 				h(&ctx)
 
 				if status, body := ctx.Response.StatusCode(), string(ctx.Response.Body()); status != tc.status || body != tc.body {
@@ -1799,6 +1805,9 @@ func TestFSKeepHeadersOnError(t *testing.T) {
 				}
 				if kept := len(resp.PeekCookie("session")) != 0; kept != keep {
 					t.Errorf("cookie kept: %t, want %t", kept, keep)
+				}
+				if via := resp.PeekAll(HeaderVia); keep && (len(via) != 2 || string(via[0]) != "1.1 first" || string(via[1]) != "1.1 second") {
+					t.Errorf("Via %q, want first then second", via)
 				}
 				// The error body is plain text, whoever set these before.
 				if ct := string(resp.ContentType()); ct != "text/plain; charset=utf-8" {
@@ -1967,14 +1976,15 @@ func TestFSKeepHeadersOnErrorWire(t *testing.T) {
 		}
 	})
 
-	t.Run("location and language of the replaced body", func(t *testing.T) {
+	t.Run("metadata of the replaced body", func(t *testing.T) {
 		t.Parallel()
 
 		s := serve(t, func(resp *Response) {
 			resp.Header.Set(HeaderContentLocation, "/fr/manual.txt")
 			resp.Header.Set(HeaderContentLanguage, "fr")
+			resp.Header.Set(HeaderContentDisposition, `attachment; filename="manual.pdf"`)
 		})
-		for _, k := range []string{HeaderContentLocation, HeaderContentLanguage} {
+		for _, k := range []string{HeaderContentLocation, HeaderContentLanguage, HeaderContentDisposition} {
 			if strings.Contains(s, "\r\n"+k+":") {
 				t.Errorf("%s sent on the error:\n%s", k, s)
 			}

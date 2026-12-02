@@ -538,8 +538,8 @@ type FS struct {
 	// already gets them. Only the fields that would describe the file or its
 	// framing are removed, also as trailers: Content-Type, Content-Encoding,
 	// Content-Length, Transfer-Encoding, Content-Range, Content-Location,
-	// Content-Language, ETag, Last-Modified and the digests Content-Digest,
-	// Repr-Digest and Digest.
+	// Content-Language, Content-Disposition, ETag, Last-Modified and the
+	// digests Content-Digest, Repr-Digest and Digest.
 	//
 	// By default error responses are reset like RequestCtx.Error does, which
 	// also drops headers such as Set-Cookie or Vary set before FS.
@@ -1722,9 +1722,6 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	if !ctx.IsHead() {
 		ctx.SetBodyStream(r, contentLength)
 	} else {
-		ctx.Response.ResetBody()
-		ctx.Response.SkipBody = true
-		ctx.Response.Header.SetContentLength(contentLength)
 		if rc, ok := r.(io.Closer); ok {
 			if err := rc.Close(); err != nil {
 				ctx.Logger().Printf("cannot close file reader: %v", err)
@@ -1732,6 +1729,9 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 				return
 			}
 		}
+		ctx.Response.ResetBody()
+		ctx.Response.SkipBody = true
+		ctx.Response.Header.SetContentLength(contentLength)
 	}
 	hdr.noDefaultContentType = true
 	if len(hdr.ContentType()) == 0 {
@@ -1816,6 +1816,7 @@ func describesBody(key []byte) bool {
 	return caseInsensitiveCompare(key, strContentRange) ||
 		caseInsensitiveCompare(key, strContentLocation) ||
 		caseInsensitiveCompare(key, s2b(HeaderContentLanguage)) ||
+		caseInsensitiveCompare(key, s2b(HeaderContentDisposition)) ||
 		caseInsensitiveCompare(key, strETag) ||
 		caseInsensitiveCompare(key, strLastModified) ||
 		caseInsensitiveCompare(key, strTransferEncoding) ||
