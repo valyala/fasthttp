@@ -2219,6 +2219,33 @@ func TestConvertRequestProtocolVersion(t *testing.T) {
 			}
 		}
 	}
+
+	for _, tc := range []struct {
+		name string
+		set  func(*fasthttp.RequestHeader)
+	}{
+		{"delete absent field", func(h *fasthttp.RequestHeader) {
+			h.SetProtocol("HTTP/2")
+			h.Del("Connection")
+		}},
+		{"switch from HTTP/1.0", func(h *fasthttp.RequestHeader) {
+			h.SetProtocol("HTTP/1.0")
+			h.SetProtocol("HTTP/2")
+		}},
+	} {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+		ctx.Request.SetRequestURI("/")
+		ctx.Request.Header.SetHost("example.com")
+		tc.set(&ctx.Request.Header)
+		var r http.Request
+		if err := ConvertRequest(ctx, &r, true); err != nil {
+			t.Fatalf("%s: ConvertRequest error: %v", tc.name, err)
+		}
+		if got := r.Header.Get("Connection"); got != "" {
+			t.Errorf("%s: request has Connection header %q", tc.name, got)
+		}
+	}
 }
 
 func TestConvertRequestCarriesTrailers(t *testing.T) {

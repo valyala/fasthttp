@@ -244,6 +244,15 @@ func (h *header) setParserClose() {
 	h.parserClose = true
 }
 
+// clearHTTP10DefaultIfKeepAlive drops the HTTP/1.0 default when a Connection
+// field carries keep-alive, even if the same field also carries close and the
+// close flag therefore stays true.
+func (h *header) clearHTTP10DefaultIfKeepAlive() {
+	if hasConnectionKeepAliveValue(h.h) || hasConnectionKeepAliveValue(h.trailerH) {
+		h.http10Close = false
+	}
+}
+
 // canonicalConnectionKey reports whether key is the canonical Connection
 // spelling after the header's normalization setting is applied. With
 // normalization on, any casing is stored canonically and must be recorded as
@@ -1382,19 +1391,19 @@ func (h *header) protocolChanged(restoreHTTP10Close bool) {
 	// Protocol() returns HTTP/1.1 for an unset protocol, matching the status
 	// line, so SetProtocol(nil) must not turn IsHTTP11 false.
 	h.noHTTP11 = !bytes.Equal(h.Protocol(), strHTTP11)
-	if h.noHTTP11 {
+	if bytes.Equal(h.Protocol(), strHTTP10) {
 		// Returning to HTTP/1.0 restores the default close for requests.
 		// Responses do not carry a default close on a setter change: callers
 		// may set the protocol before adding their own Connection field, and
 		// a synthesized close would appear in All() in the meantime.
-		if bytes.Equal(h.Protocol(), strHTTP10) &&
-			(restoreHTTP10Close || h.hadHTTP10Default) &&
+		if (restoreHTTP10Close || h.hadHTTP10Default) &&
 			!hasConnectionKeepAliveValue(h.h) && !hasConnectionKeepAliveValue(h.trailerH) {
 			h.http10Close = true
 			h.connectionClose = true
 		}
 		return
 	}
+	// Leaving HTTP/1.0 for any protocol, including HTTP/2, drops the default.
 	if h.http10Close {
 		// Remember the default so a later downgrade can bring it back.
 		h.hadHTTP10Default = true
@@ -2117,8 +2126,8 @@ func (h *ResponseHeader) del(key []byte) {
 			h.nonCanonicalClose = len(h.nonCanonicalCloseKeys) > 0
 		}
 		closeField := hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH)
-		noHTTP11Close := h.noHTTP11 && !hasConnectionKeepAliveValue(h.h) &&
-			!hasConnectionKeepAliveValue(h.trailerH)
+		noHTTP11Close := bytes.Equal(h.Protocol(), strHTTP10) &&
+			!hasConnectionKeepAliveValue(h.h) && !hasConnectionKeepAliveValue(h.trailerH)
 		if noHTTP11Close {
 			// Remember that this close came from the HTTP/1.0 default so a
 			// later protocol upgrade can drop it.
@@ -2191,8 +2200,8 @@ func (h *RequestHeader) del(key []byte) {
 			h.nonCanonicalClose = len(h.nonCanonicalCloseKeys) > 0
 		}
 		closeField := hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH)
-		noHTTP11Close := h.noHTTP11 && !hasConnectionKeepAliveValue(h.h) &&
-			!hasConnectionKeepAliveValue(h.trailerH)
+		noHTTP11Close := bytes.Equal(h.Protocol(), strHTTP10) &&
+			!hasConnectionKeepAliveValue(h.h) && !hasConnectionKeepAliveValue(h.trailerH)
 		if noHTTP11Close {
 			// Remember that this close came from the HTTP/1.0 default so a
 			// later protocol upgrade can drop it.
@@ -2698,16 +2707,17 @@ func (h *RequestHeader) AddBytesKV(key, value []byte) {
 	if h.disableSpecialHeader && caseInsensitiveCompare(key, strConnection) {
 		// initHeaderKV sanitized h.bufK and h.bufV; the caller's slices may
 		// still hold a newline that is no longer on the wire.
+		hadHTTP10Default := h.http10Close
+		h.clearHTTP10DefaultIfKeepAlive()
 		switch {
 		case hasHeaderValue(h.bufV, strClose):
 			h.connectionClose = true
 			if canonicalConnectionKey(h.bufK, h.disableNormalizing) {
 				h.canonicalClose = true
 			}
-		case hasHeaderValue(h.bufV, strKeepAlive) && h.http10Close:
+		case hasHeaderValue(h.bufV, strKeepAlive) && hadHTTP10Default:
 			// Restoring keep-alive removes the HTTP/1.0 default reason, but
 			// any independent close still has to hold.
-			h.http10Close = false
 			h.hadHTTP10Default = false
 			h.connectionClose = hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH) ||
 				h.canonicalClose || h.nonCanonicalClose || h.parserClose
@@ -2788,13 +2798,14 @@ func (h *RequestHeader) SetCanonical(key, value []byte) {
 	}
 	h.setNonSpecial(key, h.bufV)
 	if connection {
+		h.clearHTTP10DefaultIfKeepAlive()
 		// setNonSpecial replaces only the field with this exact key. With
 		// normalization off a differently cased close field can still be on
 		// the wire. An HTTP/1.0 request with no keep-alive closes by default,
 		// even though that close is not stored as a field, so keep that too.
 		closeField := hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH)
-		noHTTP11Close := h.noHTTP11 && !hasConnectionKeepAliveValue(h.h) &&
-			!hasConnectionKeepAliveValue(h.trailerH)
+		noHTTP11Close := bytes.Equal(h.Protocol(), strHTTP10) &&
+			!hasConnectionKeepAliveValue(h.h) && !hasConnectionKeepAliveValue(h.trailerH)
 		if noHTTP11Close {
 			// Remember that this close came from the HTTP/1.0 default so a
 			// later protocol upgrade can drop it.

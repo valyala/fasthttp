@@ -1270,6 +1270,29 @@ func TestRequestHeaderPeekExactCaseWithSpecialHeadersOff(t *testing.T) {
 	if got := string(setter.Peek("connection")); got != "keep-alive" {
 		t.Fatalf("setter Peek(connection) = %q, want the first stored field", got)
 	}
+
+	for _, tc := range []struct {
+		name string
+		set  func(*RequestHeader)
+	}{
+		{"set", func(h *RequestHeader) { h.Set("connection", "close, keep-alive") }},
+		{"add", func(h *RequestHeader) { h.Add("connection", "close, keep-alive") }},
+	} {
+		var combined RequestHeader
+		combined.DisableSpecialHeader()
+		combined.DisableNormalizing()
+		combined.SetProtocol("HTTP/1.0")
+		tc.set(&combined)
+		if !combined.ConnectionClose() {
+			t.Fatalf("%s: explicit lowercase close was lost", tc.name)
+		}
+		if got := combined.Peek("Connection"); got != nil {
+			t.Fatalf("%s: Peek(Connection) = %q, want nil for the absent spelling", tc.name, got)
+		}
+		if vals := combined.PeekAll("Connection"); len(vals) != 0 {
+			t.Fatalf("%s: PeekAll(Connection) = %q, want none for the absent spelling", tc.name, vals)
+		}
+	}
 }
 
 func TestRequestHeaderTwoCloseSpellingsSurviveOneDelete(t *testing.T) {
