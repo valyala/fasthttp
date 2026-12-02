@@ -1753,7 +1753,7 @@ func (h *fsHandler) sendError(ctx *RequestCtx, msg string, statusCode int) {
 
 // resetResponse resets the response for an error. With KeepHeadersOnError
 // it removes only the body, the fields describing it, the status line and
-// the HEAD, CONNECT and SkipBody flags; Connection: close stays, whoever set it.
+// what Reset clears outside the header; Connection: close stays, whoever set it.
 func (h *fsHandler) resetResponse(ctx *RequestCtx) {
 	resp := &ctx.Response
 	if !h.keepHeadersOnError {
@@ -1770,6 +1770,10 @@ func (h *fsHandler) resetResponse(ctx *RequestCtx) {
 	resp.SkipBody = false
 	resp.headResponse = false
 	resp.connectResponse = false
+	resp.raddr = nil
+	resp.laddr = nil
+	resp.ImmediateHeaderFlush = false
+	resp.StreamBody = false
 	hdr := &resp.Header
 	hdr.statusMessage = hdr.statusMessage[:0]
 	hdr.protocol = hdr.protocol[:0]
@@ -1809,6 +1813,8 @@ func dropBodyFields(args []argsKV) []argsKV {
 // by moving the last field into its place.
 func describesBody(key []byte) bool {
 	return caseInsensitiveCompare(key, strContentRange) ||
+		caseInsensitiveCompare(key, strContentLocation) ||
+		caseInsensitiveCompare(key, s2b(HeaderContentLanguage)) ||
 		caseInsensitiveCompare(key, strETag) ||
 		caseInsensitiveCompare(key, strLastModified) ||
 		caseInsensitiveCompare(key, strTransferEncoding) ||

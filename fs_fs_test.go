@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,6 +17,8 @@ import (
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"github.com/valyala/fasthttp/fasthttputil"
 )
 
 //go:embed fasthttputil fs.go README.md testdata examples
@@ -1963,6 +1966,55 @@ func TestFSKeepHeadersOnErrorWire(t *testing.T) {
 			t.Errorf("want only X-Trace announced and sent:\n%s", s)
 		}
 	})
+
+	t.Run("location and language of the replaced body", func(t *testing.T) {
+		t.Parallel()
+
+		s := serve(t, func(resp *Response) {
+			resp.Header.Set(HeaderContentLocation, "/fr/manual.txt")
+			resp.Header.Set(HeaderContentLanguage, "fr")
+		})
+		for _, k := range []string{HeaderContentLocation, HeaderContentLanguage} {
+			if strings.Contains(s, "\r\n"+k+":") {
+				t.Errorf("%s sent on the error:\n%s", k, s)
+			}
+		}
+	})
+}
+
+func TestFSKeepHeadersOnErrorReusedByAnotherClient(t *testing.T) {
+	t.Parallel()
+
+	ln := fasthttputil.NewInmemoryListener()
+	t.Cleanup(func() { ln.Close() })
+	go (&Server{Handler: func(ctx *RequestCtx) { ctx.SetBodyString("upstream") }}).Serve(ln) //nolint:errcheck
+	dial := func(string) (net.Conn, error) { return ln.Dial() }
+	streaming := &HostClient{Addr: "upstream", Dial: dial, StreamResponseBody: true}
+	buffered := &HostClient{Addr: "upstream", Dial: dial}
+	h := (&FS{FS: fstest.MapFS{}, KeepHeadersOnError: true, SkipCache: true}).NewRequestHandler()
+
+	var ctx RequestCtx
+	ctx.Init(&Request{}, nil, TestLogger{t: t})
+	ctx.Request.SetRequestURI("http://upstream/")
+	if err := streaming.Do(&ctx.Request, &ctx.Response); err != nil || ctx.Response.BodyStream() == nil {
+		t.Fatalf("first client: err %v, body stream %v", err, ctx.Response.BodyStream())
+	}
+	ctx.Response.ImmediateHeaderFlush = true
+	ctx.Request.SetRequestURI("/missing")
+	h(&ctx)
+	resp := &ctx.Response
+	if resp.StatusCode() != StatusNotFound || resp.RemoteAddr() != nil || resp.LocalAddr() != nil || resp.ImmediateHeaderFlush {
+		t.Fatalf("status %d, remote %v, local %v, immediate flush %v",
+			resp.StatusCode(), resp.RemoteAddr(), resp.LocalAddr(), resp.ImmediateHeaderFlush)
+	}
+
+	ctx.Request.SetRequestURI("http://upstream/")
+	if err := buffered.Do(&ctx.Request, &ctx.Response); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Response.BodyStream() != nil || string(ctx.Response.Body()) != "upstream" {
+		t.Fatalf("second client: body stream %v, body %q", ctx.Response.BodyStream(), ctx.Response.Body())
+	}
 }
 
 // Not parallel: SetBodySizePoolLimit is global.
