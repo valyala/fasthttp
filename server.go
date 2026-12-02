@@ -1400,13 +1400,16 @@ var (
 	}
 
 	// NetHttpFormValueFunc gives consistent behavior with net/http.
-	// POST and PUT body parameters take precedence over URL query string values.
+	// It checks the URL-encoded form body, the URL query string, and the multipart
+	// form body in that order. A present key with an empty value still takes precedence.
 	//
 	//nolint:staticcheck // backwards compatibility
 	NetHttpFormValueFunc = func(ctx *RequestCtx, key string) []byte {
-		v := ctx.PostArgs().Peek(key)
-		if len(v) > 0 {
-			return v
+		if args := ctx.PostArgs(); args.Has(key) {
+			return args.Peek(key)
+		}
+		if args := ctx.QueryArgs(); args.Has(key) {
+			return args.Peek(key)
 		}
 		mf, err := ctx.MultipartForm()
 		if err == nil && mf.Value != nil {
@@ -1414,10 +1417,6 @@ var (
 			if len(vv) > 0 {
 				return []byte(vv[0])
 			}
-		}
-		v = ctx.QueryArgs().Peek(key)
-		if len(v) > 0 {
-			return v
 		}
 		return nil
 	}

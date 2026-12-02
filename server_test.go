@@ -10,6 +10,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net"
+	"net/http"
 	"os"
 	"reflect"
 	"regexp"
@@ -3410,6 +3411,61 @@ func TestSetStandardFormValueFunc(t *testing.T) {
 	v := ctx.FormValue("aaa")
 	if string(v) != "port" {
 		t.Fatalf("unexpected value %q. Expecting %q", v, "port")
+	}
+}
+
+func TestNetHttpFormValueFuncPrecedence(t *testing.T) {
+	t.Parallel()
+
+	const (
+		key           = "field"
+		urlEncoded    = "application/x-www-form-urlencoded"
+		multipartType = "multipart/form-data; boundary=form"
+		multipartBody = "--form\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nmultipart\r\n--form--\r\n"
+	)
+
+	for _, tc := range []struct {
+		name        string
+		target      string
+		contentType string
+		body        string
+		want        string
+	}{
+		{"query only", "/?field=query", "", "", "query"},
+		{"URL-encoded body only", "/", urlEncoded, "field=body", "body"},
+		{"URL-encoded body before query", "/?field=query", urlEncoded, "field=body", "body"},
+		{"query before multipart", "/?field=query", multipartType, multipartBody, "query"},
+		{"multipart only", "/", multipartType, multipartBody, "multipart"},
+		{"empty query before multipart", "/?field=", multipartType, multipartBody, ""},
+		{"empty URL-encoded body value before query", "/?field=query", urlEncoded, "field=", ""},
+		{"absent key", "/?other=query", urlEncoded, "other=body", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := "GET " + tc.target + " HTTP/1.1\r\nHost: example.com\r\n\r\n"
+			if tc.contentType != "" {
+				raw = fmt.Sprintf("POST %s HTTP/1.1\r\nHost: example.com\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n%s",
+					tc.target, tc.contentType, len(tc.body), tc.body)
+			}
+
+			httpReq, err := http.ReadRequest(bufio.NewReader(strings.NewReader(raw)))
+			if err != nil {
+				t.Fatalf("net/http could not read the request: %v", err)
+			}
+			want := httpReq.FormValue(key)
+			if want != tc.want {
+				t.Fatalf("net/http FormValue(%q) = %q; want %q", key, want, tc.want)
+			}
+
+			var ctx RequestCtx
+			defer ctx.Request.Reset()
+			if err := ctx.Request.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+				t.Fatalf("fasthttp could not read the request: %v", err)
+			}
+			ctx.formValueFunc = NetHttpFormValueFunc
+			if got := string(ctx.FormValue(key)); got != want {
+				t.Fatalf("fasthttp FormValue(%q) = %q; net/http returned %q", key, got, want)
+			}
+		})
 	}
 }
 
