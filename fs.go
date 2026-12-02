@@ -537,8 +537,9 @@ type FS struct {
 	// index or 416 for a range it can't serve, as a PathNotFound handler
 	// already gets them. Only the fields that would describe the file or its
 	// framing are removed, also as trailers: Content-Type, Content-Encoding,
-	// Content-Length, Transfer-Encoding, Content-Range, ETag, Last-Modified
-	// and the digests Content-Digest, Repr-Digest and Digest.
+	// Content-Length, Transfer-Encoding, Content-Range, Content-Location,
+	// Content-Language, ETag, Last-Modified and the digests Content-Digest,
+	// Repr-Digest and Digest.
 	//
 	// By default error responses are reset like RequestCtx.Error does, which
 	// also drops headers such as Set-Cookie or Vary set before FS.
