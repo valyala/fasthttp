@@ -226,8 +226,10 @@ func (h *header) ConnectionClose() bool {
 // read from a differently cased field belongs to that spelling, not to the
 // canonical one.
 func (h *header) synthesizedClose(includeFieldClose bool) bool {
-	return h.connectionClose && (h.canonicalClose || h.parserClose || h.http10Close ||
-		(includeFieldClose && h.nonCanonicalClose))
+	// Only synthesise a canonical close when the caller reads canonically
+	// (not exact-case raw-header mode). The actual source does not matter: a
+	// set flag with no canonical field means the field is not on the wire.
+	return includeFieldClose && h.connectionClose
 }
 
 // SetConnectionClose sets 'Connection: close' header.

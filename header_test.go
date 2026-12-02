@@ -1366,6 +1366,66 @@ func TestConnectionClosePeekBareCloseWithNormalizationOff(t *testing.T) {
 	}
 }
 
+func TestResponseHeaderReadImplicitCloseSynthesized(t *testing.T) {
+	t.Parallel()
+
+	var h ResponseHeader
+	if err := h.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\n\r\nhello"))); err != nil {
+		t.Fatal(err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("a response with no Content-Length should close at EOF")
+	}
+	if got := string(h.Peek("Connection")); got != "close" {
+		t.Fatalf("Peek(Connection) = %q, want close", got)
+	}
+	if vals := h.PeekAll("Connection"); len(vals) != 1 || string(vals[0]) != "close" {
+		t.Fatalf("PeekAll(Connection) = %q, want [close]", vals)
+	}
+	if !strings.Contains(string(h.Header()), "Connection: close") {
+		t.Fatalf("header output lacks close: %q", string(h.Header()))
+	}
+}
+
+func TestRequestHeaderRawModeBareCloseCanonicalStaysEmpty(t *testing.T) {
+	t.Parallel()
+
+	// Sequence 1: set protocol first, then the lowercase field, then delete
+	// an absent canonical spelling. The field stays, the canonical spelling
+	// must not start returning close.
+	var seq1 RequestHeader
+	seq1.DisableSpecialHeader()
+	seq1.DisableNormalizing()
+	seq1.SetProtocol("HTTP/1.0")
+	seq1.Set("connection", "close")
+	seq1.Del("CONNECTION")
+
+	// Sequence 2: set the lowercase field first, then the protocol.
+	var seq2 RequestHeader
+	seq2.DisableSpecialHeader()
+	seq2.DisableNormalizing()
+	seq2.Set("connection", "close")
+	seq2.SetProtocol("HTTP/1.0")
+
+	for _, tc := range []struct {
+		name string
+		h    *RequestHeader
+	}{{"set protocol then set then delete", &seq1}, {"set then set protocol", &seq2}} {
+		if !tc.h.ConnectionClose() {
+			t.Fatalf("%s: explicit lowercase close was lost", tc.name)
+		}
+		if got := string(tc.h.Peek("connection")); got != "close" {
+			t.Fatalf("%s: Peek(connection) = %q, want close", tc.name, got)
+		}
+		if got := tc.h.Peek("Connection"); got != nil {
+			t.Fatalf("%s: Peek(Connection) = %q, want nil for the absent spelling", tc.name, got)
+		}
+		if vals := tc.h.PeekAll("Connection"); len(vals) != 0 {
+			t.Fatalf("%s: PeekAll(Connection) = %q, want none for the absent spelling", tc.name, vals)
+		}
+	}
+}
+
 func TestRequestHeaderTwoCloseSpellingsSurviveOneDelete(t *testing.T) {
 	t.Parallel()
 
