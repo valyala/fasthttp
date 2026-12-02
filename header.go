@@ -248,7 +248,8 @@ func (h *header) setParserClose() {
 // field carries keep-alive, even if the same field also carries close and the
 // close flag therefore stays true.
 func (h *header) clearHTTP10DefaultIfKeepAlive() {
-	if hasConnectionKeepAliveValue(h.h) || hasConnectionKeepAliveValue(h.trailerH) {
+	if hasConnectionKeepAliveValue(h.h) || hasConnectionKeepAliveValue(h.trailerH) ||
+		hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH) {
 		h.http10Close = false
 	}
 }
@@ -2798,13 +2799,12 @@ func (h *RequestHeader) SetCanonical(key, value []byte) {
 	}
 	h.setNonSpecial(key, h.bufV)
 	if connection {
-		h.clearHTTP10DefaultIfKeepAlive()
 		// setNonSpecial replaces only the field with this exact key. With
 		// normalization off a differently cased close field can still be on
 		// the wire. An HTTP/1.0 request with no keep-alive closes by default,
 		// even though that close is not stored as a field, so keep that too.
 		closeField := hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH)
-		noHTTP11Close := bytes.Equal(h.Protocol(), strHTTP10) &&
+		noHTTP11Close := bytes.Equal(h.Protocol(), strHTTP10) && !closeField &&
 			!hasConnectionKeepAliveValue(h.h) && !hasConnectionKeepAliveValue(h.trailerH)
 		if noHTTP11Close {
 			// Remember that this close came from the HTTP/1.0 default so a
@@ -2832,6 +2832,7 @@ func (h *RequestHeader) SetCanonical(key, value []byte) {
 			h.connectionClose = closeField || noHTTP11Close ||
 				h.canonicalClose || h.nonCanonicalClose || h.parserClose
 		}
+		h.clearHTTP10DefaultIfKeepAlive()
 		if !h.connectionClose {
 			// A keep-alive field removed the HTTP/1.0 default; do not keep
 			// synthesizing a canonical close that is no longer on the wire.
@@ -4261,7 +4262,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 		// in the errata to RFC 2616.
 		// Therefore, we do not include `Transfer-Encoding: identity` in the header.
 		// See: https://github.com/valyala/fasthttp/issues/1909
-		h.setParserClose()
+		h.connectionClose = true
 	}
 	if h.noHTTP11 && !h.connectionClose && !hasConnectionKeepAliveValue(h.h) {
 		// close connection for non-http/1.1 response unless 'Connection: keep-alive' is set.

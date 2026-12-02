@@ -1295,6 +1295,77 @@ func TestRequestHeaderPeekExactCaseWithSpecialHeadersOff(t *testing.T) {
 	}
 }
 
+func TestResponseReadDeleteWriteDropsCloseForwarding(t *testing.T) {
+	t.Parallel()
+
+	var resp Response
+	if err := resp.Read(bufio.NewReader(strings.NewReader(
+		"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello"))); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.ConnectionClose() {
+		t.Fatal("a parsed Connection: close should mark the response closed")
+	}
+	resp.Header.Del("Connection")
+
+	var wire bytes.Buffer
+	bw := bufio.NewWriter(&wire)
+	if err := resp.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	out := wire.String()
+	if strings.Contains(out, "Connection: close") {
+		t.Fatalf("forwarded response still carries close: %q", out)
+	}
+	if !strings.Contains(out, "Content-Length: 5\r\n") {
+		t.Fatalf("forwarded response lost its length: %q", out)
+	}
+	got, err := http.ReadResponse(bufio.NewReader(&wire), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Body.Close()
+	if got.Close {
+		t.Fatal("downstream net/http response reports Close = true")
+	}
+}
+
+func TestConnectionClosePeekBareCloseWithNormalizationOff(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		set  func(*RequestHeader)
+	}{
+		{"set", func(h *RequestHeader) { h.Set("connection", "close") }},
+		{"add", func(h *RequestHeader) { h.Add("connection", "close") }},
+	} {
+		var h RequestHeader
+		h.DisableSpecialHeader()
+		h.DisableNormalizing()
+		h.SetProtocol("HTTP/1.0")
+		tc.set(&h)
+		if !h.ConnectionClose() {
+			t.Fatalf("%s: explicit lowercase close was lost", tc.name)
+		}
+		if got := string(h.Peek("connection")); got != "close" {
+			t.Fatalf("%s: Peek(connection) = %q, want close", tc.name, got)
+		}
+		if got := h.Peek("Connection"); got != nil {
+			t.Fatalf("%s: Peek(Connection) = %q, want nil for the absent spelling", tc.name, got)
+		}
+		if vals := h.PeekAll("connection"); len(vals) != 1 || string(vals[0]) != "close" {
+			t.Fatalf("%s: PeekAll(connection) = %q, want [close]", tc.name, vals)
+		}
+		if vals := h.PeekAll("Connection"); len(vals) != 0 {
+			t.Fatalf("%s: PeekAll(Connection) = %q, want none for the absent spelling", tc.name, vals)
+		}
+	}
+}
+
 func TestRequestHeaderTwoCloseSpellingsSurviveOneDelete(t *testing.T) {
 	t.Parallel()
 
