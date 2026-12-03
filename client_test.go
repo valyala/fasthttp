@@ -7317,10 +7317,15 @@ func TestClientRetryIfErrUpstream(t *testing.T) {
 }
 
 func TestHostClientFailedDialDoesNotStartConnsCleaner(t *testing.T) {
-	c := &HostClient{
+	cleanerRunAtDial := make(chan bool, 1)
+	var c *HostClient
+	c = &HostClient{
 		Addr:                "example.com:80",
 		MaxIdleConnDuration: time.Hour,
 		Dial: func(string) (net.Conn, error) {
+			c.connsLock.Lock()
+			cleanerRunAtDial <- c.connsCleanerRun
+			c.connsLock.Unlock()
 			return nil, errors.New("dial failed")
 		},
 	}
@@ -7329,13 +7334,18 @@ func TestHostClientFailedDialDoesNotStartConnsCleaner(t *testing.T) {
 		t.Fatal("expected dial to fail")
 	}
 
+	select {
+	case cleanerRun := <-cleanerRunAtDial:
+		if cleanerRun {
+			t.Fatal("conns cleaner started before dial while its slot was reserved")
+		}
+	default:
+		t.Fatal("dial did not inspect cleaner state")
+	}
+
 	c.connsLock.Lock()
-	cleanerRun := c.connsCleanerRun
 	connsCount := c.connsCount
 	c.connsLock.Unlock()
-	if cleanerRun {
-		t.Fatal("conns cleaner started despite the failed dial")
-	}
 	if connsCount != 0 {
 		t.Fatalf("unexpected connection count after failed dial: %d", connsCount)
 	}
