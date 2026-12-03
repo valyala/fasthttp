@@ -2261,11 +2261,10 @@ func (c *HostClient) acquireConn(
 
 		start := time.Now()
 		w := &wantConn{
-			ready:        make(chan struct{}, 1),
-			ctx:          ctx,
-			hasCallerCtx: hasCallerCtx,
-			start:        start,
-			timeout:      reqTimeout,
+			ready:   make(chan struct{}, 1),
+			ctx:     ctx,
+			start:   start,
+			timeout: reqTimeout,
 		}
 		defer func() {
 			if err != nil {
@@ -2382,7 +2381,7 @@ func (c *HostClient) dialConnFor(w *wantConn) {
 		dialCancel()
 	}()
 
-	conn, err := c.dialHostHardContext(dialCtx, w.hasCallerCtx, budget)
+	conn, err := c.dialHostHardContext(dialCtx, true, budget)
 	if err != nil {
 		w.tryDeliver(nil, err)
 		c.decConnsCount()
@@ -2942,7 +2941,8 @@ func callDialFunc(
 			}
 		}
 		conn, err := dialContext(dialCtx, addr)
-		if err != nil && reqTimeoutWon && errors.Is(err, context.DeadlineExceeded) && contextErr(ctx) == nil {
+		if err != nil && reqTimeoutWon && errors.Is(err, context.DeadlineExceeded) &&
+			errors.Is(dialCtx.Err(), context.DeadlineExceeded) && contextErr(ctx) == nil {
 			if conn != nil {
 				_ = conn.Close()
 			}
@@ -3019,15 +3019,14 @@ func AddMissingPort(addr string, isTLS bool) string {
 //
 // Inspired by net/http/transport.go.
 type wantConn struct {
-	err          error
-	ready        chan struct{}
-	conn         *clientConn
-	ctx          context.Context //nolint:containedctx
-	hasCallerCtx bool
-	dialCancel   context.CancelFunc
-	start        time.Time
-	timeout      time.Duration
-	mu           sync.Mutex // protects conn, err, dialCancel, close(ready)
+	err        error
+	ready      chan struct{}
+	conn       *clientConn
+	ctx        context.Context //nolint:containedctx
+	dialCancel context.CancelFunc
+	start      time.Time
+	timeout    time.Duration
+	mu         sync.Mutex // protects conn, err, dialCancel, close(ready)
 }
 
 // waiting reports whether w is still waiting for an answer (connection or error).

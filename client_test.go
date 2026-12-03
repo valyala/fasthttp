@@ -10160,6 +10160,157 @@ func TestHostClientQueuedReplacementConn_MaxConnWaitTimeout(t *testing.T) {
 	if resp3.StatusCode() != StatusOK {
 		t.Fatalf("expected status 200, got %d", resp3.StatusCode())
 	}
+
+	t.Run("TLSHandshake", func(t *testing.T) {
+		t.Parallel()
+
+		certData, keyData, err := GenerateTestCertificate("inmemory")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := tls.X509KeyPair(certData, keyData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverTLSConfig := &tls.Config{
+			Certificates: []tls.Certificate{cert},
+		}
+
+		tlsLn := fasthttputil.NewInmemoryListener()
+		tlsServerStopCh := make(chan struct{})
+		tlsReq1CanFinish := make(chan struct{})
+		handshakeStarted := make(chan struct{})
+		stallRelease := make(chan struct{})
+		var acceptedCount atomic.Int32
+		go func() {
+			defer close(tlsServerStopCh)
+			for {
+				conn, err := tlsLn.Accept()
+				if err != nil {
+					return
+				}
+				n := acceptedCount.Add(1)
+				go func(c net.Conn, connNum int32) {
+					defer c.Close()
+					if connNum == 2 {
+						// Dial succeeds; stall TLS handshake until released.
+						close(handshakeStarted)
+						<-stallRelease
+						return
+					}
+					tlsConn := tls.Server(c, serverTLSConfig)
+					s := &Server{
+						Handler: func(ctx *RequestCtx) {
+							if string(ctx.Path()) == "/test1" {
+								<-tlsReq1CanFinish
+							}
+							ctx.SetStatusCode(StatusOK)
+							ctx.SetBodyString("ok")
+						},
+					}
+					_ = s.ServeConn(tlsConn)
+				}(conn, n)
+			}
+		}()
+		defer func() {
+			close(stallRelease)
+			_ = tlsLn.Close()
+			<-tlsServerStopCh
+		}()
+
+		tlsClient := &HostClient{
+			Addr:               "inmemory",
+			IsTLS:              true,
+			TLSConfig:          &tls.Config{InsecureSkipVerify: true},
+			MaxConns:           1,
+			MaxConnWaitTimeout: 100 * time.Millisecond,
+			WriteTimeout:       3 * time.Second,
+			DialContext: func(ctx context.Context, addr string) (net.Conn, error) {
+				return tlsLn.Dial()
+			},
+		}
+
+		var r1 Request
+		var rp1 Response
+		r1.SetRequestURI("https://inmemory/test1")
+		r1.SetConnectionClose()
+
+		eCh1 := make(chan error, 1)
+		go func() {
+			eCh1 <- tlsClient.Do(&r1, &rp1)
+		}()
+
+		dl := time.Now().Add(3 * time.Second)
+		for tlsClient.ConnsCount() != 1 {
+			if time.Now().After(dl) {
+				t.Fatal("req1 never acquired TLS connection")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// req2 uses ordinary Do with MaxConnWaitTimeout < WriteTimeout.
+		var r2 Request
+		var rp2 Response
+		r2.SetRequestURI("https://inmemory/test2")
+
+		eCh2 := make(chan error, 1)
+		go func() {
+			eCh2 <- tlsClient.Do(&r2, &rp2)
+		}()
+
+		dl = time.Now().Add(3 * time.Second)
+		for {
+			tlsClient.connsLock.Lock()
+			queued := tlsClient.connsWait != nil && tlsClient.connsWait.len() > 0
+			tlsClient.connsLock.Unlock()
+			if queued {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatal("waiter for req2 was not queued")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		close(tlsReq1CanFinish)
+		if err := <-eCh1; err != nil {
+			t.Fatalf("req1 failed: %v", err)
+		}
+
+		select {
+		case <-handshakeStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("replacement TLS handshake did not start")
+		}
+
+		select {
+		case err := <-eCh2:
+			if !errors.Is(err, ErrNoFreeConns) {
+				t.Fatalf("expected ErrNoFreeConns for req2, got %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("req2 did not time out")
+		}
+
+		// Handshake must abort promptly and release the slot without waiting for WriteTimeout.
+		dl = time.Now().Add(1 * time.Second)
+		for tlsClient.ConnsCount() != 0 {
+			if time.Now().After(dl) {
+				t.Fatalf("connection slot was not released after TLS handshake abort: %d", tlsClient.ConnsCount())
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		var r3 Request
+		var rp3 Response
+		r3.SetRequestURI("https://inmemory/test3")
+		if err := tlsClient.Do(&r3, &rp3); err != nil {
+			t.Fatalf("req3 failed to use freed slot after TLS handshake abort: %v", err)
+		}
+		if rp3.StatusCode() != StatusOK {
+			t.Fatalf("expected status 200, got %d", rp3.StatusCode())
+		}
+	})
 }
 
 type readSignalReader struct {
@@ -11298,6 +11449,36 @@ func TestHostClientDoContext_DialContextTimeoutError(t *testing.T) {
 		}
 		if errors.Is(err, ErrTimeout) {
 			t.Fatalf("expected caller context error rather than ErrTimeout, got %v", err)
+		}
+	})
+
+	t.Run("DoTimeout_DialerDeadlineExpiresFirst", func(t *testing.T) {
+		t.Parallel()
+
+		sentinelErr := errors.New("service discovery")
+		dialerClient := &HostClient{
+			Addr: "example.invalid:80",
+			DialContext: func(ctx context.Context, addr string) (net.Conn, error) {
+				lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Millisecond)
+				defer cancel()
+				<-lookupCtx.Done()
+				return nil, fmt.Errorf("%w: %w", sentinelErr, lookupCtx.Err())
+			},
+		}
+
+		var req Request
+		var resp Response
+		req.SetRequestURI("http://example.invalid/test")
+
+		err := dialerClient.DoTimeout(&req, &resp, time.Second)
+		if !errors.Is(err, sentinelErr) {
+			t.Fatalf("expected wrapped sentinel error, got %v", err)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected wrapped context.DeadlineExceeded, got %v", err)
+		}
+		if errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected original dialer error rather than ErrTimeout, got %v", err)
 		}
 	})
 }
