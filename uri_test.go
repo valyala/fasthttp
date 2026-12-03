@@ -1039,3 +1039,24 @@ func TestStringContainsCTLByteEveryPosition(t *testing.T) {
 		t.Fatal("nil must not contain a CTL byte")
 	}
 }
+
+func TestURIParsePreservesEmptyFragmentDelimiter(t *testing.T) {
+	t.Parallel()
+
+	// An explicit empty fragment must round-trip the way an explicit empty
+	// query does: Parse keeps forceQuery for a trailing '?', and must keep
+	// forceHash for a trailing '#', or FullURI drops the delimiter.
+	for _, in := range []string{
+		"http://example.com/path#",
+		"http://example.com/path?x=1#",
+		"http://example.com/#",
+	} {
+		var u URI
+		if err := u.Parse(nil, []byte(in)); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(u.FullURI()); got != in {
+			t.Fatalf("Parse(%q).FullURI() = %q, want round-trip %q", in, got, in)
+		}
+	}
+}
