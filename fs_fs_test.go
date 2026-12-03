@@ -1955,8 +1955,9 @@ func TestFSKeepHeadersOnErrorWire(t *testing.T) {
 			resp.Header.Set("Content-Digest", "sha-256=:caller=:")
 			resp.Header.Set("Repr-Digest", "sha-256=:caller=:")
 			resp.Header.Set("Digest", "SHA-256=caller")
+			resp.Header.Set("Content-MD5", "Y2FsbGVy")
 		})
-		if strings.Contains(s, "Digest:") {
+		if strings.Contains(s, "Digest:") || strings.Contains(strings.ToLower(s), "content-md5:") {
 			t.Errorf("digest of the replaced body sent:\n%s", s)
 		}
 	})
@@ -1965,10 +1966,11 @@ func TestFSKeepHeadersOnErrorWire(t *testing.T) {
 		t.Parallel()
 
 		s := serve(t, func(resp *Response) {
-			if err := resp.Header.SetTrailer("Content-Digest, X-Trace"); err != nil {
+			if err := resp.Header.SetTrailer("Content-Digest, Content-MD5, X-Trace"); err != nil {
 				t.Fatal(err)
 			}
 			resp.Header.Set("Content-Digest", "sha-256=:caller=:")
+			resp.Header.Set("Content-MD5", "Y2FsbGVy")
 			resp.Header.Set("X-Trace", "1")
 		})
 		if !strings.Contains(s, "\r\nTrailer: X-Trace\r\n") || !strings.HasSuffix(s, "\r\n0\r\nX-Trace: 1\r\n\r\n") {

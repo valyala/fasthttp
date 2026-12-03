@@ -539,7 +539,7 @@ type FS struct {
 	// framing are removed, also as trailers: Content-Type, Content-Encoding,
 	// Content-Length, Transfer-Encoding, Content-Range, Content-Location,
 	// Content-Language, Content-Disposition, ETag, Last-Modified and the
-	// digests Content-Digest, Repr-Digest and Digest.
+	// digests Content-Digest, Repr-Digest, Digest and Content-MD5.
 	//
 	// By default error responses are reset like RequestCtx.Error does, which
 	// also drops headers such as Set-Cookie or Vary set before FS.
@@ -1822,7 +1822,8 @@ func describesBody(key []byte) bool {
 		caseInsensitiveCompare(key, strTransferEncoding) ||
 		caseInsensitiveCompare(key, s2b("Content-Digest")) ||
 		caseInsensitiveCompare(key, s2b("Repr-Digest")) ||
-		caseInsensitiveCompare(key, s2b("Digest"))
+		caseInsensitiveCompare(key, s2b("Digest")) ||
+		caseInsensitiveCompare(key, s2b("Content-MD5"))
 }
 
 // redirectToDir redirects the request for a directory to the same path with
