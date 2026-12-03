@@ -4,15 +4,21 @@ import (
 	"bufio"
 	"bytes"
 	"embed"
+	"errors"
+	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"github.com/valyala/fasthttp/fasthttputil"
 )
 
 //go:embed fasthttputil fs.go README.md testdata examples
@@ -1687,4 +1693,381 @@ func TestFSFSStaleCompressedFileNotRemovedFromDisk(t *testing.T) {
 	if _, err := os.Stat(cachedName); err != nil {
 		t.Fatalf("file %q in the working directory was removed: %v", cachedName, err)
 	}
+}
+
+func TestFSKeepHeadersOnError(t *testing.T) {
+	t.Parallel()
+
+	files := fstest.MapFS{
+		"a.txt":     {Data: []byte("abc"), ModTime: time.Unix(1e9, 0)},
+		"dir/b.txt": {Data: []byte("b")},
+	}
+	streamed := func() fs.FS { return &streamFS{FS: files} }
+	type row struct {
+		fsys         func() fs.FS
+		rewrite      PathRewriteFunc
+		name         string
+		method       string
+		uri          string
+		reqHeader    string
+		reqValue     string
+		root         string
+		body         string
+		contentRange string
+		status       int
+		generateETag bool
+		acceptRange  bool
+	}
+	tests := []row{
+		{name: "nil byte", uri: "/a%00b", status: StatusBadRequest, body: "Are you a hacker?"},
+		{
+			name: "parent segment", uri: "/x", rewrite: func(*RequestCtx) []byte { return []byte("/../a.txt") },
+			status: StatusInternalServerError, body: "Internal Server Error",
+		},
+		{name: "directory without index", uri: "/dir/", status: StatusForbidden, body: "Directory index is forbidden"},
+		{name: "not found", uri: "/missing", status: StatusNotFound, body: "Cannot open requested path"},
+		{
+			name: "precondition failed", method: MethodPost, uri: "/a.txt", reqHeader: HeaderIfNoneMatch, reqValue: "*",
+			generateETag: true, status: StatusPreconditionFailed,
+		},
+		{
+			name: "file reader", uri: "/a.txt", fsys: func() fs.FS { return &streamFS{FS: files, failReopen: true} },
+			status: StatusInternalServerError, body: "Internal Server Error",
+		},
+		{
+			name: "range not satisfiable", uri: "/a.txt", reqHeader: HeaderRange, reqValue: "bytes=10-20", acceptRange: true,
+			status: StatusRequestedRangeNotSatisfiable, body: "Range Not Satisfiable", contentRange: "bytes */3",
+		},
+		{
+			name: "range seek", uri: "/a.txt", reqHeader: HeaderRange, reqValue: "bytes=1-1", acceptRange: true, fsys: streamed,
+			status: StatusInternalServerError, body: "Internal Server Error",
+		},
+		{
+			name: "head close", method: MethodHead, uri: "/a.txt", fsys: streamed,
+			status: StatusInternalServerError, body: "Internal Server Error",
+		},
+	}
+	if runtime.GOOS == "windows" {
+		tests = append(tests, row{name: "alternate data stream", uri: "/a.txt:s", root: t.TempDir(), status: StatusForbidden, body: "Forbidden"})
+	}
+
+	for _, tc := range tests {
+		for _, keep := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/keep=%t", tc.name, keep), func(t *testing.T) {
+				t.Parallel()
+
+				fsys := fs.FS(files)
+				if tc.fsys != nil {
+					fsys = tc.fsys()
+				}
+				if tc.root != "" {
+					fsys = nil
+				}
+				h := (&FS{
+					FS: fsys, Root: tc.root, PathRewrite: tc.rewrite, GenerateETag: tc.generateETag,
+					AcceptByteRange: tc.acceptRange, KeepHeadersOnError: keep, SkipCache: true,
+				}).NewRequestHandler()
+
+				var ctx RequestCtx
+				ctx.Init(&Request{}, nil, TestLogger{t: t})
+				if tc.method != "" {
+					ctx.Request.Header.SetMethod(tc.method)
+				}
+				ctx.Request.SetRequestURI(tc.uri)
+				if tc.reqHeader != "" {
+					ctx.Request.Header.Set(tc.reqHeader, tc.reqValue)
+				}
+				resp := &ctx.Response.Header
+				resp.Set("X-Frame-Options", "DENY")
+				resp.Set(HeaderVary, "Origin")
+				resp.Set(HeaderCacheControl, "private")
+				resp.Set(HeaderSetCookie, "session=1")
+				resp.Set(HeaderContentType, "application/json")
+				resp.Set(HeaderContentEncoding, "gzip")
+				resp.Set(HeaderETag, `"caller"`)
+				resp.Set(HeaderLastModified, "Mon, 02 Jan 2006 15:04:05 GMT")
+				size := 6
+				if tc.method == MethodHead {
+					size = -1
+				}
+				ctx.Response.SetBodyStream(strings.NewReader("caller"), size)
+				resp.Add(HeaderVia, "1.1 first")
+				resp.Add(HeaderVia, "1.1 second")
+				h(&ctx)
+
+				if status, body := ctx.Response.StatusCode(), string(ctx.Response.Body()); status != tc.status || body != tc.body {
+					t.Fatalf("got %d %q, want %d %q", status, body, tc.status, tc.body)
+				}
+				for k, v := range map[string]string{"X-Frame-Options": "DENY", HeaderVary: "Origin", HeaderCacheControl: "private"} {
+					if kept := string(resp.Peek(k)) == v; kept != keep {
+						t.Errorf("%s kept: %t, want %t", k, kept, keep)
+					}
+				}
+				if kept := len(resp.PeekCookie("session")) != 0; kept != keep {
+					t.Errorf("cookie kept: %t, want %t", kept, keep)
+				}
+				if via := resp.PeekAll(HeaderVia); keep && (len(via) != 2 || string(via[0]) != "1.1 first" || string(via[1]) != "1.1 second") {
+					t.Errorf("Via %q, want first then second", via)
+				}
+				// The error body is plain text, whoever set these before.
+				if ct := string(resp.ContentType()); ct != "text/plain; charset=utf-8" {
+					t.Errorf("Content-Type %q", ct)
+				}
+				for _, k := range []string{HeaderContentEncoding, HeaderContentLength, HeaderETag, HeaderLastModified} {
+					if v := resp.Peek(k); len(v) > 0 {
+						t.Errorf("%s %q describes the file, not the error", k, v)
+					}
+				}
+				if cl := resp.ContentLength(); cl != 0 {
+					t.Errorf("ContentLength %d is the caller's", cl)
+				}
+				if cr := string(resp.Peek(HeaderContentRange)); cr != tc.contentRange {
+					t.Errorf("Content-Range %q, want %q", cr, tc.contentRange)
+				}
+			})
+		}
+	}
+}
+
+func TestFSKeepHeadersOnErrorWire(t *testing.T) {
+	t.Parallel()
+
+	h := (&FS{FS: fstest.MapFS{}, KeepHeadersOnError: true, SkipCache: true}).NewRequestHandler()
+	serve := func(t *testing.T, setup func(*Response)) string {
+		t.Helper()
+		var ctx RequestCtx
+		ctx.Init(&Request{}, nil, TestLogger{t: t})
+		ctx.Request.SetRequestURI("/missing")
+		// As under Server.NoDefaultContentType: the error names its type anyway.
+		ctx.Response.Header.SetNoDefaultContentType(true)
+		setup(&ctx.Response)
+		h(&ctx)
+		s := ctx.Response.String()
+		var got Response
+		err := got.Read(bufio.NewReader(strings.NewReader(s)))
+		if err != nil || !strings.HasPrefix(s, "HTTP/1.1 404 Not Found\r\n") || string(got.Body()) != "Cannot open requested path" ||
+			!strings.Contains(s, "\r\nContent-Type: text/plain; charset=utf-8\r\n") {
+			t.Fatalf("unexpected response (%v):\n%s", err, s)
+		}
+		return s
+	}
+
+	t.Run("after an upstream HEAD response", func(t *testing.T) {
+		t.Parallel()
+
+		s := serve(t, func(resp *Response) {
+			br := bufio.NewReader(strings.NewReader("HTTP/1.0 200 Upstream OK\r\nContent-Length: 5\r\nX-Upstream: 1\r\n\r\n"))
+			if err := resp.readLimitBody(br, 0, true, false, true); err != nil {
+				t.Fatal(err)
+			}
+			resp.SkipBody = true
+			if err := resp.Header.SetTrailer("X-Trace"); err != nil {
+				t.Fatal(err)
+			}
+			resp.Header.Set("X-Trace", "1")
+		})
+		// Sent as HTTP/1.0 the trailer would be left out.
+		if !strings.HasSuffix(s, "\r\n0\r\nX-Trace: 1\r\n\r\n") {
+			t.Errorf("trailer not sent:\n%s", s)
+		}
+	})
+
+	t.Run("after an upstream CONNECT response", func(t *testing.T) {
+		t.Parallel()
+
+		var resp *Response
+		serve(t, func(r *Response) {
+			resp = r
+			br := bufio.NewReader(strings.NewReader("HTTP/1.1 200 Connection Established\r\n\r\n"))
+			if err := r.readLimitBody(br, 0, false, true, true); err != nil {
+				t.Fatal(err)
+			}
+		})
+		// A handler answering 200 after FS, as a fallback does, sends its body.
+		resp.SetStatusCode(StatusOK)
+		if s := resp.String(); !strings.HasSuffix(s, "\r\n\r\nCannot open requested path") {
+			t.Errorf("200 without its body:\n%s", s)
+		}
+	})
+
+	t.Run("file headers in any spelling", func(t *testing.T) {
+		t.Parallel()
+
+		s := serve(t, func(resp *Response) {
+			resp.Header.DisableNormalizing()
+			resp.Header.Set("etag", `"caller"`)
+			resp.Header.Set("last-modified", "Mon, 02 Jan 2006 15:04:05 GMT")
+			resp.Header.Set("content-range", "bytes 0-1/3")
+		})
+		for _, k := range []string{"etag", "last-modified", "content-range"} {
+			if strings.Contains(s, "\r\n"+k+":") {
+				t.Errorf("%s sent on the error:\n%s", k, s)
+			}
+		}
+	})
+
+	t.Run("order of the other fields", func(t *testing.T) {
+		t.Parallel()
+
+		s := serve(t, func(resp *Response) {
+			resp.Header.Set(HeaderETag, `"caller"`)
+			resp.Header.Add(HeaderVia, "1.1 first")
+			resp.Header.Add(HeaderVia, "1.1 second")
+		})
+		if first, second := strings.Index(s, "\r\nVia: 1.1 first\r\n"), strings.Index(s, "\r\nVia: 1.1 second\r\n"); first < 0 || second < first {
+			t.Errorf("Via values out of order:\n%s", s)
+		}
+	})
+
+	t.Run("order after a streamed body", func(t *testing.T) {
+		t.Parallel()
+
+		s := serve(t, func(resp *Response) {
+			resp.SetBodyStream(strings.NewReader("file"), -1)
+			resp.Header.Add(HeaderVia, "1.1 first")
+			resp.Header.Add(HeaderVia, "1.1 second")
+		})
+		if first, second := strings.Index(s, "\r\nVia: 1.1 first\r\n"), strings.Index(s, "\r\nVia: 1.1 second\r\n"); first < 0 || second < first {
+			t.Errorf("Via values out of order:\n%s", s)
+		}
+	})
+
+	t.Run("file headers as trailers", func(t *testing.T) {
+		t.Parallel()
+
+		s := serve(t, func(resp *Response) {
+			if err := resp.Header.SetTrailer("ETag, Last-Modified, X-Trace"); err != nil {
+				t.Fatal(err)
+			}
+			resp.Header.Set(HeaderETag, `"caller"`)
+			resp.Header.Set(HeaderLastModified, "Mon, 02 Jan 2006 15:04:05 GMT")
+			resp.Header.Set("X-Trace", "1")
+		})
+		if !strings.Contains(s, "\r\nTrailer: X-Trace\r\n") || !strings.HasSuffix(s, "\r\n0\r\nX-Trace: 1\r\n\r\n") {
+			t.Errorf("want only X-Trace announced and sent:\n%s", s)
+		}
+	})
+
+	t.Run("digest as header", func(t *testing.T) {
+		t.Parallel()
+
+		s := serve(t, func(resp *Response) {
+			resp.Header.Set("Content-Digest", "sha-256=:caller=:")
+			resp.Header.Set("Repr-Digest", "sha-256=:caller=:")
+			resp.Header.Set("Digest", "SHA-256=caller")
+			resp.Header.Set("Content-MD5", "Y2FsbGVy")
+		})
+		if strings.Contains(s, "Digest:") || strings.Contains(strings.ToLower(s), "content-md5:") {
+			t.Errorf("digest of the replaced body sent:\n%s", s)
+		}
+	})
+
+	t.Run("digest as trailer", func(t *testing.T) {
+		t.Parallel()
+
+		s := serve(t, func(resp *Response) {
+			if err := resp.Header.SetTrailer("Content-Digest, Content-MD5, X-Trace"); err != nil {
+				t.Fatal(err)
+			}
+			resp.Header.Set("Content-Digest", "sha-256=:caller=:")
+			resp.Header.Set("Content-MD5", "Y2FsbGVy")
+			resp.Header.Set("X-Trace", "1")
+		})
+		if !strings.Contains(s, "\r\nTrailer: X-Trace\r\n") || !strings.HasSuffix(s, "\r\n0\r\nX-Trace: 1\r\n\r\n") {
+			t.Errorf("want only X-Trace announced and sent:\n%s", s)
+		}
+	})
+
+	t.Run("metadata of the replaced body", func(t *testing.T) {
+		t.Parallel()
+
+		s := serve(t, func(resp *Response) {
+			resp.Header.Set(HeaderContentLocation, "/fr/manual.txt")
+			resp.Header.Set(HeaderContentLanguage, "fr")
+			resp.Header.Set(HeaderContentDisposition, `attachment; filename="manual.pdf"`)
+		})
+		for _, k := range []string{HeaderContentLocation, HeaderContentLanguage, HeaderContentDisposition} {
+			if strings.Contains(s, "\r\n"+k+":") {
+				t.Errorf("%s sent on the error:\n%s", k, s)
+			}
+		}
+	})
+}
+
+func TestFSKeepHeadersOnErrorReusedByAnotherClient(t *testing.T) {
+	t.Parallel()
+
+	ln := fasthttputil.NewInmemoryListener()
+	t.Cleanup(func() { ln.Close() })
+	go (&Server{Handler: func(ctx *RequestCtx) { ctx.SetBodyString("upstream") }}).Serve(ln) //nolint:errcheck
+	dial := func(string) (net.Conn, error) { return ln.Dial() }
+	streaming := &HostClient{Addr: "upstream", Dial: dial, StreamResponseBody: true}
+	buffered := &HostClient{Addr: "upstream", Dial: dial}
+	h := (&FS{FS: fstest.MapFS{}, KeepHeadersOnError: true, SkipCache: true}).NewRequestHandler()
+
+	var ctx RequestCtx
+	ctx.Init(&Request{}, nil, TestLogger{t: t})
+	ctx.Request.SetRequestURI("http://upstream/")
+	if err := streaming.Do(&ctx.Request, &ctx.Response); err != nil || ctx.Response.BodyStream() == nil {
+		t.Fatalf("first client: err %v, body stream %v", err, ctx.Response.BodyStream())
+	}
+	ctx.Response.ImmediateHeaderFlush = true
+	ctx.Request.SetRequestURI("/missing")
+	h(&ctx)
+	resp := &ctx.Response
+	if resp.StatusCode() != StatusNotFound || resp.RemoteAddr() != nil || resp.LocalAddr() != nil || resp.ImmediateHeaderFlush {
+		t.Fatalf("status %d, remote %v, local %v, immediate flush %v",
+			resp.StatusCode(), resp.RemoteAddr(), resp.LocalAddr(), resp.ImmediateHeaderFlush)
+	}
+
+	ctx.Request.SetRequestURI("http://upstream/")
+	if err := buffered.Do(&ctx.Request, &ctx.Response); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Response.BodyStream() != nil || string(ctx.Response.Body()) != "upstream" {
+		t.Fatalf("second client: body stream %v, body %q", ctx.Response.BodyStream(), ctx.Response.Body())
+	}
+}
+
+// Not parallel: SetBodySizePoolLimit is global.
+func TestFSKeepHeadersOnErrorOversizedBody(t *testing.T) {
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	SetBodySizePoolLimit(-1, 1024)
+	t.Cleanup(func() { SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit)) })
+
+	h := (&FS{FS: fstest.MapFS{}, KeepHeadersOnError: true, SkipCache: true}).NewRequestHandler()
+	payload := bytes.Repeat([]byte("x"), 2048)
+	// Under -race sync.Pool drops a quarter of its puts, so one round may not see a reuse.
+	for range 8 {
+		var ctx RequestCtx
+		ctx.Init(&Request{}, nil, TestLogger{t: t})
+		ctx.Request.SetRequestURI("/missing")
+		ctx.Response.SetBody(payload)
+		oversized := ctx.Response.body
+		h(&ctx)
+		if ctx.Response.body == oversized {
+			t.Fatalf("the %d byte buffer of the discarded body went back to the pool", cap(oversized.B))
+		}
+	}
+}
+
+// streamFS hands out files without Seek and ReadAt, so FS streams them and
+// can't seek or rewind them. With failReopen only the first Open succeeds.
+type streamFS struct {
+	fs.FS
+
+	opened     atomic.Bool
+	failReopen bool
+}
+
+func (f *streamFS) Open(name string) (fs.File, error) {
+	if f.failReopen && f.opened.Swap(true) {
+		return nil, errors.New("file is gone")
+	}
+	file, err := f.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return struct{ fs.File }{file}, nil
 }
