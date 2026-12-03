@@ -92,14 +92,12 @@ func newBlockingFunc(f func(ctx any), workers, queueSize int, onFull func()) (di
 		once.Do(onceInit)
 		fw := getFuncWork()
 		fw.ctx = ctx
-		if onFull != nil {
-			select {
-			case funcWorkCh <- fw:
-			default:
+		select {
+		case funcWorkCh <- fw:
+		default:
+			if onFull != nil {
 				onFull()
-				funcWorkCh <- fw
 			}
-		} else {
 			funcWorkCh <- fw
 		}
 		<-fw.done
