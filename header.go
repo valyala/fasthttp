@@ -3733,7 +3733,7 @@ func (h *ResponseHeader) parseFirstLine(buf []byte) (int, error) {
 	}
 	if !isHTTPVersion(protoStr) {
 		if h.secureErrorLogMessage {
-			return 0, fmt.Errorf("unsupported http version %q", protoStr)
+			return 0, errors.New("unsupported http version")
 		}
 		return 0, fmt.Errorf("unsupported http version %q in %q", protoStr, buf)
 	}
@@ -3806,7 +3806,7 @@ func (h *RequestHeader) parseFirstLine(buf []byte) (int, error) {
 
 	if !http11 && !isHTTPVersion(protoStr) {
 		if h.secureErrorLogMessage {
-			return 0, fmt.Errorf("unsupported http version %q", protoStr)
+			return 0, errors.New("unsupported http version")
 		}
 		return 0, fmt.Errorf("unsupported http version %q in %q", protoStr, buf)
 	}
@@ -3820,7 +3820,8 @@ func (h *RequestHeader) parseFirstLine(buf []byte) (int, error) {
 
 	if err := validateRequestURI(h.method, b[:n]); err != nil {
 		if h.secureErrorLogMessage {
-			return 0, fmt.Errorf("invalid request uri %q", b[:n])
+			// The validation error carries no request bytes; the URI can.
+			return 0, fmt.Errorf("invalid request uri: %w", err)
 		}
 		return 0, fmt.Errorf("invalid request uri %q in %q: %w", b[:n], buf, err)
 	}
