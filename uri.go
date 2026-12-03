@@ -410,6 +410,7 @@ func (u *URI) parse(host, uri []byte, isTLS bool) error {
 		} else {
 			u.queryString = append(u.queryString, b[queryIndex+1:fragmentIndex]...)
 			u.hash = append(u.hash, b[fragmentIndex+1:]...)
+			u.forceHash = len(u.hash) == 0
 		}
 		u.forceQuery = len(u.queryString) == 0
 		return nil
@@ -420,6 +421,7 @@ func (u *URI) parse(host, uri []byte, isTLS bool) error {
 	u.pathOriginal = append(u.pathOriginal, b[:fragmentIndex]...)
 	u.path = normalizePath(u.path, u.pathOriginal)
 	u.hash = append(u.hash, b[fragmentIndex+1:]...)
+	u.forceHash = len(u.hash) == 0
 
 	return nil
 }
