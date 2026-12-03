@@ -283,27 +283,28 @@ func addrAndAuth(pu *url.URL, authCache *sync.Map) (proxyAddr, auth string) {
 	// Only the host is dialed: a proxy URL may end in a path, most often the
 	// trailing slash of http://proxy:8080/. Without a port, dial port 80, as
 	// net/http does for an http:// proxy URL.
-	proxyAddr = pu.Host
-	if pu.Port() == "" {
-		proxyAddr = net.JoinHostPort(pu.Hostname(), "80")
+	portMissing := pu.Port() == ""
+	if pu.User == nil && !portMissing {
+		return pu.Host, ""
 	}
-	if pu.User == nil {
-		return proxyAddr, auth
-	}
+	// Look up the cache before building anything, so a cache hit doesn't allocate.
 	if authCache != nil {
 		if v, ok := authCache.Load(pu); ok {
 			info := v.(*proxyInfo) //nolint:forcetypeassert
 			return info.addr, info.auth
 		}
 	}
-	// Send the decoded credentials; User.String() would percent-encode them.
-	credentials := pu.User.Username()
-	if password, ok := pu.User.Password(); ok {
-		credentials += ":" + password
+	info := &proxyInfo{addr: pu.Host}
+	if portMissing {
+		info.addr = net.JoinHostPort(pu.Hostname(), "80")
 	}
-	info := &proxyInfo{
-		auth: base64.StdEncoding.EncodeToString([]byte(credentials)),
-		addr: proxyAddr,
+	if pu.User != nil {
+		// Send the decoded credentials; User.String() would percent-encode them.
+		credentials := pu.User.Username()
+		if password, ok := pu.User.Password(); ok {
+			credentials += ":" + password
+		}
+		info.auth = base64.StdEncoding.EncodeToString([]byte(credentials))
 	}
 	if authCache != nil {
 		authCache.Store(pu, info)
