@@ -5609,6 +5609,132 @@ func TestRequestCtxInit(t *testing.T) {
 	}
 }
 
+func TestServerTimeoutHandlerCleanup(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name                   string
+		middlewareLast, retain bool
+	}{
+		{name: "handler returns last"},
+		{name: "middleware returns last", middlewareLast: true},
+		{name: "explicit timeout retains context", retain: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			release := make(chan struct{})
+			unblockClose := make(chan struct{})
+			if !tt.middlewareLast {
+				close(unblockClose)
+			}
+			stream := &blockingCloseReader{closed: make(chan struct{})}
+			var closes int
+			const multipartBody = "--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"f\"\r\n\r\na\r\n--x--\r\n"
+			form, err := multipart.NewReader(strings.NewReader(multipartBody), "x").ReadForm(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := form.RemoveAll(); err != nil {
+					t.Error(err)
+				}
+			})
+			s := Server{Concurrency: 2}
+			waitHandlers := func() {
+				// Both slots become available after the handler finishes.
+				ch := s.getConcurrencyCh()
+				ch <- struct{}{}
+				ch <- struct{}{}
+				<-ch
+				<-ch
+			}
+			inner := TimeoutHandler(func(ctx *RequestCtx) {
+				ctx.Request.multipartForm = form
+				ctx.SetUserValue("closer", &slowCloserValue{closeCalls: &closes, unblock: unblockClose})
+				ctx.SetBodyStream(stream, -1)
+				<-release
+				if tt.retain {
+					ctx.TimeoutError("retained")
+				}
+			}, time.Millisecond, "timeout")
+			s.Handler = func(ctx *RequestCtx) {
+				inner(ctx)
+				if tt.middlewareLast {
+					close(release)
+					waitHandlers()
+					if closes != 0 || !ctx.IsBodyStream() {
+						t.Error("released resources while middleware was still using them")
+					}
+				}
+			}
+			rw := &readWriter{}
+			rw.r.WriteString("GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n")
+			serveErr := make(chan error, 1)
+			go func() { serveErr <- s.ServeConn(rw) }()
+			select {
+			case err := <-serveErr:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				// A slow closer must not hold up the timeout response.
+				if tt.middlewareLast {
+					close(unblockClose)
+				}
+				t.Fatal("timeout response waited for user value cleanup")
+			}
+			verifyResponse(t, bufio.NewReader(&rw.w), StatusRequestTimeout, string(defaultContentType), "timeout")
+			if !tt.middlewareLast {
+				if closes != 0 {
+					t.Fatal("released user value while inner handler was running")
+				}
+				close(release)
+				waitHandlers()
+			} else {
+				close(unblockClose)
+			}
+			if tt.retain {
+				select {
+				case <-stream.closed:
+					t.Fatal("closed the stream of a retained context")
+				default:
+				}
+				if closes != 0 {
+					t.Fatalf("user value closes = %d", closes)
+				}
+			} else {
+				select {
+				case <-stream.closed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("stream was not closed")
+				}
+				if closes != 1 {
+					t.Fatalf("user value closes = %d", closes)
+				}
+			}
+			file, err := form.File["f"][0].Open()
+			if err == nil {
+				_ = file.Close()
+				if !tt.retain {
+					t.Error("multipart temp file still exists")
+				}
+			} else if tt.retain || !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("opening multipart temp file: %v", err)
+			}
+		})
+	}
+}
+
+type slowCloserValue struct {
+	closeCalls *int
+	unblock    chan struct{}
+}
+
+func (cv *slowCloserValue) Close() error {
+	<-cv.unblock
+	(*cv.closeCalls)++
+	return nil
+}
+
 func TestTimeoutHandlerSuccess(t *testing.T) {
 	t.Parallel()
 

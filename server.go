@@ -540,8 +540,12 @@ func TimeoutWithCodeHandler(h RequestHandler, timeout time.Duration, msg string,
 			ch = make(chan struct{}, 1)
 			ctx.timeoutCh = ch
 		}
+		ctx.timeoutHandlers.Add(1)
 		go func() {
 			h(ctx)
+			if ctx.dropTimeoutHandlerRef() {
+				ctx.releaseTimeoutResources()
+			}
 			ch <- struct{}{}
 			<-concurrencyCh
 		}()
@@ -549,7 +553,11 @@ func TimeoutWithCodeHandler(h RequestHandler, timeout time.Duration, msg string,
 		select {
 		case <-ch:
 		case <-ctx.timeoutTimer.C:
-			ctx.TimeoutErrorWithCode(msg, statusCode)
+			// The server releases the context once h returns.
+			resp := &Response{}
+			resp.SetStatusCode(statusCode)
+			resp.SetBodyString(msg)
+			ctx.setTimeoutResponse(resp)
 		}
 		stopTimer(ctx.timeoutTimer)
 	}
@@ -679,6 +687,10 @@ type RequestCtx struct {
 	timeoutResponse *Response
 	timeoutCh       chan struct{}
 	timeoutTimer    *time.Timer
+	// Counts running TimeoutHandler goroutines. The server also subtracts one
+	// when it abandons the context, so -1 means both sides are finished.
+	timeoutHandlers atomic.Int32
+	timeoutRetained atomic.Bool
 
 	hijackHandler HijackHandler
 	formValueFunc FormValueFunc
@@ -1895,8 +1907,27 @@ func (ctx *RequestCtx) TimeoutErrorWithCode(msg string, statusCode int) {
 func (ctx *RequestCtx) TimeoutErrorWithResponse(resp *Response) {
 	respCopy := &Response{}
 	resp.CopyTo(respCopy)
-	ctx.timeoutResponse = respCopy
+	// The caller may keep using the context after its handler returns.
+	ctx.timeoutRetained.Store(true)
+	ctx.setTimeoutResponse(respCopy)
+}
+
+func (ctx *RequestCtx) setTimeoutResponse(resp *Response) {
+	ctx.timeoutResponse = resp
 	ctx.timedOut.Store(true)
+}
+
+// dropTimeoutHandlerRef reports whether the caller dropped the last reference
+// to a context that must now be released with releaseTimeoutResources.
+func (ctx *RequestCtx) dropTimeoutHandlerRef() bool {
+	return ctx.timeoutHandlers.Add(-1) == -1 && !ctx.timeoutRetained.Load()
+}
+
+func (ctx *RequestCtx) releaseTimeoutResources() {
+	ctx.Request.ResetUserValues()
+	ctx.Request.RemoveMultipartFormFiles()
+	_ = ctx.Request.CloseBodyStream()
+	_ = ctx.Response.CloseBodyStream()
 }
 
 // NextProto adds nph to be processed when key is negotiated when TLS
@@ -2983,6 +3014,11 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				ctx.handlerDeadlineSet.Store(true)
 			}
 			oldCtx.deadlineMu.Unlock()
+			if oldCtx.dropTimeoutHandlerRef() {
+				// User value closers may be slow. Don't let them hold up
+				// the timeout response.
+				go oldCtx.releaseTimeoutResources()
+			}
 		}
 
 		if isHead {
