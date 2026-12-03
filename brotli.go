@@ -139,12 +139,12 @@ func WriteBrotliLevel(w io.Writer, p []byte, level int) (int, error) {
 
 var (
 	stacklessWriteBrotliOnce sync.Once
-	stacklessWriteBrotliFunc func(ctx any) bool
+	stacklessWriteBrotliFunc func(ctx any)
 )
 
 func stacklessWriteBrotli(ctx any) {
 	stacklessWriteBrotliOnce.Do(func() {
-		stacklessWriteBrotliFunc = stackless.NewFunc(nonblockingWriteBrotli)
+		stacklessWriteBrotliFunc = stackless.NewBlockingFunc(nonblockingWriteBrotli)
 	})
 	stacklessWriteBrotliFunc(ctx)
 }

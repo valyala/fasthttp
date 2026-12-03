@@ -164,12 +164,12 @@ func WriteZstdLevel(w io.Writer, p []byte, level int) (int, error) {
 
 var (
 	stacklessWriteZstdOnce sync.Once
-	stacklessWriteZstdFunc func(ctx any) bool
+	stacklessWriteZstdFunc func(ctx any)
 )
 
 func stacklessWriteZstd(ctx any) {
 	stacklessWriteZstdOnce.Do(func() {
-		stacklessWriteZstdFunc = stackless.NewFunc(nonblockingWriteZstd)
+		stacklessWriteZstdFunc = stackless.NewBlockingFunc(nonblockingWriteZstd)
 	})
 	stacklessWriteZstdFunc(ctx)
 }
