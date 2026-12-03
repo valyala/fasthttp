@@ -2911,6 +2911,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		// replace ctx with a fresh one.
 		isHTTP11 = ctx.Request.Header.IsHTTP11()
 		isHead := ctx.IsHead()
+		isConnect := ctx.IsConnect()
 
 		if serverNameLine != nil {
 			ctx.Response.Header.setServerDefault(serverNameLine)
@@ -2977,6 +2978,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		if isHead {
 			ctx.Response.SkipBody = true
 		}
+		ctx.Response.connectResponse = isConnect
 
 		hijackHandler = ctx.hijackHandler
 		ctx.hijackHandler = nil
@@ -3011,7 +3013,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		// DisableKeepalive and MaxRequestsPerConn end the connection's use for
 		// requests, which a hijack does as well, so they do not skip it.
 		if hijackHandler == nil {
-			connectionClose = connectionClose || s.DisableKeepalive ||
+			connectionClose = connectionClose || ctx.Response.isConnectTunnel() || s.DisableKeepalive ||
 				(s.MaxRequestsPerConn > 0 && connRequestNum >= uint64(s.MaxRequestsPerConn)) // #nosec G115
 		}
 
@@ -3329,9 +3331,16 @@ func writeResponse(ctx *RequestCtx, w *bufio.Writer) error {
 	if ctx.timeoutResponse != nil {
 		return errors.New("cannot write timed out response")
 	}
-	err := ctx.Response.write(ctx.c, w)
-
-	return err
+	resp := &ctx.Response
+	if resp.isConnectTunnel() {
+		resp.Header.Del(HeaderContentLength)
+		resp.Header.Del(HeaderTransferEncoding)
+		if resp.bodyStream != nil {
+			return resp.writeBodyStream(w, false)
+		}
+		return resp.Header.Write(w)
+	}
+	return resp.write(ctx.c, w)
 }
 
 const (

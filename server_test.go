@@ -1298,6 +1298,158 @@ func TestServerConcurrencyTLSRejectDoesNotBlockAccept(t *testing.T) {
 	}
 }
 
+const (
+	connectTestRequest = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+	connectTestGet     = "GET /next HTTP/1.1\r\nHost: example.com\r\n\r\n"
+)
+
+func serveConnectTestConn(t *testing.T, handler RequestHandler) net.Conn {
+	t.Helper()
+
+	server, client := net.Pipe()
+	s := &Server{Handler: handler, NoDefaultDate: true}
+	done := make(chan error, 1)
+	go func() { done <- s.ServeConn(server) }()
+	t.Cleanup(func() {
+		client.Close()
+		if err := <-done; err != nil {
+			t.Errorf("ServeConn: %v", err)
+		}
+	})
+	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func TestServeConnSuccessfulConnectEndsHTTP(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		stream     bool
+	}{
+		{"buffered body", StatusOK, false},
+		{"streamed body", StatusCreated, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int32
+				client := serveConnectTestConn(t, func(ctx *RequestCtx) {
+					calls.Add(1)
+					if !ctx.IsConnect() {
+						ctx.SetBodyString("next")
+						return
+					}
+					ctx.SetStatusCode(tc.statusCode)
+					if tc.stream {
+						ctx.SetBodyStream(strings.NewReader("discarded"), -1)
+					} else {
+						ctx.SetBodyString("discarded")
+						ctx.Response.Header.SetContentLength(len("discarded"))
+					}
+				})
+				if _, err := io.WriteString(client, connectTestRequest+connectTestGet); err != nil {
+					t.Fatal(err)
+				}
+				br := bufio.NewReader(client)
+				var header ResponseHeader
+				if err := header.Read(br); err != nil {
+					t.Fatal(err)
+				}
+				if header.StatusCode() != tc.statusCode {
+					t.Errorf("CONNECT status = %d, want %d", header.StatusCode(), tc.statusCode)
+				}
+				for _, key := range []string{HeaderContentLength, HeaderTransferEncoding} {
+					if got := header.Peek(key); len(got) > 0 {
+						t.Errorf("CONNECT response contains %s: %q", key, got)
+					}
+				}
+				if rest, err := io.ReadAll(br); err != nil || len(rest) != 0 {
+					t.Errorf("after CONNECT headers: got %q, error %v, want immediate EOF", rest, err)
+				}
+				if got := calls.Load(); got != 1 {
+					t.Errorf("handler called %d times, want 1", got)
+				}
+			})
+		})
+	}
+}
+
+func TestServeConnRejectedConnectKeepsAlive(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		client := serveConnectTestConn(t, func(ctx *RequestCtx) {
+			if ctx.IsConnect() {
+				ctx.SetStatusCode(StatusForbidden)
+				ctx.SetBodyString("denied")
+				return
+			}
+			ctx.SetBody(ctx.Path())
+		})
+		br := bufio.NewReader(client)
+		for _, tc := range []struct {
+			request string
+			status  int
+			body    string
+		}{
+			{connectTestRequest, StatusForbidden, "denied"},
+			{connectTestGet, StatusOK, "/next"},
+		} {
+			if _, err := io.WriteString(client, tc.request); err != nil {
+				t.Fatal(err)
+			}
+			var resp Response
+			if err := resp.Read(br); err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode() != tc.status || string(resp.Body()) != tc.body || resp.ConnectionClose() {
+				t.Fatalf("response status = %d, body = %q, close = %t; want %d, %q, false",
+					resp.StatusCode(), resp.Body(), resp.ConnectionClose(), tc.status, tc.body)
+			}
+		}
+		if _, err := br.Peek(1); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("read on idle connection: got %v, want deadline exceeded", err)
+		}
+	})
+}
+
+func TestServeConnHijackedConnect(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		client := serveConnectTestConn(t, func(ctx *RequestCtx) {
+			ctx.SetStatusCode(StatusOK)
+			ctx.Hijack(func(conn net.Conn) {
+				var data [4]byte
+				if _, err := io.ReadFull(conn, data[:]); err != nil || string(data[:]) != "ping" {
+					t.Errorf("hijacked connection read %q, error %v, want ping", data, err)
+					return
+				}
+				if _, err := io.WriteString(conn, "pong"); err != nil {
+					t.Errorf("hijacked connection write: %v", err)
+				}
+			})
+		})
+		if _, err := io.WriteString(client, connectTestRequest+"ping"); err != nil {
+			t.Fatal(err)
+		}
+		br := bufio.NewReader(client)
+		var header ResponseHeader
+		if err := header.Read(br); err != nil {
+			t.Fatal(err)
+		}
+		if header.StatusCode() != StatusOK {
+			t.Fatalf("CONNECT status = %d, want 200", header.StatusCode())
+		}
+		if data, err := io.ReadAll(br); err != nil || string(data) != "pong" {
+			t.Fatalf("after CONNECT headers: got %q, error %v, want pong", data, err)
+		}
+	})
+}
+
 func TestServeConnTLSConcurrencyRejectDoesNotBlock(t *testing.T) {
 	t.Parallel()
 
