@@ -1385,6 +1385,21 @@ func TestResponseHeaderReadImplicitCloseSynthesized(t *testing.T) {
 	if !strings.Contains(string(h.Header()), "Connection: close") {
 		t.Fatalf("header output lacks close: %q", string(h.Header()))
 	}
+
+	// Exact-case deletes that remove nothing must not drop the close, and
+	// deleting canonical Connection before forwarding still works.
+	var exact ResponseHeader
+	exact.DisableNormalizing()
+	if err := exact.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\n\r\nhello"))); err != nil {
+		t.Fatal(err)
+	}
+	exact.Del("connection")
+	if !exact.ConnectionClose() {
+		t.Fatal("deleting an absent lowercase spelling cleared the implicit close")
+	}
+	if !strings.Contains(string(exact.Header()), "Connection: close") {
+		t.Fatalf("close dropped from serialized header after a no-op delete: %q", string(exact.Header()))
+	}
 }
 
 func TestRequestHeaderRawModeBareCloseCanonicalStaysEmpty(t *testing.T) {
@@ -1419,6 +1434,54 @@ func TestRequestHeaderRawModeBareCloseCanonicalStaysEmpty(t *testing.T) {
 		}
 		if got := tc.h.Peek("Connection"); got != nil {
 			t.Fatalf("%s: Peek(Connection) = %q, want nil for the absent spelling", tc.name, got)
+		}
+		if vals := tc.h.PeekAll("Connection"); len(vals) != 0 {
+			t.Fatalf("%s: PeekAll(Connection) = %q, want none for the absent spelling", tc.name, vals)
+		}
+	}
+}
+
+func TestRequestHeaderDisableSpecialHeaderExplicitCloseCanonicalVisible(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	h.DisableSpecialHeader()
+	h.SetConnectionClose()
+	if !h.ConnectionClose() {
+		t.Fatal("explicit close not set")
+	}
+	if got := string(h.Peek("Connection")); got != "close" {
+		t.Fatalf("Peek(Connection) = %q, want close", got)
+	}
+	if vals := h.PeekAll("Connection"); len(vals) != 1 || string(vals[0]) != "close" {
+		t.Fatalf("PeekAll(Connection) = %q, want [close]", vals)
+	}
+}
+
+func TestRequestHeaderRawModeCopyToPreservesExactCase(t *testing.T) {
+	t.Parallel()
+
+	var src RequestHeader
+	src.DisableSpecialHeader()
+	src.DisableNormalizing()
+	src.Set("connection", "close")
+	var dst RequestHeader
+	src.CopyTo(&dst)
+	for _, tc := range []struct {
+		name string
+		h    *RequestHeader
+	}{{"source", &src}, {"copy", &dst}} {
+		if !tc.h.ConnectionClose() {
+			t.Fatalf("%s: close flag lost", tc.name)
+		}
+		if got := string(tc.h.Peek("connection")); got != "close" {
+			t.Fatalf("%s: Peek(connection) = %q, want close", tc.name, got)
+		}
+		if got := tc.h.Peek("Connection"); got != nil {
+			t.Fatalf("%s: Peek(Connection) = %q, want nil for the absent spelling", tc.name, got)
+		}
+		if vals := tc.h.PeekAll("connection"); len(vals) != 1 || string(vals[0]) != "close" {
+			t.Fatalf("%s: PeekAll(connection) = %q, want [close]", tc.name, vals)
 		}
 		if vals := tc.h.PeekAll("Connection"); len(vals) != 0 {
 			t.Fatalf("%s: PeekAll(Connection) = %q, want none for the absent spelling", tc.name, vals)

@@ -226,10 +226,16 @@ func (h *header) ConnectionClose() bool {
 // read from a differently cased field belongs to that spelling, not to the
 // canonical one.
 func (h *header) synthesizedClose(includeFieldClose bool) bool {
-	// Only synthesise a canonical close when the caller reads canonically
-	// (not exact-case raw-header mode). The actual source does not matter: a
-	// set flag with no canonical field means the field is not on the wire.
-	return includeFieldClose && h.connectionClose
+	if !h.connectionClose {
+		return false
+	}
+	// Exact-case raw-header mode synthesizes a canonical close only for an
+	// explicitly stored canonical close with no field; a differently cased
+	// field stays under its own spelling.
+	if !includeFieldClose {
+		return h.canonicalClose && !hasConnectionCloseValue(h.h)
+	}
+	return true
 }
 
 // SetConnectionClose sets 'Connection: close' header.
@@ -268,6 +274,15 @@ func canonicalConnectionKey(key []byte, disableNormalizing bool) bool {
 // addNonCanonicalCloseKey records a spelling that owns a flag-only close.
 // Several differently cased fields can each contribute one, so every spelling
 // is kept rather than only the last one seen.
+func argKeyPresent(kv []argsKV, key []byte) bool {
+	for i := range kv {
+		if bytes.Equal(kv[i].key, key) {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *header) addNonCanonicalCloseKey(key []byte) {
 	for _, existing := range h.nonCanonicalCloseKeys {
 		if bytes.Equal(existing, key) {
@@ -1808,6 +1823,7 @@ func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 
 	h.copyTo(&dst.header)
 
+	dst.disableSpecialHeader = h.disableSpecialHeader
 	dst.method = append(dst.method, h.method...)
 	dst.requestURI = append(dst.requestURI, h.requestURI...)
 	dst.host = append(dst.host, h.host...)
@@ -2118,6 +2134,7 @@ func (h *ResponseHeader) del(key []byte) {
 		// With normalization off, the canonical switch above does not see a
 		// differently cased Connection field. Recompute from what survives so
 		// removing the last keep-alive restores the HTTP/1.0 default close.
+		hadKey := argKeyPresent(h.h, key) || argKeyPresent(h.trailerH, key)
 		h.h = delAllArgs(h.h, b2s(key))
 		h.trailerH = delAllArgs(h.trailerH, b2s(key))
 		canonicalDelete := canonicalConnectionKey(key, h.disableNormalizing)
@@ -2127,6 +2144,10 @@ func (h *ResponseHeader) del(key []byte) {
 		}
 		if h.removeNonCanonicalCloseKey(key) {
 			h.nonCanonicalClose = len(h.nonCanonicalCloseKeys) > 0
+		}
+		if !canonicalDelete && !hadKey {
+			// Nothing was removed, so a close from a non-field source stays.
+			return
 		}
 		closeField := hasConnectionCloseValue(h.h) || hasConnectionCloseValue(h.trailerH)
 		noHTTP11Close := bytes.Equal(h.Protocol(), strHTTP10) &&
