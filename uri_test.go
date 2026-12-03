@@ -737,6 +737,12 @@ func TestURIParse(t *testing.T) {
 	testURIParse(t, &u, "example.com", "/a.b.c?def=gkl#mnop",
 		"http://example.com/a.b.c?def=gkl#mnop", "example.com", "/a.b.c", "/a.b.c", "def=gkl", "mnop")
 
+	// an explicit empty fragment is preserved, like an explicit empty query
+	testURIParse(t, &u, "example.com", "/path#",
+		"http://example.com/path#", "example.com", "/path", "/path", "", "")
+	testURIParse(t, &u, "example.com", "/path?x=1#",
+		"http://example.com/path?x=1#", "example.com", "/path", "/path", "x=1", "")
+
 	// '?' and '#' in hash
 	testURIParse(t, &u, "example.com", "/foo#bar?baz=aaa#bbb",
 		"http://example.com/foo#bar?baz=aaa#bbb", "example.com", "/foo", "/foo", "", "bar?baz=aaa#bbb")
