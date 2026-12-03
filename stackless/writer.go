@@ -86,8 +86,8 @@ func (w *writer) Close() error {
 
 func (w *writer) Reset(dstW io.Writer) {
 	w.xw.Reset()
-	w.do(opReset) //nolint:errcheck
 	w.dstW = dstW
+	w.do(opReset) //nolint:errcheck
 }
 
 func (w *writer) do(op op) error {
@@ -101,6 +101,12 @@ func (w *writer) do(op op) error {
 			// Finish or discard the old stream before the writer is reused.
 			writerFunc(w)
 		}
+	}
+	if op == opReset {
+		// Keep any header written during Reset buffered until Write, Flush,
+		// or Close can flush it and report destination write errors,
+		// matching NewWriter.
+		return nil
 	}
 	err := w.err
 	if err != nil {

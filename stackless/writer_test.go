@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"testing"
@@ -174,5 +175,226 @@ func TestWriterHighLoad(t *testing.T) {
 	got, err := io.ReadAll(r)
 	if err != nil || string(got) != "second stream" {
 		t.Fatalf("decoded %q, %v; want only the second stream", got, err)
+	}
+}
+
+type preambleWriter struct {
+	dst io.Writer
+}
+
+func (p *preambleWriter) Write(b []byte) (int, error) {
+	return p.dst.Write(b)
+}
+
+func (p *preambleWriter) Flush() error {
+	return nil
+}
+
+func (p *preambleWriter) Close() error {
+	return nil
+}
+
+func (p *preambleWriter) Reset(w io.Writer) {
+	p.dst = w
+	_, _ = p.dst.Write([]byte("HDR:"))
+}
+
+func TestWriterResetUpdatesDestinationBeforeOpReset(t *testing.T) {
+	var first, second bytes.Buffer
+	w := NewWriter(&first, func(dst io.Writer) Writer {
+		_, _ = dst.Write([]byte("HDR:"))
+		return &preambleWriter{dst: dst}
+	})
+
+	if _, err := w.Write([]byte("one")); err != nil {
+		t.Fatalf("first Write returned %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("first Close returned %v", err)
+	}
+	if got := first.String(); got != "HDR:one" {
+		t.Fatalf("first = %q; want %q", got, "HDR:one")
+	}
+
+	w.Reset(&second)
+	if _, err := w.Write([]byte("two")); err != nil {
+		t.Fatalf("second Write returned %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("second Close returned %v", err)
+	}
+	if got := first.String(); got != "HDR:one" {
+		t.Fatalf("first corrupted by Reset: got %q; want %q", got, "HDR:one")
+	}
+	if got := second.String(); got != "HDR:two" {
+		t.Fatalf("second = %q; want %q", got, "HDR:two")
+	}
+
+	// Resetting from a nil initial destination must not panic.
+	var third bytes.Buffer
+	wNil := NewWriter(nil, func(dst io.Writer) Writer {
+		return &preambleWriter{dst: dst}
+	})
+	wNil.Reset(&third)
+	if _, err := wNil.Write([]byte("ok")); err != nil {
+		t.Fatalf("third Write returned %v", err)
+	}
+	if err := wNil.Close(); err != nil {
+		t.Fatalf("third Close returned %v", err)
+	}
+	if got := third.String(); got != "HDR:ok" {
+		t.Fatalf("third = %q; want %q", got, "HDR:ok")
+	}
+}
+
+type failFirstDst struct {
+	err    error
+	failed bool
+	buf    bytes.Buffer
+}
+
+func (d *failFirstDst) Write(p []byte) (int, error) {
+	if !d.failed {
+		d.failed = true
+		return 0, d.err
+	}
+	return d.buf.Write(p)
+}
+
+func TestWriterResetBuffersHeaderUntilWriteReportsDstError(t *testing.T) {
+	sentinel := errors.New("first dst write failed")
+	var first bytes.Buffer
+	w := NewWriter(&first, func(dst io.Writer) Writer {
+		_, _ = dst.Write([]byte("HDR:"))
+		return &preambleWriter{dst: dst}
+	})
+	if _, err := w.Write([]byte("one")); err != nil {
+		t.Fatalf("first Write returned %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("first Close returned %v", err)
+	}
+
+	dst := &failFirstDst{err: sentinel}
+	w.Reset(dst)
+	if dst.failed {
+		t.Fatalf("Reset flushed preamble to dst instead of buffering until Write/Flush/Close")
+	}
+	if _, err := w.Write([]byte("body")); !errors.Is(err, sentinel) {
+		t.Fatalf("Write after Reset returned %v; want %v", err, sentinel)
+	}
+	if dst.buf.Len() != 0 {
+		t.Fatalf("dst received %q after failed first write; want empty", dst.buf.String())
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close returned %v", err)
+	}
+}
+
+type partialAcceptWriter struct {
+	dst     io.Writer
+	failOne bool
+	err     error
+}
+
+func (p *partialAcceptWriter) Write(b []byte) (int, error) {
+	if p.failOne && len(b) >= 2 {
+		p.failOne = false
+		n, _ := p.dst.Write(b[:2])
+		return n, p.err
+	}
+	return p.dst.Write(b)
+}
+
+func (p *partialAcceptWriter) Flush() error {
+	return nil
+}
+
+func (p *partialAcceptWriter) Close() error {
+	return nil
+}
+
+func (p *partialAcceptWriter) Reset(w io.Writer) {
+	p.dst = w
+}
+
+func TestWriterPartialWriteErrorPreservesAcceptedPrefix(t *testing.T) {
+	sentinel := errors.New("partial write error")
+	var dst bytes.Buffer
+	w := NewWriter(&dst, func(dst io.Writer) Writer {
+		return &partialAcceptWriter{dst: dst, failOne: true, err: sentinel}
+	})
+
+	n, err := w.Write([]byte("abcd"))
+	if n != 2 || !errors.Is(err, sentinel) {
+		t.Fatalf("Write(\"abcd\") = (%d, %v); want (2, %v)", n, err, sentinel)
+	}
+	if n, err = w.Write([]byte("cd")); n != 2 || err != nil {
+		t.Fatalf("retry Write(\"cd\") = (%d, %v); want (2, nil)", n, err)
+	}
+	if err = w.Close(); err != nil {
+		t.Fatalf("Close returned %v", err)
+	}
+	if got := dst.String(); got != "abcd" {
+		t.Fatalf("dst = %q; want %q", got, "abcd")
+	}
+}
+
+type bufferedRejectWriter struct {
+	dst io.Writer
+	buf bytes.Buffer
+	err error
+}
+
+func (b *bufferedRejectWriter) Write(p []byte) (int, error) {
+	if bytes.Equal(p, []byte("bad")) {
+		if b.buf.Len() > 0 {
+			_, _ = b.dst.Write(b.buf.Bytes())
+			b.buf.Reset()
+		}
+		return 0, b.err
+	}
+	return b.buf.Write(p)
+}
+
+func (b *bufferedRejectWriter) Flush() error {
+	if b.buf.Len() == 0 {
+		return nil
+	}
+	_, err := b.dst.Write(b.buf.Bytes())
+	b.buf.Reset()
+	return err
+}
+
+func (b *bufferedRejectWriter) Close() error {
+	return b.Flush()
+}
+
+func (b *bufferedRejectWriter) Reset(w io.Writer) {
+	b.dst = w
+	b.buf.Reset()
+}
+
+func TestWriterWriteErrorPreservesBufferedEarlierWrite(t *testing.T) {
+	sentinel := errors.New("rejected write")
+	var dst bytes.Buffer
+	w := NewWriter(&dst, func(dst io.Writer) Writer {
+		return &bufferedRejectWriter{dst: dst, err: sentinel}
+	})
+
+	if n, err := w.Write([]byte("one")); n != 3 || err != nil {
+		t.Fatalf("Write(\"one\") = (%d, %v); want (3, nil)", n, err)
+	}
+	if n, err := w.Write([]byte("bad")); n != 0 || !errors.Is(err, sentinel) {
+		t.Fatalf("Write(\"bad\") = (%d, %v); want (0, %v)", n, err, sentinel)
+	}
+	if n, err := w.Write([]byte("two")); n != 3 || err != nil {
+		t.Fatalf("Write(\"two\") = (%d, %v); want (3, nil)", n, err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close returned %v", err)
+	}
+	if got := dst.String(); got != "onetwo" {
+		t.Fatalf("dst = %q; want %q", got, "onetwo")
 	}
 }
