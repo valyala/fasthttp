@@ -2101,7 +2101,7 @@ func TestHeaderSwapAllFields(t *testing.T) {
 		return &RequestHeader{
 			header: header{contentLength: 1}, method: []byte("a"), requestURI: []byte("b"), host: []byte("c"),
 			userAgent: []byte("d"), rawHeaders: []byte("e"), disableSpecialHeader: true, cookiesCollected: true,
-			userAgentSet: true,
+			cookieLines: []int{1, 1}, userAgentSet: true,
 		}
 	})
 	testHeaderSwapAllFields(t, (*ResponseHeader).Swap, func() *ResponseHeader {
@@ -4751,6 +4751,125 @@ func TestRequestHeaderPeekAll(t *testing.T) {
 	h.Add(HeaderTrailer, "foo")
 	expectRequestHeaderAll(t, h, "Content-Length", [][]byte{s2b("0")})
 	expectRequestHeaderAll(t, h, HeaderTrailer, [][]byte{s2b("Foo")})
+}
+
+func TestRequestHeaderPeekAllCookie(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	h.Add(HeaderCookie, "a=1")
+	h.Add(HeaderCookie, "b=2")
+	expectRequestHeaderAll(t, &h, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+
+	var parsed RequestHeader
+	br := bufio.NewReader(bytes.NewBufferString("GET / HTTP/1.1\r\nHost: example.com\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n"))
+	if err := parsed.Read(br); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// Reading a cookie collects them; PeekAll must still return one
+	// value per Cookie line, as it does for Set-Cookie (#2599).
+	if got := parsed.Cookie("a"); string(got) != "1" {
+		t.Fatalf("unexpected Cookie(a): %q", got)
+	}
+	expectRequestHeaderAll(t, &parsed, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+
+	// One line holding two cookies stays one value, before and after
+	// the cookies are collected: the semicolon separates cookies
+	// inside the line, it does not start a new one.
+	var single RequestHeader
+	br = bufio.NewReader(bytes.NewBufferString("GET / HTTP/1.1\r\nHost: example.com\r\nCookie: a=1; b=2\r\n\r\n"))
+	if err := single.Read(br); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	expectRequestHeaderAll(t, &single, HeaderCookie, [][]byte{s2b("a=1; b=2")})
+	if got := single.Cookie("a"); string(got) != "1" {
+		t.Fatalf("unexpected Cookie(a): %q", got)
+	}
+	expectRequestHeaderAll(t, &single, HeaderCookie, [][]byte{s2b("a=1; b=2")})
+
+	// A cookie set after collection joins the last line.
+	parsed.SetCookie("c", "3")
+	expectRequestHeaderAll(t, &parsed, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2; c=3")})
+
+	// Deleting a cookie drops the per-line grouping (the remaining
+	// cookies are reordered), so PeekAll falls back to one joined value.
+	var three RequestHeader
+	br = bufio.NewReader(bytes.NewBufferString("GET / HTTP/1.1\r\nHost: example.com\r\nCookie: a=1\r\nCookie: b=2\r\nCookie: c=3\r\n\r\n"))
+	if err := three.Read(br); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := three.Cookie("a"); string(got) != "1" {
+		t.Fatalf("unexpected Cookie(a): %q", got)
+	}
+	three.DelCookie("b")
+	expectRequestHeaderAll(t, &three, HeaderCookie, [][]byte{s2b("a=1; c=3")})
+
+	// Copying a header keeps the empty grouping known: adding the
+	// same two lines to the original and to the copy gives two values
+	// on both.
+	var src RequestHeader
+	src.Cookie("missing") // Collects on an empty header.
+	var dst RequestHeader
+	src.CopyTo(&dst)
+	src.Add(HeaderCookie, "a=1")
+	src.Add(HeaderCookie, "b=2")
+	dst.Add(HeaderCookie, "a=1")
+	dst.Add(HeaderCookie, "b=2")
+	expectRequestHeaderAll(t, &src, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+	expectRequestHeaderAll(t, &dst, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+
+	// Copying to a destination that previously held a cookie keeps
+	// the source grouping: the copy does not inherit the old one.
+	var csrc RequestHeader
+	csrc.SetCookie("x", "1")
+	csrc.DelCookie("x") // Clears the only cookie.
+	var cdst RequestHeader
+	cdst.Add(HeaderCookie, "old=1")
+	csrc.CopyTo(&cdst)
+	csrc.Add(HeaderCookie, "a=1")
+	csrc.Add(HeaderCookie, "b=2")
+	cdst.Add(HeaderCookie, "a=1")
+	cdst.Add(HeaderCookie, "b=2")
+	expectRequestHeaderAll(t, &csrc, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+	expectRequestHeaderAll(t, &cdst, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+
+	// Clearing all cookies leaves a known-empty grouping: the lines
+	// added afterwards are counted fresh, whichever way the cookies
+	// were cleared.
+	var clear1 RequestHeader
+	clear1.Add(HeaderCookie, "x=1")
+	clear1.DelCookie("x") // Removes the last cookie.
+	clear1.Add(HeaderCookie, "a=1")
+	clear1.Add(HeaderCookie, "b=2")
+	expectRequestHeaderAll(t, &clear1, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+
+	var clear2 RequestHeader
+	clear2.Add(HeaderCookie, "a=1")
+	clear2.Add(HeaderCookie, "b=2")
+	clear2.DelCookie("a")
+	clear2.DelAllCookies()
+	clear2.Add(HeaderCookie, "a=1")
+	clear2.Add(HeaderCookie, "b=2")
+	expectRequestHeaderAll(t, &clear2, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+
+	// Deleting the whole Cookie header resets the counts: the lines
+	// added afterwards are counted fresh.
+	var delh RequestHeader
+	delh.Add(HeaderCookie, "a=1")
+	delh.Add(HeaderCookie, "b=2")
+	delh.Del(HeaderCookie)
+	delh.Add(HeaderCookie, "a=1")
+	delh.Add(HeaderCookie, "b=2")
+	expectRequestHeaderAll(t, &delh, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+
+	// Deleting a name that is not there removes nothing, so the
+	// grouping stays: PeekAll is the same before and after.
+	var miss RequestHeader
+	miss.Add(HeaderCookie, "a=1")
+	miss.Add(HeaderCookie, "b=2")
+	expectRequestHeaderAll(t, &miss, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
+	miss.DelCookie("missing")
+	expectRequestHeaderAll(t, &miss, HeaderCookie, [][]byte{s2b("a=1"), s2b("b=2")})
 }
 
 func TestRequestHeaderPeekCanonical(t *testing.T) {
