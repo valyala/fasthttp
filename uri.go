@@ -1017,6 +1017,7 @@ func (u *URI) updateBytes(newURI, buf []byte) ([]byte, error) {
 	case '#':
 		// update only hash
 		u.SetHashBytes(newURI[1:])
+		u.forceHash = true
 		return append(buf[:0], u.FullURI()...), nil
 	default:
 		// update the last path part after the slash
