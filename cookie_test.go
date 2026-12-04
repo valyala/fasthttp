@@ -2,6 +2,7 @@ package fasthttp
 
 import (
 	"bufio"
+	"bytes"
 	"net/http"
 	"strings"
 	"testing"
@@ -1054,5 +1055,31 @@ func TestCookieTabValueNetHTTPInterop(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("net/http dropped response cookie written by fasthttp: %q", sb.String())
+	}
+}
+
+// The quoted emit must not cost Peek more allocations than a raw one.
+func TestCookieEdgeWhitespaceValuePeekAllocations(t *testing.T) {
+	var h RequestHeader
+	h.SetCookie("session", " leading")
+	n := testing.AllocsPerRun(100, func() {
+		if v := h.Peek("Cookie"); string(v) != `session=" leading"` {
+			t.Fatalf("unexpected cookie header: %q", v)
+		}
+	})
+	if n != 2 {
+		t.Fatalf("expecting 2 allocations for Peek, got %f", n)
+	}
+}
+
+// A long value ending in a tab must stay off the bytes.ContainsAny scan.
+func BenchmarkAppendCookieValueLongTabValue(b *testing.B) {
+	value := bytes.Repeat([]byte{'a'}, 4096)
+	value[len(value)-1] = '\t'
+	dst := make([]byte, 0, 4096+2)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = appendCookieValue(dst[:0], value)
 	}
 }
