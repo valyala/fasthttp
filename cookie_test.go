@@ -1042,6 +1042,7 @@ func TestCookieTabValueNetHTTPInterop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer resp.Body.Close()
 	found := false
 	for _, rc := range resp.Cookies() {
 		if rc.Name == "k" {
