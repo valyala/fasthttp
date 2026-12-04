@@ -229,11 +229,12 @@ func (h *header) synthesizedClose(includeFieldClose bool) bool {
 	if !h.connectionClose {
 		return false
 	}
-	// Exact-case raw-header mode synthesizes a canonical close only for an
-	// explicitly stored canonical close with no field; a differently cased
-	// field stays under its own spelling.
+	// Exact-case raw-header mode synthesizes a canonical close only when no
+	// field carries it; a differently cased field stays under its own
+	// spelling.
 	if !includeFieldClose {
-		return h.canonicalClose && !hasConnectionCloseValue(h.h)
+		return !hasConnectionCloseValue(h.h) &&
+			(h.canonicalClose || h.parserClose || h.http10Close || h.nonCanonicalClose)
 	}
 	return true
 }
@@ -2142,10 +2143,11 @@ func (h *ResponseHeader) del(key []byte) {
 		if canonicalDelete {
 			h.canonicalClose = false
 		}
-		if h.removeNonCanonicalCloseKey(key) {
+		removedNonCanonical := h.removeNonCanonicalCloseKey(key)
+		if removedNonCanonical {
 			h.nonCanonicalClose = len(h.nonCanonicalCloseKeys) > 0
 		}
-		if !canonicalDelete && !hadKey {
+		if !canonicalDelete && !hadKey && !removedNonCanonical {
 			// Nothing was removed, so a close from a non-field source stays.
 			return
 		}
@@ -2157,7 +2159,10 @@ func (h *ResponseHeader) del(key []byte) {
 			// later protocol upgrade can drop it.
 			h.http10Close = true
 		}
-		h.connectionClose = closeField || noHTTP11Close || h.parserClose ||
+		// A response with no declared length still ends at EOF; removing a
+		// keep-alive field must not hide that.
+		noCLClose := h.contentLength == -2 && !h.ConnectionUpgrade() && !h.mustSkipContentLength()
+		h.connectionClose = closeField || noHTTP11Close || noCLClose || h.parserClose ||
 			(canonicalClose && !canonicalDelete) || h.nonCanonicalClose
 		return
 	}

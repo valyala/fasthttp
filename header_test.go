@@ -1441,6 +1441,61 @@ func TestRequestHeaderRawModeBareCloseCanonicalStaysEmpty(t *testing.T) {
 	}
 }
 
+func TestRequestHeaderDisableSpecialHeaderHTTP10ReadCanonicalVisible(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	h.DisableSpecialHeader()
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.0\r\nHost: example.org\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("HTTP/1.0 without keep-alive should close by default")
+	}
+	if got := string(h.Peek("Connection")); got != "close" {
+		t.Fatalf("Peek(Connection) = %q, want close", got)
+	}
+	if vals := h.PeekAll("Connection"); len(vals) != 1 || string(vals[0]) != "close" {
+		t.Fatalf("PeekAll(Connection) = %q, want [close]", vals)
+	}
+}
+
+func TestResponseHeaderDelNoOpAndSpellingRemoval(t *testing.T) {
+	t.Parallel()
+
+	// A keep-alive field must not hide an EOF-delimited body once removed.
+	var kept ResponseHeader
+	kept.DisableNormalizing()
+	if err := kept.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\nconnection: keep-alive\r\n\r\nhello"))); err != nil {
+		t.Fatal(err)
+	}
+	kept.Del("connection")
+	if kept.ContentLength() != -2 {
+		t.Fatalf("ContentLength = %d, want -2", kept.ContentLength())
+	}
+	if !kept.ConnectionClose() {
+		t.Fatal("deleting keep-alive cleared the implicit close")
+	}
+	if !strings.Contains(string(kept.Header()), "Connection: close") {
+		t.Fatalf("close dropped from serialized header after removing keep-alive: %q", string(kept.Header()))
+	}
+
+	// Removing the recorded spelling of a consumed close is itself a delete.
+	var last ResponseHeader
+	last.DisableNormalizing()
+	if err := last.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nconnection: close\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	last.Del("connection")
+	if last.ConnectionClose() {
+		t.Fatal("deleting the last close spelling left the close set")
+	}
+	if strings.Contains(string(last.Header()), "Connection: close") {
+		t.Fatalf("close still on the wire after removing its spelling: %q", string(last.Header()))
+	}
+}
+
 func TestRequestHeaderDisableSpecialHeaderExplicitCloseCanonicalVisible(t *testing.T) {
 	t.Parallel()
 
