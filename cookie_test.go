@@ -989,3 +989,69 @@ func TestCookieEdgeWhitespaceValueRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected value after round trip: %q", c2.Value())
 	}
 }
+
+func TestCookieTabValueNetHTTPInterop(t *testing.T) {
+	t.Parallel()
+
+	// net/http trims a trailing tab from a raw value and still returns the
+	// cookie, so appendCookieValue keeps tab-carrying values raw: quoting
+	// them would hide the cookie from net/http entirely.
+
+	// Request side: Cookie header written by fasthttp, read by net/http.
+	var h RequestHeader
+	h.SetMethod(MethodGet)
+	h.SetRequestURI("/")
+	h.SetHost("example.com")
+	h.SetCookie("k", "id\t")
+	var sb strings.Builder
+	bw := bufio.NewWriter(&sb)
+	if err := h.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.ReadRequest(bufio.NewReader(strings.NewReader(sb.String())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ck, err := req.Cookie("k")
+	if err != nil {
+		t.Fatalf("net/http dropped request cookie written by fasthttp: %v", err)
+	}
+	if ck.Value != "id" {
+		t.Fatalf("unexpected net/http request cookie value: %q", ck.Value)
+	}
+
+	// Response side: Set-Cookie written by fasthttp, read by net/http.
+	var c Cookie
+	c.SetKey("k")
+	c.SetValue("id\t")
+	var rh ResponseHeader
+	rh.SetStatusCode(StatusOK)
+	rh.SetCookie(&c)
+	sb.Reset()
+	bw.Reset(&sb)
+	if err := rh.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(strings.NewReader(sb.String())), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, rc := range resp.Cookies() {
+		if rc.Name == "k" {
+			found = true
+			if rc.Value != "id" {
+				t.Fatalf("unexpected net/http response cookie value: %q", rc.Value)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("net/http dropped response cookie written by fasthttp: %q", sb.String())
+	}
+}
