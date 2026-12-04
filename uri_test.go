@@ -205,6 +205,7 @@ func TestURIUpdate(t *testing.T) {
 
 	// hash
 	testURIUpdate(t, "http://example.com/#fragment1", "#fragment2", "http://example.com/#fragment2")
+	testURIUpdate(t, "http://example.com/path#old", "#", "http://example.com/path#")
 
 	// uri without scheme
 	testURIUpdate(t, "https://example.net/dir/path1.html", "//example.com/dir/path2.html", "https://example.com/dir/path2.html")
