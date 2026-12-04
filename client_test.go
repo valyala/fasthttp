@@ -10859,7 +10859,7 @@ func TestClientDoTimeout_TLSHandshakeTimeout_ReturnsErrTimeout(t *testing.T) {
 	req.SetRequestURI("https://" + ln.Addr().String() + "/tls-timeout")
 
 	start := time.Now()
-	err = hc.DoTimeout(&req, &resp, 20*time.Millisecond)
+	err = hc.DoTimeout(&req, &resp, 150*time.Millisecond)
 	elapsed := time.Since(start)
 
 	if err == nil {
@@ -10868,8 +10868,8 @@ func TestClientDoTimeout_TLSHandshakeTimeout_ReturnsErrTimeout(t *testing.T) {
 	if !errors.Is(err, ErrTimeout) {
 		t.Fatalf("expected ErrTimeout for DoTimeout without context, got %v (%T)", err, err)
 	}
-	if elapsed >= 150*time.Millisecond {
-		t.Fatalf("expected timeout in ~20ms, took %v", elapsed)
+	if elapsed >= time.Second {
+		t.Fatalf("expected timeout in ~150ms, took %v", elapsed)
 	}
 
 	// Test Client level DoTimeout as well.
@@ -10880,12 +10880,17 @@ func TestClientDoTimeout_TLSHandshakeTimeout_ReturnsErrTimeout(t *testing.T) {
 	var resp2 Response
 	req2.SetRequestURI("https://" + ln.Addr().String() + "/client-tls-timeout")
 
-	err2 := c.DoTimeout(&req2, &resp2, 20*time.Millisecond)
+	start2 := time.Now()
+	err2 := c.DoTimeout(&req2, &resp2, 150*time.Millisecond)
+	elapsed2 := time.Since(start2)
 	if err2 == nil {
 		t.Fatal("expected Client.DoTimeout to fail on stalled TLS handshake")
 	}
 	if !errors.Is(err2, ErrTimeout) {
 		t.Fatalf("expected ErrTimeout for Client.DoTimeout, got %v (%T)", err2, err2)
+	}
+	if elapsed2 >= time.Second {
+		t.Fatalf("expected Client.DoTimeout in ~150ms, took %v", elapsed2)
 	}
 }
 
