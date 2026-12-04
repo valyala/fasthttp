@@ -32,6 +32,14 @@ var ErrNilConnection = errors.New("fasthttp: nil connection")
 // whose deadline updates have been disabled (such as a timed-out handler's context).
 var ErrDeadlineUpdatesDisabled = errors.New("fasthttp: deadline updates disabled")
 
+// zeroReader zeroes every byte of the buffer it is asked to read into.
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), io.EOF
+}
+
 // ServeConn serves HTTP requests from the given connection
 // using the given handler.
 //
@@ -3389,7 +3397,26 @@ func acquireReader(ctx *RequestCtx) *bufio.Reader {
 }
 
 func releaseReader(s *Server, r *bufio.Reader) {
+	wipeReaderPool(r)
 	s.readerPool.Put(r)
+}
+
+// wipeReaderPool zeroes the reader's whole backing buffer before it goes
+// back to the pool, using only the public bufio API.
+//
+// Reset drops the buffered data and rewinds the positions to 0, so the fill
+// triggered by Peek passes buf[0:] — the entire backing array — to
+// zeroReader.Read, which clears it. This covers consumed bytes and bytes
+// from earlier fills beyond the current window, not just buf[:w].
+// The real source is never read: Reset replaces it before the fill.
+func wipeReaderPool(r *bufio.Reader) {
+	// Reset drops buffered data and rewinds r/w to 0, so the fill triggered
+	// by Peek passes buf[0:] — the whole backing array — to zeroReader.Read.
+	r.Reset(zeroReader{})
+	_, _ = r.Peek(1)
+	// Leave the reader empty and holding no reference to the connection.
+	// acquireReader always Reset()s to the new conn before use.
+	r.Reset(zeroReader{})
 }
 
 func acquireWriter(ctx *RequestCtx) *bufio.Writer {
@@ -3407,7 +3434,18 @@ func acquireWriter(ctx *RequestCtx) *bufio.Writer {
 }
 
 func releaseWriter(s *Server, w *bufio.Writer) {
+	wipeWriterPool(w)
 	s.writerPool.Put(w)
+}
+
+func wipeWriterPool(w *bufio.Writer) {
+	// Reset rewinds n to 0, so AvailableBuffer's capacity covers the whole
+	// backing array — including bytes of earlier, already flushed responses.
+	// AvailableBuffer returns a zero-length slice (it is meant for append),
+	// so reslice to cap before clearing.
+	w.Reset(io.Discard)
+	buf := w.AvailableBuffer()
+	clear(buf[:cap(buf)])
 }
 
 func (s *Server) acquireCtx(c net.Conn) (ctx *RequestCtx) {
