@@ -550,10 +550,12 @@ func appendCookiePart(dst, key, value []byte) []byte {
 // the cookie would be silently changed or, for a whitespace-only value,
 // dropped. Values containing '"' or '\' are left raw: they cannot come from
 // a parse (validCookieValue rejects them) and quoting them would nest.
+// Values containing a tab are left raw too: net/http trims the tab and still
+// returns the cookie, while a quoted tab value is rejected outright.
 func appendCookieValue(dst, value []byte) []byte {
 	if len(value) > 0 &&
 		(value[0] == ' ' || value[0] == '\t' || value[len(value)-1] == ' ' || value[len(value)-1] == '\t') &&
-		!bytes.ContainsAny(value, `"\\`) {
+		!bytes.ContainsAny(value, "\"\\\t") {
 		dst = append(dst, '"')
 		dst = append(dst, value...)
 		return append(dst, '"')
