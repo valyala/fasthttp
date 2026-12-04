@@ -552,10 +552,15 @@ func appendCookiePart(dst, key, value []byte) []byte {
 // a parse (validCookieValue rejects them) and quoting them would nest.
 // Values containing a tab are left raw too: net/http trims the tab and still
 // returns the cookie, while a quoted tab value is rejected outright.
+// Only spaces gate the scan: a tab edge already fails bytes.ContainsAny, so
+// gating on it would scan long tab-carrying values for nothing.
 func appendCookieValue(dst, value []byte) []byte {
 	if len(value) > 0 &&
-		(value[0] == ' ' || value[0] == '\t' || value[len(value)-1] == ' ' || value[len(value)-1] == '\t') &&
+		(value[0] == ' ' || value[len(value)-1] == ' ') &&
 		!bytes.ContainsAny(value, "\"\\\t") {
+		// Grow once for the value and both quotes, so a Peek on the header
+		// stays at the allocations a raw value needs.
+		dst = slices.Grow(dst, len(value)+2)
 		dst = append(dst, '"')
 		dst = append(dst, value...)
 		return append(dst, '"')
