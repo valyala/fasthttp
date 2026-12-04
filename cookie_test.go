@@ -958,3 +958,34 @@ func TestCookieParseTrimsTabs(t *testing.T) {
 		t.Errorf("unexpected request cookie value: %q", v)
 	}
 }
+
+func TestCookieEdgeWhitespaceValueRoundTrip(t *testing.T) {
+	// A quoted value keeps its inner edge whitespace through the parser, so
+	// the emitter must quote it back: a raw emit would be trimmed on the
+	// next parse, changing the value or dropping a whitespace-only cookie.
+	var h RequestHeader
+	h.Set("Cookie", `k=" b"; " "`)
+	out := string(h.peek(strCookie))
+	kv := parseRequestCookies(nil, []byte(out))
+	if len(kv) != 2 {
+		t.Fatalf("expected 2 cookies after round trip, got %d: %q -> %v", len(kv), out, kv)
+	}
+	if string(kv[0].key) != "k" || string(kv[0].value) != " b" {
+		t.Fatalf("unexpected first cookie: %q -> %q=%q", out, kv[0].key, kv[0].value)
+	}
+	if len(kv[1].key) != 0 || string(kv[1].value) != " " {
+		t.Fatalf("whitespace-only nameless cookie lost: %q -> %q=%q", out, kv[1].key, kv[1].value)
+	}
+
+	var c Cookie
+	if err := c.ParseBytes([]byte(`k=" b"; Path=/`)); err != nil {
+		t.Fatal(err)
+	}
+	var c2 Cookie
+	if err := c2.ParseBytes(c.Cookie()); err != nil {
+		t.Fatalf("re-parse of %q failed: %v", c.Cookie(), err)
+	}
+	if string(c2.Value()) != " b" {
+		t.Fatalf("unexpected value after round trip: %q", c2.Value())
+	}
+}
