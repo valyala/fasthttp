@@ -3389,7 +3389,17 @@ func acquireReader(ctx *RequestCtx) *bufio.Reader {
 }
 
 func releaseReader(s *Server, r *bufio.Reader) {
+	wipeReaderPool(r)
 	s.readerPool.Put(r)
+}
+
+func wipeReaderPool(r *bufio.Reader) {
+	n := r.Buffered()
+	if n == 0 {
+		return
+	}
+	b, _ := r.Peek(n)
+	clear(b)
 }
 
 func acquireWriter(ctx *RequestCtx) *bufio.Writer {
@@ -3407,7 +3417,17 @@ func acquireWriter(ctx *RequestCtx) *bufio.Writer {
 }
 
 func releaseWriter(s *Server, w *bufio.Writer) {
+	wipeWriterPool(w)
 	s.writerPool.Put(w)
+}
+
+func wipeWriterPool(w *bufio.Writer) {
+	if w.Buffered() > 0 {
+		w.Reset(io.Discard)
+	}
+
+	buf := w.AvailableBuffer()
+	clear(buf[:cap(buf)])
 }
 
 func (s *Server) acquireCtx(c net.Conn) (ctx *RequestCtx) {
