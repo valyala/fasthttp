@@ -10121,6 +10121,69 @@ func TestClientDoContext_StreamBodyCancellationDiscardConn(t *testing.T) {
 	}
 }
 
+func TestClientDoContext_StreamBodyCancellationCloseDelimited(t *testing.T) {
+	t.Parallel()
+
+	pc := fasthttputil.NewPipeConns()
+	defer pc.Close()
+
+	serverDone := make(chan struct{})
+	serverRelease := make(chan struct{})
+	defer func() {
+		close(serverRelease)
+		<-serverDone
+	}()
+
+	go func() {
+		defer close(serverDone)
+		br := bufio.NewReader(pc.Conn2())
+		var sreq Request
+		if err := sreq.Read(br); err != nil {
+			return
+		}
+		_, _ = pc.Conn2().Write([]byte("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfirst"))
+		<-serverRelease
+	}()
+
+	client := &HostClient{
+		Addr:                      "pipe",
+		MaxIdemponentCallAttempts: 1,
+		Dial: func(addr string) (net.Conn, error) {
+			return pc.Conn1(), nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var req Request
+	var resp Response
+	req.SetRequestURI("http://pipe/stream-close-delimited")
+	resp.StreamBody = true
+
+	if err := client.DoContext(ctx, &req, &resp); err != nil {
+		t.Fatalf("unexpected error on DoContext: %v", err)
+	}
+	defer func() {
+		_ = resp.CloseBodyStream()
+	}()
+
+	buf := make([]byte, len("first"))
+	if _, err := io.ReadFull(resp.BodyStream(), buf); err != nil {
+		t.Fatalf("unexpected error reading initial chunk: %v", err)
+	}
+	if string(buf) != "first" {
+		t.Fatalf("unexpected initial chunk: %q", buf)
+	}
+
+	cancel()
+
+	rest, err := io.ReadAll(resp.BodyStream())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on close-delimited stream cancellation, got err=%v body=%q", err, rest)
+	}
+}
+
 func TestClientDo_RequestTimeoutPreserved(t *testing.T) {
 	t.Parallel()
 
@@ -10825,41 +10888,26 @@ func TestClientDoContext_DialContextPrecedence(t *testing.T) {
 func TestClientDoTimeout_TLSHandshakeTimeout_ReturnsErrTimeout(t *testing.T) {
 	t.Parallel()
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to listen: %v", err)
-	}
-	defer ln.Close()
+	// HostClient with WriteTimeout unset (0), IsTLS enabled, and an already-connected socket.
+	pc1 := fasthttputil.NewPipeConns()
+	defer pc1.Close()
 
-	serverStopCh := make(chan struct{})
-	defer close(serverStopCh)
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			// Hold the connection open without reading or writing anything (simulates stalled TLS peer).
-			go func(c net.Conn) {
-				defer c.Close()
-				<-serverStopCh
-			}(conn)
-		}
-	}()
-
-	// HostClient with WriteTimeout unset (0) and IsTLS enabled.
 	hc := &HostClient{
-		Addr:      ln.Addr().String(),
-		IsTLS:     true,
-		TLSConfig: &tls.Config{InsecureSkipVerify: true},
+		Addr:                      "example.com:443",
+		IsTLS:                     true,
+		TLSConfig:                 &tls.Config{InsecureSkipVerify: true},
+		MaxIdemponentCallAttempts: 1,
+		Dial: func(addr string) (net.Conn, error) {
+			return pc1.Conn1(), nil
+		},
 	}
 
 	var req Request
 	var resp Response
-	req.SetRequestURI("https://" + ln.Addr().String() + "/tls-timeout")
+	req.SetRequestURI("https://example.com/tls-timeout")
 
 	start := time.Now()
-	err = hc.DoTimeout(&req, &resp, 150*time.Millisecond)
+	err := hc.DoTimeout(&req, &resp, 50*time.Millisecond)
 	elapsed := time.Since(start)
 
 	if err == nil {
@@ -10869,19 +10917,26 @@ func TestClientDoTimeout_TLSHandshakeTimeout_ReturnsErrTimeout(t *testing.T) {
 		t.Fatalf("expected ErrTimeout for DoTimeout without context, got %v (%T)", err, err)
 	}
 	if elapsed >= time.Second {
-		t.Fatalf("expected timeout in ~150ms, took %v", elapsed)
+		t.Fatalf("expected timeout in ~50ms, took %v", elapsed)
 	}
 
-	// Test Client level DoTimeout as well.
+	// Test Client level DoTimeout as well with an already-connected socket.
+	pc2 := fasthttputil.NewPipeConns()
+	defer pc2.Close()
+
 	c := &Client{
-		TLSConfig: &tls.Config{InsecureSkipVerify: true},
+		TLSConfig:                 &tls.Config{InsecureSkipVerify: true},
+		MaxIdemponentCallAttempts: 1,
+		Dial: func(addr string) (net.Conn, error) {
+			return pc2.Conn1(), nil
+		},
 	}
 	var req2 Request
 	var resp2 Response
-	req2.SetRequestURI("https://" + ln.Addr().String() + "/client-tls-timeout")
+	req2.SetRequestURI("https://example.com/client-tls-timeout")
 
 	start2 := time.Now()
-	err2 := c.DoTimeout(&req2, &resp2, 150*time.Millisecond)
+	err2 := c.DoTimeout(&req2, &resp2, 50*time.Millisecond)
 	elapsed2 := time.Since(start2)
 	if err2 == nil {
 		t.Fatal("expected Client.DoTimeout to fail on stalled TLS handshake")
@@ -10890,7 +10945,7 @@ func TestClientDoTimeout_TLSHandshakeTimeout_ReturnsErrTimeout(t *testing.T) {
 		t.Fatalf("expected ErrTimeout for Client.DoTimeout, got %v (%T)", err2, err2)
 	}
 	if elapsed2 >= time.Second {
-		t.Fatalf("expected Client.DoTimeout in ~150ms, took %v", elapsed2)
+		t.Fatalf("expected Client.DoTimeout in ~50ms, took %v", elapsed2)
 	}
 }
 
@@ -11341,6 +11396,57 @@ func TestHostClientDoContext_TLSGetClientCertificateCancel(t *testing.T) {
 	err = dialOnlyClient.DoContext(context.Background(), &dialOnlyReq, &dialOnlyResp)
 	if !errors.Is(err, ErrTimeout) {
 		t.Fatalf("DialContext returning tls.Client with nil hc.TLSConfig: expected ErrTimeout, got %v", err)
+	}
+
+	errCertLookup := errors.New("client cert lookup failed")
+	for _, tc := range []struct {
+		name         string
+		writeTimeout time.Duration
+		useDoContext bool
+	}{
+		{
+			name:         "Do_WriteTimeout1s",
+			writeTimeout: time.Second,
+			useDoContext: false,
+		},
+		{
+			name:         "DoContext_LazyHandshake",
+			writeTimeout: 0,
+			useDoContext: true,
+		},
+	} {
+		lookupClient := &HostClient{
+			Addr:                      ln.Addr().String(),
+			IsTLS:                     true,
+			WriteTimeout:              tc.writeTimeout,
+			MaxIdemponentCallAttempts: 1,
+			TLSConfig: &tls.Config{
+				InsecureSkipVerify: true,
+				GetClientCertificate: func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+					lookupCtx, lookupCancel := context.WithTimeout(info.Context(), 5*time.Millisecond)
+					defer lookupCancel()
+					<-lookupCtx.Done()
+					return nil, fmt.Errorf("%w: %w", errCertLookup, lookupCtx.Err())
+				},
+			},
+		}
+
+		var lookupReq Request
+		var lookupResp Response
+		lookupReq.SetRequestURI("https://" + ln.Addr().String() + "/client-cert-lookup-deadline")
+
+		var lookupErr error
+		if tc.useDoContext {
+			lookupErr = lookupClient.DoContext(context.Background(), &lookupReq, &lookupResp)
+		} else {
+			lookupErr = lookupClient.Do(&lookupReq, &lookupResp)
+		}
+		if !errors.Is(lookupErr, errCertLookup) {
+			t.Fatalf("%s: expected wrapped lookup error %v, got %v", tc.name, errCertLookup, lookupErr)
+		}
+		if errors.Is(lookupErr, ErrTLSHandshakeTimeout) || errors.Is(lookupErr, ErrTimeout) {
+			t.Fatalf("%s: expected lookup error without timeout mapping, got %v", tc.name, lookupErr)
+		}
 	}
 
 	_ = ln.Close()
