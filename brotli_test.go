@@ -269,6 +269,43 @@ func TestBrotliTruncatedInput(t *testing.T) {
 	}
 }
 
+func TestBrotliLimitRejectsOversizedBlockHeader(t *testing.T) {
+	t.Parallel()
+
+	// This header declares a 16 MiB block. The compressed commands are
+	// missing, so only a decoder that checks the header can report the limit.
+	var req Request
+	req.Header.SetContentEncoding("br")
+	req.SetBody([]byte{0x9f, 0xff, 0xff, 0xff, 0x20})
+	if _, err := req.BodyUncompressedWithLimit(1024); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("expected ErrBodyTooLarge for oversized block, got %v", err)
+	}
+}
+
+func TestBrotliAlternatingLimits(t *testing.T) {
+	t.Parallel()
+
+	// Readers are pooled by their limit rounded up to a power of two, so
+	// 4095 and 4096 share readers and the exact limit must still hold.
+	body := createFixedBody(4096)
+	compressed := AppendBrotliBytes(nil, body)
+	for range 3 {
+		for _, tc := range []struct {
+			limit    int
+			tooLarge bool
+		}{{4096, false}, {4095, true}, {0, false}, {4097, false}} {
+			got, err := AppendUnbrotliBytesWithLimit(nil, compressed, tc.limit)
+			if tc.tooLarge {
+				if !errors.Is(err, ErrBodyTooLarge) {
+					t.Fatalf("limit %d: expected ErrBodyTooLarge, got %v", tc.limit, err)
+				}
+			} else if err != nil || !bytes.Equal(got, body) {
+				t.Fatalf("limit %d: unexpected error %v", tc.limit, err)
+			}
+		}
+	}
+}
+
 func TestBrotliExcessiveInputBodyTooLarge(t *testing.T) {
 	t.Parallel()
 

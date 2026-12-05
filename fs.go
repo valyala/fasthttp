@@ -278,10 +278,16 @@ type PathRewriteFunc func(ctx *RequestCtx) []byte
 //     Resulting path: "/img.aaa.com/123/456.jpg"
 func NewVHostPathRewriter(slashesCount int) PathRewriteFunc {
 	return func(ctx *RequestCtx) []byte {
-		path := stripLeadingSlashes(ctx.Path(), slashesCount)
-		// On Windows ctx.Path() may keep a '..' segment, e.g. from `/a/..\../`.
-		// Return it unchanged so FS rejects it instead of letting the second
-		// normalization below remove the host segment.
+		path := ctx.Path()
+		clientSlash := len(path) > 0 && path[len(path)-1] == '/'
+		path = stripLeadingSlashes(path, slashesCount)
+		if len(path) == 0 {
+			// Only a directory may be served for the host itself. Tell FS
+			// when the client didn't send this slash, so that it redirects.
+			path = strSlash
+			ctx.pathRewriteAddedSlash = !clientSlash
+		}
+		// Leave parent segments for FS to reject before prepending the host.
 		if hasDotDotPathSegment(path) {
 			return path
 		}
@@ -359,7 +365,8 @@ func pathRewriteKeepsURI(f PathRewriteFunc) bool {
 }
 
 // FS represents settings for request handler serving static files
-// from the local filesystem.
+// from the local filesystem. On Windows, the default filesystem rejects names
+// ending in a space or period to prevent access under an alternate spelling.
 //
 // It is prohibited copying FS values. Create new values instead.
 type FS struct {
@@ -1490,6 +1497,9 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	// uriSchemeHost, uriPath and uriQuery are the parts of ctx.URI() as FS
 	// got it, for a redirect. They stay nil while ctx.URI() keeps them.
 	var path, uriSchemeHost, uriPath, uriQuery []byte
+	// addedSlash is set when NewVHostPathRewriter ended the path with a slash
+	// that the client didn't send.
+	var addedSlash bool
 	switch {
 	case h.pathRewrite == nil:
 		path = ctx.Path()
@@ -1506,7 +1516,9 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		m := len(b.B)
 		b.B = u.appendQueryString(b.B)
 		uriSchemeHost, uriPath, uriQuery = b.B[:n], b.B[n:m], b.B[m:]
+		ctx.pathRewriteAddedSlash = false
 		path = h.pathRewrite(ctx)
+		addedSlash = ctx.pathRewriteAddedSlash
 	}
 	hasTrailingSlash := len(path) > 0 && path[len(path)-1] == '/'
 
@@ -1515,20 +1527,17 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		h.sendError(ctx, "Are you a hacker?", StatusBadRequest)
 		return
 	}
-	// Prevent request paths from reaching NTFS alternate data streams through
-	// the default osFS. Custom filesystems may define their own colon syntax.
-	if _, ok := h.filesystem.(*osFS); ok && hasWindowsReservedPathColon(path, h.root == "") {
-		ctx.Logger().Printf("cannot serve path with a Windows-reserved ':' character: %q", path)
+	// Custom filesystems define their own path syntax.
+	if _, ok := h.filesystem.(*osFS); ok && hasWindowsReservedPath(path, h.root == "") {
+		ctx.Logger().Printf("cannot serve Windows-reserved path: %q", path)
 		h.sendError(ctx, "Forbidden", StatusForbidden)
 		return
 	}
 
 	// Rewritten paths bypass ctx.Path()'s normalization, so they must be
-	// checked for '..' segments here. On Windows every path is checked
-	// regardless: ctx.Path() normalization only treats '/' as a separator,
-	// so backslash traversal such as `\..\` and `\../` survives it and
-	// filepath.FromSlash later turns it into a real parent-directory jump
-	// (https://github.com/valyala/fasthttp/issues/1691).
+	// checked for '..' segments here. On Windows also check normalized paths
+	// before handing them to a filesystem that accepts both separators.
+	// See https://github.com/valyala/fasthttp/issues/1691.
 	if h.pathRewrite != nil || filepath.Separator == '\\' {
 		if hasDotDotPathSegment(path) {
 			ctx.Logger().Printf("cannot serve path with '..' path segment due to security reasons: %q", path)
@@ -1584,18 +1593,39 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 			cacheKey = kb.B
 		}
 	}
-
-	ff, ok := h.cacheManager.GetFileFromCache(fileCacheKind, cacheKey)
+	// NewVHostPathRewriter keeps a slash after the host when nothing else is
+	// left. Redirect a client that didn't send it, even if the index is cached.
+	var ff *fsFile
+	var ok bool
+	if hasTrailingSlash && addedSlash {
+		clientSlash = false
+	} else {
+		ff, ok = h.cacheManager.GetFileFromCache(fileCacheKind, cacheKey)
+	}
 	if !ok {
 		filePath := h.pathToFilePath(path, hasTrailingSlash)
 
 		var err error
-		ff, err = h.openFSFile(filePath, mustCompress, fileEncoding)
-		if mustCompress && err == errNoCreatePermission {
-			ctx.Logger().Printf("insufficient permissions for saving compressed file for %q. Serving uncompressed file. "+
-				"Allow write access to the directory with this file in order to improve fasthttp performance", filePath)
-			mustCompress = false
+		if hasTrailingSlash && len(path) > 1 {
+			// A slash after a name requires a directory, even if a compressed
+			// copy of a regular file exists. FS.Root itself may be a file.
+			var info fs.FileInfo
+			info, err = fs.Stat(h.filesystem, filePath)
+			if err == nil {
+				if info.IsDir() {
+					err = errDirIndexRequired
+				} else {
+					err = fs.ErrNotExist
+				}
+			}
+		} else {
 			ff, err = h.openFSFile(filePath, mustCompress, fileEncoding)
+			if mustCompress && err == errNoCreatePermission {
+				ctx.Logger().Printf("insufficient permissions for saving compressed file for %q. Serving uncompressed file. "+
+					"Allow write access to the directory with this file in order to improve fasthttp performance", filePath)
+				mustCompress = false
+				ff, err = h.openFSFile(filePath, mustCompress, fileEncoding)
+			}
 		}
 
 		if errors.Is(err, errDirIndexRequired) {

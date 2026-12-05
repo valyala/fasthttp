@@ -2931,21 +2931,37 @@ func TestClientGetWithBody(t *testing.T) {
 func TestClientURLAuth(t *testing.T) {
 	t.Parallel()
 
-	cases := map[string]string{
-		"user:pass@":    "Basic dXNlcjpwYXNz",
-		"user:p%40ss@":  "Basic dXNlcjpwQHNz",
-		"us%20er:pass@": "Basic dXMgZXI6cGFzcw==",
-		"foo:@":         "Basic Zm9vOg==",
-		":@":            "",
-		"@":             "",
-		"":              "",
+	cases := []struct{ userinfo, want string }{
+		{"user:pass@", "Basic dXNlcjpwYXNz"},
+		{"", ""},
+		{"user:p%40ss@", "Basic dXNlcjpwQHNz"},
+		{"us%20er:pass@", "Basic dXMgZXI6cGFzcw=="},
+		{"foo:@", "Basic Zm9vOg=="},
+		{":@", ""},
+		{"@", ""},
 	}
 
-	ch := make(chan string, 1)
 	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
 	s := &Server{
 		Handler: func(ctx *RequestCtx) {
-			ch <- string(ctx.Request.Header.Peek(HeaderAuthorization))
+			auth := ctx.Request.Header.Peek(HeaderAuthorization)
+			switch string(ctx.Path()) {
+			case "/start":
+				ctx.Redirect("http://sub.example.com/trusted", StatusFound)
+			case "/trusted":
+				if len(auth) != 0 {
+					t.Errorf("absolute redirect received authorization %q", auth)
+				}
+				ctx.Redirect("http://other.example/untrusted", StatusFound)
+			case "/untrusted":
+				if len(auth) != 0 {
+					t.Errorf("untrusted redirect received authorization %q", auth)
+				}
+				ctx.Redirect("http://example.com/end", StatusFound)
+			default:
+				ctx.SetBody(auth)
+			}
 		},
 	}
 	go s.Serve(ln) //nolint:errcheck
@@ -2954,19 +2970,21 @@ func TestClientURLAuth(t *testing.T) {
 			return ln.Dial()
 		},
 	}
-	for up, expected := range cases {
-		req := AcquireRequest()
-		req.Header.SetMethod(MethodGet)
-		req.SetRequestURI("http://" + up + "example.com/foo/bar")
-		if err := c.Do(req, nil); err != nil {
+	var req Request
+	var resp Response
+	for i, tc := range cases {
+		req.SetRequestURI(fmt.Sprintf("http://%shost%d.example/foo/bar", tc.userinfo, i))
+		if err := c.Do(&req, &resp); err != nil {
 			t.Fatal(err)
 		}
-
-		val := <-ch
-
-		if val != expected {
-			t.Fatalf("wrong %q header: %q expected %q", HeaderAuthorization, val, expected)
+		if got := string(resp.Body()); got != tc.want {
+			t.Fatalf("request %d: got authorization %q, want %q", i, got, tc.want)
 		}
+	}
+
+	status, body, err := c.Get(nil, "http://user:pass@example.com/start")
+	if err != nil || status != StatusOK || len(body) != 0 {
+		t.Fatalf("return redirect: got status %d, authorization %q, error %v", status, body, err)
 	}
 }
 
@@ -5221,6 +5239,7 @@ func TestClientStreamingRedirectsReuseConnection(t *testing.T) {
 			dialCount.Add(1)
 			return net.Dial("tcp", addr)
 		},
+		MaxConns:           1,
 		StreamResponseBody: true,
 	}
 	t.Cleanup(client.CloseIdleConnections)
@@ -5243,6 +5262,90 @@ func TestClientStreamingRedirectsReuseConnection(t *testing.T) {
 	}
 	if got := dialCount.Load(); got != 1 {
 		t.Fatalf("redirect responses prevented connection reuse: got %d dials", got)
+	}
+
+	// A caller may discard the response when DoRedirects returns an error.
+	for range 2 {
+		req.SetRequestURI(server.URL + "/first")
+		var failed Response
+		if err := client.DoRedirects(&req, &failed, 0); !errors.Is(err, ErrTooManyRedirects) {
+			t.Fatalf("expected redirect limit error, got %v", err)
+		}
+	}
+}
+
+func TestClientsRejectInvalidURI(t *testing.T) {
+	t.Parallel()
+
+	dial := func(string) (net.Conn, error) {
+		return nil, errors.New("unexpected dial")
+	}
+	hc := &HostClient{Addr: "localhost:80", Dial: dial}
+	c := &Client{Dial: dial}
+	pc := &PipelineClient{Addr: "localhost:80", Dial: dial}
+	for name, do := range map[string]func(*Request, *Response) error{
+		"client":   c.Do,
+		"host":     hc.Do,
+		"pipeline": pc.Do,
+		"pipeline deadline": func(req *Request, resp *Response) error {
+			return pc.DoDeadline(req, resp, time.Now().Add(time.Second))
+		},
+		"redirects": func(req *Request, resp *Response) error {
+			return hc.DoRedirects(req, resp, 1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var req Request
+			req.Header.SetHost("shop.example:x")
+			req.SetRequestURI("/public/page?id=1")
+			if err := do(&req, nil); err == nil || !strings.Contains(err.Error(), "invalid port") {
+				t.Fatalf("expected invalid port error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestPipelineClientKeepsRequestTarget(t *testing.T) {
+	t.Parallel()
+
+	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
+	s := &Server{
+		Handler: func(ctx *RequestCtx) {
+			ctx.Write(ctx.Request.Header.RequestURI()) //nolint:errcheck
+		},
+	}
+	go s.Serve(ln) //nolint:errcheck
+
+	pc := &PipelineClient{
+		Addr: "example.com:80",
+		Dial: func(string) (net.Conn, error) { return ln.Dial() },
+	}
+	// Checking the URI before queueing must not rebuild a request target
+	// that Request.Write would send as it is.
+	for _, tc := range []struct{ method, target string }{
+		{MethodGet, "/art/a%2Fb"},
+		{MethodGet, "http://example.com/resource"},
+		{MethodOptions, "*"},
+	} {
+		for name, do := range map[string]func(*Request, *Response) error{
+			"do": pc.Do,
+			"timeout": func(req *Request, resp *Response) error {
+				return pc.DoTimeout(req, resp, time.Second)
+			},
+		} {
+			var req Request
+			var resp Response
+			req.Header.SetMethod(tc.method)
+			req.Header.SetHost("example.com")
+			req.Header.SetRequestURI(tc.target)
+			if err := do(&req, &resp); err != nil {
+				t.Fatalf("%s %s %q: %v", name, tc.method, tc.target, err)
+			}
+			if got := string(resp.Body()); got != tc.target {
+				t.Fatalf("%s %s: request target = %q, want %q", name, tc.method, got, tc.target)
+			}
+		}
 	}
 }
 
@@ -6004,6 +6107,90 @@ func TestClientGetTimeoutError(t *testing.T) {
 	testClientGetTimeoutError(t, c, 100)
 }
 
+func TestClientGetDeadlineClosesStalledConnection(t *testing.T) {
+	t.Parallel()
+
+	client, peer := net.Pipe()
+	defer peer.Close()
+	c := &HostClient{
+		Addr: "example.com",
+		Dial: func(string) (net.Conn, error) { return client, nil },
+	}
+	closed := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, peer)
+		closed <- err
+	}()
+
+	dst := []byte("original")
+	code, body, err := c.GetDeadline(dst, "http://example.com", time.Now().Add(testTimeout(100*time.Millisecond)))
+	if code != 0 || string(body) != "original" || err != ErrTimeout {
+		t.Fatalf("GetDeadline returned (%d, %q, %v)", code, body, err)
+	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("reading stalled connection: %v", err)
+		}
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("the client kept the stalled connection open after its deadline")
+	}
+}
+
+func TestClientGetTimeoutTransportTimeoutAtDeadline(t *testing.T) {
+	t.Parallel()
+
+	// A transport that honors the request budget fails at about the same
+	// time as the caller's timer. Either way the caller gets ErrTimeout.
+	d := clientDoerFunc(func(req *Request, _ *Response) error {
+		deadline := time.Now().Add(req.timeout)
+		for time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		return ErrDialTimeout
+	})
+	for range 20 {
+		dst := []byte("original")
+		code, body, err := clientGetURLTimeout(dst, "http://example.com/", 5*time.Millisecond, d)
+		if code != 0 || string(body) != "original" || err != ErrTimeout {
+			t.Fatalf("GetTimeout returned (%d, %q, %v)", code, body, err)
+		}
+	}
+}
+
+type clientDoerFunc func(req *Request, resp *Response) error
+
+func (f clientDoerFunc) Do(req *Request, resp *Response) error {
+	return f(req, resp)
+}
+
+func TestClientGetDeadlineSharesBudgetAcrossRedirects(t *testing.T) {
+	t.Parallel()
+
+	var firstTimeout time.Duration
+	c := &HostClient{
+		Addr: "example.com",
+		Transport: &TransportMock{wrapperFunc: func(_ *HostClient, req *Request, resp *Response) (bool, error) {
+			if string(req.URI().Path()) == "/" {
+				firstTimeout = req.timeout
+				time.Sleep(10 * time.Millisecond)
+				resp.SetStatusCode(StatusFound)
+				resp.Header.Set("Location", "/next")
+			} else {
+				if req.timeout <= 0 || req.timeout > firstTimeout-10*time.Millisecond {
+					t.Errorf("redirect timeout %v after first timeout %v", req.timeout, firstTimeout)
+				}
+				resp.SetStatusCode(StatusOK)
+			}
+			return false, nil
+		}},
+	}
+	code, _, err := c.GetTimeout(nil, "http://example.com/", testTimeout(time.Second))
+	if code != StatusOK || err != nil {
+		t.Fatalf("GetTimeout returned status %d and error %v", code, err)
+	}
+}
+
 func TestClientGetURLDeadlineDoesNotMutateDstAfterTimeout(t *testing.T) {
 	t.Parallel()
 
@@ -6014,7 +6201,7 @@ func TestClientGetURLDeadlineDoesNotMutateDstAfterTimeout(t *testing.T) {
 	}
 	dst := []byte("original")
 
-	statusCode, body, err := clientGetURLDeadline(dst, "http://example.com/", time.Now().Add(time.Millisecond), d)
+	statusCode, body, err := clientGetURLDeadline(dst, "http://example.com/", time.Now().Add(testTimeout(100*time.Millisecond)), d)
 	if err != ErrTimeout {
 		t.Fatalf("unexpected error: %v. Expecting %v", err, ErrTimeout)
 	}
@@ -7101,6 +7288,110 @@ func TestClientTLSHandshakeTimeout(t *testing.T) {
 
 	if err != ErrTLSHandshakeTimeout {
 		t.Errorf("resulting error not a timeout: %v\nType %T: %#v", err, err, err)
+	}
+}
+
+func TestClientTLSHandshakeDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name                                      string
+		readTimeout, writeTimeout, requestTimeout time.Duration
+		want                                      error
+		preconnect                                bool
+	}{
+		{name: "request", requestTimeout: 50 * time.Millisecond, want: ErrTimeout},
+		{name: "read", readTimeout: 50 * time.Millisecond, want: ErrTimeout},
+		{name: "longer write", writeTimeout: time.Minute, requestTimeout: 50 * time.Millisecond, want: ErrTLSHandshakeTimeout},
+		{name: "unused pooled connection", preconnect: true, requestTimeout: 50 * time.Millisecond, want: ErrTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client, peer := net.Pipe()
+			defer peer.Close()
+			go func() {
+				_, _ = io.Copy(io.Discard, peer) // Consume ClientHello without responding.
+			}()
+			hc := HostClient{
+				Addr:                      "localhost:443",
+				IsTLS:                     true,
+				ReadTimeout:               tc.readTimeout,
+				WriteTimeout:              tc.writeTimeout,
+				MaxIdemponentCallAttempts: 1,
+				Dial:                      func(string) (net.Conn, error) { return client, nil },
+			}
+			if tc.preconnect {
+				cc, err := hc.AcquireConn(0, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				hc.ReleaseConn(cc)
+			}
+			var req Request
+			req.SetRequestURI("https://localhost/")
+			req.SetTimeout(tc.requestTimeout)
+			done := make(chan error, 1)
+			go func() { done <- hc.Do(&req, nil) }()
+			select {
+			case err := <-done:
+				if err != tc.want {
+					t.Fatalf("got %v, want %v", err, tc.want)
+				}
+			case <-time.After(2 * time.Second):
+				peer.Close()
+				t.Fatalf("TLS handshake exceeded timeout (returned %v after closing peer)", <-done)
+			}
+		})
+	}
+}
+
+func TestClientQueuedTLSHandshakeDeadline(t *testing.T) {
+	t.Parallel()
+
+	// The connection dialed for a request that waited for a free one gets the
+	// rest of the timeout of that request, so it gives the slot back in time.
+	client, peer := net.Pipe()
+	defer peer.Close()
+	go func() {
+		_, _ = io.Copy(io.Discard, peer) // Consume ClientHello without responding.
+	}()
+	hc := &HostClient{
+		Addr:               "localhost:443",
+		IsTLS:              true,
+		WriteTimeout:       time.Minute,
+		MaxConns:           1,
+		MaxConnWaitTimeout: time.Minute,
+		Dial:               func(string) (net.Conn, error) { return client, nil },
+	}
+	hc.connsLock.Lock()
+	hc.connsCount = 1
+	hc.connsLock.Unlock()
+
+	acquired := make(chan error, 1)
+	go func() {
+		_, err := hc.AcquireConn(100*time.Millisecond, false)
+		acquired <- err
+	}()
+	for i := 0; ; i++ {
+		hc.connsLock.Lock()
+		queued := hc.connsWait != nil && hc.connsWait.len() > 0
+		hc.connsLock.Unlock()
+		if queued {
+			break
+		}
+		if i > 1000 {
+			t.Fatal("waiter never queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	hc.decConnsCount() // The busy connection is closed.
+	if err := <-acquired; err != ErrTimeout && err != ErrTLSHandshakeTimeout {
+		t.Fatalf("unexpected error %v", err)
+	}
+	for i := 0; hc.ConnsCount() != 0; i++ {
+		if i > 2000 {
+			t.Fatal("the TLS handshake outlived the request that waited for it")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
