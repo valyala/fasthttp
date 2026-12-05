@@ -2806,9 +2806,9 @@ func tlsClientHandshake(
 		}
 	}
 	var err error
+	handshakeCtx := ctx
 	hasCertCallback := tlsConfig != nil && tlsConfig.GetClientCertificate != nil
 	if hasCallerCtx || (!deadline.IsZero() && hasCertCallback) {
-		handshakeCtx := ctx
 		if handshakeCtx == nil {
 			handshakeCtx = context.Background()
 		}
@@ -2826,13 +2826,16 @@ func tlsClientHandshake(
 	if ctxErr := contextErr(ctx); ctxErr != nil {
 		return nil, ctxErr
 	}
-	if netErr, ok := err.(interface{ Timeout() bool }); ok && netErr.Timeout() {
-		return nil, ErrTLSHandshakeTimeout
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return nil, ErrTLSHandshakeTimeout
-	}
 	if err != nil {
+		handshakeExpired := !deadline.IsZero() &&
+			(!time.Now().Before(deadline) || (handshakeCtx != nil && errors.Is(handshakeCtx.Err(), context.DeadlineExceeded)))
+		if netErr, ok := err.(interface{ Timeout() bool }); ok && netErr.Timeout() {
+			if !errors.Is(err, context.DeadlineExceeded) || handshakeExpired {
+				return nil, ErrTLSHandshakeTimeout
+			}
+		} else if errors.Is(err, context.DeadlineExceeded) && handshakeExpired {
+			return nil, ErrTLSHandshakeTimeout
+		}
 		return nil, err
 	}
 	if !deadline.IsZero() {
@@ -4121,13 +4124,15 @@ type transport struct{}
 // without releasing the connection wrapper or reader pools; release performs
 // that cleanup afterward.
 type clientStreamBody struct {
-	reader    io.Reader
-	interrupt func()
-	release   func(bool)
-	closed    atomic.Bool
-	fullyRead bool
-	readLock  sync.Mutex
-	closeOnce sync.Once
+	reader         io.Reader
+	interrupt      func()
+	release        func(bool)
+	ctxErr         func() error
+	closeDelimited bool
+	closed         atomic.Bool
+	fullyRead      bool
+	readLock       sync.Mutex
+	closeOnce      sync.Once
 }
 
 func (s *clientStreamBody) Read(p []byte) (int, error) {
@@ -4141,7 +4146,15 @@ func (s *clientStreamBody) Read(p []byte) (int, error) {
 		return 0, io.ErrClosedPipe
 	}
 
+	wasFullyRead := s.fullyRead
 	n, err := s.reader.Read(p)
+	if err != nil && !wasFullyRead && s.ctxErr != nil {
+		if ctxErr := s.ctxErr(); ctxErr != nil {
+			if !errors.Is(err, io.EOF) || s.closeDelimited {
+				return n, ctxErr
+			}
+		}
+	}
 	if errors.Is(err, io.EOF) {
 		s.fullyRead = true
 	}
@@ -4287,17 +4300,21 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 					}
 				}
 				err = tlsConn.HandshakeContext(handshakeCtx)
+				handshakeExpired := !writeDeadline.IsZero() &&
+					(!time.Now().Before(writeDeadline) || errors.Is(handshakeCtx.Err(), context.DeadlineExceeded))
 				if cancel != nil {
 					cancel()
 				}
 				if err != nil {
 					if x, ok := err.(interface{ Timeout() bool }); ok && x.Timeout() {
-						if writeTimeoutWon {
-							err = ErrTLSHandshakeTimeout
-						} else {
-							err = ErrTimeout
+						if !errors.Is(err, context.DeadlineExceeded) || handshakeExpired {
+							if writeTimeoutWon {
+								err = ErrTLSHandshakeTimeout
+							} else {
+								err = ErrTimeout
+							}
 						}
-					} else if errors.Is(err, context.DeadlineExceeded) {
+					} else if errors.Is(err, context.DeadlineExceeded) && handshakeExpired {
 						if writeTimeoutWon {
 							err = ErrTLSHandshakeTimeout
 						} else {
@@ -4417,9 +4434,18 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 		// StreamBody is enabled. A Read may still be in flight when the caller
 		// closes, so interrupt it and wait before pooling anything.
 		rs := resp.bodyStream.(*requestStream) //nolint:forcetypeassert
+		var bodyCtxErr func() error
+		if req.ctx != nil {
+			reqCtx := req.ctx
+			bodyCtxErr = func() error {
+				return contextErr(reqCtx)
+			}
+		}
 		resp.bodyStream = &clientStreamBody{
-			reader:    rs,
-			fullyRead: rs.contentLength == 0,
+			reader:         rs,
+			ctxErr:         bodyCtxErr,
+			closeDelimited: rs.contentLength == -2,
+			fullyRead:      rs.contentLength == 0,
 			interrupt: func() {
 				_ = conn.Close()
 			},
