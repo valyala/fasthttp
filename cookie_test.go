@@ -2,7 +2,6 @@ package fasthttp
 
 import (
 	"bufio"
-	"bytes"
 	"net/http"
 	"strings"
 	"testing"
@@ -1072,14 +1071,21 @@ func TestCookieEdgeWhitespaceValuePeekAllocations(t *testing.T) {
 	}
 }
 
-// A long value ending in a tab must stay off the bytes.ContainsAny scan.
-func BenchmarkAppendCookieValueLongTabValue(b *testing.B) {
-	value := bytes.Repeat([]byte{'a'}, 4096)
-	value[len(value)-1] = '\t'
-	dst := make([]byte, 0, 4096+2)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = appendCookieValue(dst[:0], value)
+func BenchmarkCookieAppendBytesLongTrailingTab(b *testing.B) {
+	tail := strings.Repeat("a", 4094) + "\t"
+	for _, tc := range []struct{ name, value string }{
+		{"plain", "a" + tail},
+		{"leadingSpace", " " + tail},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var c Cookie
+			c.SetKey("k")
+			c.SetValue(tc.value)
+			dst := make([]byte, 0, len("k=")+len(tc.value))
+			b.ReportAllocs()
+			for b.Loop() {
+				dst = c.AppendBytes(dst[:0])
+			}
+		})
 	}
 }
