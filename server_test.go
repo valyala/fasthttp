@@ -5560,6 +5560,32 @@ func TestRequestCtxNoHijackNoResponse(t *testing.T) {
 	}
 }
 
+// A hijacked connection shows the connection under the server's wrapper for
+// MaxConnsPerIP, and nothing under any other connection.
+func TestHijackConnUnwrappedConn(t *testing.T) {
+	t.Parallel()
+
+	inner, peer := net.Pipe()
+	defer inner.Close()
+	defer peer.Close()
+	tlsInner := tls.Server(inner, &tls.Config{})
+	s := &Server{}
+	for i, tt := range []struct {
+		c    net.Conn
+		want net.Conn
+	}{
+		{c: inner},
+		{c: tlsInner},
+		{c: newPerIPConn(inner, perIPKey{}, &s.perIPConnCounter), want: inner},
+		{c: newPerIPConn(tlsInner, perIPKey{}, &s.perIPConnCounter), want: tlsInner},
+	} {
+		hjc := &hijackConn{Conn: tt.c, s: s}
+		if got := hjc.UnwrappedConn(); got != tt.want {
+			t.Errorf("%d: %T under %T, want %T", i, got, tt.c, tt.want)
+		}
+	}
+}
+
 func TestRequestCtxHijackNoResponseGetter(t *testing.T) {
 	t.Parallel()
 
