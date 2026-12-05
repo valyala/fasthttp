@@ -3363,6 +3363,19 @@ func (c *hijackConn) UnsafeConn() net.Conn {
 	return c.Conn
 }
 
+// UnwrappedConn returns the connection under the wrapper the server has for
+// MaxConnsPerIP around the one UnsafeConn returns, or nil if that is not such
+// a wrapper. The wrapper only overrides Close.
+func (c *hijackConn) UnwrappedConn() net.Conn {
+	switch w := c.Conn.(type) {
+	case *perIPConn:
+		return w.Conn
+	case *perIPTLSConn:
+		return w.Conn
+	}
+	return nil
+}
+
 func (c *hijackConn) Read(p []byte) (int, error) {
 	return c.r.Read(p)
 }

@@ -83,8 +83,7 @@ var (
 // [fasthttp.Server.CloseOnShutdown]. The Server's timeouts and Shutdown do not
 // apply to the upgraded connection; use the options here instead. The
 // connection's TCP or Unix socket is closed with the WebSocket connection. A
-// connection that hides its socket, as with [fasthttp.Server.MaxConnsPerIP]
-// without TLS or a net.Conn of the caller's, is closed by fasthttp when
+// net.Conn of the caller's that hides its socket is closed by fasthttp when
 // handler returns, or with the WebSocket connection under
 // [fasthttp.Server.KeepHijackedConns].
 func Accept(ctx *fasthttp.RequestCtx, opts *AcceptOptions, handler func(*Conn)) error {
