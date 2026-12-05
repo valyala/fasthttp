@@ -6742,6 +6742,13 @@ func TestHeaderReadErrorKinds(t *testing.T) {
 			isNot:   []error{ErrUnsupportedRequestMethod},
 		},
 		{
+			name:    "request line without a protocol",
+			raw:     "GET /?token=SECRET\r\nHost: a\r\n\r\n",
+			message: fmt.Sprintf("cannot find whitespace in the first line of request %q", "GET /?token=SECRET\r\nHost: a\r\n\r\n"),
+			secure:  ErrRequestFirstLineMissingSpace,
+			isNot:   []error{ErrMissingRequestMethod, ErrEmptyRequestURI},
+		},
+		{
 			name:    "request with a transfer coding that fasthttp doesn't read",
 			raw:     "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
 			message: `unsupported transfer-encoding: "gzip, chunked"`,
@@ -6864,6 +6871,20 @@ func TestSecureFirstLineErrorsDoNotQuoteRequestBytes(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), "NOPESECRET") {
 			t.Fatalf("secure mode quotes the protocol token: %v", err)
+		}
+	})
+	t.Run("request line without a protocol", func(t *testing.T) {
+		var h RequestHeader
+		h.secureErrorLogMessage = true
+		err := h.Read(bufio.NewReader(strings.NewReader("GET /?token=SECRET\r\nHost: example.com\r\n\r\n")))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), "SECRET") {
+			t.Fatalf("secure mode quotes the header block: %v", err)
+		}
+		if !errors.Is(err, ErrRequestFirstLineMissingSpace) {
+			t.Fatalf("secure mode lost the error identity: %v", err)
 		}
 	})
 	t.Run("unsupported response version", func(t *testing.T) {
