@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -173,18 +174,56 @@ func TestCloseNowUnblocksRead(t *testing.T) {
 }
 
 // Closing the connection closes the socket at once, although the handler has
-// not returned.
+// not returned, and gives its place under MaxConnsPerIP back.
 func TestCloseNowClosesSocketBeforeHandlerReturns(t *testing.T) {
-	release := make(chan struct{})
-	defer close(release)
-	ts := startServer(t, nil, func(c *Conn) {
-		_ = c.CloseNow()
-		<-release
-	})
-	c := ts.dial(t, nil)
-	_ = c.nc.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if _, err := c.nc.Read(make([]byte, 1)); err == nil || isTimeout(err) {
-		t.Fatalf("the socket is still open: %v", err)
+	certPEM, keyPEM, err := fasthttp.GenerateTestCertificate("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name          string
+		maxConnsPerIP int
+		tls           bool
+	}{
+		{name: "plain"},
+		{name: "MaxConnsPerIP", maxConnsPerIP: 1},
+		{name: "TLS", tls: true},
+		{name: "MaxConnsPerIP TLS", maxConnsPerIP: 1, tls: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			release := make(chan struct{})
+			defer close(release)
+			closed := make(chan struct{}, 2)
+			ts := startServerWith(t, nil, func(c *Conn) {
+				_ = c.CloseNow()
+				closed <- struct{}{}
+				<-release
+			}, func(s *fasthttp.Server) {
+				s.MaxConnsPerIP = tt.maxConnsPerIP
+				if tt.tls {
+					s.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert}}
+				}
+			})
+			c := ts.dial(t, nil)
+			_ = c.nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if _, err := c.nc.Read(make([]byte, 1)); err == nil || isTimeout(err) {
+				t.Fatalf("the socket is still open: %v", err)
+			}
+			// The place is given back by the time CloseNow returns, which is
+			// after the peer sees the socket closed.
+			select {
+			case <-closed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("CloseNow did not return")
+			}
+			// The address can connect again while the handler runs.
+			ts.dial(t, nil)
+		})
 	}
 }
 
