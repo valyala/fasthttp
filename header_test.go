@@ -6838,3 +6838,43 @@ func TestHeaderReadErrorKinds(t *testing.T) {
 		}
 	}
 }
+
+// SecureErrorLogMessage must keep request bytes out of every parse error.
+func TestSecureFirstLineErrorsDoNotQuoteRequestBytes(t *testing.T) {
+	t.Run("invalid request URI", func(t *testing.T) {
+		var h RequestHeader
+		h.secureErrorLogMessage = true
+		err := h.Read(bufio.NewReader(strings.NewReader("GET /?token=SECRET\x01 HTTP/1.1\r\nHost: example.com\r\n\r\n")))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), "SECRET") {
+			t.Fatalf("secure mode quotes the request URI: %v", err)
+		}
+		if !errors.Is(err, ErrorInvalidURI) {
+			t.Fatalf("secure mode lost the error identity: %v", err)
+		}
+	})
+	t.Run("unsupported request version", func(t *testing.T) {
+		var h RequestHeader
+		h.secureErrorLogMessage = true
+		err := h.Read(bufio.NewReader(strings.NewReader("GET / NOPESECRET\r\nHost: example.com\r\n\r\n")))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), "NOPESECRET") {
+			t.Fatalf("secure mode quotes the protocol token: %v", err)
+		}
+	})
+	t.Run("unsupported response version", func(t *testing.T) {
+		var h ResponseHeader
+		h.secureErrorLogMessage = true
+		err := h.Read(bufio.NewReader(strings.NewReader("NOPESECRET 200 OK\r\nContent-Length: 0\r\n\r\n")))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), "NOPESECRET") {
+			t.Fatalf("secure mode quotes the response protocol token: %v", err)
+		}
+	})
+}

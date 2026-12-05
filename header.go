@@ -842,6 +842,10 @@ var (
 	ErrSmallReadBuffer               = errors.New("fasthttp: small read buffer. increase readbuffersize")
 )
 
+// errUnsupportedHTTPVersion is returned in secure mode when the first
+// line carries an unknown HTTP version, without quoting its bytes.
+var errUnsupportedHTTPVersion = errors.New("unsupported http version")
+
 // classifiedError is a header error with a detailed message that errors.Is
 // matches to the sentinel err, so that callers don't have to match the text.
 // The message is the one the error had before it was classified.
@@ -3733,7 +3737,7 @@ func (h *ResponseHeader) parseFirstLine(buf []byte) (int, error) {
 	}
 	if !isHTTPVersion(protoStr) {
 		if h.secureErrorLogMessage {
-			return 0, fmt.Errorf("unsupported http version %q", protoStr)
+			return 0, errUnsupportedHTTPVersion
 		}
 		return 0, fmt.Errorf("unsupported http version %q in %q", protoStr, buf)
 	}
@@ -3806,7 +3810,7 @@ func (h *RequestHeader) parseFirstLine(buf []byte) (int, error) {
 
 	if !http11 && !isHTTPVersion(protoStr) {
 		if h.secureErrorLogMessage {
-			return 0, fmt.Errorf("unsupported http version %q", protoStr)
+			return 0, errUnsupportedHTTPVersion
 		}
 		return 0, fmt.Errorf("unsupported http version %q in %q", protoStr, buf)
 	}
@@ -3820,7 +3824,8 @@ func (h *RequestHeader) parseFirstLine(buf []byte) (int, error) {
 
 	if err := validateRequestURI(h.method, b[:n]); err != nil {
 		if h.secureErrorLogMessage {
-			return 0, fmt.Errorf("invalid request uri %q", b[:n])
+			// The validation error carries no request bytes; the URI can.
+			return 0, err
 		}
 		return 0, fmt.Errorf("invalid request uri %q in %q: %w", b[:n], buf, err)
 	}
