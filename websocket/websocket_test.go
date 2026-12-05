@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -22,6 +23,9 @@ import (
 type testServer struct {
 	addr  string
 	reads chan struct{}
+
+	// tls makes the client dial with TLS.
+	tls bool
 }
 
 // startServer serves h on a TCP listener: in-memory pipes cannot interrupt a
@@ -36,6 +40,7 @@ func startServerKeep(t testing.TB, opts *AcceptOptions, h func(*Conn), keep bool
 	return startServerWith(t, opts, h, func(s *fasthttp.Server) { s.KeepHijackedConns = keep })
 }
 
+// startServerWith serves with TLS if configure sets the server's TLSConfig.
 func startServerWith(t testing.TB, opts *AcceptOptions, h func(*Conn), configure func(*fasthttp.Server)) *testServer {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -48,9 +53,12 @@ func startServerWith(t testing.TB, opts *AcceptOptions, h func(*Conn), configure
 		},
 	}
 	configure(s)
+	if s.TLSConfig != nil {
+		ln = tls.NewListener(ln, s.TLSConfig)
+	}
 	go func() { _ = s.Serve(ln) }()
 	t.Cleanup(func() { ln.Close() })
-	return &testServer{addr: ln.Addr().String(), reads: make(chan struct{}, 64)}
+	return &testServer{addr: ln.Addr().String(), reads: make(chan struct{}, 64), tls: s.TLSConfig != nil}
 }
 
 // signal sends on ch without blocking; a nil ch is ignored.
@@ -100,7 +108,13 @@ func (ts *testServer) awaitRead(t *testing.T) {
 
 func (ts *testServer) dial(t *testing.T, opts *DialOptions) *Conn {
 	t.Helper()
-	c, err := Dial(t.Context(), "ws://example.com/ws", ts.dialOpts(opts))
+	url := "ws://example.com/ws"
+	opts = ts.dialOpts(opts)
+	if ts.tls {
+		url = "wss://example.com/ws"
+		opts.TLSConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	c, err := Dial(t.Context(), url, opts)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
