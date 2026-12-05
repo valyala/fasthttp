@@ -2,6 +2,7 @@ package fasthttp
 
 import (
 	"bufio"
+	"bytes"
 	"net/http"
 	"strings"
 	"testing"
@@ -956,5 +957,129 @@ func TestCookieParseTrimsTabs(t *testing.T) {
 	h.Set(HeaderCookie, "a=b;\tc=d")
 	if v := h.Cookie("c"); string(v) != "d" {
 		t.Errorf("unexpected request cookie value: %q", v)
+	}
+}
+
+func TestCookieEdgeWhitespaceValueRoundTrip(t *testing.T) {
+	// A quoted value keeps its inner edge whitespace through the parser, so
+	// the emitter must quote it back: a raw emit would be trimmed on the
+	// next parse, changing the value or dropping a whitespace-only cookie.
+	var h RequestHeader
+	h.Set("Cookie", `k=" b"; " "`)
+	out := string(h.peek(strCookie))
+	kv := parseRequestCookies(nil, []byte(out))
+	if len(kv) != 2 {
+		t.Fatalf("expected 2 cookies after round trip, got %d: %q -> %v", len(kv), out, kv)
+	}
+	if string(kv[0].key) != "k" || string(kv[0].value) != " b" {
+		t.Fatalf("unexpected first cookie: %q -> %q=%q", out, kv[0].key, kv[0].value)
+	}
+	if len(kv[1].key) != 0 || string(kv[1].value) != " " {
+		t.Fatalf("whitespace-only nameless cookie lost: %q -> %q=%q", out, kv[1].key, kv[1].value)
+	}
+
+	var c Cookie
+	if err := c.ParseBytes([]byte(`k=" b"; Path=/`)); err != nil {
+		t.Fatal(err)
+	}
+	var c2 Cookie
+	if err := c2.ParseBytes(c.Cookie()); err != nil {
+		t.Fatalf("re-parse of %q failed: %v", c.Cookie(), err)
+	}
+	if string(c2.Value()) != " b" {
+		t.Fatalf("unexpected value after round trip: %q", c2.Value())
+	}
+}
+
+func TestCookieTabValueNetHTTPInterop(t *testing.T) {
+	t.Parallel()
+
+	// net/http trims a trailing tab from a raw value and still returns the
+	// cookie, so appendCookieValue keeps tab-carrying values raw: quoting
+	// them would hide the cookie from net/http entirely.
+
+	// Request side: Cookie header written by fasthttp, read by net/http.
+	var h RequestHeader
+	h.SetMethod(MethodGet)
+	h.SetRequestURI("/")
+	h.SetHost("example.com")
+	h.SetCookie("k", "id\t")
+	var sb strings.Builder
+	bw := bufio.NewWriter(&sb)
+	if err := h.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.ReadRequest(bufio.NewReader(strings.NewReader(sb.String())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ck, err := req.Cookie("k")
+	if err != nil {
+		t.Fatalf("net/http dropped request cookie written by fasthttp: %v", err)
+	}
+	if ck.Value != "id" {
+		t.Fatalf("unexpected net/http request cookie value: %q", ck.Value)
+	}
+
+	// Response side: Set-Cookie written by fasthttp, read by net/http.
+	var c Cookie
+	c.SetKey("k")
+	c.SetValue("id\t")
+	var rh ResponseHeader
+	rh.SetStatusCode(StatusOK)
+	rh.SetCookie(&c)
+	sb.Reset()
+	bw.Reset(&sb)
+	if err := rh.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(strings.NewReader(sb.String())), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	found := false
+	for _, rc := range resp.Cookies() {
+		if rc.Name == "k" {
+			found = true
+			if rc.Value != "id" {
+				t.Fatalf("unexpected net/http response cookie value: %q", rc.Value)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("net/http dropped response cookie written by fasthttp: %q", sb.String())
+	}
+}
+
+// The quoted emit must not cost Peek more allocations than a raw one.
+func TestCookieEdgeWhitespaceValuePeekAllocations(t *testing.T) {
+	var h RequestHeader
+	h.SetCookie("session", " leading")
+	n := testing.AllocsPerRun(100, func() {
+		if v := h.Peek("Cookie"); string(v) != `session=" leading"` {
+			t.Fatalf("unexpected cookie header: %q", v)
+		}
+	})
+	if n != 2 {
+		t.Fatalf("expecting 2 allocations for Peek, got %f", n)
+	}
+}
+
+// A long value ending in a tab must stay off the bytes.ContainsAny scan.
+func BenchmarkAppendCookieValueLongTabValue(b *testing.B) {
+	value := bytes.Repeat([]byte{'a'}, 4096)
+	value[len(value)-1] = '\t'
+	dst := make([]byte, 0, 4096+2)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = appendCookieValue(dst[:0], value)
 	}
 }

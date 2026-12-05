@@ -294,7 +294,7 @@ func (c *Cookie) AppendBytes(dst []byte) []byte {
 		dst = append(dst, c.key...)
 		dst = append(dst, '=')
 	}
-	dst = append(dst, c.value...)
+	dst = appendCookieValue(dst, c.value)
 
 	if c.maxAge != 0 {
 		dst = append(dst, ';', ' ')
@@ -543,6 +543,31 @@ func appendCookiePart(dst, key, value []byte) []byte {
 	return append(dst, value...)
 }
 
+// appendCookieValue emits a cookie value, quoting it when it carries leading
+// or trailing whitespace. The parser strips DQUOTEs after trimming
+// (decodeCookieArg, trimCookieArgNoCopy), so a quoted value keeps its inner
+// edge whitespace, while a raw emit would be trimmed on the next parse and
+// the cookie would be silently changed or, for a whitespace-only value,
+// dropped. Values containing '"' or '\' are left raw: they cannot come from
+// a parse (validCookieValue rejects them) and quoting them would nest.
+// Values containing a tab are left raw too: net/http trims the tab and still
+// returns the cookie, while a quoted tab value is rejected outright.
+// Only spaces gate the scan: a tab edge already fails bytes.ContainsAny, so
+// gating on it would scan long tab-carrying values for nothing.
+func appendCookieValue(dst, value []byte) []byte {
+	if len(value) > 0 &&
+		(value[0] == ' ' || value[len(value)-1] == ' ') &&
+		!bytes.ContainsAny(value, "\"\\\t") {
+		// Grow once for the value and both quotes, so a Peek on the header
+		// stays at the allocations a raw value needs.
+		dst = slices.Grow(dst, len(value)+2)
+		dst = append(dst, '"')
+		dst = append(dst, value...)
+		return append(dst, '"')
+	}
+	return append(dst, value...)
+}
+
 // getCookieKey returns the key of a Set-Cookie value the same way
 // Cookie.ParseBytes does: a cookie without '=' in its name-value pair,
 // such as "sid; Path=/", has an empty key.
@@ -570,7 +595,7 @@ func appendRequestCookieBytes(dst []byte, cookies []argsKV) []byte {
 			// Preserve the empty name if the value could be read as a name=value pair.
 			dst = append(dst, '=')
 		}
-		dst = append(dst, kv.value...)
+		dst = appendCookieValue(dst, kv.value)
 	}
 	return dst
 }
