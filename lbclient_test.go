@@ -43,9 +43,22 @@ func TestLBClientRemoveAllClients(t *testing.T) {
 	}
 
 	// get() must not panic and must release the RLock, so the request fails
-	// cleanly with ErrNoAvailableClients instead.
+	// cleanly with ErrNoAvailableClients instead. The failed request must not
+	// leave the status code of an earlier response behind.
+	resp.Header.SetStatusCode(StatusCreated)
 	if err := lbc.DoDeadline(&req, &resp, deadline()); !errors.Is(err, ErrNoAvailableClients) {
 		t.Fatalf("unexpected error: %v. Expecting %v", err, ErrNoAvailableClients)
+	}
+	if statusCode := resp.StatusCode(); statusCode != 0 {
+		t.Fatalf("unexpected status code after DoDeadline: %d. Expecting 0", statusCode)
+	}
+
+	resp.Header.SetStatusCode(StatusCreated)
+	if err := lbc.DoTimeout(&req, &resp, time.Second); !errors.Is(err, ErrNoAvailableClients) {
+		t.Fatalf("unexpected error: %v. Expecting %v", err, ErrNoAvailableClients)
+	}
+	if statusCode := resp.StatusCode(); statusCode != 0 {
+		t.Fatalf("unexpected status code after DoTimeout: %d. Expecting 0", statusCode)
 	}
 
 	// With the bug the leaked RLock makes AddClient block forever.
@@ -118,5 +131,49 @@ func TestLBClientRemoveClientsCallbackPanic(t *testing.T) {
 	// instead of panicking on a nil client.
 	if err := lbc.DoDeadline(&req, &resp, time.Now().Add(time.Second)); err != nil {
 		t.Fatalf("unexpected error after panicking RemoveClients: %v", err)
+	}
+}
+
+type bodyOnlyBalancingClient struct {
+	body string
+}
+
+func (b *bodyOnlyBalancingClient) DoDeadline(_ *Request, resp *Response, _ time.Time) error {
+	resp.SetBodyString(b.body)
+	return nil
+}
+
+func (b *bodyOnlyBalancingClient) PendingRequests() int {
+	return 0
+}
+
+func TestLBClientSuccessfulBalancingClientDefaultsStatusCode(t *testing.T) {
+	t.Parallel()
+
+	var healthCheckStatusCode int
+	lbc := &LBClient{
+		Clients: []BalancingClient{
+			&bodyOnlyBalancingClient{body: "cached"},
+		},
+		HealthCheck: func(req *Request, resp *Response, err error) bool {
+			healthCheckStatusCode = resp.StatusCode()
+			return err == nil && resp.StatusCode() == StatusOK
+		},
+	}
+
+	var req Request
+	var resp Response
+	if err := lbc.Do(&req, &resp); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if healthCheckStatusCode != StatusOK {
+		t.Fatalf("HealthCheck saw status code %d, expecting %d", healthCheckStatusCode, StatusOK)
+	}
+	if statusCode := resp.StatusCode(); statusCode != StatusOK {
+		t.Fatalf("caller saw status code %d, expecting %d", statusCode, StatusOK)
+	}
+	if string(resp.Body()) != "cached" {
+		t.Fatalf("unexpected body: %q, expecting %q", resp.Body(), "cached")
 	}
 }
