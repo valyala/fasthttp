@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/valyala/bytebufferpool"
@@ -1193,6 +1194,23 @@ func TestRequestMultipartFormWithLimitGzip(t *testing.T) {
 
 		if vv := f.Value["foo"]; len(vv) != 1 || vv[0] != strings.Repeat("a", 8*1024) {
 			t.Fatalf("unexpected values: %d", len(vv))
+		}
+
+		// The form is what is left of the gzipped stream, so the request is
+		// written from it, without the Content-Encoding.
+		req.Header.SetMethod(MethodPost)
+		req.SetRequestURI("http://example.org/")
+		var wire bytes.Buffer
+		if _, err := req.WriteTo(&wire); err != nil {
+			t.Fatal(err)
+		}
+		forwarded, err := http.ReadRequest(bufio.NewReader(&wire))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer forwarded.Body.Close()
+		if ce, n := forwarded.Header.Get("Content-Encoding"), len(forwarded.FormValue("foo")); ce != "" || n != 8*1024 {
+			t.Fatalf("net/http read Content-Encoding %q and %d bytes of foo", ce, n)
 		}
 	})
 }
@@ -2523,6 +2541,89 @@ func TestCopyZeroAllocWithLimit(t *testing.T) {
 	}
 }
 
+func TestRequestMultipartFormBoundaryForwarding(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		params   string
+		boundary string // Boundary used by net/http to read the forwarded request.
+		readForm bool
+	}{
+		{"boundary=back; boundary*=utf-8''front", "front", false},
+		{"boundary=back; BOUNDARY*0=fro; boundary*1=nt", "front", false},
+		{"\u00a0boundary*0=front; boundary=back", "front", false},
+		{"boundary= front", "front", false},
+		{"boundary=front; boundary*hint=back; boundary*1=back", "front", true},
+		{"boundary2=1; boundary=front", "front", true},
+		{`boundary="foo;bar"`, "foo;bar", true},
+		{`boundary="foo\:bar"`, "foo:bar", true},
+		{`boundary="a\"b"`, `a"b`, true},
+	} {
+		// The request is read as a server reads it without and with
+		// StreamRequestBody, and built by a caller that sets the body itself.
+		// With StreamRequestBody a chunked body stays on the stream, which
+		// reading the form uses up.
+		test := func(t *testing.T, mode string) {
+			body := "--" + tc.boundary + "\r\nContent-Disposition: form-data; name=role\r\n\r\nuser\r\n--" + tc.boundary + "--\r\n"
+			raw := fmt.Sprintf("POST / HTTP/1.1\r\nHost: example.org\r\nContent-Type: multipart/form-data; %s\r\nContent-Length: %d\r\n\r\n%s", tc.params, len(body), body)
+			if mode == "chunked" {
+				raw = fmt.Sprintf("POST / HTTP/1.1\r\nHost: example.org\r\nContent-Type: multipart/form-data; %s\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", tc.params, len(body), body)
+			}
+			var req Request
+			br := bufio.NewReader(strings.NewReader(raw))
+			var err error
+			switch mode {
+			case "raw":
+				if err = req.Header.Read(br); err == nil {
+					req.SetBodyRaw([]byte(body))
+				}
+			case "stream", "chunked":
+				if err = req.Header.Read(br); err == nil {
+					err = req.readBodyStream(br, 0, false, true)
+				}
+			default:
+				err = req.Read(br)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			form, err := req.MultipartForm()
+			if tc.readForm {
+				if err != nil || !reflect.DeepEqual(form.Value["role"], []string{"user"}) {
+					t.Fatalf("unexpected form %v, error %v", form, err)
+				}
+			} else if !errors.Is(err, ErrNoMultipartForm) {
+				t.Fatalf("expected ErrNoMultipartForm, got %v", err)
+			}
+			var wire bytes.Buffer
+			_, err = req.WriteTo(&wire)
+			if mode == "chunked" && tc.readForm && !multipartFormBoundaryWritable(tc.boundary) {
+				// The body is gone with the stream, and the form can't be
+				// written with this boundary.
+				if err == nil {
+					t.Fatal("expected an error instead of a request without its body")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			forwarded, err := http.ReadRequest(bufio.NewReader(&wire))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer forwarded.Body.Close()
+			if got := forwarded.FormValue("role"); got != "user" {
+				t.Fatalf("net/http read role %q, expected user", got)
+			}
+		}
+		t.Run(tc.params, func(t *testing.T) { test(t, "") })
+		t.Run(tc.params+"/stream", func(t *testing.T) { test(t, "stream") })
+		t.Run(tc.params+"/chunked", func(t *testing.T) { test(t, "chunked") })
+		t.Run(tc.params+"/raw", func(t *testing.T) { test(t, "raw") })
+	}
+}
+
 func TestRequestMultipartFormEpilogue(t *testing.T) {
 	t.Parallel()
 
@@ -2541,6 +2642,15 @@ func TestRequestMultipartFormEpilogue(t *testing.T) {
 	var req Request
 	if err := req.Read(br); err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	// The pre-parsed size includes the epilogue, even if a handler has
+	// since changed the request headers.
+	req.Header.SetContentLength(1)
+	if f, err := req.MultipartFormWithLimit(len(body) - 1); f != nil || !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("oversized form = %v, %v; want nil, ErrBodyTooLarge", f, err)
+	}
+	if f, err := req.MultipartFormWithLimit(len(body)); err != nil || f == nil {
+		t.Fatalf("form at limit = %v, %v; want a form", f, err)
 	}
 	req.RemoveMultipartFormFiles()
 
@@ -2852,6 +2962,76 @@ func TestRequestWriteRequestURINoHost(t *testing.T) {
 	}
 }
 
+func TestRequestWriteAfterInvalidHost(t *testing.T) {
+	t.Parallel()
+
+	const target = "/public/page?id=1"
+	var req Request
+	req.Header.SetHost("shop.example:x")
+	req.SetRequestURI(target)
+	req.URI()
+
+	var buf bytes.Buffer
+	bw := bufio.NewWriter(&buf)
+	if err := req.Write(bw); err == nil {
+		t.Error("expected invalid host error")
+	}
+	if bw.Buffered() != 0 || buf.Len() != 0 {
+		t.Error("wrote part of an invalid request")
+	}
+	if got := string(req.RequestURI()); got != target {
+		t.Fatalf("request target changed to %q", got)
+	}
+
+	// A copy of the uri is as unusable in another request.
+	var dst Request
+	dst.SetURI(req.URI())
+	if err := dst.Write(bw); err == nil || bw.Buffered() != 0 {
+		t.Errorf("expected invalid host error after SetURI, got %v", err)
+	}
+
+	// The rest of the uri was parsed, so replacing the host is enough.
+	const want = "GET " + target + " HTTP/1.1\r\nHost: shop.example\r\n\r\n"
+	req.URI().SetHost("shop.example")
+	if err := req.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != want {
+		t.Fatalf("wrote %q, want %q", buf.String(), want)
+	}
+
+	// A request target that can't be parsed has to be replaced as a whole.
+	req.Reset()
+	buf.Reset()
+	req.Header.SetHost("shop.example")
+	req.SetRequestURI("/public/\x00")
+	req.URI().SetHost("shop.example")
+	if err := req.Write(bw); err == nil {
+		t.Error("expected invalid uri error after SetHost")
+	}
+	if err := req.URI().Parse(nil, []byte("http://shop.example:x"+target)); err == nil {
+		t.Error("expected invalid host error from Parse")
+	}
+	if err := req.Write(bw); err == nil {
+		t.Error("expected invalid host error after a failed Parse")
+	}
+	if err := req.URI().Parse(nil, []byte("http://shop.example"+target)); err != nil {
+		t.Fatal(err)
+	}
+	if err := req.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != want {
+		t.Fatalf("wrote %q, want %q", buf.String(), want)
+	}
+}
+
 func TestRequestWriteEmptyPathWithQuery(t *testing.T) {
 	t.Parallel()
 
@@ -2892,16 +3072,28 @@ func TestRequestWriteEmptyPathWithQuery(t *testing.T) {
 func TestRequestWriteURLAuthKeepsAuthorization(t *testing.T) {
 	t.Parallel()
 
-	cases := map[string]string{
-		"":                       "Basic dXNlcjpwYXNz",
-		"Bearer token":           "Bearer token",
-		"Basic b3RoZXI6c2VjcmV0": "Basic b3RoZXI6c2VjcmV0",
+	peekAll := func(h *RequestHeader) []string {
+		all := h.PeekAll(HeaderAuthorization)
+		values := make([]string, 0, len(all))
+		for _, v := range all {
+			values = append(values, string(v))
+		}
+		return values
 	}
-	for auth, expected := range cases {
+	for _, tc := range []struct{ auth, expected []string }{
+		{[]string{""}, []string{"Basic dXNlcjpwYXNz"}},
+		{[]string{"Bearer token"}, []string{"Bearer token"}},
+		{[]string{"Basic b3RoZXI6c2VjcmV0"}, []string{"Basic b3RoZXI6c2VjcmV0"}},
+		// Like net/http, the credentials replace every field when the first
+		// one is empty.
+		{[]string{"", "Bearer token"}, []string{"Basic dXNlcjpwYXNz"}},
+		{[]string{"Bearer token", ""}, []string{"Bearer token", ""}},
+	} {
+		auth, expected := tc.auth, tc.expected
 		var req Request
 		req.SetRequestURI("http://user:pass@example.com/foo")
-		if auth != "" {
-			req.Header.Set(HeaderAuthorization, auth)
+		for _, v := range auth {
+			req.Header.Add(HeaderAuthorization, v)
 		}
 		var w bytes.Buffer
 		bw := bufio.NewWriter(&w)
@@ -2912,11 +3104,15 @@ func TestRequestWriteURLAuthKeepsAuthorization(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
+		if got := peekAll(&req.Header); !reflect.DeepEqual(got, auth) {
+			t.Fatalf("Write changed Authorization from %q to %q", auth, got)
+		}
+
 		var req1 Request
 		if err := req1.Read(bufio.NewReader(&w)); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if got := req1.Header.PeekAll(HeaderAuthorization); len(got) != 1 || string(got[0]) != expected {
+		if got := peekAll(&req1.Header); !reflect.DeepEqual(got, expected) {
 			t.Fatalf("unexpected %q header %q with %q set. Expecting %q", HeaderAuthorization, got, auth, expected)
 		}
 	}
@@ -3216,6 +3412,32 @@ func TestRequestReadChunked(t *testing.T) {
 	}
 	verifyRequestHeader(t, &req.Header, -1, "/foo", "google.com", "", "aa/bb")
 	verifyTrailer(t, &req.Header, map[string]string{"Trail": "test"})
+}
+
+func TestRequestWriteChunkedKeepsRepeatedHeaderOrder(t *testing.T) {
+	t.Parallel()
+
+	const raw = "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n" +
+		"X-Tenant: public\r\nX-Tenant: internal\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+	var req Request
+	if err := req.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(req.Header.Peek("X-Tenant")); got != "public" {
+		t.Fatalf("X-Tenant before forwarding = %q", got)
+	}
+	var wire bytes.Buffer
+	if _, err := req.WriteTo(&wire); err != nil {
+		t.Fatal(err)
+	}
+	forwarded, err := http.ReadRequest(bufio.NewReader(&wire))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer forwarded.Body.Close()
+	if got := forwarded.Header.Values("X-Tenant"); !reflect.DeepEqual(got, []string{"public", "internal"}) {
+		t.Fatalf("forwarded X-Tenant = %q", got)
+	}
 }
 
 func TestRequestChunkedEmpty(t *testing.T) {
@@ -5639,6 +5861,50 @@ func TestResponseBodyStream(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestResponseCompressedBodyStreamReadError(t *testing.T) {
+	t.Parallel()
+
+	var resp Response
+	body := io.MultiReader(strings.NewReader("partial body"), iotest.ErrReader(io.ErrUnexpectedEOF))
+	resp.SetBodyStream(body, -1)
+	resp.gzipBody(CompressDefaultCompression)
+
+	var wire bytes.Buffer
+	bw := bufio.NewWriter(&wire)
+	if err := resp.Write(bw); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("response write error = %v, want unexpected EOF", err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.HasSuffix(wire.Bytes(), []byte("0\r\n\r\n")) {
+		t.Error("incomplete response ended with the final chunk")
+	}
+}
+
+func TestBoundedCompressedBodyStreamError(t *testing.T) {
+	t.Parallel()
+
+	for _, method := range []string{"Read", "WriteTo"} {
+		t.Run(method, func(t *testing.T) {
+			source := newStreamPipe()
+			stream := newCompressedBodyStream(source, 0, func(*bufio.Writer, io.Reader, int) error {
+				return io.ErrUnexpectedEOF
+			})
+			defer stream.Close()
+			var err error
+			if method == "Read" {
+				_, err = io.ReadAll(stream)
+			} else {
+				_, err = io.Copy(io.Discard, stream)
+			}
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("%s error = %v, want unexpected EOF", method, err)
+			}
+		})
+	}
 }
 
 func TestResponseCompressedBodyStreamCloseClosesOriginal(t *testing.T) {

@@ -117,10 +117,10 @@ func TestResponseHeaderFirstLineSettersSanitizeNewlines(t *testing.T) {
 	}
 }
 
-func TestResponseHeaderKeySettersSanitizeNewlines(t *testing.T) {
+func TestResponseHeaderKeySettersSanitizeDelimiters(t *testing.T) {
 	t.Parallel()
 
-	const badKey = "X-Foo\r\nInjected: true"
+	const badKey = "Set-Cookie: session=evil\r\nInjected: true"
 
 	testCases := []struct {
 		name string
@@ -130,6 +130,7 @@ func TestResponseHeaderKeySettersSanitizeNewlines(t *testing.T) {
 		{name: "add", set: func(h *ResponseHeader) { h.Add(badKey, "bar") }},
 		{name: "set bytes v", set: func(h *ResponseHeader) { h.SetBytesV(badKey, []byte("bar")) }},
 		{name: "set bytes kv", set: func(h *ResponseHeader) { h.SetBytesKV([]byte(badKey), []byte("bar")) }},
+		{name: "set canonical", set: func(h *ResponseHeader) { h.SetCanonical([]byte(badKey), []byte("bar")) }},
 	}
 
 	for _, tc := range testCases {
@@ -141,17 +142,17 @@ func TestResponseHeaderKeySettersSanitizeNewlines(t *testing.T) {
 			h.SetContentLength(0)
 			tc.set(&h)
 
-			if bytes.Contains(h.Header(), []byte("\r\nInjected:")) {
-				t.Fatalf("header key injection reached the wire in %q", h.Header())
+			if wire := h.Header(); bytes.Contains(wire, []byte("\r\nInjected")) || bytes.Contains(wire, []byte("\r\nSet-Cookie:")) {
+				t.Fatalf("header key injection reached the wire in %q", wire)
 			}
 		})
 	}
 }
 
-func TestRequestHeaderKeySettersSanitizeNewlines(t *testing.T) {
+func TestRequestHeaderKeySettersSanitizeDelimiters(t *testing.T) {
 	t.Parallel()
 
-	const badKey = "X-Foo\r\nInjected: true"
+	const badKey = "Set-Cookie: session=evil\r\nInjected: true"
 
 	testCases := []struct {
 		name string
@@ -161,6 +162,7 @@ func TestRequestHeaderKeySettersSanitizeNewlines(t *testing.T) {
 		{name: "add", set: func(h *RequestHeader) { h.Add(badKey, "bar") }},
 		{name: "set bytes v", set: func(h *RequestHeader) { h.SetBytesV(badKey, []byte("bar")) }},
 		{name: "set bytes kv", set: func(h *RequestHeader) { h.SetBytesKV([]byte(badKey), []byte("bar")) }},
+		{name: "set canonical", set: func(h *RequestHeader) { h.SetCanonical([]byte(badKey), []byte("bar")) }},
 	}
 
 	for _, tc := range testCases {
@@ -173,8 +175,8 @@ func TestRequestHeaderKeySettersSanitizeNewlines(t *testing.T) {
 			h.SetHost("example.com")
 			tc.set(&h)
 
-			if bytes.Contains(h.Header(), []byte("\r\nInjected:")) {
-				t.Fatalf("header key injection reached the wire in %q", h.Header())
+			if wire := h.Header(); bytes.Contains(wire, []byte("\r\nInjected")) || bytes.Contains(wire, []byte("\r\nSet-Cookie:")) {
+				t.Fatalf("header key injection reached the wire in %q", wire)
 			}
 		})
 	}
@@ -217,10 +219,12 @@ func TestNormalizeHeaderKey(t *testing.T) {
 		{key: "", normalized: "", raw: ""},
 		{key: "content-TYPE", normalized: "Content-Type", raw: "content-TYPE"},
 		{key: "-x--forwarded-", normalized: "-X--Forwarded-", raw: "-x--forwarded-"},
-		// An invalid key is not normalized, but its CR and LF are neutralised.
+		// Invalid keys preserve case and internal spaces.
+		{key: "Set-Cookie:", normalized: "Set-Cookie_", raw: "Set-Cookie_"},
+		{key: "\t foo \t", normalized: "_ foo _", raw: "_ foo _"},
 		{key: "x foo", normalized: "x foo", raw: "x foo"},
-		{key: "x-foo\r\nInjected: yes", normalized: "x-foo  Injected: yes", raw: "x-foo  Injected: yes"},
-		{key: "x\n", normalized: "x ", raw: "x "},
+		{key: "x-foo\r\nInjected: yes", normalized: "x-foo  Injected_ yes", raw: "x-foo  Injected_ yes"},
+		{key: "x\n", normalized: "x_", raw: "x_"},
 	}
 	for _, tc := range testCases {
 		for _, disableNormalizing := range []bool{false, true} {
@@ -1624,6 +1628,13 @@ func TestRequestMultipartFormBoundary(t *testing.T) {
 
 	// no whitespace allowed around '='
 	testRequestMultipartFormBoundary(t, "POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary =foobar\r\n\r\n", "")
+	// net/http reads the second spelling too, and rejects the conflict
+	testRequestMultipartFormBoundary(t, "POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=foobar; boundary =other\r\n\r\n", "")
+	testRequestMultipartFormBoundary(t, "POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=foobar; boundary\t=other\r\n\r\n", "")
+
+	// values net/http rejects
+	testRequestMultipartFormBoundary(t, "POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=\"foobar\"junk\r\n\r\n", "")
+	testRequestMultipartFormBoundary(t, "POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=foo bar\r\n\r\n", "")
 	testRequestMultipartFormBoundary(t, "POST / HTTP/1.1\r\nContent-Type: multipart/form-dataX; boundary=foobar\r\n\r\n", "")
 
 	// ';' inside a quoted parameter value doesn't end the parameter
@@ -4370,8 +4381,8 @@ func TestRequestHeaderReadSuccess(t *testing.T) {
 		123, "/aa", "aa.com", "", "abd/test")
 
 	// request uri with hostname
-	testRequestHeaderReadSuccess(t, h, "GET http://gooGle.com/foO/%20bar?xxx#aaa HTTP/1.1\r\nHost: aa.cOM\r\n\r\ntrail",
-		-2, "http://gooGle.com/foO/%20bar?xxx#aaa", "aa.cOM", "", "")
+	testRequestHeaderReadSuccess(t, h, "GET http://gooGle.com/foO/%20bar?xxx%23aaa HTTP/1.1\r\nHost: aa.cOM\r\n\r\ntrail",
+		-2, "http://gooGle.com/foO/%20bar?xxx%23aaa", "aa.cOM", "", "")
 
 	// blank lines before the first line
 	testRequestHeaderReadSuccess(t, h, "\r\n\n\r\nGET /aaa HTTP/1.1\r\nHost: aaa.com\r\n\r\nsss",
@@ -6837,4 +6848,44 @@ func TestHeaderReadErrorKinds(t *testing.T) {
 			})
 		}
 	}
+}
+
+// SecureErrorLogMessage must keep request bytes out of every parse error.
+func TestSecureFirstLineErrorsDoNotQuoteRequestBytes(t *testing.T) {
+	t.Run("invalid request URI", func(t *testing.T) {
+		var h RequestHeader
+		h.secureErrorLogMessage = true
+		err := h.Read(bufio.NewReader(strings.NewReader("GET /?token=SECRET\x01 HTTP/1.1\r\nHost: example.com\r\n\r\n")))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), "SECRET") {
+			t.Fatalf("secure mode quotes the request URI: %v", err)
+		}
+		if !errors.Is(err, ErrorInvalidURI) {
+			t.Fatalf("secure mode lost the error identity: %v", err)
+		}
+	})
+	t.Run("unsupported request version", func(t *testing.T) {
+		var h RequestHeader
+		h.secureErrorLogMessage = true
+		err := h.Read(bufio.NewReader(strings.NewReader("GET / NOPESECRET\r\nHost: example.com\r\n\r\n")))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), "NOPESECRET") {
+			t.Fatalf("secure mode quotes the protocol token: %v", err)
+		}
+	})
+	t.Run("unsupported response version", func(t *testing.T) {
+		var h ResponseHeader
+		h.secureErrorLogMessage = true
+		err := h.Read(bufio.NewReader(strings.NewReader("NOPESECRET 200 OK\r\nContent-Length: 0\r\n\r\n")))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), "NOPESECRET") {
+			t.Fatalf("secure mode quotes the response protocol token: %v", err)
+		}
+	})
 }
