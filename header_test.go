@@ -6889,3 +6889,48 @@ func TestSecureFirstLineErrorsDoNotQuoteRequestBytes(t *testing.T) {
 		}
 	})
 }
+
+// "GET /\r\n" has no protocol. SecureErrorLogMessage must keep a later header value out of that error.
+func TestRequestLineWithoutProtocolOmitsHeaderValueWhenSecure(t *testing.T) {
+	t.Parallel()
+
+	const marker = "LEAKMARKER"
+	raw := "GET /\r\nHost: example.com\r\nCookie: session=" + marker + "\r\n\r\n"
+	quoted := fmt.Sprintf("cannot find whitespace in the first line of request %q", raw)
+
+	for _, secure := range []bool{false, true} {
+		t.Run(fmt.Sprintf("secure=%v", secure), func(t *testing.T) {
+			t.Parallel()
+
+			var parsed RequestHeader
+			parsed.secureErrorLogMessage = secure
+			_, parseErr := parsed.parse([]byte(raw))
+
+			var read RequestHeader
+			read.secureErrorLogMessage = secure
+			readErr := read.Read(bufio.NewReader(strings.NewReader(raw)))
+
+			if parseErr == nil || readErr == nil {
+				t.Fatalf("expecting errors. parse: %v, Read: %v", parseErr, readErr)
+			}
+			if secure {
+				if strings.Contains(parseErr.Error(), marker) || strings.Contains(readErr.Error(), marker) {
+					t.Fatalf("secure mode quotes a header value: parse: %v, Read: %v", parseErr, readErr)
+				}
+				if parseErr != ErrRequestFirstLineMissingSpace { //nolint:errorlint // the very error is the point
+					t.Fatalf("unexpected error %q. Expecting %q", parseErr, ErrRequestFirstLineMissingSpace)
+				}
+				if !errors.Is(readErr, ErrRequestFirstLineMissingSpace) {
+					t.Fatalf("error %q is not %q", readErr, ErrRequestFirstLineMissingSpace)
+				}
+				return
+			}
+			if parseErr.Error() != quoted {
+				t.Fatalf("unexpected error text %q. Expecting %q", parseErr, quoted)
+			}
+			if !strings.Contains(readErr.Error(), marker) {
+				t.Fatalf("insecure mode dropped the header block: %v", readErr)
+			}
+		})
+	}
+}
