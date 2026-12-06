@@ -3163,7 +3163,9 @@ func (h *ResponseHeader) tryRead(r *bufio.Reader, n int) error {
 	if errParse != nil {
 		return headerError("response", err, errParse, b, h.secureErrorLogMessage)
 	}
-	mustDiscard(r, headersLen)
+	if err := mustDiscard(r, headersLen); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -3222,7 +3224,9 @@ func (h *header) tryReadTrailer(r *bufio.Reader, n int) error {
 		}
 		return headerError("response", err, errParse, b, h.secureErrorLogMessage)
 	}
-	mustDiscard(r, headersLen)
+	if err := mustDiscard(r, headersLen); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -3291,7 +3295,9 @@ func (h *RequestHeader) tryRead(r *bufio.Reader, n int) error {
 		if errValidate := h.validate(); errValidate != nil {
 			return headerError("request", nil, errValidate, mustPeekBuffered(r), h.secureErrorLogMessage)
 		}
-		mustDiscard(r, headersLen)
+		if err := mustDiscard(r, headersLen); err != nil {
+			return err
+		}
 		return nil
 	}
 	b, err := r.Peek(n)
@@ -3340,7 +3346,9 @@ func (h *RequestHeader) tryRead(r *bufio.Reader, n int) error {
 	if errValidate := h.validate(); errValidate != nil {
 		return headerError("request", err, errValidate, b, h.secureErrorLogMessage)
 	}
-	mustDiscard(r, headersLen)
+	if err := mustDiscard(r, headersLen); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -4737,8 +4745,9 @@ func mustPeekBuffered(r *bufio.Reader) []byte {
 	return buf
 }
 
-func mustDiscard(r *bufio.Reader, n int) {
+func mustDiscard(r *bufio.Reader, n int) error {
 	if _, err := r.Discard(n); err != nil {
-		panic(fmt.Sprintf("bufio.Reader.Discard(%d) failed: %v", n, err))
+		return fmt.Errorf("bufio.Reader.Discard(%d) failed: %w", n, err)
 	}
+	return nil
 }

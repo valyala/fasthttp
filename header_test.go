@@ -6889,3 +6889,30 @@ func TestSecureFirstLineErrorsDoNotQuoteRequestBytes(t *testing.T) {
 		}
 	})
 }
+
+type discardErrorReader struct {
+	err error
+}
+
+func (r discardErrorReader) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+func TestMustDiscardReportsReaderErrorWithoutPanic(t *testing.T) {
+	probeErr := errors.New("discard probe error")
+	r := bufio.NewReader(discardErrorReader{err: probeErr})
+
+	var err error
+	func() {
+		defer func() {
+			if v := recover(); v != nil {
+				t.Fatalf("mustDiscard panicked on reader error: %v", v)
+			}
+		}()
+		err = mustDiscard(r, 1)
+	}()
+
+	if !errors.Is(err, probeErr) {
+		t.Fatalf("unexpected error from mustDiscard: %v; want wrapped %v", err, probeErr)
+	}
+}
