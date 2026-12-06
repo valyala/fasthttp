@@ -105,6 +105,10 @@ func DoDeadline(req *Request, resp *Response, deadline time.Time) error {
 // maxRedirectsCount, ErrTooManyRedirects is returned. A redirect error closes
 // the body stream of the redirect response.
 //
+// Authorization, Cookie and other sensitive request headers are removed
+// before following a redirect from https to http, even when the target is
+// the same host or a subdomain.
+//
 // Request must contain at least non-zero RequestURI with full url (including
 // scheme and host) or non-zero Host header + RequestURI.
 //
@@ -501,6 +505,10 @@ func (c *Client) DoDeadline(req *Request, resp *Response, deadline time.Time) er
 // following up to maxRedirectsCount redirects. When the redirect count exceeds
 // maxRedirectsCount, ErrTooManyRedirects is returned. A redirect error closes
 // the body stream of the redirect response.
+//
+// Authorization, Cookie and other sensitive request headers are removed
+// before following a redirect from https to http, even when the target is
+// the same host or a subdomain.
 //
 // Request must contain at least non-zero RequestURI with full url (including
 // scheme and host) or non-zero Host header + RequestURI.
@@ -1403,7 +1411,6 @@ func doRequestFollowRedirects(
 			ReleaseURI(redirectURI)
 			break
 		}
-		stripSensitiveHeadersOnRedirect(req, initialHost, wasHTTPS, redirectURI)
 		// A relative location keeps the userinfo of the current URI, while
 		// an absolute one only has its own, as with url.URL.ResolveReference.
 		if !hasAuthority(location) {
@@ -1436,6 +1443,13 @@ func doRequestFollowRedirects(
 			ReleaseURI(redirectURI)
 			return statusCode, body, err
 		}
+
+		if hc, ok := c.(*HostClient); ok && hc.IsTLS != redirectURI.isHTTPS() {
+			ReleaseURI(redirectURI)
+			err = ErrHostClientRedirectToDifferentScheme
+			break
+		}
+		stripSensitiveHeadersOnRedirect(req, initialHost, wasHTTPS, redirectURI)
 
 		// Set the URI here and not at the top of the loop: DoRedirects
 		// passes req.URI().String() as url, which leaves out the userinfo,
