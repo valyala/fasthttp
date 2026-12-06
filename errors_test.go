@@ -61,6 +61,11 @@ func TestExportedErrorStrings(t *testing.T) {
 			want: "fasthttp: cannot find whitespace in the first line of response",
 		},
 		{
+			name: "ErrRequestFirstLineMissingSpace",
+			err:  ErrRequestFirstLineMissingSpace,
+			want: "fasthttp: cannot find whitespace in the first line of request",
+		},
+		{
 			name: "ErrUnexpectedStatusCodeChar",
 			err:  ErrUnexpectedStatusCodeChar,
 			want: "fasthttp: unexpected char at the end of status code",
