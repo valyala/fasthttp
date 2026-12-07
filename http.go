@@ -1714,6 +1714,11 @@ func (resp *Response) Reset() {
 // called if the response is never reset, such as the response of a
 // RequestCtx abandoned after TimeoutError. It isn't copied by CopyTo.
 //
+// With RequestCtx.Hijack, the server resets the response only after the
+// hijack handler returns, so a long-running hijack handler keeps the body,
+// such as a buffer passed to SetBodyRaw, alive and delays the callback well
+// after the client has received the response.
+//
 // Setting a callback replaces the previous one. Pass nil to remove it.
 func (resp *Response) SetCompletionCallback(callback func()) {
 	resp.completionCallback = callback
