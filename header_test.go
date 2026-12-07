@@ -1333,6 +1333,68 @@ func TestResponseReadDeleteWriteDropsCloseForwarding(t *testing.T) {
 	}
 }
 
+func TestResponseStreamBodyDeleteCloseForwarding(t *testing.T) {
+	t.Parallel()
+
+	var resp Response
+	resp.StreamBody = true
+	if err := resp.Read(bufio.NewReader(strings.NewReader(
+		"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello"))); err != nil {
+		t.Fatal(err)
+	}
+	resp.Header.Del("Connection")
+
+	var wire bytes.Buffer
+	bw := bufio.NewWriter(&wire)
+	if err := resp.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	out := wire.String()
+	if strings.Contains(out, "Connection: close") {
+		t.Fatalf("forwarded response still carries close: %q", out)
+	}
+	got, err := http.ReadResponse(bufio.NewReader(&wire), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Body.Close()
+	body, _ := io.ReadAll(got.Body)
+	if string(body) != "hello" {
+		t.Fatalf("body = %q, want hello", body)
+	}
+	if got.Close {
+		t.Fatal("downstream client reports Close = true")
+	}
+}
+
+func TestResponseHeaderHTTP10KeepAliveRemovedCloseSurvivesProtocolChange(t *testing.T) {
+	t.Parallel()
+
+	var h ResponseHeader
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"HTTP/1.0 200 OK\r\nconnection: keep-alive\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	h.Del("connection")
+	if !h.ConnectionClose() {
+		t.Fatal("deleting keep-alive did not restore the EOF close")
+	}
+	h.SetProtocol([]byte("HTTP/1.1"))
+	if !h.ConnectionClose() {
+		t.Fatal("protocol change cleared the EOF close")
+	}
+	if !strings.Contains(string(h.Header()), "Connection: close") {
+		t.Fatalf("serialized header lacks close after protocol change: %q", string(h.Header()))
+	}
+	if h.ContentLength() != -2 {
+		t.Fatalf("ContentLength = %d, want -2", h.ContentLength())
+	}
+}
+
 func TestConnectionClosePeekBareCloseWithNormalizationOff(t *testing.T) {
 	t.Parallel()
 

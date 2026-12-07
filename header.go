@@ -208,6 +208,10 @@ func (h *ResponseHeader) SetStatusMessage(statusMessage []byte) {
 func (h *ResponseHeader) SetProtocol(protocol []byte) {
 	h.protocol = initHeaderValueBytes(h.protocol, protocol)
 	h.protocolChanged(false)
+	if !h.noHTTP11 && h.contentLength == -2 && !h.ConnectionUpgrade() && !h.mustSkipContentLength() {
+		// An EOF-delimited body still closes; a protocol change cannot hide it.
+		h.connectionClose = true
+	}
 }
 
 // SetLastModified sets 'Last-Modified' header to the given value.
@@ -2136,6 +2140,17 @@ func (h *ResponseHeader) del(key []byte) {
 		// differently cased Connection field. Recompute from what survives so
 		// removing the last keep-alive restores the HTTP/1.0 default close.
 		hadKey := argKeyPresent(h.h, key) || argKeyPresent(h.trailerH, key)
+		removedCloseField := false
+		for i := range h.h {
+			if bytes.Equal(h.h[i].key, key) && hasHeaderValue(h.h[i].value, strClose) {
+				removedCloseField = true
+			}
+		}
+		for i := range h.trailerH {
+			if bytes.Equal(h.trailerH[i].key, key) && hasHeaderValue(h.trailerH[i].value, strClose) {
+				removedCloseField = true
+			}
+		}
 		h.h = delAllArgs(h.h, b2s(key))
 		h.trailerH = delAllArgs(h.trailerH, b2s(key))
 		canonicalDelete := canonicalConnectionKey(key, h.disableNormalizing)
@@ -2161,7 +2176,7 @@ func (h *ResponseHeader) del(key []byte) {
 		}
 		// A response with no declared length still ends at EOF; removing a
 		// keep-alive field must not hide that.
-		noCLClose := h.contentLength == -2 && !h.ConnectionUpgrade() && !h.mustSkipContentLength()
+		noCLClose := h.contentLength == -2 && !h.ConnectionUpgrade() && !h.mustSkipContentLength() && !canonicalClose && !removedCloseField
 		h.connectionClose = closeField || noHTTP11Close || noCLClose || h.parserClose ||
 			(canonicalClose && !canonicalDelete) || h.nonCanonicalClose
 		return
