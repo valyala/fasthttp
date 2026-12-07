@@ -998,6 +998,33 @@ func TestResponseBodyUncompressed(t *testing.T) {
 	}
 }
 
+func TestBodyUncompressedEmptyBody(t *testing.T) {
+	t.Parallel()
+
+	for _, ce := range []string{"gzip", "deflate", "br", "zstd"} {
+		t.Run(ce, func(t *testing.T) {
+			var req Request
+			req.Header.SetContentEncoding(ce)
+			b, err := req.BodyUncompressed()
+			if err != nil || len(b) != 0 {
+				t.Fatalf("request: unexpected body %q, error %v", b, err)
+			}
+
+			// The response to a HEAD request has the headers of a GET but no body.
+			var resp Response
+			resp.SkipBody = true
+			s := "HTTP/1.1 200 OK\r\nContent-Encoding: " + ce + "\r\nContent-Length: 1234\r\n\r\n"
+			if err := resp.Read(bufio.NewReader(strings.NewReader(s))); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			b, err = resp.BodyUncompressed()
+			if err != nil || len(b) != 0 {
+				t.Fatalf("response: unexpected body %q, error %v", b, err)
+			}
+		})
+	}
+}
+
 func TestBodyUncompressedContentEncodingCase(t *testing.T) {
 	t.Parallel()
 
