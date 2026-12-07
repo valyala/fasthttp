@@ -399,7 +399,8 @@ type FS struct {
 	//
 	// This value has sense only if Compress is set.
 	//
-	// FSCompressedFileSuffixes is used by default.
+	// FSCompressedFileSuffixes is used by default, and for any encoding
+	// missing from the map or set to an empty suffix.
 	CompressedFileSuffixes map[string]string
 
 	// If CleanStop is set, the channel can be closed to stop the cleanup handlers
@@ -679,13 +680,18 @@ func (fs *FS) initRequestHandler() {
 		compressRoot = fs.normalizeRoot(compressRoot)
 	}
 
-	compressedFileSuffixes := fs.CompressedFileSuffixes
-	if compressedFileSuffixes["br"] == "" || compressedFileSuffixes["gzip"] == "" ||
-		compressedFileSuffixes["zstd"] == "" || compressedFileSuffixes["br"] == compressedFileSuffixes["gzip"] ||
+	// Start from the defaults and take each encoding the caller set, so a map
+	// written before zstd support (gzip and br only) keeps its suffixes.
+	compressedFileSuffixes := make(map[string]string, len(FSCompressedFileSuffixes))
+	maps.Copy(compressedFileSuffixes, FSCompressedFileSuffixes)
+	for encoding := range compressedFileSuffixes {
+		if suffix := fs.CompressedFileSuffixes[encoding]; suffix != "" {
+			compressedFileSuffixes[encoding] = suffix
+		}
+	}
+	if compressedFileSuffixes["br"] == compressedFileSuffixes["gzip"] ||
 		compressedFileSuffixes["br"] == compressedFileSuffixes["zstd"] ||
 		compressedFileSuffixes["gzip"] == compressedFileSuffixes["zstd"] {
-		// Copy global map
-		compressedFileSuffixes = make(map[string]string, len(FSCompressedFileSuffixes))
 		maps.Copy(compressedFileSuffixes, FSCompressedFileSuffixes)
 	}
 
