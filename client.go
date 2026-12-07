@@ -102,7 +102,12 @@ func DoDeadline(req *Request, resp *Response, deadline time.Time) error {
 
 // DoRedirects performs the given http request and fills the given http response,
 // following up to maxRedirectsCount redirects. When the redirect count exceeds
-// maxRedirectsCount, ErrTooManyRedirects is returned.
+// maxRedirectsCount, ErrTooManyRedirects is returned. A redirect error closes
+// the body stream of the redirect response.
+//
+// Authorization, Cookie and other sensitive request headers are removed
+// before following a redirect from https to http, even when the target is
+// the same host or a subdomain.
 //
 // Request must contain at least non-zero RequestURI with full url (including
 // scheme and host) or non-zero Host header + RequestURI.
@@ -123,11 +128,7 @@ func DoDeadline(req *Request, resp *Response, deadline time.Time) error {
 // The response body size is not limited. Use a Client or HostClient with a
 // positive MaxResponseBodySize when requesting untrusted servers.
 func DoRedirects(req *Request, resp *Response, maxRedirectsCount int) error {
-	if defaultClient.DisablePathNormalizing {
-		req.URI().DisablePathNormalizing = true
-	}
-	_, _, err := doRequestFollowRedirects(req, resp, req.URI().String(), maxRedirectsCount, &defaultClient)
-	return err
+	return defaultClient.DoRedirects(req, resp, maxRedirectsCount)
 }
 
 // Get returns the status code and body of url.
@@ -289,7 +290,8 @@ type Client struct {
 
 	// Maximum duration for full response reading (including body).
 	// When response streaming is enabled, the deadline remains active while
-	// the caller reads Response.BodyStream.
+	// the caller reads Response.BodyStream. When WriteTimeout is unset,
+	// ReadTimeout also limits the TLS handshake on a new connection.
 	//
 	// If a request timeout is set, the shorter timeout applies.
 	//
@@ -501,7 +503,12 @@ func (c *Client) DoDeadline(req *Request, resp *Response, deadline time.Time) er
 
 // DoRedirects performs the given http request and fills the given http response,
 // following up to maxRedirectsCount redirects. When the redirect count exceeds
-// maxRedirectsCount, ErrTooManyRedirects is returned.
+// maxRedirectsCount, ErrTooManyRedirects is returned. A redirect error closes
+// the body stream of the redirect response.
+//
+// Authorization, Cookie and other sensitive request headers are removed
+// before following a redirect from https to http, even when the target is
+// the same host or a subdomain.
 //
 // Request must contain at least non-zero RequestURI with full url (including
 // scheme and host) or non-zero Host header + RequestURI.
@@ -519,11 +526,7 @@ func (c *Client) DoDeadline(req *Request, resp *Response, deadline time.Time) er
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 func (c *Client) DoRedirects(req *Request, resp *Response, maxRedirectsCount int) error {
-	if c.DisablePathNormalizing {
-		req.URI().DisablePathNormalizing = true
-	}
-	_, _, err := doRequestFollowRedirects(req, resp, req.URI().String(), maxRedirectsCount, c)
-	return err
+	return doRedirects(req, resp, maxRedirectsCount, c, c.DisablePathNormalizing)
 }
 
 // Do performs the given http request and fills the given http response.
@@ -546,10 +549,10 @@ func (c *Client) DoRedirects(req *Request, resp *Response, maxRedirectsCount int
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 func (c *Client) Do(req *Request, resp *Response) error {
-	uri := req.URI()
-	if uri == nil {
-		return ErrorInvalidURI
+	if err := req.parseURI(); err != nil {
+		return err
 	}
+	uri := &req.uri
 
 	host := uri.Host()
 
@@ -914,7 +917,8 @@ type HostClient struct {
 
 	// Maximum duration for full response reading (including body).
 	// When response streaming is enabled, the deadline remains active while
-	// the caller reads Response.BodyStream.
+	// the caller reads Response.BodyStream. When WriteTimeout is unset,
+	// ReadTimeout also limits the TLS handshake on a new connection.
 	//
 	// If a request timeout is set, the shorter timeout applies.
 	//
@@ -1063,6 +1067,7 @@ type clientConn struct {
 	// never set.
 	readDeadlineSet  bool
 	writeDeadlineSet bool
+	firstRequest     bool
 }
 
 // Conn returns the underlying net.Conn associated with the client connection.
@@ -1143,7 +1148,7 @@ type clientDoer interface {
 func clientGetURL(dst []byte, url string, c clientDoer) (statusCode int, body []byte, err error) {
 	req := AcquireRequest()
 
-	statusCode, body, err = doRequestFollowRedirectsBuffer(req, dst, url, c)
+	statusCode, body, err = doRequestFollowRedirectsBuffer(req, dst, url, c, time.Time{})
 
 	ReleaseRequest(req)
 	return statusCode, body, err
@@ -1173,24 +1178,25 @@ func clientGetURLDeadline(dst []byte, url string, deadline time.Time, c clientDo
 	}
 	ch = chv.(chan clientURLResponse) //nolint:forcetypeassert
 
-	// Note that the request continues execution on ErrTimeout until
-	// client-specific ReadTimeout exceeds. This helps limiting load
-	// on slow hosts by MaxConns* concurrent requests.
-	//
-	// Without this 'hack' the load on slow host could exceed MaxConns*
-	// concurrent requests, since timed out requests on client side
-	// usually continue execution on the host.
-
+	// A custom dialer or transport may ignore the timeout. Keep the worker
+	// independent of dst once the caller has returned.
 	var mu sync.Mutex
 	var timedout, responded bool
 
 	go func() {
 		req := AcquireRequest()
 
-		statusCodeCopy, bodyCopy, errCopy := doRequestFollowRedirectsBuffer(req, nil, url, c)
+		statusCodeCopy, bodyCopy, errCopy := doRequestFollowRedirectsBuffer(req, nil, url, c, deadline)
 		mu.Lock()
 		if !timedout {
-			bodyCopy = append(dst[:0], bodyCopy...)
+			// The transport gets the same deadline, so it may report its own
+			// timeout (dial, TLS handshake, ...) before the caller's timer
+			// fires. Report expiry of the caller's deadline consistently.
+			if errCopy != nil && !time.Now().Before(deadline) {
+				statusCodeCopy, bodyCopy, errCopy = 0, dst, ErrTimeout
+			} else {
+				bodyCopy = append(dst[:0], bodyCopy...)
+			}
 			ch <- clientURLResponse{
 				statusCode: statusCodeCopy,
 				body:       bodyCopy,
@@ -1244,7 +1250,7 @@ func clientPostURL(dst []byte, url string, postArgs *Args, c clientDoer) (status
 		}
 	}
 
-	statusCode, body, err = doRequestFollowRedirectsBuffer(req, dst, url, c)
+	statusCode, body, err = doRequestFollowRedirectsBuffer(req, dst, url, c, time.Time{})
 
 	return statusCode, body, err
 }
@@ -1298,7 +1304,11 @@ func responseBodyDrainSize(maxBodySize int) int {
 	return maxResponseBodyDrainSize
 }
 
-func doRequestFollowRedirectsBuffer(req *Request, dst []byte, url string, c clientDoer) (statusCode int, body []byte, err error) {
+// A non-zero deadline limits each request in the redirect chain to the time
+// remaining before it.
+func doRequestFollowRedirectsBuffer(
+	req *Request, dst []byte, url string, c clientDoer, deadline time.Time,
+) (statusCode int, body []byte, err error) {
 	req.SetRequestURI(url)
 	resp := AcquireResponse()
 	bodyBuf := resp.bodyBuffer()
@@ -1309,7 +1319,7 @@ func doRequestFollowRedirectsBuffer(req *Request, dst []byte, url string, c clie
 	forceResponseBodyBuffering := req.forceResponseBodyBuffering
 	req.forceResponseBodyBuffering = true
 
-	statusCode, _, err = doRequestFollowRedirects(req, resp, url, DefaultMaxRedirectsCount, c)
+	statusCode, _, err = doRequestFollowRedirects(req, resp, url, DefaultMaxRedirectsCount, c, deadline)
 	req.forceResponseBodyBuffering = forceResponseBodyBuffering
 
 	body = bodyBuf.B
@@ -1321,8 +1331,19 @@ func doRequestFollowRedirectsBuffer(req *Request, dst []byte, url string, c clie
 	return statusCode, body, err
 }
 
+func doRedirects(req *Request, resp *Response, maxRedirectsCount int, c clientDoer, disablePathNormalizing bool) error {
+	if err := req.parseURI(); err != nil {
+		return err
+	}
+	if disablePathNormalizing {
+		req.uri.DisablePathNormalizing = true
+	}
+	_, _, err := doRequestFollowRedirects(req, resp, req.uri.String(), maxRedirectsCount, c, time.Time{})
+	return err
+}
+
 func doRequestFollowRedirects(
-	req *Request, resp *Response, url string, maxRedirectsCount int, c clientDoer,
+	req *Request, resp *Response, url string, maxRedirectsCount int, c clientDoer, deadline time.Time,
 ) (statusCode int, body []byte, err error) {
 	if resp == nil {
 		resp = AcquireResponse()
@@ -1340,17 +1361,21 @@ func doRequestFollowRedirects(
 			return 0, nil, err
 		}
 
-		// Write builds Authorization from the userinfo when the request
-		// doesn't have one. Like net/http, that header is only for this URI:
-		// it is built again from the userinfo of the next one on a redirect.
-		authFromUserinfo := len(req.uri.username) > 0 && len(req.Header.peek(strAuthorization)) == 0
-
+		if !deadline.IsZero() {
+			// Give each request only the time left for the whole chain.
+			if req.timeout = time.Until(deadline); req.timeout <= 0 {
+				return statusCode, body, ErrTimeout
+			}
+		}
+		// Read the scheme this hop goes out with now: a transport gets the
+		// same Request and may change its URI during Do.
+		wasHTTPS := req.uri.isHTTPS()
 		if err = c.Do(req, resp); err != nil {
-			break
+			return statusCode, body, err
 		}
 		statusCode = resp.Header.StatusCode()
 		if !StatusCodeIsRedirect(statusCode) {
-			break
+			return statusCode, body, err
 		}
 
 		redirectsCount++
@@ -1367,19 +1392,24 @@ func doRequestFollowRedirects(
 			// There is nothing to fetch for mailto:, tel: or an app callback
 			// such as com.example.app:/cb, so return the redirect response
 			// as is and leave the location to the caller.
-			break
+			return statusCode, body, err
 		}
 		redirectURI := AcquireURI()
-		url, err = getRedirectURL(url, location, req.DisableRedirectPathNormalizing, redirectURI)
+		var requestURI []byte
+		if !req.Header.IsConnect() && (req.DisableRedirectPathNormalizing || req.uri.DisablePathNormalizing) {
+			// RequestURI may have discarded the parsed authority in a transport.
+			// Keep the preceding URL's authority and use the path actually sent.
+			requestURI = req.Header.RequestURI()
+			if req.parsedURI {
+				requestURI = req.requestURIFromURI()
+			}
+		}
+		url, err = getRedirectURL(url, requestURI, location, req.DisableRedirectPathNormalizing, redirectURI)
 		if err != nil {
 			// A location that can't be parsed leaves an empty uri behind, and
 			// following that would send the next request without a host.
 			ReleaseURI(redirectURI)
 			break
-		}
-		stripSensitiveHeadersOnRedirect(req, initialHost, redirectURI)
-		if authFromUserinfo {
-			req.Header.del(strAuthorization)
 		}
 		// A relative location keeps the userinfo of the current URI, while
 		// an absolute one only has its own, as with url.URL.ResolveReference.
@@ -1411,8 +1441,15 @@ func doRequestFollowRedirects(
 
 		if err = closeOrDrainResponseBody(resp, maxResponseBodyDrainSize); err != nil {
 			ReleaseURI(redirectURI)
+			return statusCode, body, err
+		}
+
+		if hc, ok := c.(*HostClient); ok && hc.IsTLS != redirectURI.isHTTPS() {
+			ReleaseURI(redirectURI)
+			err = ErrHostClientRedirectToDifferentScheme
 			break
 		}
+		stripSensitiveHeadersOnRedirect(req, initialHost, wasHTTPS, redirectURI)
 
 		// Set the URI here and not at the top of the loop: DoRedirects
 		// passes req.URI().String() as url, which leaves out the userinfo,
@@ -1426,6 +1463,8 @@ func doRequestFollowRedirects(
 		ReleaseURI(redirectURI)
 	}
 
+	// Discard the failed redirect without waiting for more body bytes.
+	_ = resp.CloseBodyStream()
 	return statusCode, body, err
 }
 
@@ -1456,8 +1495,21 @@ func hasAuthority(location []byte) bool {
 	return n >= 0 && isAuthorityDelimiter(location, n)
 }
 
-func getRedirectURL(baseURL string, location []byte, disablePathNormalizing bool, dst *URI) (string, error) {
+func getRedirectURL(baseURL string, requestURI, location []byte, disablePathNormalizing bool, dst *URI) (string, error) {
 	dst.Update(baseURL)
+	// A request target is a path and query, not a URI reference: a leading
+	// double slash must not replace the authority, nor clear the fragment.
+	if len(requestURI) > 0 {
+		// A forward proxy uses absolute-form; only its path and query belong here.
+		if requestURI[0] != '/' && bytes.Contains(requestURI, strColonSlashSlash) {
+			_, _, requestURI = splitHostURI(nil, requestURI)
+		}
+		path, query, hasQuery := bytes.Cut(requestURI, []byte("?"))
+		dst.SetPathBytes(path)
+		dst.SetQueryStringBytes(query)
+		dst.forceQuery = hasQuery && len(query) == 0
+	}
+	dst.DisablePathNormalizing = disablePathNormalizing
 	if err := dst.UpdateBytesErr(location); err != nil {
 		return "", err
 	}
@@ -1466,10 +1518,9 @@ func getRedirectURL(baseURL string, location []byte, disablePathNormalizing bool
 }
 
 // Redirect handling reuses the original Request, so sensitive request
-// headers must be cleared before following redirects that net/http treats
-// as untrusted.
-func stripSensitiveHeadersOnRedirect(req *Request, initialHost []byte, redirectURI *URI) {
-	if !shouldStripSensitiveHeadersOnRedirect(initialHost, redirectURI.Host()) {
+// headers must be cleared before following redirects to untrusted targets.
+func stripSensitiveHeadersOnRedirect(req *Request, initialHost []byte, wasHTTPS bool, redirectURI *URI) {
+	if !shouldStripSensitiveHeadersOnRedirect(initialHost, wasHTTPS, redirectURI) {
 		return
 	}
 
@@ -1505,10 +1556,30 @@ func stripSensitiveFields(fields []argsKV) []argsKV {
 // https://github.com/golang/go/blob/go1.24.1/src/net/http/client.go#L1005-L1021
 //
 // Match that behavior here by anchoring the trust decision to the initial
-// request host, ignoring ports and scheme, and allowing exact-host or
-// subdomain redirects to keep caller-supplied credentials.
-func shouldStripSensitiveHeadersOnRedirect(initialHost, redirectHostPort []byte) bool {
-	return !isDomainOrSubdomainBytes(hostnameFromHostPortBytes(redirectHostPort), initialHost)
+// request host, ignoring ports, and allowing exact-host or subdomain
+// redirects to keep caller-supplied credentials.
+//
+// Unlike net/http, a redirect from https to http always strips them, even
+// on the same host, so the headers already on the reused request are not
+// sent again in cleartext after the caller sent them over TLS. curl by
+// default and the Fetch standard also treat a scheme change as untrusted,
+// each for its own headers: curl for explicitly set Authorization and
+// Cookie headers, Fetch for Authorization.
+// https://curl.se/libcurl/c/CURLOPT_UNRESTRICTED_AUTH.html
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
+//
+// wasHTTPS is the scheme of the request that got the redirect, read before
+// it was sent.
+func shouldStripSensitiveHeadersOnRedirect(initialHost []byte, wasHTTPS bool, redirectURI *URI) bool {
+	return isHTTPSDowngrade(wasHTTPS, redirectURI) ||
+		!isDomainOrSubdomainBytes(hostnameFromHostPortBytes(redirectURI.Host()), initialHost)
+}
+
+// isHTTPSDowngrade reports whether a redirect goes from https to http.
+// Client.Do and a TLS HostClient refuse any other scheme, so nothing is
+// sent there.
+func isHTTPSDowngrade(wasHTTPS bool, redirectURI *URI) bool {
+	return wasHTTPS && redirectURI.isHTTP()
 }
 
 func hostnameFromURLString(url string) []byte {
@@ -1678,7 +1749,8 @@ func (c *HostClient) DoDeadline(req *Request, resp *Response, deadline time.Time
 
 // DoRedirects performs the given http request and fills the given http response,
 // following up to maxRedirectsCount redirects. When the redirect count exceeds
-// maxRedirectsCount, ErrTooManyRedirects is returned.
+// maxRedirectsCount, ErrTooManyRedirects is returned. A redirect error closes
+// the body stream of the redirect response.
 //
 // Request must contain at least non-zero RequestURI with full url (including
 // scheme and host) or non-zero Host header + RequestURI.
@@ -1696,11 +1768,7 @@ func (c *HostClient) DoDeadline(req *Request, resp *Response, deadline time.Time
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 func (c *HostClient) DoRedirects(req *Request, resp *Response, maxRedirectsCount int) error {
-	if c.DisablePathNormalizing {
-		req.URI().DisablePathNormalizing = true
-	}
-	_, _, err := doRequestFollowRedirects(req, resp, req.URI().String(), maxRedirectsCount, c)
-	return err
+	return doRedirects(req, resp, maxRedirectsCount, c, c.DisablePathNormalizing)
 }
 
 // Do performs the given http request and sets the corresponding response.
@@ -1846,7 +1914,10 @@ func (c *HostClient) doNonNilReqResp(req *Request, resp *Response) (bool, error)
 	req.secureErrorLogMessage = c.SecureErrorLogMessage
 	req.Header.secureErrorLogMessage = c.SecureErrorLogMessage
 
-	if c.IsTLS != req.URI().isHTTPS() {
+	if err := req.parseURI(); err != nil {
+		return false, err
+	}
+	if c.IsTLS != req.uri.isHTTPS() {
 		return false, ErrHostClientRedirectToDifferentScheme
 	}
 
@@ -1868,7 +1939,7 @@ func (c *HostClient) doNonNilReqResp(req *Request, resp *Response) (bool, error)
 	resp.StreamBody = customStreamBody
 	resp.Header.noDefaultContentType = customNoDefaultContentType
 
-	req.URI().DisablePathNormalizing = c.DisablePathNormalizing
+	req.uri.DisablePathNormalizing = c.DisablePathNormalizing
 
 	userAgentOld := req.Header.UserAgent()
 	if len(userAgentOld) == 0 {
@@ -1964,7 +2035,6 @@ func (c *HostClient) serveWaiterLocked() bool {
 
 func (c *HostClient) AcquireConn(reqTimeout time.Duration, connectionClose bool) (cc *clientConn, err error) {
 	createConn := false
-	startCleaner := false
 
 	var n int
 	c.connsLock.Lock()
@@ -1973,10 +2043,6 @@ func (c *HostClient) AcquireConn(reqTimeout time.Duration, connectionClose bool)
 		if c.connsCount < c.maxConnsLocked() {
 			c.connsCount++
 			createConn = true
-			if !c.connsCleanerRun && !connectionClose {
-				startCleaner = true
-				c.connsCleanerRun = true
-			}
 		}
 	} else {
 		switch c.ConnPoolStrategy {
@@ -2026,6 +2092,9 @@ func (c *HostClient) AcquireConn(reqTimeout time.Duration, connectionClose bool)
 		w := &wantConn{
 			ready: make(chan struct{}, 1),
 		}
+		if reqTimeout > 0 {
+			w.deadline = time.Now().Add(reqTimeout)
+		}
 		defer func() {
 			if err != nil {
 				w.cancel(c, err)
@@ -2045,21 +2114,18 @@ func (c *HostClient) AcquireConn(reqTimeout time.Duration, connectionClose bool)
 		}
 	}
 
-	if startCleaner {
-		go c.connsCleaner()
-	}
-
 	conn, err := c.dialHostHard(reqTimeout)
 	if err != nil {
 		c.decConnsCount()
 		return nil, err
 	}
+
 	cc = acquireClientConn(conn)
 
 	return cc, nil
 }
 
-func (c *HostClient) queueForIdle(w *wantConn, connectionClose bool) {
+func (c *HostClient) queueForIdle(w *wantConn, _ bool) {
 	c.connsLock.Lock()
 	if n := len(c.conns); n > 0 {
 		var cc *clientConn
@@ -2087,18 +2153,11 @@ func (c *HostClient) queueForIdle(w *wantConn, connectionClose bool) {
 	// the connection count, freeing capacity without adding an idle connection.
 	// Reserve the freed slot and dial a replacement connection for w. The conns
 	// cleaner may have exited after observing connsCount == 0 before the slot
-	// was reserved, so restart it as well.
+	// was reserved. The cleaner will restart if the replacement connection is
+	// later returned to the idle pool.
 	if c.connsCount < c.maxConnsLocked() {
 		c.connsCount++
-		startCleaner := false
-		if !c.connsCleanerRun && !connectionClose {
-			c.connsCleanerRun = true
-			startCleaner = true
-		}
 		c.connsLock.Unlock()
-		if startCleaner {
-			go c.connsCleaner()
-		}
 		go c.dialConnFor(w)
 		return
 	}
@@ -2111,7 +2170,17 @@ func (c *HostClient) queueForIdle(w *wantConn, connectionClose bool) {
 }
 
 func (c *HostClient) dialConnFor(w *wantConn) {
-	conn, err := c.dialHostHard(0)
+	// The request spent a part of its timeout waiting for this dial.
+	var dialTimeout time.Duration
+	if !w.deadline.IsZero() {
+		dialTimeout = time.Until(w.deadline)
+		if dialTimeout <= 0 {
+			w.tryDeliver(nil, ErrTimeout)
+			c.decConnsCount()
+			return
+		}
+	}
+	conn, err := c.dialHostHard(dialTimeout)
 	if err != nil {
 		w.tryDeliver(nil, err)
 		c.decConnsCount()
@@ -2250,6 +2319,7 @@ func acquireClientConn(conn net.Conn) *clientConn {
 	cc := v.(*clientConn) //nolint:forcetypeassert
 	cc.c = conn
 	cc.createdTime = time.Now()
+	cc.firstRequest = true
 	cc.readDeadlineSet = true
 	cc.writeDeadlineSet = true
 	return cc
@@ -2434,7 +2504,12 @@ func (c *HostClient) dialHostHard(dialTimeout time.Duration) (conn net.Conn, err
 	if timeout <= 0 {
 		timeout = DefaultDialTimeout
 	}
-	deadline := time.Now().Add(timeout)
+	now := time.Now()
+	deadline := now.Add(timeout)
+	var requestDeadline time.Time
+	if dialTimeout > 0 {
+		requestDeadline = now.Add(dialTimeout)
+	}
 	for n > 0 {
 		addr := c.nextAddr()
 		var tlsConfig *tls.Config
@@ -2443,6 +2518,12 @@ func (c *HostClient) dialHostHard(dialTimeout time.Duration) (conn net.Conn, err
 			if err != nil {
 				n--
 				continue
+			}
+		}
+		if !requestDeadline.IsZero() {
+			dialTimeout = time.Until(requestDeadline)
+			if dialTimeout <= 0 {
+				return nil, ErrTimeout
 			}
 		}
 		conn, err = dialAddr(addr, c.Dial, c.DialTimeout, c.DialDualStack, c.IsTLS, tlsConfig, dialTimeout, c.WriteTimeout)
@@ -2509,7 +2590,11 @@ func dialAddr(
 	addr string, dial DialFunc, dialWithTimeout DialFuncWithTimeout, dialDualStack, isTLS bool,
 	tlsConfig *tls.Config, dialTimeout, writeTimeout time.Duration,
 ) (net.Conn, error) {
-	deadline := time.Now().Add(writeTimeout)
+	handshakeTimeout := writeTimeout
+	if dialTimeout > 0 && dialTimeout < handshakeTimeout {
+		handshakeTimeout = dialTimeout
+	}
+	deadline := time.Now().Add(handshakeTimeout)
 	conn, err := callDialFunc(addr, dial, dialWithTimeout, dialDualStack, isTLS, dialTimeout)
 	if err != nil {
 		return nil, err
@@ -2601,7 +2686,9 @@ type wantConn struct {
 	err   error
 	ready chan struct{}
 	conn  *clientConn
-	mu    sync.Mutex // protects conn, err, close(ready)
+	// deadline is when the waiting request times out, if it has a timeout.
+	deadline time.Time
+	mu       sync.Mutex // protects conn, err, close(ready)
 }
 
 // waiting reports whether w is still waiting for an answer (connection or error).
@@ -2957,6 +3044,25 @@ func (c *PipelineClient) DoDeadline(req *Request, resp *Response, deadline time.
 	return c.getConnClient().DoDeadline(req, resp, deadline)
 }
 
+// checkRequestURI fails before queueing: a write error closes the pipelined
+// connection.
+//
+// Request.Write sends the request target as the caller set it when the Host
+// header is set and the URI hasn't been parsed. Such a request is checked
+// without making Write rebuild its target.
+func (c *pipelineConnClient) checkRequestURI(req *Request) error {
+	keepTarget := len(req.Header.Host()) != 0 && !req.parsedURI && !c.DisablePathNormalizing
+	if err := req.parseURI(); err != nil {
+		return err
+	}
+	if keepTarget {
+		req.parsedURI = false
+	} else if c.DisablePathNormalizing {
+		req.uri.DisablePathNormalizing = true
+	}
+	return nil
+}
+
 func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline time.Time) error {
 	timeout := time.Until(deadline)
 	if timeout <= 0 {
@@ -2966,12 +3072,12 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 		return err
 	}
 
+	if err := c.checkRequestURI(req); err != nil {
+		return err
+	}
+
 	chs := c.acquirePipelineConnChannels()
 	defer c.releasePipelineConnChannels(chs)
-
-	if c.DisablePathNormalizing {
-		req.URI().DisablePathNormalizing = true
-	}
 
 	userAgentOld := req.Header.UserAgent()
 	if len(userAgentOld) == 0 {
@@ -3117,12 +3223,12 @@ func (c *pipelineConnClient) Do(req *Request, resp *Response) error {
 		return err
 	}
 
+	if err := c.checkRequestURI(req); err != nil {
+		return err
+	}
+
 	chs := c.acquirePipelineConnChannels()
 	defer c.releasePipelineConnChannels(chs)
-
-	if c.DisablePathNormalizing {
-		req.URI().DisablePathNormalizing = true
-	}
 
 	userAgentOld := req.Header.UserAgent()
 	if len(userAgentOld) == 0 {
@@ -3575,7 +3681,7 @@ func (c *pipelineConnClient) reader(
 		// reader API with a buffered stream instead of leaving bytes in br.
 		streamBody := w.resp.StreamBody
 		w.resp.StreamBody = false
-		err = w.resp.readLimitBody(br, c.MaxResponseBodySize, w.req.Header.IsHead(), isConnect)
+		err = w.resp.readLimitBody(br, c.MaxResponseBodySize, w.req.Header.IsHead(), isConnect, true)
 		w.resp.StreamBody = streamBody
 		// A body skipped by the caller still has to be consumed: left on the
 		// connection, it would be read as the start of the next pipelined
@@ -3710,6 +3816,35 @@ func (s *clientStreamBody) CloseWithError(err error) error {
 	return nil
 }
 
+func clientDeadline(requestDeadline time.Time, timeout time.Duration) time.Time {
+	if timeout > 0 {
+		deadline := time.Now().Add(timeout)
+		if requestDeadline.IsZero() || deadline.Before(requestDeadline) {
+			return deadline
+		}
+	}
+	return requestDeadline
+}
+
+// A connection can reach the pool before its TLS handshake. Complete the
+// handshake under the first request's deadline before reading its body.
+func (cc *clientConn) handshake(deadline time.Time) error {
+	conn, ok := cc.c.(interface{ Handshake() error })
+	if !ok {
+		return nil
+	}
+	if err := cc.c.SetDeadline(deadline); err != nil {
+		return err
+	}
+	cc.readDeadlineSet = true
+	cc.writeDeadlineSet = true
+	err := conn.Handshake()
+	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		return ErrTimeout
+	}
+	return err
+}
+
 func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (retry bool, err error) {
 	customSkipBody := resp.SkipBody
 	customStreamBody := resp.StreamBody
@@ -3727,11 +3862,18 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 
 	resp.ParseNetConn(conn)
 
-	writeDeadline := deadline
-	if hc.WriteTimeout > 0 {
-		tmpWriteDeadline := time.Now().Add(hc.WriteTimeout)
-		if writeDeadline.IsZero() || tmpWriteDeadline.Before(writeDeadline) {
-			writeDeadline = tmpWriteDeadline
+	writeDeadline := clientDeadline(deadline, hc.WriteTimeout)
+	if cc.firstRequest {
+		cc.firstRequest = false
+		if hc.IsTLS && (hc.ReadTimeout > 0 || !writeDeadline.IsZero()) {
+			handshakeDeadline := writeDeadline
+			if hc.WriteTimeout == 0 {
+				handshakeDeadline = clientDeadline(deadline, hc.ReadTimeout)
+			}
+			if err = cc.handshake(handshakeDeadline); err != nil {
+				hc.CloseConn(cc)
+				return true, err
+			}
 		}
 	}
 
@@ -3771,14 +3913,7 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 		return true, err
 	}
 
-	readDeadline := deadline
-	if hc.ReadTimeout > 0 {
-		tmpReadDeadline := time.Now().Add(hc.ReadTimeout)
-		if readDeadline.IsZero() || tmpReadDeadline.Before(readDeadline) {
-			readDeadline = tmpReadDeadline
-		}
-	}
-
+	readDeadline := clientDeadline(deadline, hc.ReadTimeout)
 	if !readDeadline.IsZero() || cc.readDeadlineSet {
 		if err = conn.SetReadDeadline(readDeadline); err != nil {
 			hc.CloseConn(cc)
@@ -3793,7 +3928,7 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 	}
 
 	br := hc.AcquireReader(conn)
-	err = resp.readLimitBody(br, hc.MaxResponseBodySize, isHead, req.Header.IsConnect())
+	err = resp.readLimitBody(br, hc.MaxResponseBodySize, isHead, req.Header.IsConnect(), true)
 	if err != nil {
 		hc.ReleaseReader(br)
 		hc.CloseConn(cc)
@@ -3809,12 +3944,6 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 		// The body of this response was left unread on the connection,
 		// so the next response read from it would start inside that body.
 		closeConn = true
-		if resp.Header.ContentLength() == -2 {
-			// An EOF-delimited body means the peer closed. Only HostClient
-			// knows this was not a HEAD, so mark the close here rather than
-			// in readLimitBody, which public Response.Read also uses.
-			resp.Header.SetConnectionClose()
-		}
 	}
 	if customStreamBody && resp.bodyStream != nil {
 		// releaseConn runs when the caller closes the body stream, so it has to

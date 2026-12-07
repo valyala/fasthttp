@@ -118,10 +118,10 @@ func TestResponseHeaderFirstLineSettersSanitizeNewlines(t *testing.T) {
 	}
 }
 
-func TestResponseHeaderKeySettersSanitizeNewlines(t *testing.T) {
+func TestResponseHeaderKeySettersSanitizeDelimiters(t *testing.T) {
 	t.Parallel()
 
-	const badKey = "X-Foo\r\nInjected: true"
+	const badKey = "Set-Cookie: session=evil\r\nInjected: true"
 
 	testCases := []struct {
 		name string
@@ -131,6 +131,7 @@ func TestResponseHeaderKeySettersSanitizeNewlines(t *testing.T) {
 		{name: "add", set: func(h *ResponseHeader) { h.Add(badKey, "bar") }},
 		{name: "set bytes v", set: func(h *ResponseHeader) { h.SetBytesV(badKey, []byte("bar")) }},
 		{name: "set bytes kv", set: func(h *ResponseHeader) { h.SetBytesKV([]byte(badKey), []byte("bar")) }},
+		{name: "set canonical", set: func(h *ResponseHeader) { h.SetCanonical([]byte(badKey), []byte("bar")) }},
 	}
 
 	for _, tc := range testCases {
@@ -142,17 +143,17 @@ func TestResponseHeaderKeySettersSanitizeNewlines(t *testing.T) {
 			h.SetContentLength(0)
 			tc.set(&h)
 
-			if bytes.Contains(h.Header(), []byte("\r\nInjected:")) {
-				t.Fatalf("header key injection reached the wire in %q", h.Header())
+			if wire := h.Header(); bytes.Contains(wire, []byte("\r\nInjected")) || bytes.Contains(wire, []byte("\r\nSet-Cookie:")) {
+				t.Fatalf("header key injection reached the wire in %q", wire)
 			}
 		})
 	}
 }
 
-func TestRequestHeaderKeySettersSanitizeNewlines(t *testing.T) {
+func TestRequestHeaderKeySettersSanitizeDelimiters(t *testing.T) {
 	t.Parallel()
 
-	const badKey = "X-Foo\r\nInjected: true"
+	const badKey = "Set-Cookie: session=evil\r\nInjected: true"
 
 	testCases := []struct {
 		name string
@@ -162,6 +163,7 @@ func TestRequestHeaderKeySettersSanitizeNewlines(t *testing.T) {
 		{name: "add", set: func(h *RequestHeader) { h.Add(badKey, "bar") }},
 		{name: "set bytes v", set: func(h *RequestHeader) { h.SetBytesV(badKey, []byte("bar")) }},
 		{name: "set bytes kv", set: func(h *RequestHeader) { h.SetBytesKV([]byte(badKey), []byte("bar")) }},
+		{name: "set canonical", set: func(h *RequestHeader) { h.SetCanonical([]byte(badKey), []byte("bar")) }},
 	}
 
 	for _, tc := range testCases {
@@ -174,8 +176,8 @@ func TestRequestHeaderKeySettersSanitizeNewlines(t *testing.T) {
 			h.SetHost("example.com")
 			tc.set(&h)
 
-			if bytes.Contains(h.Header(), []byte("\r\nInjected:")) {
-				t.Fatalf("header key injection reached the wire in %q", h.Header())
+			if wire := h.Header(); bytes.Contains(wire, []byte("\r\nInjected")) || bytes.Contains(wire, []byte("\r\nSet-Cookie:")) {
+				t.Fatalf("header key injection reached the wire in %q", wire)
 			}
 		})
 	}
@@ -218,10 +220,12 @@ func TestNormalizeHeaderKey(t *testing.T) {
 		{key: "", normalized: "", raw: ""},
 		{key: "content-TYPE", normalized: "Content-Type", raw: "content-TYPE"},
 		{key: "-x--forwarded-", normalized: "-X--Forwarded-", raw: "-x--forwarded-"},
-		// An invalid key is not normalized, but its CR and LF are neutralised.
+		// Invalid keys preserve case and internal spaces.
+		{key: "Set-Cookie:", normalized: "Set-Cookie_", raw: "Set-Cookie_"},
+		{key: "\t foo \t", normalized: "_ foo _", raw: "_ foo _"},
 		{key: "x foo", normalized: "x foo", raw: "x foo"},
-		{key: "x-foo\r\nInjected: yes", normalized: "x-foo  Injected: yes", raw: "x-foo  Injected: yes"},
-		{key: "x\n", normalized: "x ", raw: "x "},
+		{key: "x-foo\r\nInjected: yes", normalized: "x-foo  Injected_ yes", raw: "x-foo  Injected_ yes"},
+		{key: "x\n", normalized: "x_", raw: "x_"},
 	}
 	for _, tc := range testCases {
 		for _, disableNormalizing := range []bool{false, true} {
@@ -567,42 +571,17 @@ func TestRequestHeaderEmptyValueFromString(t *testing.T) {
 func TestRequestHeaderReadMixedLineEndings(t *testing.T) {
 	t.Parallel()
 
-	t.Run("lf-line-crlf-terminator", func(t *testing.T) {
-		// The raw header block ends with CRLFCRLF, so the scanner takes the
-		// blockEnd fast path even though a header line uses a bare LF.
-		var h RequestHeader
-		br := bufio.NewReader(bytes.NewBufferString("GET / HTTP/1.1\r\nHost: a\nFoo: bar\r\n\r\n"))
-		if err := h.Read(br); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if string(h.Host()) != "a" {
-			t.Fatalf("unexpected host: %q. Expecting %q", h.Host(), "a")
-		}
-		if string(h.Peek("Foo")) != "bar" {
-			t.Fatalf("unexpected Foo value: %q. Expecting %q", h.Peek("Foo"), "bar")
-		}
-	})
-	t.Run("lf-terminated-block-with-crlf-following", func(t *testing.T) {
-		// readRawHeaders ends the block at "\n\r\n", which is not CRLFCRLF,
-		// so the scanner falls back to scanning for the terminator itself.
-		var h RequestHeader
-		br := bufio.NewReader(bytes.NewBufferString("GET / HTTP/1.1\r\nHost: a\n\r\n\r\n"))
-		if err := h.Read(br); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if string(h.Host()) != "a" {
-			t.Fatalf("unexpected host: %q. Expecting %q", h.Host(), "a")
-		}
-	})
-	t.Run("lf-only-terminator", func(t *testing.T) {
-		// A header block terminated only by "\n\n" contains no CRLFCRLF and
-		// must be rejected, not accepted via the blockEnd fast path.
-		var h RequestHeader
-		br := bufio.NewReader(bytes.NewBufferString("GET / HTTP/1.1\r\nHost: a\n\n"))
-		if err := h.Read(br); err == nil {
-			t.Fatal("expecting error when header block is terminated by bare LFs")
-		}
-	})
+	var h RequestHeader
+	br := bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost: a\nFoo: bar\r\n\r\n"))
+	if err := h.Read(br); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if string(h.Host()) != "a" {
+		t.Fatalf("unexpected host: %q. Expecting %q", h.Host(), "a")
+	}
+	if string(h.Peek("Foo")) != "bar" {
+		t.Fatalf("unexpected Foo value: %q. Expecting %q", h.Peek("Foo"), "bar")
+	}
 }
 
 func TestRequestRawHeaders(t *testing.T) {
@@ -3171,6 +3150,13 @@ func TestRequestMultipartFormBoundary(t *testing.T) {
 
 	// no whitespace allowed around '='
 	testRequestMultipartFormBoundary(t, "POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary =foobar\r\n\r\n", "")
+	// net/http reads the second spelling too, and rejects the conflict
+	testRequestMultipartFormBoundary(t, "POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=foobar; boundary =other\r\n\r\n", "")
+	testRequestMultipartFormBoundary(t, "POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=foobar; boundary\t=other\r\n\r\n", "")
+
+	// values net/http rejects
+	testRequestMultipartFormBoundary(t, "POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=\"foobar\"junk\r\n\r\n", "")
+	testRequestMultipartFormBoundary(t, "POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=foo bar\r\n\r\n", "")
 	testRequestMultipartFormBoundary(t, "POST / HTTP/1.1\r\nContent-Type: multipart/form-dataX; boundary=foobar\r\n\r\n", "")
 
 	// ';' inside a quoted parameter value doesn't end the parameter
@@ -3245,6 +3231,53 @@ func testResponseHeaderConnectionUpgrade(t *testing.T, s string, isUpgrade, isKe
 	if keepAlive != isKeepAlive {
 		t.Fatalf("unexpected 'connection: keep-alive' when parsing response header: %v. Expecting %v. header %q. v=%q",
 			keepAlive, isKeepAlive, s, &h)
+	}
+}
+
+func TestHeaderConnectionUpgradeRepeatedField(t *testing.T) {
+	t.Parallel()
+
+	var req RequestHeader
+	wire := "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+	if err := req.Read(bufio.NewReader(strings.NewReader(wire))); err != nil {
+		t.Fatal(err)
+	}
+	if !req.ConnectionUpgrade() {
+		t.Error("RequestHeader.ConnectionUpgrade() = false, want true")
+	}
+
+	var resp ResponseHeader
+	wire = "HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+	if err := resp.Read(bufio.NewReader(strings.NewReader(wire))); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.ConnectionUpgrade() {
+		t.Error("ResponseHeader.ConnectionUpgrade() = false, want true")
+	}
+	// A 101 response has no body, so the missing Content-Length must not close the connection.
+	if resp.ConnectionClose() {
+		t.Error("ResponseHeader.ConnectionClose() = true, want false")
+	}
+}
+
+func TestRequestHeaderConnectionUpgradeCloseDisableSpecialHeader(t *testing.T) {
+	t.Parallel()
+
+	for _, disableNormalizing := range []bool{false, true} {
+		var h RequestHeader
+		h.DisableSpecialHeader()
+		wire := "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+		if disableNormalizing {
+			// The header names stay lowercase, so they are matched case-insensitively.
+			h.DisableNormalizing()
+			wire = "GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\nconnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+		}
+		if err := h.Read(bufio.NewReader(strings.NewReader(wire))); err != nil {
+			t.Fatal(err)
+		}
+		if h.ConnectionUpgrade() {
+			t.Errorf("disableNormalizing=%v: RequestHeader.ConnectionUpgrade() = true, want false", disableNormalizing)
+		}
 	}
 }
 
@@ -3510,6 +3543,124 @@ func TestRequestHeaderCopyTo(t *testing.T) {
 
 	if !reflect.DeepEqual(&h, &h1) {
 		t.Fatalf("RequestHeaderCopyTo fail, src: \n%+v\ndst: \n%+v\n", &h, &h1)
+	}
+}
+
+func TestRequestHeaderSwap(t *testing.T) {
+	t.Parallel()
+
+	var a, b RequestHeader
+	a.DisableNormalizing()
+	if err := a.Read(bufio.NewReader(strings.NewReader("GET /a HTTP/1.1\r\nHost: a.example\r\nx-name: aaaa\r\nCookie: c=1\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Read(bufio.NewReader(strings.NewReader("POST /b HTTP/1.1\r\nHost: b.example\r\nX-Name: bbbb\r\nTrailer: X-Trail\r\nContent-Length: 3\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	b.DisableSpecialHeader()
+	b.SetNoDefaultContentType(true)
+	cookie, host, name := a.Cookie("c"), a.Host(), a.Peek("x-name")
+	wantA, wantB := a.String(), b.String()
+
+	a.Swap(&b)
+	if got := a.String(); got != wantB {
+		t.Fatalf("unexpected header %q. Expected %q", got, wantB)
+	}
+	if got := b.String(); got != wantA {
+		t.Fatalf("unexpected header %q. Expected %q", got, wantA)
+	}
+	if a.disableNormalizing || !a.disableSpecialHeader || !a.noDefaultContentType || a.cookiesCollected {
+		t.Fatalf("settings did not move: %+v", &a)
+	}
+	if !b.disableNormalizing || b.disableSpecialHeader || b.noDefaultContentType || !b.cookiesCollected {
+		t.Fatalf("settings did not move: %+v", &b)
+	}
+	if got := string(b.Cookie("c")); got != "1" {
+		t.Fatalf("unexpected cookie %q. Expected %q", got, "1")
+	}
+	if got := a.PeekTrailerKeys(); len(got) != 1 || string(got[0]) != "X-Trail" {
+		t.Fatalf("unexpected trailer keys %q", got)
+	}
+
+	// The header swapped in writes to its own buffers.
+	a.SetHost("z.example")
+	a.Set("x-name", "zzzz")
+	a.SetCookie("c", "9")
+	if string(host) != "a.example" || string(name) != "aaaa" || string(cookie) != "1" {
+		t.Fatalf("values read before the swap changed: %q %q %q", host, name, cookie)
+	}
+
+	b.Swap(&b)
+	if got := b.String(); got != wantA {
+		t.Fatalf("unexpected header after swapping with itself %q. Expected %q", got, wantA)
+	}
+}
+
+func TestResponseHeaderSwap(t *testing.T) {
+	t.Parallel()
+
+	var a, b ResponseHeader
+	a.SetStatusCode(StatusNotFound)
+	a.SetServer("a")
+	a.Set("X-Name", "aaaa")
+	a.noDefaultDate = true
+	b.SetContentType("text/plain")
+	b.Set("X-Name", "bbbb")
+	name := a.Peek("X-Name")
+
+	a.Swap(&b)
+	if a.StatusCode() != StatusOK || string(a.Peek("X-Name")) != "bbbb" || string(a.ContentType()) != "text/plain" || a.noDefaultDate {
+		t.Fatalf("unexpected header %q", a.String())
+	}
+	if b.StatusCode() != StatusNotFound || string(b.Peek("X-Name")) != "aaaa" || string(b.Server()) != "a" || !b.noDefaultDate {
+		t.Fatalf("unexpected header %q", b.String())
+	}
+
+	a.Set("X-Name", "zzzz")
+	if string(name) != "aaaa" {
+		t.Fatalf("value read before the swap changed: %q", name)
+	}
+
+	b.Swap(&b)
+	if b.StatusCode() != StatusNotFound || string(b.Peek("X-Name")) != "aaaa" {
+		t.Fatalf("unexpected header after swapping with itself %q", b.String())
+	}
+}
+
+func TestHeaderSwapAllFields(t *testing.T) {
+	t.Parallel()
+
+	testHeaderSwapAllFields(t, (*RequestHeader).Swap, func() *RequestHeader {
+		return &RequestHeader{
+			header: header{contentLength: 1}, method: []byte("a"), requestURI: []byte("b"), host: []byte("c"),
+			userAgent: []byte("d"), rawHeaders: []byte("e"), disableSpecialHeader: true, cookiesCollected: true,
+			userAgentSet: true,
+		}
+	})
+	testHeaderSwapAllFields(t, (*ResponseHeader).Swap, func() *ResponseHeader {
+		return &ResponseHeader{
+			header: header{contentLength: 1}, statusMessage: []byte("a"), contentEncoding: []byte("b"), server: []byte("c"),
+			serverDefaultLine: []byte("d"), statusCode: 1, noDefaultDate: true, serverSet: true,
+		}
+	})
+}
+
+// testHeaderSwapAllFields fails when filled leaves a field unset, or when
+// swap leaves one behind.
+func testHeaderSwapAllFields[T any](t *testing.T, swap func(a, b *T), filled func() *T) {
+	t.Helper()
+
+	a, want := filled(), filled()
+	v := reflect.ValueOf(a).Elem()
+	for i := range v.NumField() {
+		if name := v.Type().Field(i).Name; name != "noCopy" && v.Field(i).IsZero() {
+			t.Fatalf("set %T.%s here and make Swap exchange it", a, name)
+		}
+	}
+	b := new(T)
+	swap(a, b)
+	if !reflect.DeepEqual(b, want) || !reflect.DeepEqual(a, new(T)) {
+		t.Fatalf("%T.Swap left fields behind:\n%+v\n%+v", a, a, b)
 	}
 }
 
@@ -5752,8 +5903,8 @@ func TestRequestHeaderReadSuccess(t *testing.T) {
 		123, "/aa", "aa.com", "", "abd/test")
 
 	// request uri with hostname
-	testRequestHeaderReadSuccess(t, h, "GET http://gooGle.com/foO/%20bar?xxx#aaa HTTP/1.1\r\nHost: aa.cOM\r\n\r\ntrail",
-		-2, "http://gooGle.com/foO/%20bar?xxx#aaa", "aa.cOM", "", "")
+	testRequestHeaderReadSuccess(t, h, "GET http://gooGle.com/foO/%20bar?xxx%23aaa HTTP/1.1\r\nHost: aa.cOM\r\n\r\ntrail",
+		-2, "http://gooGle.com/foO/%20bar?xxx%23aaa", "aa.cOM", "", "")
 
 	// blank lines before the first line
 	testRequestHeaderReadSuccess(t, h, "\r\n\n\r\nGET /aaa HTTP/1.1\r\nHost: aaa.com\r\n\r\nsss",
@@ -6825,29 +6976,53 @@ func TestScanValueLineMatchesValidation(t *testing.T) {
 func TestRequestHeaderBlockNeedsCRLFCRLF(t *testing.T) {
 	t.Parallel()
 
-	// A block whose last header line ends in a bare LF is not terminated by
-	// CRLFCRLF, so it must not be accepted: a peer that frames on CRLFCRLF
-	// would read the stream differently.
-	for _, wire := range []string{
-		"GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive\n\r\nsmuggled",
-		"POST / HTTP/1.1\r\nHost: a\nContent-Length: 3\n\r\nabc",
+	for _, block := range []string{
+		"Host: a\r\n\n",
+		"Host: a\n\r\n",
+		"Host: a\n\n",
+		"Host: a\r\nX-Note: one\n two\n\r\n",
 	} {
-		var req Request
-		br := bufio.NewReader(bytes.NewBufferString(wire))
-		if err := req.Read(br); err == nil {
-			t.Errorf("accepted a block terminated by \"\\n\\r\\n\": %q", wire)
+		wire := "GET / HTTP/1.1\r\n" + block
+		for _, size := range []int{1, 2, 128} {
+			// A separator after the malformed block must not complete it.
+			source := &fragmentReader{data: []byte(wire + "\r\n\r\n"), size: size}
+			br := bufio.NewReader(source)
+			var req Request
+			if err := req.Read(br); !errors.Is(err, errInvalidRequestHeaderTerminator) {
+				t.Errorf("block %q in %d-byte reads: got %v, want invalid terminator", block, size, err)
+			}
+			if size == 1 && source.pos != len(wire) {
+				t.Errorf("block %q: read %d bytes, want %d", block, source.pos, len(wire))
+			}
 		}
 	}
+}
 
-	// The same block does terminate once a CRLFCRLF is present.
-	for _, wire := range []string{
-		"GET / HTTP/1.1\r\nHost: a\nConnection: keep-alive\r\n\r\n",
-		"GET / HTTP/1.1\r\nHost: a\nX: y\n\r\n\r\n",
-	} {
+func TestRequestReadPipelinedMixedLineEndings(t *testing.T) {
+	t.Parallel()
+
+	const wire = "POST /first HTTP/1.1\nHost: a\nX-Note: one\n two\r\nContent-Length: 4\r\n\r\ndata" +
+		"GET /second HTTP/1.1\r\nHost: b\r\n\r\n"
+	for _, size := range []int{1, 3, len(wire)} {
+		br := bufio.NewReader(&fragmentReader{data: []byte(wire), size: size})
 		var req Request
-		br := bufio.NewReader(bytes.NewBufferString(wire))
 		if err := req.Read(br); err != nil {
-			t.Errorf("rejected %q: %v", wire, err)
+			t.Fatalf("first request in %d-byte reads: %v", size, err)
+		}
+		if got := string(req.Header.RequestURI()); got != "/first" {
+			t.Errorf("first request in %d-byte reads: URI %q, want /first", size, got)
+		}
+		if got := string(req.Header.Peek("X-Note")); got != "one two" {
+			t.Errorf("first request in %d-byte reads: X-Note %q, want one two", size, got)
+		}
+		if got := string(req.Body()); got != "data" {
+			t.Errorf("first request in %d-byte reads: body %q, want data", size, got)
+		}
+		if err := req.Read(br); err != nil {
+			t.Fatalf("second request in %d-byte reads: %v", size, err)
+		}
+		if got := string(req.Header.RequestURI()); got != "/second" {
+			t.Errorf("second request in %d-byte reads: URI %q, want /second", size, got)
 		}
 	}
 }
@@ -6912,13 +7087,11 @@ func TestRequestHeaderFoldedRawCapacityIsBounded(t *testing.T) {
 	}
 }
 
-func TestRequestHeaderAllInOrderBareLFTerminator(t *testing.T) {
+func TestRequestHeaderAllInOrderMixedLineEndings(t *testing.T) {
 	t.Parallel()
 
-	// A block ended by a bare LF is accepted when a CRLFCRLF follows in the
-	// buffer; AllInOrder iterates its fields like any other block's.
 	var req Request
-	br := bufio.NewReader(bytes.NewBufferString("GET / HTTP/1.1\r\nHost: a\r\nX: y\n\nGET /x HTTP/1.1\r\nHost: b\r\n\r\n"))
+	br := bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost: a\nX: y\r\n\r\n"))
 	if err := req.Read(br); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -8102,6 +8275,13 @@ func TestHeaderReadErrorKinds(t *testing.T) {
 			isNot:   []error{ErrUnsupportedRequestMethod},
 		},
 		{
+			name:    "request line without a protocol",
+			raw:     "GET /?token=SECRET\r\nHost: a\r\n\r\n",
+			message: fmt.Sprintf("cannot find whitespace in the first line of request %q", "GET /?token=SECRET\r\nHost: a\r\n\r\n"),
+			secure:  ErrRequestFirstLineMissingSpace,
+			isNot:   []error{ErrMissingRequestMethod, ErrEmptyRequestURI},
+		},
+		{
 			name:    "request with a transfer coding that fasthttp doesn't read",
 			raw:     "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
 			message: `unsupported transfer-encoding: "gzip, chunked"`,
@@ -8227,4 +8407,58 @@ func TestRequestHeaderDisableSpecialHeaderSetConnectionSyncsCloseFlag(t *testing
 	if !h.ConnectionClose() {
 		t.Fatal("ConnectionClose false after Set(Connection, close)")
 	}
+}
+
+// SecureErrorLogMessage must keep request bytes out of every parse error.
+func TestSecureFirstLineErrorsDoNotQuoteRequestBytes(t *testing.T) {
+	t.Run("invalid request URI", func(t *testing.T) {
+		var h RequestHeader
+		h.secureErrorLogMessage = true
+		err := h.Read(bufio.NewReader(strings.NewReader("GET /?token=SECRET\x01 HTTP/1.1\r\nHost: example.com\r\n\r\n")))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), "SECRET") {
+			t.Fatalf("secure mode quotes the request URI: %v", err)
+		}
+		if !errors.Is(err, ErrorInvalidURI) {
+			t.Fatalf("secure mode lost the error identity: %v", err)
+		}
+	})
+	t.Run("unsupported request version", func(t *testing.T) {
+		var h RequestHeader
+		h.secureErrorLogMessage = true
+		err := h.Read(bufio.NewReader(strings.NewReader("GET / NOPESECRET\r\nHost: example.com\r\n\r\n")))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), "NOPESECRET") {
+			t.Fatalf("secure mode quotes the protocol token: %v", err)
+		}
+	})
+	t.Run("request line without a protocol", func(t *testing.T) {
+		var h RequestHeader
+		h.secureErrorLogMessage = true
+		err := h.Read(bufio.NewReader(strings.NewReader("GET /?token=SECRET\r\nHost: example.com\r\n\r\n")))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), "SECRET") {
+			t.Fatalf("secure mode quotes the header block: %v", err)
+		}
+		if !errors.Is(err, ErrRequestFirstLineMissingSpace) {
+			t.Fatalf("secure mode lost the error identity: %v", err)
+		}
+	})
+	t.Run("unsupported response version", func(t *testing.T) {
+		var h ResponseHeader
+		h.secureErrorLogMessage = true
+		err := h.Read(bufio.NewReader(strings.NewReader("NOPESECRET 200 OK\r\nContent-Length: 0\r\n\r\n")))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), "NOPESECRET") {
+			t.Fatalf("secure mode quotes the response protocol token: %v", err)
+		}
+	})
 }

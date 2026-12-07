@@ -133,6 +133,27 @@ func (r *closeTrackingReader) Close() error {
 func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 	t.Parallel()
 
+	t.Run("literal hash in request target", func(t *testing.T) {
+		const target = "/p#x?q=a#b&escaped=%23"
+		const want = "/p%23x?q=a%23b&escaped=%23"
+		r, err := http.ReadRequest(bufio.NewReader(strings.NewReader(
+			"GET " + target + " HTTP/1.1\r\nHost: example.com\r\n\r\n")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, raw := range []string{target, ""} {
+			r.RequestURI = raw
+			var req fasthttp.Request
+			ConvertNetHTTPRequestToFastHTTPRequest(r, &req)
+			if got := string(req.Header.RequestURI()); got != want {
+				t.Errorf("RequestURI %q: header target %q, want %q", raw, got, want)
+			}
+			if got := string(req.URI().RequestURI()); got != want {
+				t.Errorf("RequestURI %q: parsed target %q, want %q", raw, got, want)
+			}
+		}
+	})
+
 	t.Run("basic conversion", func(t *testing.T) {
 		t.Parallel()
 		httpReq := &http.Request{
@@ -2278,8 +2299,7 @@ func TestConvertRequestCarriesTrailers(t *testing.T) {
 	}
 }
 
-// A reused destination request must not inherit its predecessor's trailers.
-func TestConvertRequestResetsTrailerOnReuse(t *testing.T) {
+func TestConvertRequestResetsDestinationOnReuse(t *testing.T) {
 	t.Parallel()
 
 	ctx := &fasthttp.RequestCtx{}
@@ -2290,21 +2310,40 @@ func TestConvertRequestResetsTrailerOnReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx.Request.Header.Set("X-T", "first")
+	ctx.Request.Header.SetContentType("application/x-www-form-urlencoded")
+	ctx.Request.SetBodyString("user=first")
 
-	var r http.Request
-	if err := ConvertRequest(ctx, &r, true); err != nil {
+	r := new(http.Request).WithContext(t.Context())
+	if err := ConvertRequest(ctx, r, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := r.Trailer.Get("X-T"); got != "first" {
 		t.Fatalf("Trailer[X-T] = %q, want first", got)
 	}
 
+	if got := r.PostFormValue("user"); got != "first" {
+		t.Fatalf("PostFormValue(user) = %q, want first", got)
+	}
+	r.SetPathValue("id", "first")
+
 	plain := &fasthttp.RequestCtx{}
 	plain.Request.Header.SetMethod(fasthttp.MethodGet)
-	plain.Request.SetRequestURI("/")
+	plain.Request.SetRequestURI("/?user=second")
 	plain.Request.Header.SetHost("example.com")
-	if err := ConvertRequest(plain, &r, true); err != nil {
+	if err := ConvertRequest(plain, r, false); err != nil {
 		t.Fatal(err)
+	}
+	if got := r.FormValue("user"); got != "second" {
+		t.Errorf("FormValue(user) = %q, want second", got)
+	}
+	if got := r.PostFormValue("user"); got != "" {
+		t.Errorf("PostFormValue(user) = %q, want empty", got)
+	}
+	if r.PathValue("id") != "" || r.RequestURI != "" {
+		t.Errorf("outgoing request retained path value %q or RequestURI %q", r.PathValue("id"), r.RequestURI)
+	}
+	if r.Context() != t.Context() {
+		t.Error("caller context lost on reuse")
 	}
 	if r.Trailer != nil {
 		t.Fatalf("Trailer = %v after a trailer-free request, want nil", r.Trailer)

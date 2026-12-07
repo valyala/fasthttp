@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -585,12 +586,23 @@ func TestRequestCtxRedirect(t *testing.T) {
 	testRequestCtxRedirect(t, "http://qqq/foo/bar?baz=111", "http://foo.bar/baz", "http://foo.bar/baz")
 	testRequestCtxRedirect(t, "http://qqq/foo/bar?baz=111", "https://foo.bar/baz", "https://foo.bar/baz")
 	testRequestCtxRedirect(t, "https://foo.com/bar?aaa", "//google.com/aaa?bb", "https://google.com/aaa?bb")
+	testRequestCtxRedirect(t, "http://qqq/foo/bar", "://foo.bar/baz", "http://qqq/foo/:/foo.bar/baz")
 
 	if runtime.GOOS != "windows" {
 		testRequestCtxRedirect(t, "http://qqq/foo/bar?baz=111", "../x.html", "http://qqq/x.html")
 		testRequestCtxRedirect(t, "http://qqq/foo/bar?baz=111", "../../x.html", "http://qqq/x.html")
 		testRequestCtxRedirect(t, "http://qqq/foo/bar?baz=111", "./.././../x.html", "http://qqq/x.html")
 	}
+}
+
+func TestRequestCtxRedirectEmptyAuthority(t *testing.T) {
+	t.Parallel()
+
+	const base = "https://example.org:8443/start"
+	testRequestCtxRedirect(t, base, "///other.test/path?q#f", "https://example.org:8443/other.test/path?q#f")
+	testRequestCtxRedirect(t, base, "http:///other.test/path", "http://example.org:8443/other.test/path")
+	testRequestCtxRedirect(t, base, "https://@/other.test/path", "https://example.org:8443/other.test/path")
+	testRequestCtxRedirect(t, base, "file:///tmp/example", "file:///tmp/example")
 }
 
 func TestRequestCtxRedirectConnectAuthority(t *testing.T) {
@@ -639,6 +651,86 @@ func testRequestCtxRedirect(t *testing.T, origURL, redirectURL, expectedURL stri
 			t.Fatalf("serialized response contains injected header line: %q", s)
 		}
 	}
+}
+
+func TestRequestCtxNotModified(t *testing.T) {
+	t.Parallel()
+
+	for _, disableNormalizing := range []bool{false, true} {
+		s := &Server{
+			Handler: func(ctx *RequestCtx) {
+				h := &ctx.Response.Header
+				h.Set("x-custom", "foo")
+				h.Set("cache-control", "max-age=60")
+				h.Set("content-location", "/foo.en")
+				h.Set("etag", `"abc"`)
+				h.Set("expires", "Thu, 01 Dec 2033 16:00:00 GMT")
+				h.Add("vary", "Origin")
+				h.Add("vary", "Accept-Encoding")
+				h.Set("content-type", "text/html")
+				h.Set("content-encoding", "gzip")
+				h.Set("set-cookie", "a=b")
+				ctx.SetBodyString("hello")
+				ctx.NotModified()
+			},
+			DisableHeaderNamesNormalizing: disableNormalizing,
+		}
+
+		rw := &readWriter{}
+		rw.r.WriteString("GET / HTTP/1.1\r\nHost: google.com\r\n\r\n")
+		if err := s.ServeConn(rw); err != nil {
+			t.Fatalf("Unexpected error from serveConn: %v", err)
+		}
+		resp := strings.ToLower(rw.w.String())
+
+		if !strings.HasPrefix(resp, "http/1.1 304 not modified\r\n") || !strings.HasSuffix(resp, "\r\n\r\n") {
+			t.Fatalf("unexpected response %q", resp)
+		}
+		for _, line := range []string{
+			"cache-control: max-age=60",
+			"content-location: /foo.en",
+			`etag: "abc"`,
+			"expires: thu, 01 dec 2033 16:00:00 gmt",
+			"vary: origin",
+			"vary: accept-encoding",
+			"date: ",
+		} {
+			if !strings.Contains(resp, "\r\n"+line) {
+				t.Fatalf("missing %q in response %q", line, resp)
+			}
+		}
+		for _, name := range []string{"x-custom", "content-type", "content-encoding", "content-length", "set-cookie"} {
+			if strings.Contains(resp, "\r\n"+name+":") {
+				t.Fatalf("unexpected %q in response %q", name, resp)
+			}
+		}
+	}
+}
+
+func TestRequestCtxNotModifiedClosesBodyStreamFirst(t *testing.T) {
+	t.Parallel()
+
+	var ctx RequestCtx
+	h := &ctx.Response.Header
+	h.Set(HeaderVary, "Origin")
+	h.Set("X-Discard", "1")
+	ctx.SetBodyStream(&closeHookReader{Reader: strings.NewReader("hello"), close: func() { h.Del(HeaderVary) }}, 5)
+	ctx.NotModified()
+
+	if resp := ctx.Response.String(); strings.Contains(resp, "X-Discard") || strings.Contains(resp, "Vary") {
+		t.Fatalf("unexpected response %q", resp)
+	}
+}
+
+type closeHookReader struct {
+	io.Reader
+
+	close func()
+}
+
+func (r *closeHookReader) Close() error {
+	r.close()
+	return nil
 }
 
 func TestServerResponseServerHeader(t *testing.T) {
@@ -1280,6 +1372,42 @@ func TestServeConnWrappedTLSConcurrencyRejectDoesNotBlock(t *testing.T) {
 	if len(s.perIPConnCounter.m) != 0 {
 		t.Fatal("rejected connection did not release its per-IP slot")
 	}
+}
+
+type acceptErrorListener struct {
+	net.Listener
+
+	err error
+}
+
+func (ln *acceptErrorListener) Accept() (net.Conn, error) {
+	if ln.err != nil {
+		err := ln.err
+		ln.err = nil
+		return nil, err
+	}
+	return ln.Listener.Accept()
+}
+
+func TestAcceptConnRetriesDescriptorExhaustion(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		c, peer := net.Pipe()
+		defer c.Close()
+		defer peer.Close()
+		ln := &acceptErrorListener{
+			Listener: newOneConnListener(c),
+			err: &net.OpError{
+				Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept", syscall.EMFILE),
+			},
+		}
+		var lastPerIPErrorTime time.Time
+		got, err := acceptConn(&Server{Logger: &testLogger{}}, ln, &lastPerIPErrorTime)
+		if err != nil || got != c {
+			t.Fatalf("expected connection after descriptor exhaustion, got %v, %v", got, err)
+		}
+	})
 }
 
 type fakeIPListener struct {
@@ -3363,8 +3491,8 @@ func TestRequestCtxUserValue(t *testing.T) {
 			t.Fatalf("unexpected value obtained from VisitUserValues for key: %q, expecting: %#v but got: %#v", key, v, value)
 		}
 	})
-	if len(ctx.Request.userValues) != vlen {
-		t.Fatalf("the length of user values returned from VisitUserValues is not equal to the length of the userValues, expecting: %d but got: %d", len(ctx.Request.userValues), vlen)
+	if len(ctx.Request.userValues.entries) != vlen {
+		t.Fatalf("the length of user values returned from VisitUserValues is not equal to the length of the userValues, expecting: %d but got: %d", len(ctx.Request.userValues.entries), vlen)
 	}
 
 	ctx.ResetUserValues()
@@ -4685,6 +4813,9 @@ func TestServeConnKeepRequestAndResponseUntilResetUserValues(t *testing.T) {
 			ctx.SetUserValue("myKey", &closerWithRequestCtx{
 				ctx: ctx,
 				closeFunc: func(closerCtx *RequestCtx) error {
+					if closerCtx.Value("myKey") == nil {
+						t.Error("user value removed before Close")
+					}
 					resultReqStr = closerCtx.Request.String()
 					resultRespStr = closerCtx.Response.String()
 
@@ -5273,10 +5404,12 @@ func TestRequestCtxHijackKeepaliveLimits(t *testing.T) {
 		}
 	}
 
-	// An explicit Connection: close still skips the hijack.
+	// An explicit Connection: close skips the hijack and releases the context.
+	var closeCalls int
 	hijacked := make(chan struct{}, 1)
 	s := &Server{
 		Handler: func(ctx *RequestCtx) {
+			ctx.SetUserValue("closer", &closerValue{closeCalls: &closeCalls})
 			ctx.Hijack(func(net.Conn) { hijacked <- struct{}{} })
 		},
 	}
@@ -5289,6 +5422,9 @@ func TestRequestCtxHijackKeepaliveLimits(t *testing.T) {
 	case <-hijacked:
 		t.Fatal("hijack handler called despite Connection: close")
 	case <-time.After(testTimeout(100 * time.Millisecond)):
+	}
+	if closeCalls != 1 {
+		t.Fatalf("user value closed %d times, want 1", closeCalls)
 	}
 	if !strings.Contains(rw.w.String(), "Connection: close") {
 		t.Fatalf("response lacks Connection: close:\n%s", rw.w.String())
@@ -5424,6 +5560,43 @@ func TestRequestCtxNoHijackNoResponse(t *testing.T) {
 	}
 }
 
+func TestRequestCtxHijackNoResponseGetter(t *testing.T) {
+	t.Parallel()
+
+	n := 0
+	s := &Server{
+		Handler: func(ctx *RequestCtx) {
+			n++
+			if ctx.HijackNoResponse() {
+				t.Errorf("request %d: HijackNoResponse must be false before HijackSetNoResponse", n)
+			}
+			ctx.HijackSetNoResponse(true)
+			if !ctx.HijackNoResponse() {
+				t.Errorf("request %d: HijackNoResponse must be true after HijackSetNoResponse(true)", n)
+			}
+		},
+	}
+
+	// The second request reuses the ctx and must not see the first one's setting.
+	rw := &readWriter{}
+	rw.r.WriteString("GET /foo HTTP/1.1\r\nHost: google.com\r\n\r\n")
+	rw.r.WriteString("GET /bar HTTP/1.1\r\nHost: google.com\r\n\r\n")
+
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatalf("Unexpected error from serveConn: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("expected 2 requests, got %d", n)
+	}
+
+	var ctx RequestCtx
+	ctx.HijackSetNoResponse(true)
+	ctx.reset()
+	if ctx.HijackNoResponse() {
+		t.Fatal("HijackNoResponse must be false after reset")
+	}
+}
+
 func TestRequestCtxInit(t *testing.T) {
 	var ctx RequestCtx
 	var logger testLogger
@@ -5444,6 +5617,132 @@ func TestRequestCtxInit(t *testing.T) {
 	if logger.out != expectedLog {
 		t.Fatalf("Unexpected log output: %q. Expected %q", logger.out, expectedLog)
 	}
+}
+
+func TestServerTimeoutHandlerCleanup(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name                   string
+		middlewareLast, retain bool
+	}{
+		{name: "handler returns last"},
+		{name: "middleware returns last", middlewareLast: true},
+		{name: "explicit timeout retains context", retain: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			release := make(chan struct{})
+			unblockClose := make(chan struct{})
+			if !tt.middlewareLast {
+				close(unblockClose)
+			}
+			stream := &blockingCloseReader{closed: make(chan struct{})}
+			var closes int
+			const multipartBody = "--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"f\"\r\n\r\na\r\n--x--\r\n"
+			form, err := multipart.NewReader(strings.NewReader(multipartBody), "x").ReadForm(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := form.RemoveAll(); err != nil {
+					t.Error(err)
+				}
+			})
+			s := Server{Concurrency: 2}
+			waitHandlers := func() {
+				// Both slots become available after the handler finishes.
+				ch := s.getConcurrencyCh()
+				ch <- struct{}{}
+				ch <- struct{}{}
+				<-ch
+				<-ch
+			}
+			inner := TimeoutHandler(func(ctx *RequestCtx) {
+				ctx.Request.multipartForm = form
+				ctx.SetUserValue("closer", &slowCloserValue{closeCalls: &closes, unblock: unblockClose})
+				ctx.SetBodyStream(stream, -1)
+				<-release
+				if tt.retain {
+					ctx.TimeoutError("retained")
+				}
+			}, time.Millisecond, "timeout")
+			s.Handler = func(ctx *RequestCtx) {
+				inner(ctx)
+				if tt.middlewareLast {
+					close(release)
+					waitHandlers()
+					if closes != 0 || !ctx.IsBodyStream() {
+						t.Error("released resources while middleware was still using them")
+					}
+				}
+			}
+			rw := &readWriter{}
+			rw.r.WriteString("GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n")
+			serveErr := make(chan error, 1)
+			go func() { serveErr <- s.ServeConn(rw) }()
+			select {
+			case err := <-serveErr:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				// A slow closer must not hold up the timeout response.
+				if tt.middlewareLast {
+					close(unblockClose)
+				}
+				t.Fatal("timeout response waited for user value cleanup")
+			}
+			verifyResponse(t, bufio.NewReader(&rw.w), StatusRequestTimeout, string(defaultContentType), "timeout")
+			if !tt.middlewareLast {
+				if closes != 0 {
+					t.Fatal("released user value while inner handler was running")
+				}
+				close(release)
+				waitHandlers()
+			} else {
+				close(unblockClose)
+			}
+			if tt.retain {
+				select {
+				case <-stream.closed:
+					t.Fatal("closed the stream of a retained context")
+				default:
+				}
+				if closes != 0 {
+					t.Fatalf("user value closes = %d", closes)
+				}
+			} else {
+				select {
+				case <-stream.closed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("stream was not closed")
+				}
+				if closes != 1 {
+					t.Fatalf("user value closes = %d", closes)
+				}
+			}
+			file, err := form.File["f"][0].Open()
+			if err == nil {
+				_ = file.Close()
+				if !tt.retain {
+					t.Error("multipart temp file still exists")
+				}
+			} else if tt.retain || !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("opening multipart temp file: %v", err)
+			}
+		})
+	}
+}
+
+type slowCloserValue struct {
+	closeCalls *int
+	unblock    chan struct{}
+}
+
+func (cv *slowCloserValue) Close() error {
+	<-cv.unblock
+	(*cv.closeCalls)++
+	return nil
 }
 
 func TestTimeoutHandlerSuccess(t *testing.T) {
@@ -9510,6 +9809,179 @@ func TestServerTimeoutHandlerKeepAliveDeadlineCleared(t *testing.T) {
 	})
 }
 
+func TestServerWriteTimeoutAfterHandlerDeadline(t *testing.T) {
+	t.Parallel()
+
+	s := &Server{
+		WriteTimeout: 10 * time.Millisecond,
+		Handler: func(ctx *RequestCtx) {
+			if err := ctx.SetWriteDeadline(time.Time{}); err != nil {
+				t.Error(err)
+			}
+		},
+	}
+	server, client := net.Pipe()
+	defer client.Close()
+	done := make(chan error, 1)
+	go func() { done <- s.ServeConn(server) }()
+
+	if err := client.SetDeadline(time.Now().Add(testTimeout(time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	var resp Response
+	if err := resp.Read(bufio.NewReader(client)); err != nil {
+		t.Fatal(err)
+	}
+	// Leave the error response unread so the write can only finish by timing out.
+	if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nInvalid Header\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected a malformed request error")
+		}
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("ServeConn blocked writing the error response")
+	}
+}
+
+func TestServerWriteTimeoutAfterIdle(t *testing.T) {
+	t.Parallel()
+
+	// The write timeout of a response that the server writes before the
+	// handler runs starts at that response, not at the previous one.
+	const writeTimeout = 100 * time.Millisecond
+	for _, handlerDeadline := range []bool{false, true} {
+		for name, tc := range map[string]struct{ request, want string }{
+			"continue": {
+				"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n",
+				"HTTP/1.1 100 Continue\r\n",
+			},
+			"error": {"GET / HTTP/1.1\r\nInvalid Header\r\n\r\n", "HTTP/1.1 400 Bad Request\r\n"},
+		} {
+			t.Run(fmt.Sprintf("%s/handlerDeadline=%v", name, handlerDeadline), func(t *testing.T) {
+				t.Parallel()
+
+				s := &Server{
+					WriteTimeout: writeTimeout,
+					Handler: func(ctx *RequestCtx) {
+						if !handlerDeadline {
+							return
+						}
+						if err := ctx.SetWriteDeadline(time.Time{}); err != nil {
+							t.Error(err)
+						}
+					},
+					// The time that the error handler takes doesn't count either.
+					ErrorHandler: func(ctx *RequestCtx, err error) {
+						time.Sleep(2 * writeTimeout)
+						defaultErrorHandler(ctx, err)
+					},
+				}
+				server, client := net.Pipe()
+				defer client.Close()
+				go s.ServeConn(server) //nolint:errcheck
+
+				if err := client.SetDeadline(time.Now().Add(testTimeout(time.Second))); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				br := bufio.NewReader(client)
+				var resp Response
+				if err := resp.Read(br); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(2 * writeTimeout)
+				if _, err := io.WriteString(client, tc.request); err != nil {
+					t.Fatal(err)
+				}
+				if line, err := br.ReadString('\n'); err != nil || line != tc.want {
+					t.Fatalf("response line = %q, %v; want %q", line, err, tc.want)
+				}
+			})
+		}
+	}
+}
+
+type writeDeadlineRecorder struct {
+	readWriter
+
+	deadlines []time.Time
+}
+
+func (c *writeDeadlineRecorder) SetWriteDeadline(t time.Time) error {
+	c.deadlines = append(c.deadlines, t)
+	return nil
+}
+
+func TestServerKeepsWriteDeadlineOfOthers(t *testing.T) {
+	t.Parallel()
+
+	const malformed = "GET / HTTP/1.1\r\nInvalid Header\r\n\r\n"
+	handlerDeadline := time.Now().Add(time.Hour)
+	for name, tc := range map[string]struct {
+		server   *Server
+		requests string
+		want     func(deadlines []time.Time) bool
+	}{
+		// Without a write timeout the deadline belongs to the ServeConn caller.
+		"error response": {
+			server:   &Server{},
+			requests: malformed,
+			want:     func(deadlines []time.Time) bool { return len(deadlines) == 0 },
+		},
+		"expect handler": {
+			server: &Server{
+				WriteTimeout: time.Minute,
+				ExpectHandler: func(ctx *RequestCtx) int {
+					if err := ctx.SetWriteDeadline(handlerDeadline); err != nil {
+						t.Error(err)
+					}
+					return StatusContinue
+				},
+			},
+			requests: "POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\nx",
+			want: func(deadlines []time.Time) bool {
+				for _, d := range deadlines {
+					if !d.IsZero() && !d.Equal(handlerDeadline) {
+						return false
+					}
+				}
+				return len(deadlines) > 0 && deadlines[0].Equal(handlerDeadline)
+			},
+		},
+		// The timeout of a request config doesn't carry over to a request
+		// whose headers can't be read.
+		"request config": {
+			server: &Server{
+				HeaderReceived: func(*RequestHeader) RequestConfig {
+					return RequestConfig{WriteTimeout: time.Minute}
+				},
+			},
+			requests: "GET / HTTP/1.1\r\nHost: a\r\n\r\n" + malformed,
+			want: func(deadlines []time.Time) bool {
+				return len(deadlines) == 2 && !deadlines[0].IsZero() && deadlines[1].IsZero()
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := &writeDeadlineRecorder{}
+			c.r.WriteString(tc.requests)
+			tc.server.Handler = func(ctx *RequestCtx) {}
+			tc.server.ServeConn(c) //nolint:errcheck
+			if !tc.want(c.deadlines) {
+				t.Fatalf("the server set write deadlines %v", c.deadlines)
+			}
+		})
+	}
+}
+
 func TestServerPipelinedWriteDeadline(t *testing.T) {
 	t.Parallel()
 
@@ -9955,5 +10427,30 @@ func TestServerExtensionMethodReachesHandler(t *testing.T) {
 	}
 	if got := resp.StatusCode(); got != StatusNotImplemented {
 		t.Fatalf("unexpected status code %d. Expecting %d, from the Handler", got, StatusNotImplemented)
+	}
+}
+
+func TestServerRejectsFragmentInRequestTarget(t *testing.T) {
+	t.Parallel()
+
+	for _, wire := range []string{
+		"GET /file?name=secret#.png HTTP/1.1\r\nHost: example.org",
+		"GET http://example.org/admin# HTTP/1.1\r\nHost: example.org",
+	} {
+		s := &Server{
+			HeaderReceived: func(*RequestHeader) RequestConfig {
+				t.Errorf("HeaderReceived called for %q", wire)
+				return RequestConfig{}
+			},
+			Handler: func(*RequestCtx) {
+				t.Errorf("handler called for %q", wire)
+			},
+		}
+		rw := &readWriter{}
+		rw.r.WriteString(wire + "\r\n\r\n")
+		if err := s.ServeConn(rw); !errors.Is(err, ErrorInvalidURI) {
+			t.Errorf("ServeConn(%q) = %v, want ErrorInvalidURI", wire, err)
+		}
+		verifyResponse(t, bufio.NewReader(&rw.w), StatusBadRequest, string(defaultContentType), "Error when parsing request")
 	}
 }

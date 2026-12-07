@@ -278,10 +278,16 @@ type PathRewriteFunc func(ctx *RequestCtx) []byte
 //     Resulting path: "/img.aaa.com/123/456.jpg"
 func NewVHostPathRewriter(slashesCount int) PathRewriteFunc {
 	return func(ctx *RequestCtx) []byte {
-		path := stripLeadingSlashes(ctx.Path(), slashesCount)
-		// On Windows ctx.Path() may keep a '..' segment, e.g. from `/a/..\../`.
-		// Return it unchanged so FS rejects it instead of letting the second
-		// normalization below remove the host segment.
+		path := ctx.Path()
+		clientSlash := len(path) > 0 && path[len(path)-1] == '/'
+		path = stripLeadingSlashes(path, slashesCount)
+		if len(path) == 0 {
+			// Only a directory may be served for the host itself. Tell FS
+			// when the client didn't send this slash, so that it redirects.
+			path = strSlash
+			ctx.pathRewriteAddedSlash = !clientSlash
+		}
+		// Leave parent segments for FS to reject before prepending the host.
 		if hasDotDotPathSegment(path) {
 			return path
 		}
@@ -359,7 +365,8 @@ func pathRewriteKeepsURI(f PathRewriteFunc) bool {
 }
 
 // FS represents settings for request handler serving static files
-// from the local filesystem.
+// from the local filesystem. On Windows, the default filesystem rejects names
+// ending in a space or period to prevent access under an alternate spelling.
 //
 // It is prohibited copying FS values. Create new values instead.
 type FS struct {
@@ -532,6 +539,19 @@ type FS struct {
 	// ETag generation is disabled by default.
 	GenerateETag bool
 
+	// KeepHeadersOnError keeps the response headers set before FS when it
+	// answers with an error status, such as 403 for a directory without an
+	// index or 416 for a range it can't serve, as a PathNotFound handler
+	// already gets them. Only the fields that would describe the file or its
+	// framing are removed, also as trailers: Content-Type, Content-Encoding,
+	// Content-Length, Transfer-Encoding, Content-Range, Content-Location,
+	// Content-Language, Content-Disposition, ETag, Last-Modified and the
+	// digests Content-Digest, Repr-Digest, Digest and Content-MD5.
+	//
+	// By default error responses are reset like RequestCtx.Error does, which
+	// also drops headers such as Set-Cookie or Vary set before FS.
+	KeepHeadersOnError bool
+
 	// SkipCache if true, will cache no file handler.
 	//
 	// By default is false.
@@ -689,6 +709,7 @@ func (fs *FS) initRequestHandler() {
 		pathNotFound:           fs.PathNotFound,
 		acceptByteRange:        fs.AcceptByteRange,
 		generateETag:           fs.GenerateETag,
+		keepHeadersOnError:     fs.KeepHeadersOnError,
 		skipCache:              fs.SkipCache,
 		compressedFileSuffixes: compressedFileSuffixes,
 	}
@@ -749,6 +770,7 @@ type fsHandler struct {
 	compressZstd       bool
 	acceptByteRange    bool
 	generateETag       bool
+	keepHeadersOnError bool
 	skipCache          bool
 }
 
@@ -1475,6 +1497,9 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	// uriSchemeHost, uriPath and uriQuery are the parts of ctx.URI() as FS
 	// got it, for a redirect. They stay nil while ctx.URI() keeps them.
 	var path, uriSchemeHost, uriPath, uriQuery []byte
+	// addedSlash is set when NewVHostPathRewriter ended the path with a slash
+	// that the client didn't send.
+	var addedSlash bool
 	switch {
 	case h.pathRewrite == nil:
 		path = ctx.Path()
@@ -1491,33 +1516,32 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		m := len(b.B)
 		b.B = u.appendQueryString(b.B)
 		uriSchemeHost, uriPath, uriQuery = b.B[:n], b.B[n:m], b.B[m:]
+		ctx.pathRewriteAddedSlash = false
 		path = h.pathRewrite(ctx)
+		addedSlash = ctx.pathRewriteAddedSlash
 	}
 	hasTrailingSlash := len(path) > 0 && path[len(path)-1] == '/'
 
 	if n := bytes.IndexByte(path, 0); n >= 0 {
 		ctx.Logger().Printf("cannot serve path with nil byte at position %d: %q", n, path)
-		ctx.Error("Are you a hacker?", StatusBadRequest)
+		h.sendError(ctx, "Are you a hacker?", StatusBadRequest)
 		return
 	}
-	// Prevent request paths from reaching NTFS alternate data streams through
-	// the default osFS. Custom filesystems may define their own colon syntax.
-	if _, ok := h.filesystem.(*osFS); ok && hasWindowsReservedPathColon(path, h.root == "") {
-		ctx.Logger().Printf("cannot serve path with a Windows-reserved ':' character: %q", path)
-		ctx.Error("Forbidden", StatusForbidden)
+	// Custom filesystems define their own path syntax.
+	if _, ok := h.filesystem.(*osFS); ok && hasWindowsReservedPath(path, h.root == "") {
+		ctx.Logger().Printf("cannot serve Windows-reserved path: %q", path)
+		h.sendError(ctx, "Forbidden", StatusForbidden)
 		return
 	}
 
 	// Rewritten paths bypass ctx.Path()'s normalization, so they must be
-	// checked for '..' segments here. On Windows every path is checked
-	// regardless: ctx.Path() normalization only treats '/' as a separator,
-	// so backslash traversal such as `\..\` and `\../` survives it and
-	// filepath.FromSlash later turns it into a real parent-directory jump
-	// (https://github.com/valyala/fasthttp/issues/1691).
+	// checked for '..' segments here. On Windows also check normalized paths
+	// before handing them to a filesystem that accepts both separators.
+	// See https://github.com/valyala/fasthttp/issues/1691.
 	if h.pathRewrite != nil || filepath.Separator == '\\' {
 		if hasDotDotPathSegment(path) {
 			ctx.Logger().Printf("cannot serve path with '..' path segment due to security reasons: %q", path)
-			ctx.Error("Internal Server Error", StatusInternalServerError)
+			h.sendError(ctx, "Internal Server Error", StatusInternalServerError)
 			return
 		}
 	}
@@ -1569,18 +1593,39 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 			cacheKey = kb.B
 		}
 	}
-
-	ff, ok := h.cacheManager.GetFileFromCache(fileCacheKind, cacheKey)
+	// NewVHostPathRewriter keeps a slash after the host when nothing else is
+	// left. Redirect a client that didn't send it, even if the index is cached.
+	var ff *fsFile
+	var ok bool
+	if hasTrailingSlash && addedSlash {
+		clientSlash = false
+	} else {
+		ff, ok = h.cacheManager.GetFileFromCache(fileCacheKind, cacheKey)
+	}
 	if !ok {
 		filePath := h.pathToFilePath(path, hasTrailingSlash)
 
 		var err error
-		ff, err = h.openFSFile(filePath, mustCompress, fileEncoding)
-		if mustCompress && err == errNoCreatePermission {
-			ctx.Logger().Printf("insufficient permissions for saving compressed file for %q. Serving uncompressed file. "+
-				"Allow write access to the directory with this file in order to improve fasthttp performance", filePath)
-			mustCompress = false
+		if hasTrailingSlash && len(path) > 1 {
+			// A slash after a name requires a directory, even if a compressed
+			// copy of a regular file exists. FS.Root itself may be a file.
+			var info fs.FileInfo
+			info, err = fs.Stat(h.filesystem, filePath)
+			if err == nil {
+				if info.IsDir() {
+					err = errDirIndexRequired
+				} else {
+					err = fs.ErrNotExist
+				}
+			}
+		} else {
 			ff, err = h.openFSFile(filePath, mustCompress, fileEncoding)
+			if mustCompress && err == errNoCreatePermission {
+				ctx.Logger().Printf("insufficient permissions for saving compressed file for %q. Serving uncompressed file. "+
+					"Allow write access to the directory with this file in order to improve fasthttp performance", filePath)
+				mustCompress = false
+				ff, err = h.openFSFile(filePath, mustCompress, fileEncoding)
+			}
 		}
 
 		if errors.Is(err, errDirIndexRequired) {
@@ -1591,13 +1636,13 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 			ff, err = h.openIndexFile(ctx, filePath, mustCompress, fileEncoding)
 			if err != nil {
 				ctx.Logger().Printf("cannot open dir index %q: %v", filePath, err)
-				ctx.Error("Directory index is forbidden", StatusForbidden)
+				h.sendError(ctx, "Directory index is forbidden", StatusForbidden)
 				return
 			}
 		} else if err != nil {
 			ctx.Logger().Printf("cannot open file %q: %v", filePath, err)
 			if h.pathNotFound == nil {
-				ctx.Error("Cannot open requested path", StatusNotFound)
+				h.sendError(ctx, "Cannot open requested path", StatusNotFound)
 			} else {
 				ctx.SetStatusCode(StatusNotFound)
 				h.pathNotFound(ctx)
@@ -1621,7 +1666,7 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 			// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.2
 			if !ctx.IsGet() && !ctx.IsHead() {
 				ff.decReadersCount()
-				ctx.Response.Reset()
+				h.resetResponse(ctx)
 				ctx.SetStatusCode(StatusPreconditionFailed)
 				return
 			}
@@ -1634,8 +1679,8 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	}
 	if notModified {
 		ctx.NotModified()
-		// NotModified resets the response, so add back the Vary header
-		// the 200 response would include.
+		// The 200 response sets its Vary and ETag below, so add them
+		// here as well.
 		// See https://www.rfc-editor.org/rfc/rfc9110#section-15.4.5
 		if ff.compressed {
 			ctx.Response.Header.addVaryBytes(strAcceptEncoding)
@@ -1651,7 +1696,7 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	if err != nil {
 		ff.decReadersCount()
 		ctx.Logger().Printf("cannot obtain file reader for path=%q: %v", path, err)
-		ctx.Error("Internal Server Error", StatusInternalServerError)
+		h.sendError(ctx, "Internal Server Error", StatusInternalServerError)
 		return
 	}
 
@@ -1679,7 +1724,7 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 			if err != nil {
 				_ = r.(io.Closer).Close() //nolint:forcetypeassert
 				ctx.Logger().Printf("cannot parse byte range %q for path=%q: %v", byteRange, path, err)
-				ctx.Error("Range Not Satisfiable", StatusRequestedRangeNotSatisfiable)
+				h.sendError(ctx, "Range Not Satisfiable", StatusRequestedRangeNotSatisfiable)
 				// Tell the client the current length, as RFC 9110 section 15.5.17 asks.
 				hdr.Set(HeaderContentRange, "bytes */"+strconv.Itoa(contentLength))
 				return
@@ -1688,7 +1733,7 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 			if err = r.(byteRangeUpdater).UpdateByteRange(startPos, endPos); err != nil { //nolint:forcetypeassert
 				_ = r.(io.Closer).Close() //nolint:forcetypeassert
 				ctx.Logger().Printf("cannot seek byte range %q for path=%q: %v", byteRange, path, err)
-				ctx.Error("Internal Server Error", StatusInternalServerError)
+				h.sendError(ctx, "Internal Server Error", StatusInternalServerError)
 				return
 			}
 
@@ -1707,22 +1752,108 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	if !ctx.IsHead() {
 		ctx.SetBodyStream(r, contentLength)
 	} else {
-		ctx.Response.ResetBody()
-		ctx.Response.SkipBody = true
-		ctx.Response.Header.SetContentLength(contentLength)
 		if rc, ok := r.(io.Closer); ok {
 			if err := rc.Close(); err != nil {
 				ctx.Logger().Printf("cannot close file reader: %v", err)
-				ctx.Error("Internal Server Error", StatusInternalServerError)
+				h.sendError(ctx, "Internal Server Error", StatusInternalServerError)
 				return
 			}
 		}
+		ctx.Response.ResetBody()
+		ctx.Response.SkipBody = true
+		ctx.Response.Header.SetContentLength(contentLength)
 	}
 	hdr.noDefaultContentType = true
 	if len(hdr.ContentType()) == 0 {
 		ctx.SetContentType(ff.contentType)
 	}
 	ctx.SetStatusCode(statusCode)
+}
+
+// sendError is RequestCtx.Error, unless KeepHeadersOnError is set.
+func (h *fsHandler) sendError(ctx *RequestCtx, msg string, statusCode int) {
+	if !h.keepHeadersOnError {
+		ctx.Error(msg, statusCode)
+		return
+	}
+	h.resetResponse(ctx)
+	ctx.SetStatusCode(statusCode)
+	ctx.SetContentTypeBytes(defaultContentType)
+	ctx.SetBodyString(msg)
+}
+
+// resetResponse resets the response for an error. With KeepHeadersOnError
+// it removes only the body, the fields describing it, the status line and
+// what Reset clears outside the header; Connection: close stays, whoever set it.
+func (h *fsHandler) resetResponse(ctx *RequestCtx) {
+	resp := &ctx.Response
+	if !h.keepHeadersOnError {
+		resp.Reset()
+		return
+	}
+	// The size check of Reset: ResetBody alone pools a buffer of any size.
+	if !resp.preserveBodyBuffer && !resp.KeepBodyBuffer {
+		if limit := int(atomic.LoadInt64(&responseBodyPoolSizeLimit)); limit >= 0 {
+			resp.ReleaseBody(limit)
+		}
+	}
+	resp.ResetBody()
+	resp.SkipBody = false
+	resp.headResponse = false
+	resp.connectResponse = false
+	resp.raddr = nil
+	resp.laddr = nil
+	resp.ImmediateHeaderFlush = false
+	resp.StreamBody = false
+	hdr := &resp.Header
+	hdr.statusMessage = hdr.statusMessage[:0]
+	hdr.protocol = hdr.protocol[:0]
+	hdr.noHTTP11 = false
+	hdr.contentType = hdr.contentType[:0]
+	hdr.contentEncoding = hdr.contentEncoding[:0]
+	hdr.contentLength = 0
+	hdr.contentLengthBytes = hdr.contentLengthBytes[:0]
+	hdr.h = dropBodyFields(hdr.h)
+	hdr.trailerH = dropBodyFields(hdr.trailerH)
+	n := 0
+	for i := range hdr.trailer {
+		if !describesBody(hdr.trailer[i]) {
+			hdr.trailer[n], hdr.trailer[i] = hdr.trailer[i], hdr.trailer[n]
+			n++
+		}
+	}
+	hdr.trailer = hdr.trailer[:n]
+}
+
+// dropBodyFields removes the fields describesBody names in any spelling, as
+// normalizing may be disabled, keeping the order of the others, which Del
+// does not.
+func dropBodyFields(args []argsKV) []argsKV {
+	n := 0
+	for i := range args {
+		if !describesBody(args[i].key) {
+			args[n], args[i] = args[i], args[n]
+			n++
+		}
+	}
+	return args[:n]
+}
+
+// describesBody reports whether key describes the replaced body or its
+// framing. Transfer-Encoding is one: SetContentLength would remove it later
+// by moving the last field into its place.
+func describesBody(key []byte) bool {
+	return caseInsensitiveCompare(key, strContentRange) ||
+		caseInsensitiveCompare(key, strContentLocation) ||
+		caseInsensitiveCompare(key, s2b(HeaderContentLanguage)) ||
+		caseInsensitiveCompare(key, s2b(HeaderContentDisposition)) ||
+		caseInsensitiveCompare(key, strETag) ||
+		caseInsensitiveCompare(key, strLastModified) ||
+		caseInsensitiveCompare(key, strTransferEncoding) ||
+		caseInsensitiveCompare(key, s2b("Content-Digest")) ||
+		caseInsensitiveCompare(key, s2b("Repr-Digest")) ||
+		caseInsensitiveCompare(key, s2b("Digest")) ||
+		caseInsensitiveCompare(key, s2b("Content-MD5"))
 }
 
 // redirectToDir redirects the request for a directory to the same path with

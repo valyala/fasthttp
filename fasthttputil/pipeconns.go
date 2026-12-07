@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"time"
 )
@@ -216,6 +217,10 @@ type timeoutError struct{}
 
 func (e *timeoutError) Error() string {
 	return "fasthttputil: timeout"
+}
+
+func (*timeoutError) Unwrap() error {
+	return os.ErrDeadlineExceeded
 }
 
 // Timeout implements the Timeout method of the net.Error interface.

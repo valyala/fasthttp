@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"sync"
 
 	"github.com/valyala/bytebufferpool"
@@ -40,6 +41,28 @@ func releaseBrotliReader(zr *brotli.Reader) {
 }
 
 var brotliReaderPool sync.Pool
+
+// A reader preserves MaxDecodedBytes across Reset, so limited readers are
+// pooled by their limit rounded up to a power of two. The decoder rejects a
+// block that declares more than that before allocating it, and the copy
+// enforces the exact limit. Unlimited decodes use brotliReaderPool, so they
+// never inherit a limit.
+var limitedBrotliReaderPools [64]sync.Pool
+
+// acquireLimitedBrotliReader returns a reader for a positive limit and the
+// pool to put it back into.
+func acquireLimitedBrotliReader(r io.Reader, limit uint64) (*brotli.Reader, *sync.Pool, error) {
+	// The largest limit, 1<<63 - 1, rounds up to 1<<63.
+	n := bits.Len64(limit - 1)
+	p := &limitedBrotliReaderPools[n]
+	if v := p.Get(); v != nil {
+		zr := v.(*brotli.Reader) //nolint:forcetypeassert
+		zr.Reset(r)
+		return zr, p, nil
+	}
+	zr, err := brotli.NewReaderOptions(r, brotli.ReaderOptions{MaxDecodedBytes: uint64(1) << n})
+	return zr, p, err
+}
 
 func acquireStacklessBrotliWriter(w io.Writer, level int) stackless.Writer {
 	nLevel := normalizeBrotliCompressLevel(level)
@@ -139,12 +162,12 @@ func WriteBrotliLevel(w io.Writer, p []byte, level int) (int, error) {
 
 var (
 	stacklessWriteBrotliOnce sync.Once
-	stacklessWriteBrotliFunc func(ctx any) bool
+	stacklessWriteBrotliFunc func(ctx any)
 )
 
 func stacklessWriteBrotli(ctx any) {
 	stacklessWriteBrotliOnce.Do(func() {
-		stacklessWriteBrotliFunc = stackless.NewFunc(nonblockingWriteBrotli)
+		stacklessWriteBrotliFunc = stackless.NewBlockingFunc(nonblockingWriteBrotli)
 	})
 	stacklessWriteBrotliFunc(ctx)
 }
@@ -177,9 +200,23 @@ func WriteUnbrotli(w io.Writer, p []byte) (int, error) {
 
 func writeUnbrotli(w io.Writer, p []byte, maxBodySize int) (int, error) {
 	r := newBrotliSliceReader(p)
-	zr := acquireBrotliReader(r)
+	var zr *brotli.Reader
+	if maxBodySize > 0 {
+		var pool *sync.Pool
+		var err error
+		zr, pool, err = acquireLimitedBrotliReader(r, uint64(maxBodySize))
+		if err != nil {
+			return 0, err
+		}
+		defer pool.Put(zr)
+	} else {
+		zr = acquireBrotliReader(r)
+		defer releaseBrotliReader(zr)
+	}
 	n, err := copyZeroAllocWithLimit(w, zr, maxBodySize)
-	releaseBrotliReader(zr)
+	if errors.Is(err, brotli.ErrDecodedSizeLimit) {
+		err = ErrBodyTooLarge
+	}
 	nn := int(n)
 	if int64(nn) != n {
 		return 0, fmt.Errorf("too much data unbrotlied: %d", n)

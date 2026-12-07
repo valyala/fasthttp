@@ -205,6 +205,7 @@ func TestURIUpdate(t *testing.T) {
 
 	// hash
 	testURIUpdate(t, "http://example.com/#fragment1", "#fragment2", "http://example.com/#fragment2")
+	testURIUpdate(t, "http://example.com/path#old", "#", "http://example.com/path#")
 
 	// uri without scheme
 	testURIUpdate(t, "https://example.net/dir/path1.html", "//example.com/dir/path2.html", "https://example.com/dir/path2.html")
@@ -213,6 +214,7 @@ func TestURIUpdate(t *testing.T) {
 	testURIUpdate(t, "http://example.net/", "//example.com:8080/", "http://example.com:8080/")
 
 	// "//" that isn't preceded by a scheme stays part of the reference
+	testURIUpdate(t, "http://example.net/dir/path1.html", "://example.com/b", "http://example.net/dir/:/example.com/b")
 	testURIUpdate(t, "http://example.net/dir/path1.html", "https//example.com/x", "http://example.net/dir/https/example.com/x")
 	testURIUpdate(t, "http://example.net/dir/path1.html", "a//b", "http://example.net/dir/a/b")
 	testURIUpdate(t, "http://example.net/dir/path1.html", "/a//b", "http://example.net/a/b")
@@ -225,6 +227,65 @@ func TestURIUpdate(t *testing.T) {
 	testURIUpdate(t, "http://example.com/a/b/c?p=1", "http:?q=2", "http://example.com/a/b/c?q=2")
 	testURIUpdate(t, "http://example.com/a/b/c?p=1", "http:#h", "http://example.com/a/b/c?p=1#h")
 	testURIUpdate(t, "http://example.com/a/b/c?p=1", "http:", "http://example.com/a/b/c?p=1")
+}
+
+func TestURIUpdatePathWithoutLeadingSlash(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ path, want string }{{"dir/start", "/dir/next"}, {"start", "/next"}} {
+		for _, disablePathNormalizing := range []bool{false, true} {
+			for _, useErr := range []bool{false, true} {
+				name := fmt.Sprintf("%s/disable_path_normalizing=%t/error=%t", tc.path, disablePathNormalizing, useErr)
+				t.Run(name, func(t *testing.T) {
+					var u URI
+					u.Update("http://example.com/")
+					u.SetPath(tc.path)
+					u.DisablePathNormalizing = disablePathNormalizing
+					if useErr {
+						if err := u.UpdateBytesErr([]byte("next")); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						u.Update("next")
+					}
+					if got, want := u.String(), "http://example.com"+tc.want; got != want {
+						t.Fatalf("updated URI = %q, want %q", got, want)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestURIUpdateWithoutPath(t *testing.T) {
+	t.Parallel()
+
+	for _, base := range []string{"http://example.com", "http://example.com?q=1", "http://example.com#fragment"} {
+		for _, disablePathNormalizing := range []bool{false, true} {
+			for _, useErr := range []bool{false, true} {
+				name := fmt.Sprintf("%s/disable_path_normalizing=%t/error=%t", base, disablePathNormalizing, useErr)
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+
+					var u URI
+					if err := u.Parse(nil, []byte(base)); err != nil {
+						t.Fatal(err)
+					}
+					u.DisablePathNormalizing = disablePathNormalizing
+					if useErr {
+						if err := u.UpdateBytesErr([]byte("next")); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						u.Update("next")
+					}
+					if got, want := u.String(), "http://example.com/next"; got != want {
+						t.Fatalf("updated URI = %q, want %q", got, want)
+					}
+				})
+			}
+		}
+	}
 }
 
 func TestURIRejectsMixedBracketHost(t *testing.T) {
@@ -545,13 +606,13 @@ func TestURICopyTo(t *testing.T) {
 	var u URI
 	var copyU URI
 	u.CopyTo(&copyU)
-	if !reflect.DeepEqual(&u, &copyU) {
+	if !reflect.DeepEqual(&u, &copyU) { //nolint:govet // neither uri has a parse error
 		t.Fatalf("URICopyTo fail, u: \n%+v\ncopyu: \n%+v\n", &u, &copyU)
 	}
 
 	u.UpdateBytes([]byte("https://example.com/foo?bar=baz&baraz#qqqq"))
 	u.CopyTo(&copyU)
-	if !reflect.DeepEqual(&u, &copyU) {
+	if !reflect.DeepEqual(&u, &copyU) { //nolint:govet // neither uri has a parse error
 		t.Fatalf("URICopyTo fail, u: \n%+v\ncopyu: \n%+v\n", &u, &copyU)
 	}
 }
@@ -677,6 +738,12 @@ func TestURIParse(t *testing.T) {
 	// args and hash
 	testURIParse(t, &u, "example.com", "/a.b.c?def=gkl#mnop",
 		"http://example.com/a.b.c?def=gkl#mnop", "example.com", "/a.b.c", "/a.b.c", "def=gkl", "mnop")
+
+	// an explicit empty fragment is preserved, like an explicit empty query
+	testURIParse(t, &u, "example.com", "/path#",
+		"http://example.com/path#", "example.com", "/path", "/path", "", "")
+	testURIParse(t, &u, "example.com", "/path?x=1#",
+		"http://example.com/path?x=1#", "example.com", "/path", "/path", "x=1", "")
 
 	// '?' and '#' in hash
 	testURIParse(t, &u, "example.com", "/foo#bar?baz=aaa#bbb",

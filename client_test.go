@@ -126,6 +126,146 @@ func TestClientConnectionCounts(t *testing.T) {
 	}
 }
 
+func TestHostClientConnectionUpgradeEOFBodyNotReused(t *testing.T) {
+	t.Parallel()
+
+	for _, stream := range []bool{false, true} {
+		ln := fasthttputil.NewInmemoryListener()
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			var req Request
+			if err := req.Read(bufio.NewReader(conn)); err != nil {
+				t.Error(err)
+				return
+			}
+			// No Content-Length and not chunked: the body ends at EOF.
+			wire := "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\nfoobar"
+			_, _ = conn.Write([]byte(wire))
+		}()
+
+		c := &HostClient{
+			Addr:               "example.com",
+			Dial:               func(string) (net.Conn, error) { return ln.Dial() },
+			StreamResponseBody: stream,
+		}
+		var req Request
+		var resp Response
+		req.SetRequestURI("http://example.com/")
+		if err := c.Do(&req, &resp); err != nil {
+			t.Fatalf("stream=%v: %v", stream, err)
+		}
+		var body []byte
+		if stream {
+			var err error
+			if body, err = io.ReadAll(resp.BodyStream()); err != nil {
+				t.Fatalf("stream=%v: %v", stream, err)
+			}
+			if err = resp.CloseBodyStream(); err != nil {
+				t.Fatalf("stream=%v: %v", stream, err)
+			}
+		} else {
+			body = resp.Body()
+		}
+		if string(body) != "foobar" {
+			t.Errorf("stream=%v: unexpected body %q. Expecting %q", stream, body, "foobar")
+		}
+		if n := c.IdleConnsCount(); n != 0 {
+			t.Errorf("stream=%v: unexpected idle connection count %d. Expecting %d", stream, n, 0)
+		}
+		ln.Close()
+	}
+}
+
+func TestClientConnectionUpgradeEOFBodySkipBodyConnectionClose(t *testing.T) {
+	t.Parallel()
+
+	dialer := func() (func(string) (net.Conn, error), func()) {
+		ln := fasthttputil.NewInmemoryListener()
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			var req Request
+			if err := req.Read(bufio.NewReader(conn)); err != nil {
+				t.Error(err)
+				return
+			}
+			// No Content-Length and not chunked: the body ends at EOF.
+			wire := "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\nfoobar"
+			_, _ = conn.Write([]byte(wire))
+		}()
+		return func(string) (net.Conn, error) { return ln.Dial() }, func() { ln.Close() }
+	}
+
+	hostDial, hostClose := dialer()
+	defer hostClose()
+	pipelineDial, pipelineClose := dialer()
+	defer pipelineClose()
+	for name, do := range map[string]func(*Request, *Response) error{
+		"HostClient":     (&HostClient{Addr: "example.com", Dial: hostDial}).Do,
+		"PipelineClient": (&PipelineClient{Addr: "example.com", Dial: pipelineDial}).Do,
+	} {
+		var req Request
+		var resp Response
+		resp.SkipBody = true
+		req.SetRequestURI("http://example.com/")
+		if err := do(&req, &resp); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !resp.ConnectionClose() {
+			t.Errorf("%s: expecting 'Connection: close' on a response with a body that ends at EOF", name)
+		}
+	}
+}
+
+func TestHostClientConnectionUpgradeHeadResponseReused(t *testing.T) {
+	t.Parallel()
+
+	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		br := bufio.NewReader(conn)
+		var req Request
+		if err := req.Read(br); err != nil {
+			t.Error(err)
+			return
+		}
+		// A HEAD response has no body, so no Content-Length doesn't mean EOF framing.
+		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"))
+		_, _ = br.ReadByte() // keep the connection open until the client closes it
+	}()
+
+	c := &HostClient{
+		Addr: "example.com",
+		Dial: func(string) (net.Conn, error) { return ln.Dial() },
+	}
+	defer c.CloseIdleConnections()
+	var req Request
+	var resp Response
+	req.Header.SetMethod(MethodHead)
+	req.SetRequestURI("http://example.com/")
+	if err := c.Do(&req, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.ConnectionClose() {
+		t.Error("unexpected 'Connection: close' on a HEAD response")
+	}
+	if n := c.IdleConnsCount(); n != 1 {
+		t.Errorf("unexpected idle connection count %d. Expecting %d", n, 1)
+	}
+}
+
 func TestClientStreamCloseWaitsForRead(t *testing.T) {
 	t.Parallel()
 
@@ -2840,21 +2980,37 @@ func TestClientGetWithBody(t *testing.T) {
 func TestClientURLAuth(t *testing.T) {
 	t.Parallel()
 
-	cases := map[string]string{
-		"user:pass@":    "Basic dXNlcjpwYXNz",
-		"user:p%40ss@":  "Basic dXNlcjpwQHNz",
-		"us%20er:pass@": "Basic dXMgZXI6cGFzcw==",
-		"foo:@":         "Basic Zm9vOg==",
-		":@":            "",
-		"@":             "",
-		"":              "",
+	cases := []struct{ userinfo, want string }{
+		{"user:pass@", "Basic dXNlcjpwYXNz"},
+		{"", ""},
+		{"user:p%40ss@", "Basic dXNlcjpwQHNz"},
+		{"us%20er:pass@", "Basic dXMgZXI6cGFzcw=="},
+		{"foo:@", "Basic Zm9vOg=="},
+		{":@", ""},
+		{"@", ""},
 	}
 
-	ch := make(chan string, 1)
 	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
 	s := &Server{
 		Handler: func(ctx *RequestCtx) {
-			ch <- string(ctx.Request.Header.Peek(HeaderAuthorization))
+			auth := ctx.Request.Header.Peek(HeaderAuthorization)
+			switch string(ctx.Path()) {
+			case "/start":
+				ctx.Redirect("http://sub.example.com/trusted", StatusFound)
+			case "/trusted":
+				if len(auth) != 0 {
+					t.Errorf("absolute redirect received authorization %q", auth)
+				}
+				ctx.Redirect("http://other.example/untrusted", StatusFound)
+			case "/untrusted":
+				if len(auth) != 0 {
+					t.Errorf("untrusted redirect received authorization %q", auth)
+				}
+				ctx.Redirect("http://example.com/end", StatusFound)
+			default:
+				ctx.SetBody(auth)
+			}
 		},
 	}
 	go s.Serve(ln) //nolint:errcheck
@@ -2863,19 +3019,21 @@ func TestClientURLAuth(t *testing.T) {
 			return ln.Dial()
 		},
 	}
-	for up, expected := range cases {
-		req := AcquireRequest()
-		req.Header.SetMethod(MethodGet)
-		req.SetRequestURI("http://" + up + "example.com/foo/bar")
-		if err := c.Do(req, nil); err != nil {
+	var req Request
+	var resp Response
+	for i, tc := range cases {
+		req.SetRequestURI(fmt.Sprintf("http://%shost%d.example/foo/bar", tc.userinfo, i))
+		if err := c.Do(&req, &resp); err != nil {
 			t.Fatal(err)
 		}
-
-		val := <-ch
-
-		if val != expected {
-			t.Fatalf("wrong %q header: %q expected %q", HeaderAuthorization, val, expected)
+		if got := string(resp.Body()); got != tc.want {
+			t.Fatalf("request %d: got authorization %q, want %q", i, got, tc.want)
 		}
+	}
+
+	status, body, err := c.Get(nil, "http://user:pass@example.com/start")
+	if err != nil || status != StatusOK || len(body) != 0 {
+		t.Fatalf("return redirect: got status %d, authorization %q, error %v", status, body, err)
 	}
 }
 
@@ -4692,6 +4850,437 @@ func TestClientFollowRedirects(t *testing.T) {
 	ReleaseResponse(resp)
 }
 
+func TestClientRedirectAfterTransportReadsRequestURI(t *testing.T) {
+	t.Parallel()
+
+	for _, hostClient := range []bool{false, true} {
+		for _, disablePathNormalizing := range []bool{false, true} {
+			for _, disableRedirectPathNormalizing := range []bool{false, true} {
+				name := fmt.Sprintf("host_client=%t/path=%t/redirect=%t", hostClient,
+					disablePathNormalizing, disableRedirectPathNormalizing)
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					var hosts, targets []string
+					transport := &TransportMock{wrapperFunc: func(_ *HostClient, req *Request, resp *Response) (bool, error) {
+						hosts = append(hosts, string(req.URI().Host()))
+						targets = append(targets, string(req.RequestURI()))
+						resp.SetStatusCode(StatusOK)
+						if len(targets) == 1 {
+							resp.SetStatusCode(StatusFound)
+							resp.Header.Set(HeaderLocation, "next")
+						}
+						return false, nil
+					}}
+					var doRedirects func(*Request, *Response, int) error
+					if hostClient {
+						c := &HostClient{Addr: "example.com", DisablePathNormalizing: disablePathNormalizing, Transport: transport}
+						doRedirects = c.DoRedirects
+					} else {
+						c := &Client{DisablePathNormalizing: disablePathNormalizing, Transport: transport}
+						doRedirects = c.DoRedirects
+					}
+					var req Request
+					var resp Response
+					req.SetRequestURI("http://example.com/dir/start")
+					req.DisableRedirectPathNormalizing = disableRedirectPathNormalizing
+					if err := doRedirects(&req, &resp, 1); err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Equal(hosts, []string{"example.com", "example.com"}) {
+						t.Errorf("hosts = %q", hosts)
+					}
+					if !slices.Equal(targets, []string{"/dir/start", "/dir/next"}) {
+						t.Errorf("request targets = %q", targets)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestClientRedirectConnectAuthorityTarget(t *testing.T) {
+	t.Parallel()
+
+	for _, host := range []string{"[::1]:443", "example.com:443"} {
+		for _, hostClient := range []bool{false, true} {
+			for _, disableRedirectPathNormalizing := range []bool{false, true} {
+				t.Run(fmt.Sprintf("host=%s/host_client=%t/redirect=%t", host, hostClient,
+					disableRedirectPathNormalizing), func(t *testing.T) {
+					t.Parallel()
+					requests := make(chan [3]string, 2)
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						requests <- [3]string{r.Method, r.Host, r.RequestURI}
+						if len(requests) == 1 {
+							w.Header().Set(HeaderLocation, "?step=2")
+							w.WriteHeader(StatusSeeOther)
+						}
+					}))
+					defer server.Close()
+					dial := func(string) (net.Conn, error) { return net.Dial("tcp", server.Listener.Addr().String()) }
+					var doRedirects func(*Request, *Response, int) error
+					if hostClient {
+						client := &HostClient{Addr: host, Dial: dial}
+						defer client.CloseIdleConnections()
+						doRedirects = client.DoRedirects
+					} else {
+						client := &Client{Dial: dial}
+						defer client.CloseIdleConnections()
+						doRedirects = client.DoRedirects
+					}
+					var req Request
+					var resp Response
+					req.Header.SetMethod(MethodConnect)
+					req.Header.SetHost(host)
+					req.SetRequestURI(host)
+					req.SetTimeout(testTimeout(time.Second))
+					req.DisableRedirectPathNormalizing = disableRedirectPathNormalizing
+					if err := doRedirects(&req, &resp, 1); err != nil {
+						t.Fatal(err)
+					}
+					if got, want := <-requests, [3]string{MethodConnect, host, host}; got != want {
+						t.Errorf("CONNECT request = %q, want %q", got, want)
+					}
+					redirected := <-requests
+					if redirected[0] != MethodGet || redirected[1] != host {
+						t.Errorf("redirected request = %q, want GET to %q", redirected, host)
+					}
+					requestTarget, err := url.ParseRequestURI(redirected[2])
+					if err != nil {
+						t.Fatal(err)
+					}
+					if requestTarget.RawQuery != "step=2" {
+						t.Errorf("redirected query = %q, want step=2", requestTarget.RawQuery)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestClientRedirectAbsoluteProxyTarget(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, start, first, location, want string
+	}{
+		{"relative path", "http://example.com/dir/start?before=1", "http://example.com/dir/start?before=1", "next?after=2", "http://example.com/dir/next?after=2"},
+		{"query only", "http://example.com/dir/start?before=1", "http://example.com/dir/start?before=1", "?after=2", "http://example.com/dir/start?after=2"},
+		{"empty path", "http://example.com?before=1", "http://example.com/?before=1", "next", "http://example.com/next"},
+	} {
+		for _, hostClient := range []bool{false, true} {
+			for _, disablePathNormalizing := range []bool{false, true} {
+				for _, disableRedirectPathNormalizing := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/host_client=%t/path=%t/redirect=%t", tc.name, hostClient,
+						disablePathNormalizing, disableRedirectPathNormalizing), func(t *testing.T) {
+						t.Parallel()
+						var targets []string
+						transport := &TransportMock{wrapperFunc: func(_ *HostClient, req *Request, resp *Response) (bool, error) {
+							// Forward proxies send the absolute URL as the request target.
+							req.SetRequestURI(req.URI().String())
+							targets = append(targets, string(req.Header.RequestURI()))
+							resp.SetStatusCode(StatusOK)
+							if len(targets) == 1 {
+								resp.SetStatusCode(StatusFound)
+								resp.Header.Set(HeaderLocation, tc.location)
+							}
+							return false, nil
+						}}
+						var doRedirects func(*Request, *Response, int) error
+						if hostClient {
+							c := &HostClient{Addr: "example.com", DisablePathNormalizing: disablePathNormalizing, Transport: transport}
+							doRedirects = c.DoRedirects
+						} else {
+							c := &Client{DisablePathNormalizing: disablePathNormalizing, Transport: transport}
+							doRedirects = c.DoRedirects
+						}
+						var req Request
+						var resp Response
+						req.SetRequestURI(tc.start)
+						req.DisableRedirectPathNormalizing = disableRedirectPathNormalizing
+						if err := doRedirects(&req, &resp, 1); err != nil {
+							t.Fatal(err)
+						}
+						if !slices.Equal(targets, []string{tc.first, tc.want}) {
+							t.Errorf("proxy request targets = %q, want [%q %q]", targets, tc.first, tc.want)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestClientRedirectPreservesAuthorityAndFragment(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, path, location, first, normalizedFinal, originalFinal, fragment string
+	}{
+		{"double slash", "//other/dir/start?before=1", "next?after=2", "//other/dir/start?before=1", "/other/dir/next?after=2", "//other/dir/next?after=2", ""},
+		{"fragment", "/items#section", "?page=2", "/items", "/items?page=2", "/items?page=2", "#section"},
+	} {
+		for _, hostClient := range []bool{false, true} {
+			for _, disablePathNormalizing := range []bool{false, true} {
+				for _, disableRedirectPathNormalizing := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/host_client=%t/path=%t/redirect=%t", tc.name, hostClient,
+						disablePathNormalizing, disableRedirectPathNormalizing), func(t *testing.T) {
+						t.Parallel()
+						targets, hosts := make(chan string, 2), make(chan string, 2)
+						server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							targets <- r.RequestURI
+							hosts <- r.Host
+							if len(targets) == 1 {
+								w.Header().Set(HeaderLocation, tc.location)
+								w.WriteHeader(StatusFound)
+							}
+						}))
+						defer server.Close()
+						addr := server.Listener.Addr().String()
+						dial := func(string) (net.Conn, error) { return net.Dial("tcp", addr) }
+						var doRedirects func(*Request, *Response, int) error
+						if hostClient {
+							c := &HostClient{Addr: addr, Dial: dial, DisablePathNormalizing: disablePathNormalizing}
+							defer c.CloseIdleConnections()
+							doRedirects = c.DoRedirects
+						} else {
+							c := &Client{Dial: dial, DisablePathNormalizing: disablePathNormalizing}
+							defer c.CloseIdleConnections()
+							doRedirects = c.DoRedirects
+						}
+						var req Request
+						var resp Response
+						req.SetRequestURI(server.URL + tc.path)
+						req.SetTimeout(testTimeout(time.Second))
+						req.DisableRedirectPathNormalizing = disableRedirectPathNormalizing
+						if err := doRedirects(&req, &resp, 1); err != nil {
+							t.Fatal(err)
+						}
+						first := tc.first
+						if !disablePathNormalizing {
+							first = "/" + strings.TrimLeft(first, "/")
+						}
+						final := tc.normalizedFinal
+						if disablePathNormalizing && disableRedirectPathNormalizing {
+							final = tc.originalFinal
+						}
+						for i, want := range []string{first, final} {
+							if got := <-targets; got != want {
+								t.Errorf("request %d target = %q, want %q", i, got, want)
+							}
+							if got := <-hosts; got != addr {
+								t.Errorf("request %d host = %q, want %q", i, got, addr)
+							}
+						}
+						if got, want := req.URI().String(), server.URL+final+tc.fragment; got != want {
+							t.Errorf("final URI = %q, want %q", got, want)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestClientRedirectBodyStreamPreservesRequestURI(t *testing.T) {
+	t.Parallel()
+
+	for _, hostClient := range []bool{false, true} {
+		for _, status := range []int{StatusTemporaryRedirect, StatusPermanentRedirect} {
+			t.Run(fmt.Sprintf("host_client=%t/status=%d", hostClient, status), func(t *testing.T) {
+				t.Parallel()
+				transport := &TransportMock{wrapperFunc: func(_ *HostClient, _ *Request, resp *Response) (bool, error) {
+					resp.SetStatusCode(status)
+					resp.Header.Set(HeaderLocation, "http://example.com/next")
+					return false, nil
+				}}
+				var doRedirects func(*Request, *Response, int) error
+				if hostClient {
+					c := &HostClient{Addr: "example.com", IsTLS: true, Transport: transport}
+					doRedirects = c.DoRedirects
+				} else {
+					c := &Client{Transport: transport}
+					doRedirects = c.DoRedirects
+				}
+				var req Request
+				var resp Response
+				const original = "https://example.com/upload#section"
+				const authorization = "Bearer secret-authorization"
+				req.SetRequestURI(original)
+				req.Header.SetMethod(MethodPost)
+				req.Header.Set(HeaderAuthorization, authorization)
+				req.SetBodyStream(strings.NewReader("data"), 4)
+				if err := doRedirects(&req, &resp, 1); !errors.Is(err, ErrRedirectBodyStream) {
+					t.Fatalf("error = %v, want %v", err, ErrRedirectBodyStream)
+				}
+				if got := req.URI().String(); got != original {
+					t.Errorf("request URI after error = %q, want %q", got, original)
+				}
+				if got := string(req.Header.Peek(HeaderAuthorization)); got != authorization {
+					t.Errorf("authorization after error = %q, want %q", got, authorization)
+				}
+			})
+		}
+	}
+}
+
+func TestHostClientRedirectSchemeErrorKeepsAuthorization(t *testing.T) {
+	t.Parallel()
+
+	transport := &TransportMock{wrapperFunc: func(_ *HostClient, _ *Request, resp *Response) (bool, error) {
+		resp.SetStatusCode(StatusFound)
+		resp.Header.Set(HeaderLocation, "http://example.com/b")
+		return false, nil
+	}}
+	c := &HostClient{Addr: "example.com", IsTLS: true, Transport: transport}
+
+	var req Request
+	var resp Response
+	const authorization = "Bearer secret-authorization"
+	req.SetRequestURI("https://example.com/a")
+	req.Header.Set(HeaderAuthorization, authorization)
+	if err := c.DoRedirects(&req, &resp, 1); !errors.Is(err, ErrHostClientRedirectToDifferentScheme) {
+		t.Fatalf("error = %v, want %v", err, ErrHostClientRedirectToDifferentScheme)
+	}
+	if got := string(req.Header.Peek(HeaderAuthorization)); got != authorization {
+		t.Errorf("authorization after error = %q, want %q", got, authorization)
+	}
+}
+
+func BenchmarkHostClientRelativeRedirect(b *testing.B) {
+	for _, path := range []string{"/photo%2Dfolder/ordinary/object/start", "/" + strings.Repeat("long-path/", 60) + "start"} {
+		for _, disablePathNormalizing := range []bool{false, true} {
+			b.Run(fmt.Sprintf("path_length=%d/disable_path_normalizing=%t", len(path), disablePathNormalizing), func(b *testing.B) {
+				requests := 0
+				c := &HostClient{
+					Addr:                   "example.com",
+					DisablePathNormalizing: disablePathNormalizing,
+					Transport: &TransportMock{wrapperFunc: func(_ *HostClient, _ *Request, resp *Response) (bool, error) {
+						requests++
+						resp.SetStatusCode(StatusOK)
+						if requests%2 == 1 {
+							resp.SetStatusCode(StatusFound)
+							resp.Header.Set(HeaderLocation, "next")
+						}
+						return false, nil
+					}},
+				}
+				var req Request
+				var resp Response
+				url := "http://example.com" + path
+				run := func() {
+					req.SetRequestURI(url)
+					req.DisableRedirectPathNormalizing = disablePathNormalizing
+					if err := c.DoRedirects(&req, &resp, 1); err != nil {
+						b.Fatal(err)
+					}
+				}
+				run()
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					run()
+				}
+			})
+		}
+	}
+}
+
+func TestClientRedirectChainUsesSentPath(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name            string
+		location        string
+		normalized      string
+		normalizedFinal string
+		originalFinal   string
+	}{
+		{
+			name:            "escaped slash",
+			location:        "/folder%2Fstart",
+			normalized:      "/folder/start",
+			normalizedFinal: "/folder/next",
+			originalFinal:   "/next",
+		},
+		{
+			name:            "escaped unreserved character",
+			location:        "/photo%2Dfolder/start",
+			normalized:      "/photo-folder/start",
+			normalizedFinal: "/photo-folder/next",
+			originalFinal:   "/photo%2Dfolder/next",
+		},
+	} {
+		for _, hostClient := range []bool{false, true} {
+			for _, disablePathNormalizing := range []bool{false, true} {
+				for _, disableRedirectPathNormalizing := range []bool{false, true} {
+					name := fmt.Sprintf("%s/host_client=%t/path=%t/redirect=%t", tt.name, hostClient,
+						disablePathNormalizing, disableRedirectPathNormalizing)
+					t.Run(name, func(t *testing.T) {
+						t.Parallel()
+
+						targets := make(chan string, 4)
+						server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							targets <- r.RequestURI
+							switch r.RequestURI {
+							case "/begin":
+								w.Header().Set("Location", tt.location)
+								w.WriteHeader(http.StatusFound)
+							case tt.location, tt.normalized:
+								w.Header().Set("Location", "next")
+								w.WriteHeader(http.StatusFound)
+							default:
+								w.WriteHeader(http.StatusOK)
+							}
+						}))
+						defer server.Close()
+
+						var doRedirects func(*Request, *Response, int) error
+						if hostClient {
+							c := &HostClient{
+								Addr:                   strings.TrimPrefix(server.URL, "http://"),
+								DisablePathNormalizing: disablePathNormalizing,
+							}
+							defer c.CloseIdleConnections()
+							doRedirects = c.DoRedirects
+						} else {
+							c := &Client{DisablePathNormalizing: disablePathNormalizing}
+							defer c.CloseIdleConnections()
+							doRedirects = c.DoRedirects
+						}
+
+						var req Request
+						var resp Response
+						req.SetRequestURI(server.URL + "/begin")
+						req.SetTimeout(testTimeout(time.Second))
+						req.DisableRedirectPathNormalizing = disableRedirectPathNormalizing
+						if err := doRedirects(&req, &resp, 3); err != nil {
+							t.Fatal(err)
+						}
+						if resp.StatusCode() != StatusOK {
+							t.Fatalf("unexpected status code: %d", resp.StatusCode())
+						}
+
+						want := []string{"/begin", tt.normalized, tt.normalizedFinal}
+						if disablePathNormalizing && disableRedirectPathNormalizing {
+							want[1], want[2] = tt.location, tt.originalFinal
+						}
+						for i, target := range want {
+							select {
+							case got := <-targets:
+								if got != target {
+									t.Errorf("request %d target = %q, want %q", i, got, target)
+								}
+							default:
+								t.Fatalf("request %d was not received", i)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
 func TestClientStreamingRedirectsReuseConnection(t *testing.T) {
 	t.Parallel()
 
@@ -4727,6 +5316,7 @@ func TestClientStreamingRedirectsReuseConnection(t *testing.T) {
 			dialCount.Add(1)
 			return net.Dial("tcp", addr)
 		},
+		MaxConns:           1,
 		StreamResponseBody: true,
 	}
 	t.Cleanup(client.CloseIdleConnections)
@@ -4749,6 +5339,90 @@ func TestClientStreamingRedirectsReuseConnection(t *testing.T) {
 	}
 	if got := dialCount.Load(); got != 1 {
 		t.Fatalf("redirect responses prevented connection reuse: got %d dials", got)
+	}
+
+	// A caller may discard the response when DoRedirects returns an error.
+	for range 2 {
+		req.SetRequestURI(server.URL + "/first")
+		var failed Response
+		if err := client.DoRedirects(&req, &failed, 0); !errors.Is(err, ErrTooManyRedirects) {
+			t.Fatalf("expected redirect limit error, got %v", err)
+		}
+	}
+}
+
+func TestClientsRejectInvalidURI(t *testing.T) {
+	t.Parallel()
+
+	dial := func(string) (net.Conn, error) {
+		return nil, errors.New("unexpected dial")
+	}
+	hc := &HostClient{Addr: "localhost:80", Dial: dial}
+	c := &Client{Dial: dial}
+	pc := &PipelineClient{Addr: "localhost:80", Dial: dial}
+	for name, do := range map[string]func(*Request, *Response) error{
+		"client":   c.Do,
+		"host":     hc.Do,
+		"pipeline": pc.Do,
+		"pipeline deadline": func(req *Request, resp *Response) error {
+			return pc.DoDeadline(req, resp, time.Now().Add(time.Second))
+		},
+		"redirects": func(req *Request, resp *Response) error {
+			return hc.DoRedirects(req, resp, 1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var req Request
+			req.Header.SetHost("shop.example:x")
+			req.SetRequestURI("/public/page?id=1")
+			if err := do(&req, nil); err == nil || !strings.Contains(err.Error(), "invalid port") {
+				t.Fatalf("expected invalid port error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestPipelineClientKeepsRequestTarget(t *testing.T) {
+	t.Parallel()
+
+	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
+	s := &Server{
+		Handler: func(ctx *RequestCtx) {
+			ctx.Write(ctx.Request.Header.RequestURI()) //nolint:errcheck
+		},
+	}
+	go s.Serve(ln) //nolint:errcheck
+
+	pc := &PipelineClient{
+		Addr: "example.com:80",
+		Dial: func(string) (net.Conn, error) { return ln.Dial() },
+	}
+	// Checking the URI before queueing must not rebuild a request target
+	// that Request.Write would send as it is.
+	for _, tc := range []struct{ method, target string }{
+		{MethodGet, "/art/a%2Fb"},
+		{MethodGet, "http://example.com/resource"},
+		{MethodOptions, "*"},
+	} {
+		for name, do := range map[string]func(*Request, *Response) error{
+			"do": pc.Do,
+			"timeout": func(req *Request, resp *Response) error {
+				return pc.DoTimeout(req, resp, time.Second)
+			},
+		} {
+			var req Request
+			var resp Response
+			req.Header.SetMethod(tc.method)
+			req.Header.SetHost("example.com")
+			req.Header.SetRequestURI(tc.target)
+			if err := do(&req, &resp); err != nil {
+				t.Fatalf("%s %s %q: %v", name, tc.method, tc.target, err)
+			}
+			if got := string(resp.Body()); got != tc.target {
+				t.Fatalf("%s %s: request target = %q, want %q", name, tc.method, got, tc.target)
+			}
+		}
 	}
 }
 
@@ -5377,6 +6051,151 @@ func TestClientRedirectStripsMixedCaseCredentials(t *testing.T) {
 	}
 }
 
+func TestClientRedirectStripsCredentialsOnHTTPSDowngrade(t *testing.T) {
+	t.Parallel()
+
+	const authorization = "Bearer secret-authorization"
+	type hop struct {
+		url           string
+		authorization string
+	}
+	tests := []struct {
+		name      string
+		uri       string
+		locations []string
+		hops      []hop
+		// setHTTP makes the transport change the URI of the first request
+		// to http while sending it.
+		setHTTP bool
+	}{
+		{
+			name:      "same host",
+			uri:       "https://example.com/a",
+			locations: []string{"http://example.com/b"},
+			hops:      []hop{{"https://example.com/a", authorization}, {"http://example.com/b", ""}},
+		},
+		{
+			name:      "upgrade then downgrade",
+			uri:       "http://example.com/a",
+			locations: []string{"https://example.com/b", "http://example.com/c"},
+			hops: []hop{
+				{"http://example.com/a", authorization},
+				{"https://example.com/b", authorization},
+				{"http://example.com/c", ""},
+			},
+		},
+		{
+			name:      "downgrade then upgrade",
+			uri:       "https://example.com/a",
+			locations: []string{"http://example.com/b", "https://example.com/c"},
+			hops: []hop{
+				{"https://example.com/a", authorization},
+				{"http://example.com/b", ""},
+				{"https://example.com/c", ""},
+			},
+		},
+		{
+			name:      "transport changes the scheme",
+			uri:       "https://example.com/a",
+			locations: []string{"http://example.com/b"},
+			hops:      []hop{{"https://example.com/a", authorization}, {"http://example.com/b", ""}},
+			setHTTP:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var n int
+			client := Client{Transport: &TransportMock{wrapperFunc: func(_ *HostClient, req *Request, resp *Response) (bool, error) {
+				if n >= len(tc.hops) {
+					return false, fmt.Errorf("unexpected request %d to %q", n, req.URI().String())
+				}
+				if got := req.URI().String(); got != tc.hops[n].url {
+					t.Errorf("request %d went to %q, expected %q", n, got, tc.hops[n].url)
+				}
+				if got := string(req.Header.Peek(HeaderAuthorization)); got != tc.hops[n].authorization {
+					t.Errorf("request %d to %q authorization = %q, expected %q", n, tc.hops[n].url, got, tc.hops[n].authorization)
+				}
+				if n == 0 && tc.setHTTP {
+					req.URI().SetScheme("http")
+				}
+				if n < len(tc.locations) {
+					resp.Header.SetStatusCode(StatusFound)
+					resp.Header.Set(HeaderLocation, tc.locations[n])
+				} else {
+					resp.Header.SetStatusCode(StatusOK)
+				}
+				n++
+				return false, nil
+			}}}
+
+			req := AcquireRequest()
+			resp := AcquireResponse()
+			defer ReleaseRequest(req)
+			defer ReleaseResponse(resp)
+
+			req.SetRequestURI(tc.uri)
+			req.Header.Set(HeaderAuthorization, authorization)
+			if err := client.DoRedirects(req, resp, len(tc.locations)); err != nil {
+				t.Fatal(err)
+			}
+			if n != len(tc.hops) {
+				t.Fatalf("got %d requests, expected %d", n, len(tc.hops))
+			}
+		})
+	}
+}
+
+// An explicit Authorization is stripped on an https to http downgrade, and
+// then the userinfo of the location supplies Basic auth for the http request.
+func TestClientRedirectUserinfoAuthorizationAfterHTTPSDowngrade(t *testing.T) {
+	t.Parallel()
+
+	var requests []string
+	client := Client{Transport: &TransportMock{wrapperFunc: func(_ *HostClient, req *Request, resp *Response) (bool, error) {
+		var b bytes.Buffer
+		w := bufio.NewWriter(&b)
+		if err := req.Write(w); err != nil {
+			return false, err
+		}
+		if err := w.Flush(); err != nil {
+			return false, err
+		}
+		requests = append(requests, b.String())
+		if len(requests) == 1 {
+			resp.Header.SetStatusCode(StatusFound)
+			resp.Header.Set(HeaderLocation, "http://other:pw@example.com/b")
+		} else {
+			resp.Header.SetStatusCode(StatusOK)
+		}
+		return false, nil
+	}}}
+
+	req := AcquireRequest()
+	resp := AcquireResponse()
+	defer ReleaseRequest(req)
+	defer ReleaseResponse(resp)
+
+	req.SetRequestURI("https://example.com/a")
+	req.Header.Set(HeaderAuthorization, "Bearer secret-authorization")
+	if err := client.DoRedirects(req, resp, 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("got %d requests, expected 2", len(requests))
+	}
+	if strings.Count(requests[0], "Authorization:") != 1 ||
+		!strings.Contains(requests[0], "Authorization: Bearer secret-authorization\r\n") {
+		t.Fatalf("first request does not carry exactly the original Authorization:\n%s", requests[0])
+	}
+	if strings.Count(requests[1], "Authorization:") != 1 ||
+		!strings.Contains(requests[1], "Authorization: Basic b3RoZXI6cHc=\r\n") {
+		t.Fatalf("second request does not carry exactly the target userinfo Authorization:\n%s", requests[1])
+	}
+}
+
 func TestShouldStripSensitiveHeadersOnRedirect(t *testing.T) {
 	t.Parallel()
 
@@ -5411,9 +6230,33 @@ func TestShouldStripSensitiveHeadersOnRedirect(t *testing.T) {
 			expected:    false,
 		},
 		{
-			name:        "https downgrade keeps headers",
+			name:        "https downgrade strips headers",
 			initialURL:  "https://example.com/foo",
 			redirectURL: "http://example.com/bar",
+			expected:    true,
+		},
+		{
+			name:        "https downgrade to subdomain strips headers",
+			initialURL:  "https://example.com/foo",
+			redirectURL: "http://sub.example.com/bar",
+			expected:    true,
+		},
+		{
+			name:        "uppercase https downgrade strips headers",
+			initialURL:  "HTTPS://example.com/foo",
+			redirectURL: "http://example.com/bar",
+			expected:    true,
+		},
+		{
+			name:        "https to unsupported scheme on same host keeps headers",
+			initialURL:  "https://example.com/foo",
+			redirectURL: "ftp://example.com/bar",
+			expected:    false,
+		},
+		{
+			name:        "https to https subdomain keeps headers",
+			initialURL:  "https://example.com/foo",
+			redirectURL: "https://sub.example.com:8443/bar",
 			expected:    false,
 		},
 		{
@@ -5434,10 +6277,11 @@ func TestShouldStripSensitiveHeadersOnRedirect(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			initialHost := hostnameFromURLString(tc.initialURL)
 
-			var redirectURI URI
+			var initialURI, redirectURI URI
+			initialURI.Update(tc.initialURL)
 			redirectURI.Update(tc.redirectURL)
 
-			if got := shouldStripSensitiveHeadersOnRedirect(initialHost, redirectURI.Host()); got != tc.expected {
+			if got := shouldStripSensitiveHeadersOnRedirect(initialHost, initialURI.isHTTPS(), &redirectURI); got != tc.expected {
 				t.Fatalf("unexpected redirect stripping decision: got %v, expected %v", got, tc.expected)
 			}
 		})
@@ -5510,6 +6354,90 @@ func TestClientGetTimeoutError(t *testing.T) {
 	testClientGetTimeoutError(t, c, 100)
 }
 
+func TestClientGetDeadlineClosesStalledConnection(t *testing.T) {
+	t.Parallel()
+
+	client, peer := net.Pipe()
+	defer peer.Close()
+	c := &HostClient{
+		Addr: "example.com",
+		Dial: func(string) (net.Conn, error) { return client, nil },
+	}
+	closed := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, peer)
+		closed <- err
+	}()
+
+	dst := []byte("original")
+	code, body, err := c.GetDeadline(dst, "http://example.com", time.Now().Add(testTimeout(100*time.Millisecond)))
+	if code != 0 || string(body) != "original" || err != ErrTimeout {
+		t.Fatalf("GetDeadline returned (%d, %q, %v)", code, body, err)
+	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("reading stalled connection: %v", err)
+		}
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("the client kept the stalled connection open after its deadline")
+	}
+}
+
+func TestClientGetTimeoutTransportTimeoutAtDeadline(t *testing.T) {
+	t.Parallel()
+
+	// A transport that honors the request budget fails at about the same
+	// time as the caller's timer. Either way the caller gets ErrTimeout.
+	d := clientDoerFunc(func(req *Request, _ *Response) error {
+		deadline := time.Now().Add(req.timeout)
+		for time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		return ErrDialTimeout
+	})
+	for range 20 {
+		dst := []byte("original")
+		code, body, err := clientGetURLTimeout(dst, "http://example.com/", 5*time.Millisecond, d)
+		if code != 0 || string(body) != "original" || err != ErrTimeout {
+			t.Fatalf("GetTimeout returned (%d, %q, %v)", code, body, err)
+		}
+	}
+}
+
+type clientDoerFunc func(req *Request, resp *Response) error
+
+func (f clientDoerFunc) Do(req *Request, resp *Response) error {
+	return f(req, resp)
+}
+
+func TestClientGetDeadlineSharesBudgetAcrossRedirects(t *testing.T) {
+	t.Parallel()
+
+	var firstTimeout time.Duration
+	c := &HostClient{
+		Addr: "example.com",
+		Transport: &TransportMock{wrapperFunc: func(_ *HostClient, req *Request, resp *Response) (bool, error) {
+			if string(req.URI().Path()) == "/" {
+				firstTimeout = req.timeout
+				time.Sleep(10 * time.Millisecond)
+				resp.SetStatusCode(StatusFound)
+				resp.Header.Set("Location", "/next")
+			} else {
+				if req.timeout <= 0 || req.timeout > firstTimeout-10*time.Millisecond {
+					t.Errorf("redirect timeout %v after first timeout %v", req.timeout, firstTimeout)
+				}
+				resp.SetStatusCode(StatusOK)
+			}
+			return false, nil
+		}},
+	}
+	code, _, err := c.GetTimeout(nil, "http://example.com/", testTimeout(time.Second))
+	if code != StatusOK || err != nil {
+		t.Fatalf("GetTimeout returned status %d and error %v", code, err)
+	}
+}
+
 func TestClientGetURLDeadlineDoesNotMutateDstAfterTimeout(t *testing.T) {
 	t.Parallel()
 
@@ -5520,7 +6448,7 @@ func TestClientGetURLDeadlineDoesNotMutateDstAfterTimeout(t *testing.T) {
 	}
 	dst := []byte("original")
 
-	statusCode, body, err := clientGetURLDeadline(dst, "http://example.com/", time.Now().Add(time.Millisecond), d)
+	statusCode, body, err := clientGetURLDeadline(dst, "http://example.com/", time.Now().Add(testTimeout(100*time.Millisecond)), d)
 	if err != ErrTimeout {
 		t.Fatalf("unexpected error: %v. Expecting %v", err, ErrTimeout)
 	}
@@ -6610,6 +7538,110 @@ func TestClientTLSHandshakeTimeout(t *testing.T) {
 	}
 }
 
+func TestClientTLSHandshakeDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name                                      string
+		readTimeout, writeTimeout, requestTimeout time.Duration
+		want                                      error
+		preconnect                                bool
+	}{
+		{name: "request", requestTimeout: 50 * time.Millisecond, want: ErrTimeout},
+		{name: "read", readTimeout: 50 * time.Millisecond, want: ErrTimeout},
+		{name: "longer write", writeTimeout: time.Minute, requestTimeout: 50 * time.Millisecond, want: ErrTLSHandshakeTimeout},
+		{name: "unused pooled connection", preconnect: true, requestTimeout: 50 * time.Millisecond, want: ErrTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client, peer := net.Pipe()
+			defer peer.Close()
+			go func() {
+				_, _ = io.Copy(io.Discard, peer) // Consume ClientHello without responding.
+			}()
+			hc := HostClient{
+				Addr:                      "localhost:443",
+				IsTLS:                     true,
+				ReadTimeout:               tc.readTimeout,
+				WriteTimeout:              tc.writeTimeout,
+				MaxIdemponentCallAttempts: 1,
+				Dial:                      func(string) (net.Conn, error) { return client, nil },
+			}
+			if tc.preconnect {
+				cc, err := hc.AcquireConn(0, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				hc.ReleaseConn(cc)
+			}
+			var req Request
+			req.SetRequestURI("https://localhost/")
+			req.SetTimeout(tc.requestTimeout)
+			done := make(chan error, 1)
+			go func() { done <- hc.Do(&req, nil) }()
+			select {
+			case err := <-done:
+				if err != tc.want {
+					t.Fatalf("got %v, want %v", err, tc.want)
+				}
+			case <-time.After(2 * time.Second):
+				peer.Close()
+				t.Fatalf("TLS handshake exceeded timeout (returned %v after closing peer)", <-done)
+			}
+		})
+	}
+}
+
+func TestClientQueuedTLSHandshakeDeadline(t *testing.T) {
+	t.Parallel()
+
+	// The connection dialed for a request that waited for a free one gets the
+	// rest of the timeout of that request, so it gives the slot back in time.
+	client, peer := net.Pipe()
+	defer peer.Close()
+	go func() {
+		_, _ = io.Copy(io.Discard, peer) // Consume ClientHello without responding.
+	}()
+	hc := &HostClient{
+		Addr:               "localhost:443",
+		IsTLS:              true,
+		WriteTimeout:       time.Minute,
+		MaxConns:           1,
+		MaxConnWaitTimeout: time.Minute,
+		Dial:               func(string) (net.Conn, error) { return client, nil },
+	}
+	hc.connsLock.Lock()
+	hc.connsCount = 1
+	hc.connsLock.Unlock()
+
+	acquired := make(chan error, 1)
+	go func() {
+		_, err := hc.AcquireConn(100*time.Millisecond, false)
+		acquired <- err
+	}()
+	for i := 0; ; i++ {
+		hc.connsLock.Lock()
+		queued := hc.connsWait != nil && hc.connsWait.len() > 0
+		hc.connsLock.Unlock()
+		if queued {
+			break
+		}
+		if i > 1000 {
+			t.Fatal("waiter never queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	hc.decConnsCount() // The busy connection is closed.
+	if err := <-acquired; err != ErrTimeout && err != ErrTLSHandshakeTimeout {
+		t.Fatalf("unexpected error %v", err)
+	}
+	for i := 0; hc.ConnsCount() != 0; i++ {
+		if i > 2000 {
+			t.Fatal("the TLS handshake outlived the request that waited for it")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestClientConfigureClientFailed(t *testing.T) {
 	t.Parallel()
 
@@ -7162,11 +8194,28 @@ func TestGetRedirectURL(t *testing.T) {
 			},
 			expected: "http://bar.example.com/123/*/456",
 		},
+		{
+			name: "path normalizing disabled, escaped directory in a relative redirect",
+			args: args{
+				baseURL:                "http://foo.example.com/photo%2Dfolder/start",
+				location:               []byte("next"),
+				disablePathNormalizing: true,
+			},
+			expected: "http://foo.example.com/photo%2Dfolder/next",
+		},
+		{
+			name: "path normalizing enabled, escaped directory in a relative redirect",
+			args: args{
+				baseURL:  "http://foo.example.com/photo%2Dfolder/start",
+				location: []byte("next"),
+			},
+			expected: "http://foo.example.com/photo-folder/next",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			redirectURI := AcquireURI()
-			got, err := getRedirectURL(tt.args.baseURL, tt.args.location, tt.args.disablePathNormalizing, redirectURI)
+			got, err := getRedirectURL(tt.args.baseURL, nil, tt.args.location, tt.args.disablePathNormalizing, redirectURI)
 			ReleaseURI(redirectURI)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
@@ -7216,7 +8265,9 @@ func TestDialTimeout(t *testing.T) {
 					return nil, errors.New("timeout")
 				},
 			},
-			requestTimeout: time.Millisecond,
+			// HostClient.Do returns ErrTimeout without dialing once the deadline passed, so 1ms can
+			// expire before Dial on a busy runner. 100ms is still far below the 1s Dial takes.
+			requestTimeout: 100 * time.Millisecond,
 			shouldFailFast: false,
 		},
 		{
@@ -7244,7 +8295,7 @@ func TestDialTimeout(t *testing.T) {
 					return nil, errors.New("timeout")
 				},
 			},
-			requestTimeout: time.Millisecond,
+			requestTimeout: 100 * time.Millisecond,
 			shouldFailFast: false,
 		},
 	}
@@ -7258,11 +8309,11 @@ func TestDialTimeout(t *testing.T) {
 			}
 			if tt.shouldFailFast {
 				if time.Since(start) > time.Second {
-					t.Fatal("expected timeout after a millisecond")
+					t.Fatalf("expected timeout after a millisecond, got %v after %v", err, time.Since(start))
 				}
 			} else {
 				if time.Since(start) < time.Second {
-					t.Fatal("expected timeout after a second")
+					t.Fatalf("expected timeout after a second, got %v after %v", err, time.Since(start))
 				}
 			}
 		})
@@ -7717,6 +8768,176 @@ func TestClientRetryIfErrUpstream(t *testing.T) {
 	})
 }
 
+func TestHostClientFailedDialDoesNotStartConnsCleaner(t *testing.T) {
+	cleanerRunAtDial := make(chan bool, 1)
+	var c *HostClient
+	c = &HostClient{
+		Addr:                "example.com:80",
+		MaxIdleConnDuration: time.Hour,
+		Dial: func(string) (net.Conn, error) {
+			c.connsLock.Lock()
+			cleanerRunAtDial <- c.connsCleanerRun
+			c.connsLock.Unlock()
+			return nil, errors.New("dial failed")
+		},
+	}
+
+	if _, err := c.AcquireConn(0, false); err == nil {
+		t.Fatal("expected dial to fail")
+	}
+
+	select {
+	case cleanerRun := <-cleanerRunAtDial:
+		if cleanerRun {
+			t.Fatal("conns cleaner started before dial while its slot was reserved")
+		}
+	default:
+		t.Fatal("dial did not inspect cleaner state")
+	}
+
+	c.connsLock.Lock()
+	connsCount := c.connsCount
+	c.connsLock.Unlock()
+	if connsCount != 0 {
+		t.Fatalf("unexpected connection count after failed dial: %d", connsCount)
+	}
+}
+
+func TestHostClientQueueForIdleFailedDialDoesNotStartConnsCleaner(t *testing.T) {
+	cleanerRunAtDial := make(chan bool, 1)
+	var c *HostClient
+	c = &HostClient{
+		Addr:                "example.com:80",
+		MaxConns:            1,
+		MaxConnWaitTimeout:  time.Second,
+		MaxIdleConnDuration: time.Hour,
+		Dial: func(string) (net.Conn, error) {
+			c.connsLock.Lock()
+			cleanerRunAtDial <- c.connsCleanerRun
+			c.connsLock.Unlock()
+			return nil, errors.New("dial failed")
+		},
+	}
+	w := &wantConn{ready: make(chan struct{}, 1)}
+	c.queueForIdle(w, false)
+
+	select {
+	case <-w.ready:
+		if w.err == nil {
+			t.Fatal("expected queued dial to fail")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued dial did not return")
+	}
+	select {
+	case cleanerRun := <-cleanerRunAtDial:
+		if cleanerRun {
+			t.Fatal("conns cleaner started before the queued dial while its slot was reserved")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued dial did not inspect cleaner state")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		c.connsLock.Lock()
+		connsCount := c.connsCount
+		c.connsLock.Unlock()
+		if connsCount == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("failed queued dial left connsCount=%d", connsCount)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestHostClientConcurrentDialFailureStillStartsConnsCleaner(t *testing.T) {
+	firstDialStarted := make(chan struct{})
+	allowFirstDial := make(chan struct{})
+	var dialCount atomic.Int32
+	c := &HostClient{
+		Addr:                "example.com:80",
+		ConnPoolStrategy:    LIFO,
+		MaxIdleConnDuration: 10 * time.Millisecond,
+		Dial: func(string) (net.Conn, error) {
+			if dialCount.Add(1) == 1 {
+				close(firstDialStarted)
+				<-allowFirstDial
+				return nil, errors.New("first dial failed")
+			}
+
+			conn, peer := net.Pipe()
+			peer.Close()
+			return conn, nil
+		},
+	}
+	t.Cleanup(c.CloseIdleConnections)
+
+	type result struct {
+		conn *clientConn
+		err  error
+	}
+	firstResult := make(chan result, 1)
+	go func() {
+		conn, err := c.AcquireConn(0, false)
+		firstResult <- result{conn: conn, err: err}
+	}()
+	select {
+	case <-firstDialStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first dial did not start")
+	}
+
+	secondResult := make(chan result, 1)
+	go func() {
+		conn, err := c.AcquireConn(0, false)
+		secondResult <- result{conn: conn, err: err}
+	}()
+	var second result
+	select {
+	case second = <-secondResult:
+	case <-time.After(time.Second):
+		t.Fatal("second dial did not complete")
+	}
+	if second.err != nil {
+		t.Fatalf("second dial failed: %v", second.err)
+	}
+
+	close(allowFirstDial)
+	select {
+	case first := <-firstResult:
+		if first.err == nil {
+			t.Fatal("expected first dial to fail")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first dial did not return")
+	}
+
+	c.connsLock.Lock()
+	cleanerRun := c.connsCleanerRun
+	c.connsLock.Unlock()
+	if cleanerRun {
+		t.Fatal("conns cleaner started before the successful connection became idle")
+	}
+
+	c.ReleaseConn(second.conn)
+	deadline := time.Now().Add(time.Second)
+	for {
+		c.connsLock.Lock()
+		idle, count, cleanerRun := len(c.conns), c.connsCount, c.connsCleanerRun
+		c.connsLock.Unlock()
+		if idle == 0 && count == 0 && !cleanerRun {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("idle=%d count=%d cleanerRun=%t: cleaner did not close the idle connection", idle, count, cleanerRun)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestHostClientQueueForIdleRechecksIdle(t *testing.T) {
 	c := &HostClient{
 		ConnPoolStrategy:   LIFO,
@@ -7869,8 +9090,8 @@ func TestHostClientQueueForIdleRestartsCleaner(t *testing.T) {
 	}
 
 	// The last connection closes after AcquireConn checked the pool and the
-	// connection count. The conns cleaner has already observed connsCount == 0
-	// and exited, so reserving the freed slot must also restart the cleaner.
+	// connection count. The cleaner has exited by the time the replacement slot
+	// is reserved, so the cleaner must restart when that connection becomes idle.
 	c.decConnsCount()
 
 	w := &wantConn{ready: make(chan struct{}, 1)}
@@ -7884,9 +9105,15 @@ func TestHostClientQueueForIdleRestartsCleaner(t *testing.T) {
 	if w.err != nil {
 		t.Fatalf("unexpected waiter error: %v", w.err)
 	}
+	c.connsLock.Lock()
+	cleanerRun := c.connsCleanerRun
+	c.connsLock.Unlock()
+	if cleanerRun {
+		t.Fatal("conns cleaner started before the replacement connection became idle")
+	}
 
-	// Once the replacement connection is returned to the pool, the restarted
-	// cleaner must close it after MaxIdleConnDuration and then exit.
+	// Once the replacement connection is returned to the pool, the cleaner
+	// closes it after MaxIdleConnDuration and exits.
 	c.ReleaseConn(w.conn)
 
 	deadline := time.Now().Add(3 * time.Second)

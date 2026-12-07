@@ -182,12 +182,12 @@ func WriteGzipLevel(w io.Writer, p []byte, level int) (int, error) {
 
 var (
 	stacklessWriteGzipOnce sync.Once
-	stacklessWriteGzipFunc func(ctx any) bool
+	stacklessWriteGzipFunc func(ctx any)
 )
 
 func stacklessWriteGzip(ctx any) {
 	stacklessWriteGzipOnce.Do(func() {
-		stacklessWriteGzipFunc = stackless.NewFunc(nonblockingWriteGzip)
+		stacklessWriteGzipFunc = stackless.NewBlockingFunc(nonblockingWriteGzip)
 	})
 	stacklessWriteGzipFunc(ctx)
 }
@@ -303,12 +303,12 @@ func WriteDeflateLevel(w io.Writer, p []byte, level int) (int, error) {
 
 var (
 	stacklessWriteDeflateOnce sync.Once
-	stacklessWriteDeflateFunc func(ctx any) bool
+	stacklessWriteDeflateFunc func(ctx any)
 )
 
 func stacklessWriteDeflate(ctx any) {
 	stacklessWriteDeflateOnce.Do(func() {
-		stacklessWriteDeflateFunc = stackless.NewFunc(nonblockingWriteDeflate)
+		stacklessWriteDeflateFunc = stackless.NewBlockingFunc(nonblockingWriteDeflate)
 	})
 	stacklessWriteDeflateFunc(ctx)
 }

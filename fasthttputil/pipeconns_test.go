@@ -2,13 +2,38 @@ package fasthttputil
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"runtime"
 	"testing"
 	"time"
 )
+
+func TestPipeConnsDeadlineExceeded(t *testing.T) {
+	t.Parallel()
+
+	conn := NewPipeConns().Conn1()
+	if err := conn.SetDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	data := []byte("x")
+	if _, err := conn.Read(data); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("Read error = %v, want an error wrapping os.ErrDeadlineExceeded", err)
+	}
+
+	for {
+		if _, err := conn.Write(data); err != nil {
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Errorf("Write error = %v, want an error wrapping os.ErrDeadlineExceeded", err)
+			}
+			break
+		}
+	}
+}
 
 func TestPipeConnsWriteTimeout(t *testing.T) {
 	t.Parallel()
