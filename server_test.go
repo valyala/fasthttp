@@ -462,6 +462,34 @@ func TestRequestCtxString(t *testing.T) {
 	}
 }
 
+func TestServerBodyTooLargeStatus(t *testing.T) {
+	t.Parallel()
+
+	for name, req := range map[string]string{
+		"content-length": "POST / HTTP/1.1\r\nHost: a.com\r\nContent-Length: 11\r\n\r\nhello world",
+		"chunked":        "POST / HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\nb\r\nhello world\r\n0\r\n\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			s := &Server{
+				Handler: func(ctx *RequestCtx) {
+					t.Error("handler must not be called")
+				},
+				MaxRequestBodySize: 5,
+			}
+
+			rw := &readWriter{}
+			rw.r.WriteString(req)
+			if err := s.ServeConn(rw); !errors.Is(err, ErrBodyTooLarge) {
+				t.Fatalf("ServeConn error = %v; want %v", err, ErrBodyTooLarge)
+			}
+
+			verifyResponse(t, bufio.NewReader(&rw.w), StatusRequestEntityTooLarge, string(defaultContentType), "Request Entity Too Large")
+		})
+	}
+}
+
 func TestServerErrSmallBuffer(t *testing.T) {
 	t.Parallel()
 
