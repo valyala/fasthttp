@@ -105,6 +105,10 @@ func DoDeadline(req *Request, resp *Response, deadline time.Time) error {
 // maxRedirectsCount, ErrTooManyRedirects is returned. A redirect error closes
 // the body stream of the redirect response.
 //
+// Authorization, Cookie and other sensitive request headers are removed
+// before following a redirect from https to http, even when the target is
+// the same host or a subdomain.
+//
 // Request must contain at least non-zero RequestURI with full url (including
 // scheme and host) or non-zero Host header + RequestURI.
 //
@@ -501,6 +505,10 @@ func (c *Client) DoDeadline(req *Request, resp *Response, deadline time.Time) er
 // following up to maxRedirectsCount redirects. When the redirect count exceeds
 // maxRedirectsCount, ErrTooManyRedirects is returned. A redirect error closes
 // the body stream of the redirect response.
+//
+// Authorization, Cookie and other sensitive request headers are removed
+// before following a redirect from https to http, even when the target is
+// the same host or a subdomain.
 //
 // Request must contain at least non-zero RequestURI with full url (including
 // scheme and host) or non-zero Host header + RequestURI.
@@ -1359,6 +1367,9 @@ func doRequestFollowRedirects(
 				return statusCode, body, ErrTimeout
 			}
 		}
+		// Read the scheme this hop goes out with now: a transport gets the
+		// same Request and may change its URI during Do.
+		wasHTTPS := req.uri.isHTTPS()
 		if err = c.Do(req, resp); err != nil {
 			return statusCode, body, err
 		}
@@ -1400,7 +1411,6 @@ func doRequestFollowRedirects(
 			ReleaseURI(redirectURI)
 			break
 		}
-		stripSensitiveHeadersOnRedirect(req, initialHost, redirectURI)
 		// A relative location keeps the userinfo of the current URI, while
 		// an absolute one only has its own, as with url.URL.ResolveReference.
 		if !hasAuthority(location) {
@@ -1433,6 +1443,13 @@ func doRequestFollowRedirects(
 			ReleaseURI(redirectURI)
 			return statusCode, body, err
 		}
+
+		if hc, ok := c.(*HostClient); ok && hc.IsTLS != redirectURI.isHTTPS() {
+			ReleaseURI(redirectURI)
+			err = ErrHostClientRedirectToDifferentScheme
+			break
+		}
+		stripSensitiveHeadersOnRedirect(req, initialHost, wasHTTPS, redirectURI)
 
 		// Set the URI here and not at the top of the loop: DoRedirects
 		// passes req.URI().String() as url, which leaves out the userinfo,
@@ -1501,10 +1518,9 @@ func getRedirectURL(baseURL string, requestURI, location []byte, disablePathNorm
 }
 
 // Redirect handling reuses the original Request, so sensitive request
-// headers must be cleared before following redirects that net/http treats
-// as untrusted.
-func stripSensitiveHeadersOnRedirect(req *Request, initialHost []byte, redirectURI *URI) {
-	if !shouldStripSensitiveHeadersOnRedirect(initialHost, redirectURI.Host()) {
+// headers must be cleared before following redirects to untrusted targets.
+func stripSensitiveHeadersOnRedirect(req *Request, initialHost []byte, wasHTTPS bool, redirectURI *URI) {
+	if !shouldStripSensitiveHeadersOnRedirect(initialHost, wasHTTPS, redirectURI) {
 		return
 	}
 
@@ -1540,10 +1556,30 @@ func stripSensitiveFields(fields []argsKV) []argsKV {
 // https://github.com/golang/go/blob/go1.24.1/src/net/http/client.go#L1005-L1021
 //
 // Match that behavior here by anchoring the trust decision to the initial
-// request host, ignoring ports and scheme, and allowing exact-host or
-// subdomain redirects to keep caller-supplied credentials.
-func shouldStripSensitiveHeadersOnRedirect(initialHost, redirectHostPort []byte) bool {
-	return !isDomainOrSubdomainBytes(hostnameFromHostPortBytes(redirectHostPort), initialHost)
+// request host, ignoring ports, and allowing exact-host or subdomain
+// redirects to keep caller-supplied credentials.
+//
+// Unlike net/http, a redirect from https to http always strips them, even
+// on the same host, so the headers already on the reused request are not
+// sent again in cleartext after the caller sent them over TLS. curl by
+// default and the Fetch standard also treat a scheme change as untrusted,
+// each for its own headers: curl for explicitly set Authorization and
+// Cookie headers, Fetch for Authorization.
+// https://curl.se/libcurl/c/CURLOPT_UNRESTRICTED_AUTH.html
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
+//
+// wasHTTPS is the scheme of the request that got the redirect, read before
+// it was sent.
+func shouldStripSensitiveHeadersOnRedirect(initialHost []byte, wasHTTPS bool, redirectURI *URI) bool {
+	return isHTTPSDowngrade(wasHTTPS, redirectURI) ||
+		!isDomainOrSubdomainBytes(hostnameFromHostPortBytes(redirectURI.Host()), initialHost)
+}
+
+// isHTTPSDowngrade reports whether a redirect goes from https to http.
+// Client.Do and a TLS HostClient refuse any other scheme, so nothing is
+// sent there.
+func isHTTPSDowngrade(wasHTTPS bool, redirectURI *URI) bool {
+	return wasHTTPS && redirectURI.isHTTP()
 }
 
 func hostnameFromURLString(url string) []byte {

@@ -5041,12 +5041,12 @@ func TestClientRedirectBodyStreamPreservesRequestURI(t *testing.T) {
 				t.Parallel()
 				transport := &TransportMock{wrapperFunc: func(_ *HostClient, _ *Request, resp *Response) (bool, error) {
 					resp.SetStatusCode(status)
-					resp.Header.Set(HeaderLocation, "next")
+					resp.Header.Set(HeaderLocation, "http://example.com/next")
 					return false, nil
 				}}
 				var doRedirects func(*Request, *Response, int) error
 				if hostClient {
-					c := &HostClient{Addr: "example.com", Transport: transport}
+					c := &HostClient{Addr: "example.com", IsTLS: true, Transport: transport}
 					doRedirects = c.DoRedirects
 				} else {
 					c := &Client{Transport: transport}
@@ -5054,9 +5054,11 @@ func TestClientRedirectBodyStreamPreservesRequestURI(t *testing.T) {
 				}
 				var req Request
 				var resp Response
-				const original = "http://example.com/upload#section"
+				const original = "https://example.com/upload#section"
+				const authorization = "Bearer secret-authorization"
 				req.SetRequestURI(original)
 				req.Header.SetMethod(MethodPost)
+				req.Header.Set(HeaderAuthorization, authorization)
 				req.SetBodyStream(strings.NewReader("data"), 4)
 				if err := doRedirects(&req, &resp, 1); !errors.Is(err, ErrRedirectBodyStream) {
 					t.Fatalf("error = %v, want %v", err, ErrRedirectBodyStream)
@@ -5064,8 +5066,34 @@ func TestClientRedirectBodyStreamPreservesRequestURI(t *testing.T) {
 				if got := req.URI().String(); got != original {
 					t.Errorf("request URI after error = %q, want %q", got, original)
 				}
+				if got := string(req.Header.Peek(HeaderAuthorization)); got != authorization {
+					t.Errorf("authorization after error = %q, want %q", got, authorization)
+				}
 			})
 		}
+	}
+}
+
+func TestHostClientRedirectSchemeErrorKeepsAuthorization(t *testing.T) {
+	t.Parallel()
+
+	transport := &TransportMock{wrapperFunc: func(_ *HostClient, _ *Request, resp *Response) (bool, error) {
+		resp.SetStatusCode(StatusFound)
+		resp.Header.Set(HeaderLocation, "http://example.com/b")
+		return false, nil
+	}}
+	c := &HostClient{Addr: "example.com", IsTLS: true, Transport: transport}
+
+	var req Request
+	var resp Response
+	const authorization = "Bearer secret-authorization"
+	req.SetRequestURI("https://example.com/a")
+	req.Header.Set(HeaderAuthorization, authorization)
+	if err := c.DoRedirects(&req, &resp, 1); !errors.Is(err, ErrHostClientRedirectToDifferentScheme) {
+		t.Fatalf("error = %v, want %v", err, ErrHostClientRedirectToDifferentScheme)
+	}
+	if got := string(req.Header.Peek(HeaderAuthorization)); got != authorization {
+		t.Errorf("authorization after error = %q, want %q", got, authorization)
 	}
 }
 
@@ -5974,6 +6002,151 @@ func TestClientRedirectStripsMixedCaseCredentials(t *testing.T) {
 	}
 }
 
+func TestClientRedirectStripsCredentialsOnHTTPSDowngrade(t *testing.T) {
+	t.Parallel()
+
+	const authorization = "Bearer secret-authorization"
+	type hop struct {
+		url           string
+		authorization string
+	}
+	tests := []struct {
+		name      string
+		uri       string
+		locations []string
+		hops      []hop
+		// setHTTP makes the transport change the URI of the first request
+		// to http while sending it.
+		setHTTP bool
+	}{
+		{
+			name:      "same host",
+			uri:       "https://example.com/a",
+			locations: []string{"http://example.com/b"},
+			hops:      []hop{{"https://example.com/a", authorization}, {"http://example.com/b", ""}},
+		},
+		{
+			name:      "upgrade then downgrade",
+			uri:       "http://example.com/a",
+			locations: []string{"https://example.com/b", "http://example.com/c"},
+			hops: []hop{
+				{"http://example.com/a", authorization},
+				{"https://example.com/b", authorization},
+				{"http://example.com/c", ""},
+			},
+		},
+		{
+			name:      "downgrade then upgrade",
+			uri:       "https://example.com/a",
+			locations: []string{"http://example.com/b", "https://example.com/c"},
+			hops: []hop{
+				{"https://example.com/a", authorization},
+				{"http://example.com/b", ""},
+				{"https://example.com/c", ""},
+			},
+		},
+		{
+			name:      "transport changes the scheme",
+			uri:       "https://example.com/a",
+			locations: []string{"http://example.com/b"},
+			hops:      []hop{{"https://example.com/a", authorization}, {"http://example.com/b", ""}},
+			setHTTP:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var n int
+			client := Client{Transport: &TransportMock{wrapperFunc: func(_ *HostClient, req *Request, resp *Response) (bool, error) {
+				if n >= len(tc.hops) {
+					return false, fmt.Errorf("unexpected request %d to %q", n, req.URI().String())
+				}
+				if got := req.URI().String(); got != tc.hops[n].url {
+					t.Errorf("request %d went to %q, expected %q", n, got, tc.hops[n].url)
+				}
+				if got := string(req.Header.Peek(HeaderAuthorization)); got != tc.hops[n].authorization {
+					t.Errorf("request %d to %q authorization = %q, expected %q", n, tc.hops[n].url, got, tc.hops[n].authorization)
+				}
+				if n == 0 && tc.setHTTP {
+					req.URI().SetScheme("http")
+				}
+				if n < len(tc.locations) {
+					resp.Header.SetStatusCode(StatusFound)
+					resp.Header.Set(HeaderLocation, tc.locations[n])
+				} else {
+					resp.Header.SetStatusCode(StatusOK)
+				}
+				n++
+				return false, nil
+			}}}
+
+			req := AcquireRequest()
+			resp := AcquireResponse()
+			defer ReleaseRequest(req)
+			defer ReleaseResponse(resp)
+
+			req.SetRequestURI(tc.uri)
+			req.Header.Set(HeaderAuthorization, authorization)
+			if err := client.DoRedirects(req, resp, len(tc.locations)); err != nil {
+				t.Fatal(err)
+			}
+			if n != len(tc.hops) {
+				t.Fatalf("got %d requests, expected %d", n, len(tc.hops))
+			}
+		})
+	}
+}
+
+// An explicit Authorization is stripped on an https to http downgrade, and
+// then the userinfo of the location supplies Basic auth for the http request.
+func TestClientRedirectUserinfoAuthorizationAfterHTTPSDowngrade(t *testing.T) {
+	t.Parallel()
+
+	var requests []string
+	client := Client{Transport: &TransportMock{wrapperFunc: func(_ *HostClient, req *Request, resp *Response) (bool, error) {
+		var b bytes.Buffer
+		w := bufio.NewWriter(&b)
+		if err := req.Write(w); err != nil {
+			return false, err
+		}
+		if err := w.Flush(); err != nil {
+			return false, err
+		}
+		requests = append(requests, b.String())
+		if len(requests) == 1 {
+			resp.Header.SetStatusCode(StatusFound)
+			resp.Header.Set(HeaderLocation, "http://other:pw@example.com/b")
+		} else {
+			resp.Header.SetStatusCode(StatusOK)
+		}
+		return false, nil
+	}}}
+
+	req := AcquireRequest()
+	resp := AcquireResponse()
+	defer ReleaseRequest(req)
+	defer ReleaseResponse(resp)
+
+	req.SetRequestURI("https://example.com/a")
+	req.Header.Set(HeaderAuthorization, "Bearer secret-authorization")
+	if err := client.DoRedirects(req, resp, 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("got %d requests, expected 2", len(requests))
+	}
+	if strings.Count(requests[0], "Authorization:") != 1 ||
+		!strings.Contains(requests[0], "Authorization: Bearer secret-authorization\r\n") {
+		t.Fatalf("first request does not carry exactly the original Authorization:\n%s", requests[0])
+	}
+	if strings.Count(requests[1], "Authorization:") != 1 ||
+		!strings.Contains(requests[1], "Authorization: Basic b3RoZXI6cHc=\r\n") {
+		t.Fatalf("second request does not carry exactly the target userinfo Authorization:\n%s", requests[1])
+	}
+}
+
 func TestShouldStripSensitiveHeadersOnRedirect(t *testing.T) {
 	t.Parallel()
 
@@ -6008,9 +6181,33 @@ func TestShouldStripSensitiveHeadersOnRedirect(t *testing.T) {
 			expected:    false,
 		},
 		{
-			name:        "https downgrade keeps headers",
+			name:        "https downgrade strips headers",
 			initialURL:  "https://example.com/foo",
 			redirectURL: "http://example.com/bar",
+			expected:    true,
+		},
+		{
+			name:        "https downgrade to subdomain strips headers",
+			initialURL:  "https://example.com/foo",
+			redirectURL: "http://sub.example.com/bar",
+			expected:    true,
+		},
+		{
+			name:        "uppercase https downgrade strips headers",
+			initialURL:  "HTTPS://example.com/foo",
+			redirectURL: "http://example.com/bar",
+			expected:    true,
+		},
+		{
+			name:        "https to unsupported scheme on same host keeps headers",
+			initialURL:  "https://example.com/foo",
+			redirectURL: "ftp://example.com/bar",
+			expected:    false,
+		},
+		{
+			name:        "https to https subdomain keeps headers",
+			initialURL:  "https://example.com/foo",
+			redirectURL: "https://sub.example.com:8443/bar",
 			expected:    false,
 		},
 		{
@@ -6031,10 +6228,11 @@ func TestShouldStripSensitiveHeadersOnRedirect(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			initialHost := hostnameFromURLString(tc.initialURL)
 
-			var redirectURI URI
+			var initialURI, redirectURI URI
+			initialURI.Update(tc.initialURL)
 			redirectURI.Update(tc.redirectURL)
 
-			if got := shouldStripSensitiveHeadersOnRedirect(initialHost, redirectURI.Host()); got != tc.expected {
+			if got := shouldStripSensitiveHeadersOnRedirect(initialHost, initialURI.isHTTPS(), &redirectURI); got != tc.expected {
 				t.Fatalf("unexpected redirect stripping decision: got %v, expected %v", got, tc.expected)
 			}
 		})
