@@ -5,6 +5,9 @@ import (
 	"sync"
 )
 
+// removedUserDataKey marks entries removed during Reset. A nil key is valid.
+type removedUserDataKey struct{}
+
 type userDataKV struct {
 	key   any
 	value any
@@ -90,9 +93,10 @@ func (d *userData) Reset() {
 		d.resetting = false
 		d.mu.Unlock()
 	}()
-	// Close may call back into the request, which can add or remove values,
-	// so read the current entries on every step.
-	for i := 0; i < len(d.entries); i++ {
+	// Close may append entries and reallocate the slice. Read the current
+	// slice but only visit the original entries so a closer cannot keep
+	// adding itself back indefinitely.
+	for i, n := 0, len(d.entries); i < n && i < len(d.entries); i++ {
 		if vc, ok := d.entries[i].value.(io.Closer); ok {
 			func() {
 				d.mu.Unlock()
@@ -117,7 +121,7 @@ func (d *userData) Remove(key any) {
 		kv := &args[i]
 		if kv.key == key {
 			if d.resetting {
-				*kv = userDataKV{}
+				*kv = userDataKV{key: removedUserDataKey{}}
 				return
 			}
 			n--

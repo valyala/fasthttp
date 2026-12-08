@@ -195,3 +195,52 @@ func TestUserDataResetCloserRemovesValues(t *testing.T) {
 		t.Fatalf("Remove after Reset left %d entries", len(u.entries))
 	}
 }
+
+type userValueCloseFunc func()
+
+func (f userValueCloseFunc) Close() error {
+	f()
+	return nil
+}
+
+func TestUserDataResetCloserAddsItselfBack(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	var calls int
+	var closer userValueCloseFunc
+	closer = func() {
+		calls++
+		req.RemoveUserValue("a")
+		if calls == 1 {
+			req.SetUserValue("a", closer)
+		}
+	}
+	req.SetUserValue("a", closer)
+	req.Reset()
+	if calls != 1 {
+		t.Fatalf("Close called %d times, want 1", calls)
+	}
+}
+
+func TestUserDataResetCloserRemovesBeforeNilKey(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	req.SetUserValue("a", userValueCloseFunc(func() {
+		req.RemoveUserValue("other")
+		if got := req.UserValue(nil); got != 42 {
+			t.Errorf("UserValue(nil) = %v, want 42", got)
+		}
+		var keys []any
+		req.VisitUserValuesAll(func(key, _ any) {
+			keys = append(keys, key)
+		})
+		if !reflect.DeepEqual(keys, []any{"a", nil}) {
+			t.Errorf("visited keys %v, want [a <nil>]", keys)
+		}
+	}))
+	req.SetUserValue("other", 1)
+	req.SetUserValue(nil, 42)
+	req.Reset()
+}

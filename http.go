@@ -3181,7 +3181,9 @@ func (req *Request) VisitUserValues(visitor func([]byte, any)) {
 func (req *Request) VisitUserValuesAll(visitor func(any, any)) {
 	for i, n := 0, len(req.userValues.entries); i < n; i++ {
 		kv := &req.userValues.entries[i]
-		visitor(kv.key, kv.value)
+		if _, removed := kv.key.(removedUserDataKey); !removed {
+			visitor(kv.key, kv.value)
+		}
 	}
 }
 
