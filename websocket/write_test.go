@@ -11,9 +11,11 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
 )
 
@@ -408,6 +410,105 @@ func TestVectoredWriteReleasesPayload(t *testing.T) {
 	}
 	if c.iovBuf[1] != nil {
 		t.Fatal("a failed vectored write retained the payload")
+	}
+}
+
+// A large frame goes out with writev to the socket under the server's wrapper
+// for MaxConnsPerIP, and closing the connection closes that socket at once,
+// although the handler has not returned.
+func TestVectoredWriteMaxConnsPerIP(t *testing.T) {
+	payload := bytes.Repeat([]byte{'v'}, 16<<10)
+	release := make(chan struct{})
+	defer close(release)
+	vectored := make(chan bool, 1)
+	ts := startServerWith(t, nil, func(c *Conn) {
+		vectored <- c.vw != nil
+		if err := c.Write(context.Background(), MessageBinary, payload); err != nil {
+			t.Error(err)
+		}
+		_ = c.CloseNow()
+		<-release
+	}, func(s *fasthttp.Server) { s.MaxConnsPerIP = 1 })
+	c := ts.dial(t, nil)
+	if !<-vectored {
+		t.Fatal("the socket under the server's wrapper is not the vectored writer")
+	}
+	if _, p, err := c.Read(t.Context()); err != nil || !bytes.Equal(p, payload) {
+		t.Fatalf("read %d bytes: %v", len(p), err)
+	}
+	_ = c.nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.nc.Read(make([]byte, 1)); err == nil || isTimeout(err) {
+		t.Fatalf("the socket is still open: %v", err)
+	}
+}
+
+// countingConn is a caller's connection that counts the bytes written to it.
+// It has the method fasthttp's hijacked conn shows the socket under the
+// server's wrapper by.
+type countingConn struct {
+	net.Conn
+
+	n *atomic.Int64
+}
+
+func (c countingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+func (c countingConn) UnwrappedConn() net.Conn { return c.Conn }
+
+type countingListener struct {
+	net.Listener
+
+	n *atomic.Int64
+}
+
+func (ln countingListener) Accept() (net.Conn, error) {
+	c, err := ln.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return countingConn{Conn: c, n: ln.n}, nil
+}
+
+// A large frame goes through the Write of a caller's connection, also under
+// the server's wrapper for MaxConnsPerIP: only that wrapper is looked under.
+func TestVectoredWriteKeepsCallersConn(t *testing.T) {
+	payload := bytes.Repeat([]byte{'v'}, 16<<10)
+	for _, maxConnsPerIP := range []int{0, 1} {
+		t.Run("MaxConnsPerIP="+strconv.Itoa(maxConnsPerIP), func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { ln.Close() })
+			var written atomic.Int64
+			wrote := make(chan int64, 1)
+			s := &fasthttp.Server{
+				Handler: func(ctx *fasthttp.RequestCtx) {
+					_ = Accept(ctx, nil, func(c *Conn) {
+						before := written.Load()
+						if err := c.Write(context.Background(), MessageBinary, payload); err != nil {
+							t.Error(err)
+						}
+						wrote <- written.Load() - before
+					})
+				},
+				MaxConnsPerIP: maxConnsPerIP,
+			}
+			go func() { _ = s.Serve(countingListener{Listener: ln, n: &written}) }()
+			ts := &testServer{addr: ln.Addr().String(), reads: make(chan struct{}, 64)}
+			c := ts.dial(t, nil)
+			if _, p, err := c.Read(t.Context()); err != nil || !bytes.Equal(p, payload) {
+				t.Fatalf("read %d bytes: %v", len(p), err)
+			}
+			// The frame's header takes 4 bytes.
+			if n := <-wrote; n != 4+int64(len(payload)) {
+				t.Fatalf("the connection's Write took %d bytes", n)
+			}
+		})
 	}
 }
 
