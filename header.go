@@ -991,9 +991,10 @@ var (
 // line carries an unknown HTTP version, without quoting its bytes.
 var errUnsupportedHTTPVersion = errors.New("unsupported http version")
 
-// Secure mode returns these bare, without the value, which can hold
-// credentials.
+// Secure mode returns these bare, since malformed keys and values can
+// contain credentials.
 var (
+	errInvalidHeaderKey    = errors.New("invalid header key")
 	errInvalidHeaderValue  = errors.New("invalid header value")
 	errInvalidTrailerValue = errors.New("invalid trailer value")
 )
@@ -4247,7 +4248,10 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 		s.key = trimTrailingSpace(s.key)
 		if len(s.key) != len(key) {
 			h.connectionClose = true
-			return 0, 0, fmt.Errorf("invalid header key %q", key)
+			if h.secureErrorLogMessage {
+				return 0, 0, errInvalidHeaderKey
+			}
+			return 0, 0, fmt.Errorf("%w %q", errInvalidHeaderKey, key)
 		}
 
 		if len(s.key) == 0 {

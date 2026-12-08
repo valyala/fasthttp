@@ -6911,7 +6911,7 @@ func TestSecureFirstLineErrorsDoNotQuoteRequestBytes(t *testing.T) {
 	})
 }
 
-// SecureErrorLogMessage must keep field values, which can hold credentials,
+// SecureErrorLogMessage must keep field bytes, which can hold credentials,
 // out of header and trailer errors; without it the text stays the same.
 func TestSecureHeaderFieldErrorsDoNotQuoteBytes(t *testing.T) {
 	t.Parallel()
@@ -6934,6 +6934,12 @@ func TestSecureHeaderFieldErrorsDoNotQuoteBytes(t *testing.T) {
 			raw:     "GET / HTTP/1.1\r\nHost: h\r\nAuthorization Bearer SECRET\r\n\r\n",
 			want:    errHeaderMissingColon,
 			message: `malformed mime header: missing colon: "Authorization Bearer SECRET"`,
+		},
+		{
+			name:    "request key with a space before the colon",
+			raw:     "GET / HTTP/1.1\r\nHost: h\r\nAuthorization Bearer SECRET : x\r\n\r\n",
+			want:    errInvalidHeaderKey,
+			message: `invalid header key "Authorization Bearer SECRET "`,
 		},
 		{
 			name:    "request line with an invalid key byte",
