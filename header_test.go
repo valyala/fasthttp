@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -683,6 +684,1508 @@ func TestRequestRawHeaders(t *testing.T) {
 	})
 }
 
+// serveReusableResponse always answers with a reusable HTTP/1.1 response so
+// the idle-count assertion depends only on the request's close flag.
+func serveReusableResponse(conn net.Conn) {
+	defer conn.Close()
+	buf := make([]byte, 4096)
+	_, _ = conn.Read(buf)
+	_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+	_, _ = conn.Read(buf)
+}
+
+func TestRequestDelConnectionRecomputesCloseFlag(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name               string
+		disableSpecial     bool
+		disableNormalizing bool
+		wire               string
+		delKey             string
+		initialClose       bool
+		wantClose          bool
+		wantIdle           int
+	}{
+		{
+			name:               "lowercase field deleted",
+			disableSpecial:     true,
+			disableNormalizing: true,
+			wire:               "GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\n\r\n",
+			delKey:             "connection",
+			initialClose:       true,
+			wantClose:          false,
+			wantIdle:           1,
+		},
+		{
+			name:               "differently cased close survives",
+			disableSpecial:     true,
+			disableNormalizing: true,
+			wire:               "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nconnection: keep-alive\r\n\r\n",
+			delKey:             "connection",
+			initialClose:       true,
+			wantClose:          true,
+			wantIdle:           0,
+		},
+		{
+			name:         "default settings store the flag separately",
+			wire:         "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+			delKey:       "Connection",
+			initialClose: true,
+			wantClose:    false,
+			wantIdle:     1,
+		},
+		{
+			// Special processing consumes the canonical close into the flag.
+			// Deleting only the lowercase keep-alive must not clear it.
+			name:               "canonical close survives a lowercase keep-alive delete",
+			disableNormalizing: true,
+			wire:               "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nconnection: keep-alive\r\n\r\n",
+			delKey:             "connection",
+			initialClose:       true,
+			wantClose:          true,
+			wantIdle:           0,
+		},
+		{
+			// The lowercase field also lists close, but the canonical close
+			// was consumed into the flag and must survive the delete.
+			name:               "canonical close survives a lowercase close delete",
+			disableNormalizing: true,
+			wire:               "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nconnection: upgrade, close\r\n\r\n",
+			delKey:             "connection",
+			initialClose:       true,
+			wantClose:          true,
+			wantIdle:           0,
+		},
+		{
+			// Both spellings stored a close. Deleting the canonical field
+			// drops its provenance, then deleting the lowercase field leaves
+			// no close at all.
+			name:               "deleting both close spellings clears the flag",
+			disableSpecial:     true,
+			disableNormalizing: true,
+			wire:               "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nconnection: close\r\n\r\n",
+			initialClose:       true,
+			delKey:             "Connection|connection",
+			wantClose:          false,
+			wantIdle:           1,
+		},
+		{
+			// HTTP/1.0 closes by default. Removing the last keep-alive must
+			// restore that default rather than pool the connection.
+			name:               "deleting the last keep-alive restores HTTP/1.0 close",
+			disableNormalizing: true,
+			initialClose:       false,
+			wire:               "GET / HTTP/1.0\r\nHost: example.com\r\nConnection: upgrade\r\nconnection: keep-alive\r\n\r\n",
+			delKey:             "connection",
+			wantClose:          true,
+			wantIdle:           0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var h RequestHeader
+			if tc.disableSpecial {
+				h.DisableSpecialHeader()
+			}
+			if tc.disableNormalizing {
+				h.DisableNormalizing()
+			}
+			if err := h.Read(bufio.NewReader(strings.NewReader(tc.wire))); err != nil {
+				t.Fatalf("unexpected header read error: %v", err)
+			}
+			if got := h.ConnectionClose(); got != tc.initialClose {
+				t.Fatalf("ConnectionClose before delete = %v, want %v", got, tc.initialClose)
+			}
+
+			for key := range strings.SplitSeq(tc.delKey, "|") {
+				h.Del(key)
+			}
+			if got := h.ConnectionClose(); got != tc.wantClose {
+				t.Fatalf("ConnectionClose = %v, want %v", got, tc.wantClose)
+			}
+
+			clientConn, serverConn := net.Pipe()
+			go serveReusableResponse(serverConn)
+			hc := &HostClient{
+				Addr: "example.com:80",
+				Dial: func(string) (net.Conn, error) { return clientConn, nil },
+			}
+			var req Request
+			req.SetRequestURI("http://example.com/")
+			if tc.disableSpecial {
+				req.Header.DisableSpecialHeader()
+			}
+			if tc.disableNormalizing {
+				req.Header.DisableNormalizing()
+			}
+			if err := req.Header.Read(bufio.NewReader(strings.NewReader(tc.wire))); err != nil {
+				t.Fatalf("unexpected request header read error: %v", err)
+			}
+			for key := range strings.SplitSeq(tc.delKey, "|") {
+				req.Header.Del(key)
+			}
+			var resp Response
+			if err := hc.Do(&req, &resp); err != nil {
+				t.Fatalf("unexpected request error: %v", err)
+			}
+			if n := hc.IdleConnsCount(); n != tc.wantIdle {
+				t.Fatalf("idle connections = %d, want %d", n, tc.wantIdle)
+			}
+		})
+	}
+}
+
+func TestRequestHeaderDisableSpecialHeaderSetKeepsOtherCase(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	h.DisableSpecialHeader()
+	h.DisableNormalizing()
+	raw := "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\nconnection: close\r\n\r\n"
+	if err := h.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatalf("unexpected header read error: %v", err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("expected ConnectionClose after reading the lowercase close field")
+	}
+
+	h.Set("Connection", "upgrade")
+	if !h.ConnectionClose() {
+		t.Fatal("ConnectionClose cleared while a lowercase close field remains")
+	}
+	wire := string(h.Header())
+	if !strings.Contains(wire, "Connection: upgrade") {
+		t.Fatalf("request did not write the replacement field: %q", wire)
+	}
+	if !strings.Contains(wire, "connection: close") {
+		t.Fatalf("lowercase close field was removed from the wire: %q", wire)
+	}
+}
+
+func TestRequestHeaderDelExplicitCloseAndCopy(t *testing.T) {
+	t.Parallel()
+
+	// SetConnectionClose is a decision independent of any field. Deleting a
+	// Connection field that is not there must not drop it.
+	var explicit RequestHeader
+	explicit.DisableSpecialHeader()
+	explicit.DisableNormalizing()
+	if err := explicit.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))); err != nil {
+		t.Fatalf("unexpected header read error: %v", err)
+	}
+	explicit.SetConnectionClose()
+	explicit.Del("connection")
+	if !explicit.ConnectionClose() {
+		t.Fatal("explicit close was cleared by a no-op delete")
+	}
+
+	clientConn, serverConn := net.Pipe()
+	go serveReusableResponse(serverConn)
+	hc := &HostClient{
+		Addr: "example.com:80",
+		Dial: func(string) (net.Conn, error) { return clientConn, nil },
+	}
+	var req Request
+	req.SetRequestURI("http://example.com/")
+	req.Header.DisableSpecialHeader()
+	req.Header.DisableNormalizing()
+	if err := req.Header.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))); err != nil {
+		t.Fatalf("unexpected request header read error: %v", err)
+	}
+	req.Header.SetConnectionClose()
+	req.Header.Del("connection")
+	var resp Response
+	if err := hc.Do(&req, &resp); err != nil {
+		t.Fatalf("FIRST Do: %v", err)
+	}
+	if n := hc.IdleConnsCount(); n != 0 {
+		t.Fatalf("idle connections = %d, want 0 (explicit close survives)", n)
+	}
+
+	// The reverse: a close parsed from a field is not explicit. Deleting the
+	// only close field from a copy must clear the flag on that copy.
+	var source RequestHeader
+	source.DisableSpecialHeader()
+	source.DisableNormalizing()
+	if err := source.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\n\r\n"))); err != nil {
+		t.Fatalf("unexpected header read error: %v", err)
+	}
+	var copied RequestHeader
+	source.CopyTo(&copied)
+	copied.Del("connection")
+	if copied.ConnectionClose() {
+		t.Fatal("parsed close survived deleting its only field on the copy")
+	}
+	if vals := copied.PeekAll("Connection"); len(vals) != 0 {
+		t.Fatalf("PeekAll(Connection) = %q, want none", vals)
+	}
+
+	// The copy writes no Connection field, so it can be reused.
+	wire := string(copied.Header())
+	if strings.Contains(wire, "Connection:") {
+		t.Fatalf("copy still writes a Connection field: %q", wire)
+	}
+}
+
+func TestRequestHeaderDisableSpecialHeaderAddClose(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	h.DisableSpecialHeader()
+	raw := "GET / HTTP/1.0\r\nHost: example.com\r\nConnection: upgrade\r\nConnection: keep-alive\r\n\r\n"
+	if err := h.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatalf("unexpected header read error: %v", err)
+	}
+	if h.ConnectionClose() {
+		t.Fatal("did not expect ConnectionClose before adding close")
+	}
+
+	h.Add("Connection", "close")
+	if !h.ConnectionClose() {
+		t.Fatal("ConnectionClose stayed false after adding Connection: close")
+	}
+
+	clientConn, serverConn := net.Pipe()
+	go serveReusableResponse(serverConn)
+	hc := &HostClient{
+		Addr: "example.com:80",
+		Dial: func(string) (net.Conn, error) { return clientConn, nil },
+	}
+	var req Request
+	req.SetRequestURI("http://example.com/")
+	req.Header.DisableSpecialHeader()
+	if err := req.Header.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatalf("unexpected request header read error: %v", err)
+	}
+	req.Header.Add("Connection", "close")
+	var resp Response
+	if err := hc.Do(&req, &resp); err != nil {
+		t.Fatalf("unexpected request error: %v", err)
+	}
+	if n := hc.IdleConnsCount(); n != 0 {
+		t.Fatalf("idle connections = %d, want 0 after adding close", n)
+	}
+}
+
+func TestRequestHeaderCanonicalDeleteClearsSetterClose(t *testing.T) {
+	t.Parallel()
+
+	// A bare close set through the canonical spelling is tied to that field
+	// and goes away with it. A bare close parsed from a different spelling
+	// has no field to remove, so deleting the canonical spelling keeps it.
+	build := func(t *testing.T, by string) *RequestHeader {
+		t.Helper()
+		h := &RequestHeader{}
+		if err := h.Read(bufio.NewReader(strings.NewReader(
+			"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))); err != nil {
+			t.Fatal(err)
+		}
+		switch by {
+		case "set":
+			h.Set("Connection", "close")
+		case "add":
+			h.Add("Connection", "close")
+		case "read":
+			h.DisableNormalizing()
+			if err := h.Read(bufio.NewReader(strings.NewReader(
+				"GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\n\r\n"))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return h
+	}
+	for _, tc := range []struct {
+		by   string
+		want bool
+	}{
+		{by: "set", want: false},
+		{by: "add", want: false},
+		{by: "read", want: true},
+	} {
+		h := build(t, tc.by)
+		if !h.ConnectionClose() {
+			t.Fatalf("%s: expected close before delete", tc.by)
+		}
+		h.Del("Connection")
+		if got := h.ConnectionClose(); got != tc.want {
+			t.Fatalf("%s: ConnectionClose() = %v after delete, want %v", tc.by, got, tc.want)
+		}
+	}
+}
+
+func TestRequestHeaderLowercaseCloseDeletedWithNormalizationOn(t *testing.T) {
+	t.Parallel()
+
+	const raw = "GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\n\r\n"
+	var h RequestHeader
+	if err := h.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatal(err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("expected close before delete")
+	}
+	h.Del("Connection")
+	if h.ConnectionClose() {
+		t.Fatal("lowercase close read with normalization on survived the canonical delete")
+	}
+	if wire := string(h.Header()); strings.Contains(wire, "Connection: close") {
+		t.Fatalf("close still on the wire: %q", wire)
+	}
+
+	clientConn, serverConn := net.Pipe()
+	go serveReusableResponse(serverConn)
+	hc := &HostClient{
+		Addr: "example.com:80",
+		Dial: func(string) (net.Conn, error) { return clientConn, nil },
+	}
+	var req Request
+	req.SetRequestURI("http://example.com/")
+	if err := req.Header.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Del("Connection")
+	var resp Response
+	if err := hc.Do(&req, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if n := hc.IdleConnsCount(); n != 1 {
+		t.Fatalf("idle connections = %d, want 1", n)
+	}
+}
+
+func TestResponseHeaderDelLastKeepAliveRecomputesHTTP10Close(t *testing.T) {
+	t.Parallel()
+
+	var h ResponseHeader
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"HTTP/1.0 200 OK\r\nContent-Length: 5\r\nConnection: foo\r\nconnection: keep-alive\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if h.ConnectionClose() {
+		t.Fatal("expected a reusable connection while the keep-alive field is present")
+	}
+	h.Del("connection")
+	if !h.ConnectionClose() {
+		t.Fatal("deleting the last keep-alive did not restore the HTTP/1.0 close")
+	}
+	if vals := h.PeekAll("Connection"); len(vals) != 2 || string(vals[0]) != "foo" || string(vals[1]) != "close" {
+		t.Fatalf("Connection fields = %q, want the foo field plus the synthesized close", vals)
+	}
+}
+
+func TestRequestHTTP10DefaultCloseClearedWhenUpgraded(t *testing.T) {
+	t.Parallel()
+
+	const raw = "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n"
+	var h RequestHeader
+	if err := h.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatal(err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("HTTP/1.0 without keep-alive must close by default")
+	}
+	h.SetProtocol("HTTP/1.1")
+	h.Del("Connection")
+	if h.ConnectionClose() {
+		t.Fatal("HTTP/1.0 default close survived the protocol upgrade and the delete")
+	}
+	if wire := string(h.Header()); strings.Contains(wire, "Connection: close") {
+		t.Fatalf("outgoing HTTP/1.1 request still writes close: %q", wire)
+	}
+
+	clientConn, serverConn := net.Pipe()
+	go serveReusableResponse(serverConn)
+	hc := &HostClient{
+		Addr: "example.com:80",
+		Dial: func(string) (net.Conn, error) { return clientConn, nil },
+	}
+	var req Request
+	req.SetRequestURI("http://example.com/")
+	if err := req.Header.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatal(err)
+	}
+	req.Header.SetProtocol("HTTP/1.1")
+	req.Header.Del("Connection")
+	var resp Response
+	if err := hc.Do(&req, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if n := hc.IdleConnsCount(); n != 1 {
+		t.Fatalf("idle connections = %d, want 1", n)
+	}
+
+	// The delete may come first. Removing keep-alive restores the HTTP/1.0
+	// default, which must then be dropped by the protocol upgrade.
+	var kept RequestHeader
+	if err := kept.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.0\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	kept.Del("Connection")
+	if !kept.ConnectionClose() {
+		t.Fatal("deleting keep-alive should restore the HTTP/1.0 close")
+	}
+	kept.SetProtocol("HTTP/1.1")
+	if kept.ConnectionClose() {
+		t.Fatal("HTTP/1.0 default close survived a delete-then-upgrade sequence")
+	}
+	if wire := string(kept.Header()); strings.Contains(wire, "Connection: close") {
+		t.Fatalf("upgraded request still writes close: %q", wire)
+	}
+
+	// Going back to HTTP/1.0 must restore the default close.
+	kept.SetProtocol("HTTP/1.0")
+	if !kept.ConnectionClose() {
+		t.Fatal("downgrading to HTTP/1.0 did not restore the default close")
+	}
+	if wire := string(kept.Header()); !strings.Contains(wire, "Connection: close") {
+		t.Fatalf("downgraded request does not write close: %q", wire)
+	}
+}
+
+func TestRequestHeaderDeleteOwnSpellingClearsClose(t *testing.T) {
+	t.Parallel()
+
+	const raw = "GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\n\r\n"
+	var h RequestHeader
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatal(err)
+	}
+	h.Del("connection")
+	if h.ConnectionClose() {
+		t.Fatal("deleting the spelling that carried the close did not clear it")
+	}
+	h.Del("Connection")
+	if h.ConnectionClose() {
+		t.Fatal("a second, different delete brought the close back")
+	}
+	if wire := string(h.Header()); strings.Contains(wire, "Connection: close") {
+		t.Fatalf("close still on the wire: %q", wire)
+	}
+
+	clientConn, serverConn := net.Pipe()
+	go serveReusableResponse(serverConn)
+	hc := &HostClient{
+		Addr: "example.com:80",
+		Dial: func(string) (net.Conn, error) { return clientConn, nil },
+	}
+	var req Request
+	req.SetRequestURI("http://example.com/")
+	req.Header.DisableNormalizing()
+	if err := req.Header.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Del("connection")
+	req.Header.Del("Connection")
+	var resp Response
+	if err := hc.Do(&req, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if n := hc.IdleConnsCount(); n != 1 {
+		t.Fatalf("idle connections = %d, want 1", n)
+	}
+
+	var other RequestHeader
+	other.DisableNormalizing()
+	if err := other.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatal(err)
+	}
+	other.Del("Connection")
+	if !other.ConnectionClose() {
+		t.Fatal("deleting a different spelling cleared the close")
+	}
+}
+
+func TestRequestHeaderPeekExactCaseWithSpecialHeadersOff(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	h.DisableSpecialHeader()
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: example.com\r\nconnection: upgrade, close\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("expected the close flag")
+	}
+	if got := string(h.Peek("connection")); got != "upgrade, close" {
+		t.Fatalf("Peek(connection) = %q, want the stored field", got)
+	}
+	if got := h.Peek("Connection"); got != nil {
+		t.Fatalf("Peek(Connection) = %q, want nil for the absent spelling", got)
+	}
+	if vals := h.PeekAll("connection"); len(vals) != 1 || string(vals[0]) != "upgrade, close" {
+		t.Fatalf("PeekAll(connection) = %q, want the stored field", vals)
+	}
+	if vals := h.PeekAll("Connection"); len(vals) != 0 {
+		t.Fatalf("PeekAll(Connection) = %q, want none for the absent spelling", vals)
+	}
+
+	// A keep-alive set followed by an explicit close must not resurrect the
+	// HTTP/1.0 default as a canonical close under exact-case lookup.
+	var setter RequestHeader
+	setter.DisableSpecialHeader()
+	setter.DisableNormalizing()
+	setter.SetProtocol("HTTP/1.0")
+	setter.Set("connection", "keep-alive")
+	setter.Add("connection", "close")
+	if !setter.ConnectionClose() {
+		t.Fatal("explicit lowercase close was lost")
+	}
+	if got := setter.Peek("Connection"); got != nil {
+		t.Fatalf("setter Peek(Connection) = %q, want nil for the absent spelling", got)
+	}
+	if vals := setter.PeekAll("Connection"); len(vals) != 0 {
+		t.Fatalf("setter PeekAll(Connection) = %q, want none for the absent spelling", vals)
+	}
+	if got := string(setter.Peek("connection")); got != "keep-alive" {
+		t.Fatalf("setter Peek(connection) = %q, want the first stored field", got)
+	}
+
+	for _, tc := range []struct {
+		name string
+		set  func(*RequestHeader)
+	}{
+		{"set", func(h *RequestHeader) { h.Set("connection", "close, keep-alive") }},
+		{"add", func(h *RequestHeader) { h.Add("connection", "close, keep-alive") }},
+	} {
+		var combined RequestHeader
+		combined.DisableSpecialHeader()
+		combined.DisableNormalizing()
+		combined.SetProtocol("HTTP/1.0")
+		tc.set(&combined)
+		if !combined.ConnectionClose() {
+			t.Fatalf("%s: explicit lowercase close was lost", tc.name)
+		}
+		if got := combined.Peek("Connection"); got != nil {
+			t.Fatalf("%s: Peek(Connection) = %q, want nil for the absent spelling", tc.name, got)
+		}
+		if vals := combined.PeekAll("Connection"); len(vals) != 0 {
+			t.Fatalf("%s: PeekAll(Connection) = %q, want none for the absent spelling", tc.name, vals)
+		}
+	}
+}
+
+func TestResponseReadDeleteWriteDropsCloseForwarding(t *testing.T) {
+	t.Parallel()
+
+	var resp Response
+	if err := resp.Read(bufio.NewReader(strings.NewReader(
+		"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello"))); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.ConnectionClose() {
+		t.Fatal("a parsed Connection: close should mark the response closed")
+	}
+	resp.Header.Del("Connection")
+
+	var wire bytes.Buffer
+	bw := bufio.NewWriter(&wire)
+	if err := resp.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	out := wire.String()
+	if strings.Contains(out, "Connection: close") {
+		t.Fatalf("forwarded response still carries close: %q", out)
+	}
+	if !strings.Contains(out, "Content-Length: 5\r\n") {
+		t.Fatalf("forwarded response lost its length: %q", out)
+	}
+	got, err := http.ReadResponse(bufio.NewReader(&wire), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Body.Close()
+	if got.Close {
+		t.Fatal("downstream net/http response reports Close = true")
+	}
+}
+
+func TestResponseStreamBodyDeleteCloseForwarding(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		act  func(*Response)
+	}{
+		{"delete once", func(resp *Response) { resp.Header.Del("Connection") }},
+		{"delete twice", func(resp *Response) {
+			resp.Header.Del("Connection")
+			resp.Header.Del("Connection")
+		}},
+		{"delete then set protocol", func(resp *Response) {
+			resp.Header.Del("Connection")
+			resp.Header.SetProtocol([]byte("HTTP/1.1"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp Response
+			resp.StreamBody = true
+			raw := "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello"
+			if err := resp.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+				t.Fatal(err)
+			}
+			tc.act(&resp)
+
+			var wire bytes.Buffer
+			bw := bufio.NewWriter(&wire)
+			if err := resp.Write(bw); err != nil {
+				t.Fatal(err)
+			}
+			if err := bw.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			out := wire.String()
+			if strings.Contains(out, "Connection: close") {
+				t.Fatalf("forwarded response still carries close: %q", out)
+			}
+			got, err := http.ReadResponse(bufio.NewReader(&wire), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer got.Body.Close()
+			body, _ := io.ReadAll(got.Body)
+			if string(body) != "hello" {
+				t.Fatalf("body = %q, want hello", body)
+			}
+			if got.Close {
+				t.Fatal("downstream client reports Close = true")
+			}
+		})
+	}
+}
+
+func TestResponseHeaderHTTP10KeepAliveRemovedCloseSurvivesProtocolChange(t *testing.T) {
+	t.Parallel()
+
+	var h ResponseHeader
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"HTTP/1.0 200 OK\r\nconnection: keep-alive\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	h.Del("connection")
+	if !h.ConnectionClose() {
+		t.Fatal("deleting keep-alive did not restore the EOF close")
+	}
+	h.SetProtocol([]byte("HTTP/1.1"))
+	if !h.ConnectionClose() {
+		t.Fatal("protocol change cleared the EOF close")
+	}
+	if !strings.Contains(string(h.Header()), "Connection: close") {
+		t.Fatalf("serialized header lacks close after protocol change: %q", string(h.Header()))
+	}
+	if h.ContentLength() != -2 {
+		t.Fatalf("ContentLength = %d, want -2", h.ContentLength())
+	}
+}
+
+func TestConnectionClosePeekBareCloseWithNormalizationOff(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		set  func(*RequestHeader)
+	}{
+		{"set", func(h *RequestHeader) { h.Set("connection", "close") }},
+		{"add", func(h *RequestHeader) { h.Add("connection", "close") }},
+	} {
+		var h RequestHeader
+		h.DisableSpecialHeader()
+		h.DisableNormalizing()
+		h.SetProtocol("HTTP/1.0")
+		tc.set(&h)
+		if !h.ConnectionClose() {
+			t.Fatalf("%s: explicit lowercase close was lost", tc.name)
+		}
+		if got := string(h.Peek("connection")); got != "close" {
+			t.Fatalf("%s: Peek(connection) = %q, want close", tc.name, got)
+		}
+		if got := h.Peek("Connection"); got != nil {
+			t.Fatalf("%s: Peek(Connection) = %q, want nil for the absent spelling", tc.name, got)
+		}
+		if vals := h.PeekAll("connection"); len(vals) != 1 || string(vals[0]) != "close" {
+			t.Fatalf("%s: PeekAll(connection) = %q, want [close]", tc.name, vals)
+		}
+		if vals := h.PeekAll("Connection"); len(vals) != 0 {
+			t.Fatalf("%s: PeekAll(Connection) = %q, want none for the absent spelling", tc.name, vals)
+		}
+	}
+}
+
+func TestResponseHeaderReadImplicitCloseSynthesized(t *testing.T) {
+	t.Parallel()
+
+	var h ResponseHeader
+	if err := h.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\n\r\nhello"))); err != nil {
+		t.Fatal(err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("a response with no Content-Length should close at EOF")
+	}
+	if got := string(h.Peek("Connection")); got != "close" {
+		t.Fatalf("Peek(Connection) = %q, want close", got)
+	}
+	if vals := h.PeekAll("Connection"); len(vals) != 1 || string(vals[0]) != "close" {
+		t.Fatalf("PeekAll(Connection) = %q, want [close]", vals)
+	}
+	if !strings.Contains(string(h.Header()), "Connection: close") {
+		t.Fatalf("header output lacks close: %q", string(h.Header()))
+	}
+
+	// Exact-case deletes that remove nothing must not drop the close, and
+	// deleting canonical Connection before forwarding still works.
+	var exact ResponseHeader
+	exact.DisableNormalizing()
+	if err := exact.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\n\r\nhello"))); err != nil {
+		t.Fatal(err)
+	}
+	exact.Del("connection")
+	if !exact.ConnectionClose() {
+		t.Fatal("deleting an absent lowercase spelling cleared the implicit close")
+	}
+	if !strings.Contains(string(exact.Header()), "Connection: close") {
+		t.Fatalf("close dropped from serialized header after a no-op delete: %q", string(exact.Header()))
+	}
+}
+
+func TestRequestHeaderRawModeBareCloseCanonicalStaysEmpty(t *testing.T) {
+	t.Parallel()
+
+	// Sequence 1: set protocol first, then the lowercase field, then delete
+	// an absent canonical spelling. The field stays, the canonical spelling
+	// must not start returning close.
+	var seq1 RequestHeader
+	seq1.DisableSpecialHeader()
+	seq1.DisableNormalizing()
+	seq1.SetProtocol("HTTP/1.0")
+	seq1.Set("connection", "close")
+	seq1.Del("CONNECTION")
+
+	// Sequence 2: set the lowercase field first, then the protocol.
+	var seq2 RequestHeader
+	seq2.DisableSpecialHeader()
+	seq2.DisableNormalizing()
+	seq2.Set("connection", "close")
+	seq2.SetProtocol("HTTP/1.0")
+
+	for _, tc := range []struct {
+		name string
+		h    *RequestHeader
+	}{{"set protocol then set then delete", &seq1}, {"set then set protocol", &seq2}} {
+		if !tc.h.ConnectionClose() {
+			t.Fatalf("%s: explicit lowercase close was lost", tc.name)
+		}
+		if got := string(tc.h.Peek("connection")); got != "close" {
+			t.Fatalf("%s: Peek(connection) = %q, want close", tc.name, got)
+		}
+		if got := tc.h.Peek("Connection"); got != nil {
+			t.Fatalf("%s: Peek(Connection) = %q, want nil for the absent spelling", tc.name, got)
+		}
+		if vals := tc.h.PeekAll("Connection"); len(vals) != 0 {
+			t.Fatalf("%s: PeekAll(Connection) = %q, want none for the absent spelling", tc.name, vals)
+		}
+	}
+}
+
+func TestRequestHeaderDisableSpecialHeaderHTTP10ReadCanonicalVisible(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	h.DisableSpecialHeader()
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.0\r\nHost: example.org\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("HTTP/1.0 without keep-alive should close by default")
+	}
+	if got := string(h.Peek("Connection")); got != "close" {
+		t.Fatalf("Peek(Connection) = %q, want close", got)
+	}
+	if vals := h.PeekAll("Connection"); len(vals) != 1 || string(vals[0]) != "close" {
+		t.Fatalf("PeekAll(Connection) = %q, want [close]", vals)
+	}
+}
+
+func TestResponseHeaderDelNoOpAndSpellingRemoval(t *testing.T) {
+	t.Parallel()
+
+	// A keep-alive field must not hide an EOF-delimited body once removed.
+	var kept ResponseHeader
+	kept.DisableNormalizing()
+	if err := kept.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\nconnection: keep-alive\r\n\r\nhello"))); err != nil {
+		t.Fatal(err)
+	}
+	kept.Del("connection")
+	if kept.ContentLength() != -2 {
+		t.Fatalf("ContentLength = %d, want -2", kept.ContentLength())
+	}
+	if !kept.ConnectionClose() {
+		t.Fatal("deleting keep-alive cleared the implicit close")
+	}
+	if !strings.Contains(string(kept.Header()), "Connection: close") {
+		t.Fatalf("close dropped from serialized header after removing keep-alive: %q", string(kept.Header()))
+	}
+
+	// Removing the recorded spelling of a consumed close is itself a delete.
+	var last ResponseHeader
+	last.DisableNormalizing()
+	rawLast := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nconnection: close\r\n\r\n"
+	if err := last.Read(bufio.NewReader(strings.NewReader(rawLast))); err != nil {
+		t.Fatal(err)
+	}
+	last.Del("connection")
+	if last.ConnectionClose() {
+		t.Fatal("deleting the last close spelling left the close set")
+	}
+	if strings.Contains(string(last.Header()), "Connection: close") {
+		t.Fatalf("close still on the wire after removing its spelling: %q", string(last.Header()))
+	}
+}
+
+func TestRequestHeaderDisableSpecialHeaderExplicitCloseCanonicalVisible(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	h.DisableSpecialHeader()
+	h.SetConnectionClose()
+	if !h.ConnectionClose() {
+		t.Fatal("explicit close not set")
+	}
+	if got := string(h.Peek("Connection")); got != "close" {
+		t.Fatalf("Peek(Connection) = %q, want close", got)
+	}
+	if vals := h.PeekAll("Connection"); len(vals) != 1 || string(vals[0]) != "close" {
+		t.Fatalf("PeekAll(Connection) = %q, want [close]", vals)
+	}
+}
+
+func TestRequestHeaderRawModeCopyToPreservesExactCase(t *testing.T) {
+	t.Parallel()
+
+	var src RequestHeader
+	src.DisableSpecialHeader()
+	src.DisableNormalizing()
+	src.Set("connection", "close")
+	var dst RequestHeader
+	src.CopyTo(&dst)
+	for _, tc := range []struct {
+		name string
+		h    *RequestHeader
+	}{{"source", &src}, {"copy", &dst}} {
+		if !tc.h.ConnectionClose() {
+			t.Fatalf("%s: close flag lost", tc.name)
+		}
+		if got := string(tc.h.Peek("connection")); got != "close" {
+			t.Fatalf("%s: Peek(connection) = %q, want close", tc.name, got)
+		}
+		if got := tc.h.Peek("Connection"); got != nil {
+			t.Fatalf("%s: Peek(Connection) = %q, want nil for the absent spelling", tc.name, got)
+		}
+		if vals := tc.h.PeekAll("connection"); len(vals) != 1 || string(vals[0]) != "close" {
+			t.Fatalf("%s: PeekAll(connection) = %q, want [close]", tc.name, vals)
+		}
+		if vals := tc.h.PeekAll("Connection"); len(vals) != 0 {
+			t.Fatalf("%s: PeekAll(Connection) = %q, want none for the absent spelling", tc.name, vals)
+		}
+	}
+}
+
+func TestRequestHeaderTwoCloseSpellingsSurviveOneDelete(t *testing.T) {
+	t.Parallel()
+
+	const raw = "GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\nCONNECTION: close\r\n\r\n"
+	var h RequestHeader
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatal(err)
+	}
+	h.Del("CONNECTION")
+	if !h.ConnectionClose() {
+		t.Fatal("deleting one close spelling dropped the close from the other")
+	}
+	if wire := string(h.Header()); !strings.Contains(wire, "Connection: close") {
+		t.Fatalf("close missing from the wire: %q", wire)
+	}
+
+	clientConn, serverConn := net.Pipe()
+	go serveReusableResponse(serverConn)
+	hc := &HostClient{
+		Addr: "example.com:80",
+		Dial: func(string) (net.Conn, error) { return clientConn, nil },
+	}
+	var req Request
+	req.SetRequestURI("http://example.com/")
+	req.Header.DisableNormalizing()
+	if err := req.Header.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Del("CONNECTION")
+	var resp Response
+	if err := hc.Do(&req, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if n := hc.IdleConnsCount(); n != 0 {
+		t.Fatalf("idle connections = %d, want 0", n)
+	}
+}
+
+func TestResponseHeaderTwoCloseSpellingsSurviveOneDelete(t *testing.T) {
+	t.Parallel()
+
+	var h ResponseHeader
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nconnection: close\r\nCONNECTION: close\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	h.Del("CONNECTION")
+	if !h.ConnectionClose() {
+		t.Fatal("deleting one close spelling dropped the close from the other")
+	}
+	if wire := string(h.Header()); !strings.Contains(wire, "Connection: close") {
+		t.Fatalf("close missing from the wire: %q", wire)
+	}
+}
+
+func TestResponseHTTP10DefaultCloseClearedWhenUpgraded(t *testing.T) {
+	t.Parallel()
+
+	var h ResponseHeader
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"HTTP/1.0 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if h.ConnectionClose() {
+		t.Fatal("HTTP/1.0 with keep-alive should stay reusable")
+	}
+	h.SetProtocol([]byte("HTTP/1.1"))
+	h.Del("Connection")
+	if h.ConnectionClose() {
+		t.Fatal("HTTP/1.0 default close survived the protocol upgrade and the delete")
+	}
+	var wire bytes.Buffer
+	bw := bufio.NewWriter(&wire)
+	if err := h.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := http.ReadResponse(bufio.NewReader(&wire), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Body.Close()
+	if got.Close {
+		t.Fatal("serialized HTTP/1.1 response reports Close = true")
+	}
+
+	// A response parsed as HTTP/1.0 without keep-alive owns the default
+	// close. A round trip through HTTP/1.1 must bring it back, otherwise the
+	// server waits for another request on a socket the peer expects to close.
+	var round ResponseHeader
+	if err := round.Read(bufio.NewReader(strings.NewReader(
+		"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if !round.ConnectionClose() {
+		t.Fatal("parsed HTTP/1.0 response should close by default")
+	}
+	round.SetProtocol([]byte("HTTP/1.1"))
+	if round.ConnectionClose() {
+		t.Fatal("upgrade should drop the HTTP/1.0 default close")
+	}
+	round.SetProtocol([]byte("HTTP/1.0"))
+	if !round.ConnectionClose() {
+		t.Fatal("response downgrade did not restore the HTTP/1.0 default close")
+	}
+}
+
+func TestConnectionClosePeekWithNormalizationOff(t *testing.T) {
+	t.Parallel()
+
+	var req RequestHeader
+	req.DisableNormalizing()
+	if err := req.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if wire := string(req.Header()); !strings.Contains(wire, "Connection: close") {
+		t.Fatalf("request wire lacks the close field: %q", wire)
+	}
+	if got := string(req.Peek("Connection")); got != "close" {
+		t.Fatalf("Peek(Connection) = %q, want close", got)
+	}
+	if vals := req.PeekAll("Connection"); len(vals) != 1 || string(vals[0]) != "close" {
+		t.Fatalf("PeekAll(Connection) = %q, want [close]", vals)
+	}
+
+	var resp ResponseHeader
+	resp.DisableNormalizing()
+	if err := resp.Read(bufio.NewReader(strings.NewReader(
+		"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nconnection: close\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if wire := string(resp.Header()); !strings.Contains(wire, "Connection: close") {
+		t.Fatalf("response wire lacks the close field: %q", wire)
+	}
+	if got := string(resp.Peek("Connection")); got != "close" {
+		t.Fatalf("response Peek(Connection) = %q, want close", got)
+	}
+	if vals := resp.PeekAll("Connection"); len(vals) != 1 || string(vals[0]) != "close" {
+		t.Fatalf("response PeekAll(Connection) = %q, want [close]", vals)
+	}
+}
+
+func TestCloseKeyBuffersAreReused(t *testing.T) {
+	const raw = "GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\n\r\n"
+	var src, dst RequestHeader
+	src.DisableNormalizing()
+	dst.DisableNormalizing()
+	sr := strings.NewReader(raw)
+	br := bufio.NewReader(sr)
+	if err := src.Read(br); err != nil {
+		t.Fatal(err)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		dst.Reset()
+		dst.DisableNormalizing()
+		src.CopyTo(&dst)
+	}); allocs != 0 {
+		t.Fatalf("CopyTo allocations = %v, want 0", allocs)
+	}
+
+	var h RequestHeader
+	readSR := strings.NewReader(raw)
+	readBR := bufio.NewReader(readSR)
+	var readErr error
+	if allocs := testing.AllocsPerRun(100, func() {
+		h.Reset()
+		h.DisableNormalizing()
+		readSR.Reset(raw)
+		readBR.Reset(readSR)
+		readErr = h.Read(readBR)
+	}); allocs != 0 {
+		t.Fatalf("Read allocations = %v, want 0", allocs)
+	}
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+}
+
+func TestCloseKeyBufferDoesNotGrowOnRepeatedEdits(t *testing.T) {
+	var h RequestHeader
+	h.DisableNormalizing()
+	for range 100 {
+		h.Set("connection", "close")
+		h.Del("connection")
+	}
+	if got := len(h.closeKeys); got != 0 {
+		t.Fatalf("closeKeys length after repeated edits = %d, want 0", got)
+	}
+	capAfterWarmup := cap(h.closeKeys)
+	for range 100 {
+		h.Set("connection", "close")
+		h.Del("connection")
+	}
+	if cap(h.closeKeys) != capAfterWarmup {
+		t.Fatalf("closeKeys capacity grew from %d to %d", capAfterWarmup, cap(h.closeKeys))
+	}
+}
+
+func TestRequestHeaderDelKeepAliveOnlyPreservesClose(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\nCONNECTION: keep-alive\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	h.Del("CONNECTION")
+	if !h.ConnectionClose() {
+		t.Fatal("deleting only keep-alive cleared the close")
+	}
+}
+
+func TestRequestHeaderDelCanonicalThenLowercaseWithSpecialHeaders(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nconnection: upgrade, close\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	h.Del("Connection")
+	if !h.ConnectionClose() {
+		t.Fatal("first delete dropped the close still listed by the lowercase field")
+	}
+	h.Del("connection")
+	if h.ConnectionClose() {
+		t.Fatal("close survived deleting both fields")
+	}
+}
+
+func TestRequestHeaderDelCanonicalKeepsLowercaseParsedClose(t *testing.T) {
+	t.Parallel()
+
+	// The lowercase bare close is consumed into the flag, while the canonical
+	// "upgrade, close" stays as a field. Deleting that field must not drop the
+	// close that came from the lowercase spelling, or HostClient would pool a
+	// connection the peer asked to close.
+	var h RequestHeader
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\nCONNECTION: upgrade, close\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("expected the parsed close")
+	}
+	h.Del("CONNECTION")
+	if !h.ConnectionClose() {
+		t.Fatal("deleting the canonical field cleared the lowercase close")
+	}
+	if wire := string(h.Header()); !strings.Contains(wire, "Connection: close") {
+		t.Fatalf("close missing from the wire: %q", wire)
+	}
+}
+
+func TestRequestHeaderDelAbsentSpellingKeepsParsedClose(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\n\r\n"))); err != nil {
+		t.Fatalf("unexpected header read error: %v", err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("expected the parsed close")
+	}
+	h.Del("CONNECTION")
+	if !h.ConnectionClose() {
+		t.Fatal("deleting an absent spelling cleared the parsed close")
+	}
+	if !strings.Contains(string(h.Header()), "Connection: close") {
+		t.Fatalf("close missing from the wire: %q", string(h.Header()))
+	}
+
+	clientConn, serverConn := net.Pipe()
+	go serveReusableResponse(serverConn)
+	hc := &HostClient{
+		Addr: "example.com:80",
+		Dial: func(string) (net.Conn, error) { return clientConn, nil },
+	}
+	var req Request
+	req.SetRequestURI("http://example.com/")
+	req.Header.DisableNormalizing()
+	if err := req.Header.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: example.com\r\nconnection: close\r\n\r\n"))); err != nil {
+		t.Fatalf("unexpected request header read error: %v", err)
+	}
+	req.Header.Del("CONNECTION")
+	var resp Response
+	if err := hc.Do(&req, &resp); err != nil {
+		t.Fatalf("unexpected request error: %v", err)
+	}
+	if n := hc.IdleConnsCount(); n != 0 {
+		t.Fatalf("idle connections = %d, want 0", n)
+	}
+}
+
+func TestRequestHeaderExplicitCloseClearedByCanonicalDeleteAndReplace(t *testing.T) {
+	t.Parallel()
+
+	// SetConnectionClose then two deletes: the first removes the stored
+	// close, the second must not bring it back.
+	var h RequestHeader
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	h.SetConnectionClose()
+	h.Del("Connection")
+	h.Del("connection")
+	if h.ConnectionClose() {
+		t.Fatal("stored close came back after deleting both spellings")
+	}
+	if strings.Contains(string(h.Header()), "Connection: close") {
+		t.Fatalf("close returned to the wire: %q", string(h.Header()))
+	}
+
+	// Replacing the canonical close field clears the stored decision, so a
+	// later edit of a different spelling cannot resurrect it.
+	var r RequestHeader
+	r.DisableSpecialHeader()
+	r.DisableNormalizing()
+	if err := r.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	r.Set("Connection", "close")
+	r.Set("Connection", "keep-alive")
+	r.Set("connection", "upgrade")
+	if r.ConnectionClose() {
+		t.Fatal("replaced close survived under a different spelling")
+	}
+	if wire := string(r.Header()); strings.Contains(wire, "Connection: close") {
+		t.Fatalf("close returned to the wire: %q", wire)
+	}
+}
+
+func TestRequestHeaderDisableSpecialHeaderSetOtherSpellingKeepsExplicitClose(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	h.DisableSpecialHeader()
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))); err != nil {
+		t.Fatalf("unexpected header read error: %v", err)
+	}
+	h.SetConnectionClose()
+	h.Set("connection", "upgrade")
+	if !h.ConnectionClose() {
+		t.Fatal("explicit close was cleared by setting a different spelling")
+	}
+
+	clientConn, serverConn := net.Pipe()
+	go serveReusableResponse(serverConn)
+	hc := &HostClient{
+		Addr: "example.com:80",
+		Dial: func(string) (net.Conn, error) { return clientConn, nil },
+	}
+	var req Request
+	req.SetRequestURI("http://example.com/")
+	req.Header.DisableSpecialHeader()
+	req.Header.DisableNormalizing()
+	if err := req.Header.Read(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))); err != nil {
+		t.Fatalf("unexpected request header read error: %v", err)
+	}
+	req.Header.SetConnectionClose()
+	req.Header.Set("connection", "upgrade")
+	var resp Response
+	if err := hc.Do(&req, &resp); err != nil {
+		t.Fatalf("unexpected request error: %v", err)
+	}
+	if n := hc.IdleConnsCount(); n != 0 {
+		t.Fatalf("idle connections = %d, want 0 (explicit close survives)", n)
+	}
+}
+
+func TestRequestHeaderDisableSpecialHeaderAddKeepAliveClearsHTTP10Close(t *testing.T) {
+	t.Parallel()
+
+	const raw = "GET / HTTP/1.0\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n"
+	var h RequestHeader
+	h.DisableSpecialHeader()
+	if err := h.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatal(err)
+	}
+	if h.ConnectionClose() {
+		t.Fatal("an explicit keep-alive should keep an HTTP/1.0 connection reusable")
+	}
+	h.Del("Connection")
+	if !h.ConnectionClose() {
+		t.Fatal("deleting keep-alive should restore the HTTP/1.0 close")
+	}
+	h.Add("Connection", "keep-alive")
+	if h.ConnectionClose() {
+		t.Fatal("restoring keep-alive did not clear the HTTP/1.0 default close")
+	}
+	if wire := string(h.Header()); strings.Contains(wire, "Connection: close") {
+		t.Fatalf("request still writes close: %q", wire)
+	}
+
+	// Add sanitizes the value before storing it. A trailing newline must not
+	// hide keep-alive from the option check.
+	h.Del("Connection")
+	if !h.ConnectionClose() {
+		t.Fatal("deleting keep-alive should restore the default close again")
+	}
+	h.Add("Connection", "keep-alive\n")
+	if h.ConnectionClose() {
+		t.Fatal("sanitized keep-alive value did not clear the default close")
+	}
+	if got := string(h.Peek("Connection")); got != "keep-alive " {
+		t.Fatalf("Peek(Connection) = %q, want the sanitized value", got)
+	}
+
+	// A separate close field is an independent reason and must survive.
+	h.Add("Connection", "close")
+	if !h.ConnectionClose() {
+		t.Fatal("an explicit close field was cleared by the default-close handling")
+	}
+
+	clientConn, serverConn := net.Pipe()
+	go serveReusableResponse(serverConn)
+	hc := &HostClient{
+		Addr: "example.com:80",
+		Dial: func(string) (net.Conn, error) { return clientConn, nil },
+	}
+	var req Request
+	req.SetRequestURI("http://example.com/")
+	req.Header.DisableSpecialHeader()
+	if err := req.Header.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Del("Connection")
+	req.Header.Add("Connection", "keep-alive")
+	var resp Response
+	if err := hc.Do(&req, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if n := hc.IdleConnsCount(); n != 1 {
+		t.Fatalf("idle connections = %d, want 1", n)
+	}
+}
+
+func TestRequestHeaderParserCloseSurvivesCanonicalReplace(t *testing.T) {
+	t.Parallel()
+
+	// Conflicting framing makes the parser close the connection even though
+	// no Connection field carries the decision. The built-in server saves it
+	// before the handler runs; a caller reading ConnectionClose after
+	// replacing the field must see the same value.
+	var h RequestHeader
+	h.DisableSpecialHeader()
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader(
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("parser did not mark the connection close")
+	}
+	before := h.ConnectionClose()
+	h.Set("Connection", "upgrade")
+	if h.ConnectionClose() != before {
+		t.Fatalf("ConnectionClose() = %v after replace, want %v", h.ConnectionClose(), before)
+	}
+
+	// The same decision must survive deleting a spelling that is not there.
+	var deleted RequestHeader
+	deleted.DisableSpecialHeader()
+	deleted.DisableNormalizing()
+	if err := deleted.Read(bufio.NewReader(strings.NewReader(
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	deleted.Del("Connection")
+	if !deleted.ConnectionClose() {
+		t.Fatal("deleting an absent Connection spelling cleared the parser-required close")
+	}
+}
+
+func TestRequestHeaderParserCloseSurvivesFieldCloseEditAndDelete(t *testing.T) {
+	t.Parallel()
+
+	// Conflicting framing requires a close regardless of the Connection
+	// field, so editing or deleting that field must not drop the decision.
+	for _, tc := range []struct {
+		name string
+		edit func(*RequestHeader)
+	}{
+		{name: "replace field", edit: func(h *RequestHeader) { h.Set("Connection", "upgrade") }},
+		{name: "delete absent spelling", edit: func(h *RequestHeader) { h.Del("Connection") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var h RequestHeader
+			h.DisableSpecialHeader()
+			h.DisableNormalizing()
+			if err := h.Read(bufio.NewReader(strings.NewReader(
+				"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"))); err != nil {
+				t.Fatal(err)
+			}
+			if !h.ConnectionClose() {
+				t.Fatal("parser did not mark the connection close")
+			}
+			tc.edit(&h)
+			if !h.ConnectionClose() {
+				t.Fatalf("%s cleared the parser-required close", tc.name)
+			}
+		})
+	}
+}
+
+func TestRequestHeaderDisableSpecialHeaderSetSameValueHTTP10(t *testing.T) {
+	t.Parallel()
+
+	// HTTP/1.0 closes by default with no keep-alive. Setting the same
+	// Connection value must not turn that close into a pooled connection.
+	var h RequestHeader
+	h.DisableSpecialHeader()
+	raw := "GET / HTTP/1.0\r\nHost: example.com\r\nConnection: upgrade\r\n\r\n"
+	if err := h.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatalf("unexpected header read error: %v", err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("expected ConnectionClose for an HTTP/1.0 request")
+	}
+
+	h.Set("Connection", "upgrade")
+	if !h.ConnectionClose() {
+		t.Fatal("ConnectionClose cleared after setting the same value")
+	}
+
+	clientConn, serverConn := net.Pipe()
+	go serveReusableResponse(serverConn)
+	hc := &HostClient{
+		Addr: "example.com:80",
+		Dial: func(string) (net.Conn, error) { return clientConn, nil },
+	}
+	var req Request
+	req.SetRequestURI("http://example.com/")
+	req.Header.DisableSpecialHeader()
+	if err := req.Header.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatalf("unexpected request header read error: %v", err)
+	}
+	req.Header.Set("Connection", "upgrade")
+	var resp Response
+	if err := hc.Do(&req, &resp); err != nil {
+		t.Fatalf("unexpected request error: %v", err)
+	}
+	if n := hc.IdleConnsCount(); n != 0 {
+		t.Fatalf("idle connections = %d, want 0 (HTTP/1.0 must still close)", n)
+	}
+}
+
+func BenchmarkRequestHeaderReplaceConnection(b *testing.B) {
+	raw := []byte("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+	r := bytes.NewReader(nil)
+	br := bufio.NewReader(r)
+	var h RequestHeader
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_, _ = r.Seek(0, io.SeekStart)
+		br.Reset(r)
+		r.Reset(raw)
+		h.Reset()
+		h.DisableSpecialHeader()
+		if err := h.Read(br); err != nil {
+			b.Fatal(err)
+		}
+		h.SetCanonical([]byte("Connection"), []byte("keep-alive"))
+	}
+}
+
 func TestRequestDisableSpecialHeaders(t *testing.T) {
 	t.Parallel()
 
@@ -1252,6 +2755,40 @@ func TestRequestHeaderHTTP10ConnectionKeepAlive(t *testing.T) {
 
 	if h.ConnectionClose() {
 		t.Fatalf("unexpected 'Connection: close' request header")
+	}
+}
+
+func TestRequestHeaderHTTP10ConnectionKeepAliveInSecondHeader(t *testing.T) {
+	t.Parallel()
+
+	// The keep-alive option may be in any of the Connection headers.
+	s := "GET / HTTP/1.0\r\nHost: foobar\r\nConnection: upgrade\r\nConnection: keep-alive\r\n\r\n"
+	var h RequestHeader
+	br := bufio.NewReader(bytes.NewBufferString(s))
+	if err := h.Read(br); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if h.ConnectionClose() {
+		t.Fatalf("unexpected 'Connection: close' request header")
+	}
+}
+
+func TestRequestDisableSpecialHeaderHTTP10ConnectionClosePrecedence(t *testing.T) {
+	t.Parallel()
+
+	// With special header processing disabled, an explicit close must still
+	// take precedence over a later keep-alive, since this mode otherwise lets
+	// the second header win.
+	s := "GET / HTTP/1.0\r\nHost: foobar\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n"
+	var h RequestHeader
+	h.DisableSpecialHeader()
+	br := bufio.NewReader(bytes.NewBufferString(s))
+	if err := h.Read(br); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("expected ConnectionClose when an explicit close is set")
 	}
 }
 
@@ -6854,6 +8391,36 @@ func TestHeaderReadErrorKinds(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestRequestHeaderDisableSpecialHeaderSetConnectionSyncsCloseFlag(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	h.DisableSpecialHeader()
+	raw := "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+	if err := h.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatalf("unexpected error reading header: %v", err)
+	}
+	if !h.ConnectionClose() {
+		t.Fatal("expected ConnectionClose after reading Connection: close")
+	}
+
+	// With special headers disabled the setter must still keep the close flag
+	// and the stored values in sync with the Connection field it writes.
+	h.Set(HeaderConnection, "keep-alive")
+	if h.ConnectionClose() {
+		t.Fatal("ConnectionClose still true after Set(Connection, keep-alive)")
+	}
+	if vals := h.PeekAll(HeaderConnection); len(vals) != 1 || string(vals[0]) != "keep-alive" {
+		t.Fatalf("PeekAll(Connection) = %q, want [keep-alive]", vals)
+	}
+
+	// The reverse direction: replacing with close restores the flag.
+	h.Set(HeaderConnection, "close")
+	if !h.ConnectionClose() {
+		t.Fatal("ConnectionClose false after Set(Connection, close)")
 	}
 }
 

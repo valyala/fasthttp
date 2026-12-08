@@ -2066,9 +2066,14 @@ func (resp *Response) ReadBody(r *bufio.Reader, maxBodySize int) (err error) {
 	bodyBuf.Reset()
 
 	contentLength := resp.Header.ContentLength()
-	if contentLength == -2 {
-		// The body ends at EOF, so the connection can't be reused. The header
-		// parser leaves this out for 'Connection: Upgrade', which may have no body.
+	if contentLength == -2 && !resp.headResponse && !resp.isConnectTunnel() &&
+		!resp.Header.mustSkipContentLength() {
+		// With no declared length the body is delimited by EOF, so the peer
+		// has closed the connection. It cannot be pooled again, even with an
+		// explicit keep-alive. Set the flag before the streamed path returns,
+		// since a caller with SkipBody may only read it through BodyStream.
+		// The header parser leaves this out for 'Connection: Upgrade', which
+		// may have no body.
 		resp.Header.SetConnectionClose()
 	}
 	if resp.StreamBody {
@@ -2084,6 +2089,13 @@ func (resp *Response) ReadBody(r *bufio.Reader, maxBodySize int) (err error) {
 	default:
 		bodyBuf.B, err = readBodyIdentity(r, maxBodySize, bodyBuf.B)
 		resp.Header.SetContentLength(len(bodyBuf.B))
+		// Reading an EOF-delimited body means the peer closed. This also
+		// covers a caller that set SkipBody and then reads or drains the
+		// body explicitly, as PipelineClient does.
+		if contentLength == -2 && !resp.headResponse && !resp.isConnectTunnel() &&
+			!resp.Header.mustSkipContentLength() {
+			resp.Header.SetConnectionClose()
+		}
 	}
 	return err
 }
@@ -2113,7 +2125,14 @@ func (resp *Response) discardBody(r *bufio.Reader, maxBodySize int) error {
 		}
 		return err
 	default:
-		return discardBodyIdentity(r, maxBodySize)
+		if err := discardBodyIdentity(r, maxBodySize); err != nil {
+			return err
+		}
+		// Draining an EOF-delimited body means the peer closed. PipelineClient
+		// takes this path when SkipBody is set, so without this the caller
+		// still sees ConnectionClose() == false and the connection is pooled.
+		resp.Header.SetConnectionClose()
+		return nil
 	}
 }
 
