@@ -791,6 +791,9 @@ func (ctx *RequestCtx) EarlyHints() error {
 //
 // If KeepHijackedConns is disabled, which is by default,
 // the connection c is automatically closed after returning from HijackHandler.
+// Closing c before that has no effect, except on a connection counted for
+// MaxConnsPerIP: it is closed at once, which gives its place under the limit
+// back.
 //
 // The connection c must not be used after returning from the handler, if KeepHijackedConns is disabled.
 //
@@ -3369,9 +3372,16 @@ func (c *hijackConn) Read(p []byte) (int, error) {
 
 func (c *hijackConn) Close() error {
 	if !c.s.KeepHijackedConns {
-		// when we do not keep hijacked connections,
-		// it is closed in hijackConnHandler.
-		return nil
+		switch c.Conn.(type) {
+		case *perIPConn, *perIPTLSConn:
+			// A connection counted for MaxConnsPerIP gives its place back
+			// when it is closed, so it is closed now. Its Close is
+			// idempotent: the one in hijackConnHandler is a no-op.
+		default:
+			// when we do not keep hijacked connections,
+			// it is closed in hijackConnHandler.
+			return nil
+		}
 	}
 
 	return c.Conn.Close()

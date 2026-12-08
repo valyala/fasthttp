@@ -1062,6 +1062,85 @@ func TestServerMaxConnsPerIPLimit(t *testing.T) {
 	}
 }
 
+// A hijack handler that closes its connection gives the connection's place
+// under MaxConnsPerIP back, although it has not returned.
+func TestServerMaxConnsPerIPHijackClose(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	defer close(release)
+	closed := make(chan struct{})
+	s := &Server{
+		Handler: func(ctx *RequestCtx) {
+			if string(ctx.Path()) != "/hijack" {
+				ctx.WriteString("OK") //nolint:errcheck
+				return
+			}
+			ctx.Hijack(func(c net.Conn) {
+				c.Close()
+				close(closed)
+				<-release
+			})
+		},
+		MaxConnsPerIP: 1,
+		Logger:        &testLogger{},
+	}
+
+	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
+	go s.Serve(&fakeIPListener{Listener: ln}) //nolint:errcheck
+
+	clientCh := make(chan struct{})
+	go func() {
+		defer close(clientCh)
+
+		c1, err := ln.Dial()
+		if err != nil {
+			t.Errorf("unexpected error: %v", err)
+			return
+		}
+		defer c1.Close()
+		if _, err = c1.Write([]byte("GET /hijack HTTP/1.1\r\nHost: aa\r\n\r\n")); err != nil {
+			t.Errorf("unexpected error when writing to the first connection: %v", err)
+		}
+		br := bufio.NewReader(c1)
+		var resp Response
+		if err = resp.Read(br); err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+		// The connection is closed while its handler is still running.
+		if _, err = br.ReadByte(); err != io.EOF {
+			t.Errorf("unexpected error on the hijacked connection: %v. Expecting %v", err, io.EOF)
+		}
+		// The place is given back by the time Close returns, which is after
+		// the client sees the connection closed.
+		<-closed
+
+		c2, err := ln.Dial()
+		if err != nil {
+			t.Errorf("unexpected error: %v", err)
+			return
+		}
+		defer c2.Close()
+		if _, err = c2.Write([]byte("GET / HTTP/1.1\r\nHost: aa\r\n\r\n")); err != nil {
+			t.Errorf("unexpected error when writing to the second connection: %v", err)
+		}
+		if err = resp.Read(bufio.NewReader(c2)); err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+		if resp.StatusCode() != StatusOK {
+			t.Errorf("unexpected status code for the second connection: %d. Expecting %d",
+				resp.StatusCode(), StatusOK)
+		}
+	}()
+
+	select {
+	case <-clientCh:
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("timeout")
+	}
+}
+
 func TestServerMaxConnsPerIPLimitIPv6(t *testing.T) {
 	t.Parallel()
 
