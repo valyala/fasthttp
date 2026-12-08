@@ -149,3 +149,49 @@ func TestUserDataGC(t *testing.T) {
 	// Keep u alive, otherwise val will always get garbage collected.
 	u.Set("bar", 1)
 }
+
+type removingCloser struct {
+	u      *userData
+	name   string
+	remove string
+	closed *[]string
+}
+
+func (c *removingCloser) Close() error {
+	*c.closed = append(*c.closed, c.name)
+	if c.remove != "" {
+		c.u.Remove(c.remove)
+	}
+	return nil
+}
+
+func TestUserDataResetCloserRemovesValues(t *testing.T) {
+	t.Parallel()
+
+	var u userData
+	var closed []string
+	for _, kv := range [][2]string{
+		{"a", "c"}, // a value Reset hasn't reached yet
+		{"b", "a"}, // a value Reset already closed
+		{"c", ""},
+		{"d", "d"}, // itself
+		{"e", ""},
+	} {
+		u.Set(kv[0], &removingCloser{u: &u, name: kv[0], remove: kv[1], closed: &closed})
+	}
+
+	u.Reset()
+
+	// c was removed before its turn, and Remove doesn't close values.
+	if got := fmt.Sprint(closed); got != "[a b d e]" {
+		t.Fatalf("closed %s, want [a b d e]", got)
+	}
+	if len(u.entries) != 0 {
+		t.Fatalf("%d entries left after Reset", len(u.entries))
+	}
+	u.Set("f", 1)
+	u.Remove("f")
+	if len(u.entries) != 0 {
+		t.Fatalf("Remove after Reset left %d entries", len(u.entries))
+	}
+}
