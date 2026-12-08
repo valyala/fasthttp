@@ -2249,8 +2249,10 @@ func TestFSDirectoryTrimmedSlash(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(dir, "docs", "index.html"), []byte("docs"), 0o644); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"docs/index.html", "notes.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(name)), []byte("docs"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	opened := &countingFS{FS: os.DirFS(dir)}
 	h := (&FS{
@@ -2279,6 +2281,9 @@ func TestFSDirectoryTrimmedSlash(t *testing.T) {
 		for _, uri := range []string{
 			"http://public.example/.attacker.example/?token=secret",
 			"http://public.example/docs/?token=secret",
+			// Cached under the slash as well, but a file: no redirect without it.
+			"http://public.example/notes.txt/",
+			"http://public.example/notes.txt",
 		} {
 			resp := get(uri)
 			if resp.StatusCode() != StatusOK {
@@ -2304,6 +2309,13 @@ func TestFSDirectoryTrimmedSlash(t *testing.T) {
 	}
 	if n := opened.opens.Load() - before; n != 0 {
 		t.Fatalf("a cached directory request opened the filesystem %d times", n)
+	}
+	resp = get("http://public.example/docs?token=secret")
+	if resp.StatusCode() != StatusFound {
+		t.Fatalf("unexpected status code %d. Expecting %d", resp.StatusCode(), StatusFound)
+	}
+	if n := opened.opens.Load() - before; n != 0 {
+		t.Fatalf("redirecting a cached directory opened the filesystem %d times", n)
 	}
 }
 

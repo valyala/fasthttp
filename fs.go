@@ -800,6 +800,9 @@ type fsFile struct {
 	// countedInMemory is set while the file counts toward its handler's
 	// smallFilesInMemory.
 	countedInMemory bool
+
+	// servesDir is set for the index of a directory, which a request without the slash is redirected from.
+	servesDir bool
 }
 
 func (ff *fsFile) NewReader() (io.Reader, error) {
@@ -1602,6 +1605,21 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	} else {
 		ff, ok = h.cacheManager.GetFileFromCache(fileCacheKind, cacheKey)
 	}
+	// A directory whose index is cached is redirected without opening it again.
+	if !ok && !hasTrailingSlash && !clientSlash && len(path) > 0 {
+		kb := bytebufferpool.Get()
+		kb.B = append(append(kb.B[:0], path...), '/')
+		dir, cached := h.cacheManager.GetFileFromCache(fileCacheKind, kb.B)
+		bytebufferpool.Put(kb)
+		if cached {
+			isDir := dir.servesDir
+			dir.decReadersCount()
+			if isDir {
+				redirectToDir(ctx, uriSchemeHost, uriPath, uriQuery)
+				return
+			}
+		}
+	}
 	if !ok {
 		filePath := h.pathToFilePath(path, hasTrailingSlash)
 
@@ -1639,6 +1657,7 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 				h.sendError(ctx, "Directory index is forbidden", StatusForbidden)
 				return
 			}
+			ff.servesDir = true
 		} else if err != nil {
 			ctx.Logger().Printf("cannot open file %q: %v", filePath, err)
 			if h.pathNotFound == nil {
