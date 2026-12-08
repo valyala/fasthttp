@@ -6910,3 +6910,97 @@ func TestSecureFirstLineErrorsDoNotQuoteRequestBytes(t *testing.T) {
 		}
 	})
 }
+
+// SecureErrorLogMessage must keep field bytes, which can hold credentials,
+// out of header and trailer errors; without it the text stays the same.
+func TestSecureHeaderFieldErrorsDoNotQuoteBytes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		raw     string
+		read    func(h *header, r *bufio.Reader) error
+		want    error
+		message string
+	}{
+		{
+			name:    "request value with a control byte",
+			raw:     "GET / HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer SECRET\x7f\r\n\r\n",
+			want:    errInvalidHeaderValue,
+			message: `invalid header value "Bearer SECRET\x7f"`,
+		},
+		{
+			name:    "request line without a colon",
+			raw:     "GET / HTTP/1.1\r\nHost: h\r\nAuthorization Bearer SECRET\r\n\r\n",
+			want:    errHeaderMissingColon,
+			message: `malformed mime header: missing colon: "Authorization Bearer SECRET"`,
+		},
+		{
+			name:    "request key with a space before the colon",
+			raw:     "GET / HTTP/1.1\r\nHost: h\r\nAuthorization Bearer SECRET : x\r\n\r\n",
+			want:    errInvalidHeaderKey,
+			message: `invalid header key "Authorization Bearer SECRET "`,
+		},
+		{
+			name:    "request line with an invalid key byte",
+			raw:     "GET / HTTP/1.1\r\nHost: h\r\nX\x01Token: SECRET\r\n\r\n",
+			want:    errMalformedHeaderLine,
+			message: `malformed mime header line: "X\x01Token: SECRET"`,
+		},
+		{
+			name:    "response value with a control byte",
+			raw:     "HTTP/1.1 200 OK\r\nSet-Cookie: SECRET\x7f\r\nContent-Length: 0\r\n\r\n",
+			want:    errInvalidHeaderValue,
+			message: `invalid header value "SECRET\x7f"`,
+		},
+		{
+			name:    "response line without a colon",
+			raw:     "HTTP/1.1 200 OK\r\nSet-Cookie SECRET\r\nContent-Length: 0\r\n\r\n",
+			want:    errHeaderMissingColon,
+			message: `malformed mime header: missing colon: "Set-Cookie SECRET"`,
+		},
+		{
+			name: "trailer value with a control byte",
+			raw:  "X-Token: SECRET\x01\r\n\r\n",
+			read: func(h *header, r *bufio.Reader) error {
+				return h.ReadTrailer(r)
+			},
+			want:    errInvalidTrailerValue,
+			message: `invalid trailer value "SECRET\x01"`,
+		},
+	}
+	for _, tt := range tests {
+		for _, secure := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/secure=%v", tt.name, secure), func(t *testing.T) {
+				t.Parallel()
+
+				br := bufio.NewReader(strings.NewReader(tt.raw))
+				var err error
+				switch {
+				case tt.read != nil:
+					var h RequestHeader
+					h.secureErrorLogMessage = secure
+					err = tt.read(&h.header, br)
+				case strings.HasPrefix(tt.raw, "HTTP/"):
+					var h ResponseHeader
+					h.secureErrorLogMessage = secure
+					err = h.Read(br)
+				default:
+					var h RequestHeader
+					h.secureErrorLogMessage = secure
+					err = h.Read(br)
+				}
+				if !errors.Is(err, tt.want) {
+					t.Fatalf("error %v is not %q", err, tt.want)
+				}
+				if secure {
+					if strings.Contains(err.Error(), "SECRET") {
+						t.Fatalf("secure mode quotes the field: %v", err)
+					}
+				} else if !strings.Contains(err.Error(), tt.message) {
+					t.Fatalf("error %q does not contain %q", err, tt.message)
+				}
+			})
+		}
+	}
+}

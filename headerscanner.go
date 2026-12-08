@@ -9,6 +9,7 @@ import (
 type headerScanner struct {
 	initialized bool
 	request     bool // apply request header termination rules
+	secure      bool // keep header bytes out of errors (SecureErrorLogMessage)
 
 	b []byte
 	r int
@@ -39,7 +40,11 @@ type headerScanner struct {
 	err error
 }
 
-var errInvalidRequestHeaderTerminator = errors.New("invalid request header terminator: expected CRLFCRLF")
+var (
+	errInvalidRequestHeaderTerminator = errors.New("invalid request header terminator: expected CRLFCRLF")
+	errHeaderMissingColon             = errors.New("malformed mime header: missing colon")
+	errMalformedHeaderLine            = errors.New("malformed mime header line")
+)
 
 func (s *headerScanner) next() bool {
 	if !s.initialized {
@@ -208,12 +213,23 @@ func (s *headerScanner) failLine(r int) bool {
 	if len(line) > 0 && line[len(line)-1] == '\r' {
 		line = line[:len(line)-1]
 	}
-	if bytes.IndexByte(line, ':') < 0 {
-		s.err = fmt.Errorf("malformed mime header: missing colon: %q", line)
-		return false
-	}
-	s.err = fmt.Errorf("malformed mime header line: %q", trim(line))
+	s.err = s.malformedLineError(line, bytes.IndexByte(line, ':') >= 0)
 	return false
+}
+
+// malformedLineError reports a bad header line, without its bytes in secure
+// mode.
+func (s *headerScanner) malformedLineError(line []byte, hasColon bool) error {
+	switch {
+	case !hasColon && s.secure:
+		return errHeaderMissingColon
+	case !hasColon:
+		return fmt.Errorf("%w: %q", errHeaderMissingColon, line)
+	case s.secure:
+		return errMalformedHeaderLine
+	default:
+		return fmt.Errorf("%w: %q", errMalformedHeaderLine, trim(line))
+	}
 }
 
 // nextFolded handles a header with continuation lines.
@@ -277,10 +293,7 @@ func (s *headerScanner) readContinuedLineSlice() ([]byte, int, error) {
 
 	colon, innerSpace, valid := scanHeaderKey(line)
 	if !valid {
-		if colon < 0 {
-			return nil, -1, fmt.Errorf("malformed mime header: missing colon: %q", line)
-		}
-		return nil, -1, fmt.Errorf("malformed mime header line: %q", trim(line))
+		return nil, -1, s.malformedLineError(line, colon >= 0)
 	}
 	s.keyHasSpace = innerSpace
 
