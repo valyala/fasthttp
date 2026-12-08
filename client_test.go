@@ -5074,7 +5074,7 @@ func TestClientRedirectBodyStreamPreservesRequestURI(t *testing.T) {
 	}
 }
 
-func TestHostClientRedirectSchemeErrorKeepsAuthorization(t *testing.T) {
+func TestHostClientRedirectSchemeErrorKeepsRequest(t *testing.T) {
 	t.Parallel()
 
 	transport := &TransportMock{wrapperFunc: func(_ *HostClient, _ *Request, resp *Response) (bool, error) {
@@ -5086,11 +5086,24 @@ func TestHostClientRedirectSchemeErrorKeepsAuthorization(t *testing.T) {
 
 	var req Request
 	var resp Response
+	const original = "https://example.com/a"
 	const authorization = "Bearer secret-authorization"
-	req.SetRequestURI("https://example.com/a")
+	req.SetRequestURI(original)
+	// A POST on 302 would be rewritten to a GET without a body.
+	req.Header.SetMethod(MethodPost)
+	req.SetBodyString("payload")
 	req.Header.Set(HeaderAuthorization, authorization)
 	if err := c.DoRedirects(&req, &resp, 1); !errors.Is(err, ErrHostClientRedirectToDifferentScheme) {
 		t.Fatalf("error = %v, want %v", err, ErrHostClientRedirectToDifferentScheme)
+	}
+	if got := req.URI().String(); got != original {
+		t.Errorf("request URI after error = %q, want %q", got, original)
+	}
+	if got := string(req.Header.Method()); got != MethodPost {
+		t.Errorf("method after error = %q, want %q", got, MethodPost)
+	}
+	if got := string(req.Body()); got != "payload" {
+		t.Errorf("body after error = %q, want %q", got, "payload")
 	}
 	if got := string(req.Header.Peek(HeaderAuthorization)); got != authorization {
 		t.Errorf("authorization after error = %q, want %q", got, authorization)
