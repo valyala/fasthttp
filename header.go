@@ -53,13 +53,17 @@ type header struct {
 	// Connection field. A bare close is consumed into the flag, so there is
 	// no field left to inspect after the canonical spelling is deleted, but
 	// the close must still survive that delete.
-	nonCanonicalClose     bool
-	nonCanonicalCloseKeys [][]byte
-	closeKeyBuf           []byte
+	nonCanonicalClose bool
+	// closeKeys packs the spellings of flag-only closes, separated by NUL.
+	closeKeys []byte
 	// parserClose records a close the parser requires for framing, such as
 	// conflicting message lengths. It does not belong to any Connection
 	// field, so editing or deleting those fields cannot clear it.
 	parserClose bool
+	// eofCloseSuppressed records an explicit delete of the close for a body
+	// delimited by EOF, so later no-op deletes or protocol changes do not
+	// resurrect it.
+	eofCloseSuppressed bool
 	// http10Close is the default close for HTTP/1.0 messages without
 	// keep-alive. It is not a framing decision, so changing the protocol to
 	// HTTP/1.1 drops it.
@@ -210,7 +214,8 @@ func (h *ResponseHeader) SetStatusMessage(statusMessage []byte) {
 func (h *ResponseHeader) SetProtocol(protocol []byte) {
 	h.protocol = initHeaderValueBytes(h.protocol, protocol)
 	h.protocolChanged(false)
-	if !h.noHTTP11 && h.contentLength == -2 && !h.ConnectionUpgrade() && !h.mustSkipContentLength() {
+	if !h.noHTTP11 && !h.eofCloseSuppressed && h.contentLength == -2 &&
+		!h.ConnectionUpgrade() && !h.mustSkipContentLength() {
 		// An EOF-delimited body still closes; a protocol change cannot hide it.
 		h.connectionClose = true
 	}
@@ -249,6 +254,7 @@ func (h *header) synthesizedClose(includeFieldClose bool) bool {
 func (h *header) SetConnectionClose() {
 	h.connectionClose = true
 	h.canonicalClose = true
+	h.eofCloseSuppressed = false
 }
 
 // setParserClose records a close the parser requires for framing. It is kept
@@ -290,47 +296,56 @@ func argKeyPresent(kv []argsKV, key []byte) bool {
 	return false
 }
 
-func (h *header) addNonCanonicalCloseKey(key []byte) {
-	for _, existing := range h.nonCanonicalCloseKeys {
-		if bytes.Equal(existing, key) {
-			return
-		}
-	}
-	start := len(h.closeKeyBuf)
-	h.closeKeyBuf = append(h.closeKeyBuf, key...)
-	h.nonCanonicalCloseKeys = append(h.nonCanonicalCloseKeys, h.closeKeyBuf[start:])
-}
-
-func (h *header) removeNonCanonicalCloseKey(key []byte) bool {
-	for i, existing := range h.nonCanonicalCloseKeys {
-		if bytes.Equal(existing, key) {
-			h.nonCanonicalCloseKeys = append(h.nonCanonicalCloseKeys[:i], h.nonCanonicalCloseKeys[i+1:]...)
-			h.compactCloseKeys()
+func (h *header) hasCloseKey(key []byte) bool {
+	rest := h.closeKeys
+	for len(rest) > 0 {
+		seg, r, found := bytes.Cut(rest, []byte{0})
+		if bytes.Equal(seg, key) {
 			return true
 		}
+		if !found {
+			return false
+		}
+		rest = r
 	}
 	return false
 }
 
-// compactCloseKeys reclaims the space left by deleted keys so a repeated
-// set/delete cycle does not grow closeKeyBuf without bound.
-func (h *header) compactCloseKeys() {
-	dst := h.closeKeyBuf[:0]
-	for i, key := range h.nonCanonicalCloseKeys {
-		start := len(dst)
-		dst = dst[:len(dst)+len(key)]
-		copy(dst[start:], key)
-		h.nonCanonicalCloseKeys[i] = dst[start:]
+func (h *header) addNonCanonicalCloseKey(key []byte) {
+	if h.hasCloseKey(key) {
+		return
 	}
-	h.closeKeyBuf = dst
+	if len(h.closeKeys) > 0 {
+		h.closeKeys = append(h.closeKeys, 0)
+	}
+	h.closeKeys = append(h.closeKeys, key...)
+}
+
+func (h *header) removeNonCanonicalCloseKey(key []byte) bool {
+	removed := false
+	dst := h.closeKeys[:0]
+	rest := h.closeKeys
+	for len(rest) > 0 {
+		seg, r, found := bytes.Cut(rest, []byte{0})
+		rest = r
+		if bytes.Equal(seg, key) {
+			removed = true
+			continue
+		}
+		if len(dst) > 0 {
+			dst = append(dst, 0)
+		}
+		dst = append(dst, seg...)
+		if !found {
+			break
+		}
+	}
+	h.closeKeys = dst
+	return removed
 }
 
 func (h *header) copyCloseKeysFrom(src *header) {
-	h.nonCanonicalCloseKeys = h.nonCanonicalCloseKeys[:0]
-	h.closeKeyBuf = h.closeKeyBuf[:0]
-	for _, key := range src.nonCanonicalCloseKeys {
-		h.addNonCanonicalCloseKey(key)
-	}
+	h.closeKeys = append(h.closeKeys[:0], src.closeKeys...)
 }
 
 // ResetConnectionClose clears 'Connection: close' header if it exists.
@@ -339,9 +354,9 @@ func (h *header) ResetConnectionClose() {
 		h.connectionClose = false
 		h.canonicalClose = false
 		h.nonCanonicalClose = false
-		h.nonCanonicalCloseKeys = h.nonCanonicalCloseKeys[:0]
-		h.closeKeyBuf = h.closeKeyBuf[:0]
+		h.closeKeys = h.closeKeys[:0]
 		h.parserClose = false
+		h.eofCloseSuppressed = true
 		h.http10Close = false
 		h.hadHTTP10Default = false
 		for i := 0; i < len(h.h); i++ {
@@ -1912,9 +1927,9 @@ func (h *ResponseHeader) resetSkipNormalize() {
 	h.connectionClose = false
 	h.canonicalClose = false
 	h.nonCanonicalClose = false
-	h.nonCanonicalCloseKeys = h.nonCanonicalCloseKeys[:0]
-	h.closeKeyBuf = h.closeKeyBuf[:0]
+	h.closeKeys = h.closeKeys[:0]
 	h.parserClose = false
+	h.eofCloseSuppressed = false
 	h.http10Close = false
 	h.hadHTTP10Default = false
 
@@ -1951,9 +1966,9 @@ func (h *RequestHeader) resetSkipNormalize() {
 	h.connectionClose = false
 	h.canonicalClose = false
 	h.nonCanonicalClose = false
-	h.nonCanonicalCloseKeys = h.nonCanonicalCloseKeys[:0]
-	h.closeKeyBuf = h.closeKeyBuf[:0]
+	h.closeKeys = h.closeKeys[:0]
 	h.parserClose = false
+	h.eofCloseSuppressed = false
 	h.http10Close = false
 	h.hadHTTP10Default = false
 
@@ -2389,7 +2404,7 @@ func (h *ResponseHeader) del(key []byte) {
 		}
 		removedNonCanonical := h.removeNonCanonicalCloseKey(key)
 		if removedNonCanonical {
-			h.nonCanonicalClose = len(h.nonCanonicalCloseKeys) > 0
+			h.nonCanonicalClose = len(h.closeKeys) > 0
 		}
 		if !canonicalDelete && !hadKey && !removedNonCanonical {
 			// Nothing was removed, so a close from a non-field source stays.
@@ -2403,9 +2418,14 @@ func (h *ResponseHeader) del(key []byte) {
 			// later protocol upgrade can drop it.
 			h.http10Close = true
 		}
+		if canonicalDelete || removedNonCanonical || removedCloseField {
+			h.eofCloseSuppressed = true
+		}
 		// A response with no declared length still ends at EOF; removing a
-		// keep-alive field must not hide that.
-		noCLClose := h.contentLength == -2 && !h.ConnectionUpgrade() && !h.mustSkipContentLength() && !canonicalClose && !removedCloseField
+		// keep-alive field must not hide that, unless the close was deleted.
+		noCLClose := h.contentLength == -2 && !h.ConnectionUpgrade() &&
+			!h.mustSkipContentLength() && !canonicalClose && !removedCloseField &&
+			!h.eofCloseSuppressed
 		h.connectionClose = closeField || noHTTP11Close || noCLClose || h.parserClose ||
 			(canonicalClose && !canonicalDelete) || h.nonCanonicalClose
 		return
@@ -2467,7 +2487,7 @@ func (h *RequestHeader) del(key []byte) {
 		if h.removeNonCanonicalCloseKey(key) {
 			// Only the spelling deleted here loses its close; a different
 			// spelling that also carried one must leave the flag set.
-			h.nonCanonicalClose = len(h.nonCanonicalCloseKeys) > 0
+			h.nonCanonicalClose = len(h.closeKeys) > 0
 		}
 		closeField := hasConnectionValue(h.h, strClose) || hasConnectionValue(h.trailerH, strClose)
 		noHTTP11Close := bytes.Equal(h.Protocol(), strHTTP10) &&

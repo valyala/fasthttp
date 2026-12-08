@@ -1315,37 +1315,54 @@ func TestResponseReadDeleteWriteDropsCloseForwarding(t *testing.T) {
 func TestResponseStreamBodyDeleteCloseForwarding(t *testing.T) {
 	t.Parallel()
 
-	var resp Response
-	resp.StreamBody = true
-	if err := resp.Read(bufio.NewReader(strings.NewReader(
-		"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello"))); err != nil {
-		t.Fatal(err)
-	}
-	resp.Header.Del("Connection")
+	for _, tc := range []struct {
+		name string
+		act  func(*Response)
+	}{
+		{"delete once", func(resp *Response) { resp.Header.Del("Connection") }},
+		{"delete twice", func(resp *Response) {
+			resp.Header.Del("Connection")
+			resp.Header.Del("Connection")
+		}},
+		{"delete then set protocol", func(resp *Response) {
+			resp.Header.Del("Connection")
+			resp.Header.SetProtocol([]byte("HTTP/1.1"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp Response
+			resp.StreamBody = true
+			raw := "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello"
+			if err := resp.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+				t.Fatal(err)
+			}
+			tc.act(&resp)
 
-	var wire bytes.Buffer
-	bw := bufio.NewWriter(&wire)
-	if err := resp.Write(bw); err != nil {
-		t.Fatal(err)
-	}
-	if err := bw.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	out := wire.String()
-	if strings.Contains(out, "Connection: close") {
-		t.Fatalf("forwarded response still carries close: %q", out)
-	}
-	got, err := http.ReadResponse(bufio.NewReader(&wire), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer got.Body.Close()
-	body, _ := io.ReadAll(got.Body)
-	if string(body) != "hello" {
-		t.Fatalf("body = %q, want hello", body)
-	}
-	if got.Close {
-		t.Fatal("downstream client reports Close = true")
+			var wire bytes.Buffer
+			bw := bufio.NewWriter(&wire)
+			if err := resp.Write(bw); err != nil {
+				t.Fatal(err)
+			}
+			if err := bw.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			out := wire.String()
+			if strings.Contains(out, "Connection: close") {
+				t.Fatalf("forwarded response still carries close: %q", out)
+			}
+			got, err := http.ReadResponse(bufio.NewReader(&wire), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer got.Body.Close()
+			body, _ := io.ReadAll(got.Body)
+			if string(body) != "hello" {
+				t.Fatalf("body = %q, want hello", body)
+			}
+			if got.Close {
+				t.Fatal("downstream client reports Close = true")
+			}
+		})
 	}
 }
 
@@ -1525,7 +1542,8 @@ func TestResponseHeaderDelNoOpAndSpellingRemoval(t *testing.T) {
 	// Removing the recorded spelling of a consumed close is itself a delete.
 	var last ResponseHeader
 	last.DisableNormalizing()
-	if err := last.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nconnection: close\r\n\r\n"))); err != nil {
+	rawLast := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nconnection: close\r\n\r\n"
+	if err := last.Read(bufio.NewReader(strings.NewReader(rawLast))); err != nil {
 		t.Fatal(err)
 	}
 	last.Del("connection")
@@ -1775,19 +1793,16 @@ func TestCloseKeyBufferDoesNotGrowOnRepeatedEdits(t *testing.T) {
 		h.Set("connection", "close")
 		h.Del("connection")
 	}
-	if got := len(h.closeKeyBuf); got != 0 {
-		t.Fatalf("closeKeyBuf length after repeated edits = %d, want 0", got)
+	if got := len(h.closeKeys); got != 0 {
+		t.Fatalf("closeKeys length after repeated edits = %d, want 0", got)
 	}
-	if got := len(h.nonCanonicalCloseKeys); got != 0 {
-		t.Fatalf("close keys after repeated edits = %d, want 0", got)
-	}
-	capAfterWarmup := cap(h.closeKeyBuf)
+	capAfterWarmup := cap(h.closeKeys)
 	for range 100 {
 		h.Set("connection", "close")
 		h.Del("connection")
 	}
-	if cap(h.closeKeyBuf) != capAfterWarmup {
-		t.Fatalf("closeKeyBuf capacity grew from %d to %d", capAfterWarmup, cap(h.closeKeyBuf))
+	if cap(h.closeKeys) != capAfterWarmup {
+		t.Fatalf("closeKeys capacity grew from %d to %d", capAfterWarmup, cap(h.closeKeys))
 	}
 }
 
