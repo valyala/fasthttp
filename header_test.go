@@ -1315,6 +1315,7 @@ func TestResponseReadDeleteWriteDropsCloseForwarding(t *testing.T) {
 func TestResponseStreamBodyDeleteCloseForwarding(t *testing.T) {
 	t.Parallel()
 
+	var copyResp Response
 	for _, tc := range []struct {
 		name string
 		act  func(*Response)
@@ -1328,6 +1329,11 @@ func TestResponseStreamBodyDeleteCloseForwarding(t *testing.T) {
 			resp.Header.Del("Connection")
 			resp.Header.SetProtocol([]byte("HTTP/1.1"))
 		}},
+		{"delete then copy then set protocol", func(resp *Response) {
+			resp.Header.Del("Connection")
+			resp.CopyTo(&copyResp)
+			copyResp.Header.SetProtocol([]byte("HTTP/1.1"))
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var resp Response
@@ -1337,6 +1343,15 @@ func TestResponseStreamBodyDeleteCloseForwarding(t *testing.T) {
 				t.Fatal(err)
 			}
 			tc.act(&resp)
+			if tc.name == "delete then copy then set protocol" {
+				if copyResp.ConnectionClose() {
+					t.Fatal("copy reports ConnectionClose after protocol change")
+				}
+				if strings.Contains(string(copyResp.Header.Header()), "Connection: close") {
+					t.Fatalf("copy still carries close: %q", string(copyResp.Header.Header()))
+				}
+				return
+			}
 
 			var wire bytes.Buffer
 			bw := bufio.NewWriter(&wire)
@@ -2091,6 +2106,21 @@ func TestRequestHeaderParserCloseSurvivesCanonicalReplace(t *testing.T) {
 	deleted.Del("Connection")
 	if !deleted.ConnectionClose() {
 		t.Fatal("deleting an absent Connection spelling cleared the parser-required close")
+	}
+
+	// The same decision must survive replacing the field with default
+	// settings, where the setter goes through setSpecialHeader.
+	var plain RequestHeader
+	if err := plain.Read(bufio.NewReader(strings.NewReader(
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if !plain.ConnectionClose() {
+		t.Fatal("parser did not mark the connection close (default settings)")
+	}
+	plain.Set("Connection", "upgrade")
+	if !plain.ConnectionClose() {
+		t.Fatal("replacing Connection with default settings cleared the parser-required close")
 	}
 }
 

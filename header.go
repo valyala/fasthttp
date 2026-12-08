@@ -269,7 +269,7 @@ func (h *header) setParserClose() {
 // field carries keep-alive, even if the same field also carries close and the
 // close flag therefore stays true.
 func (h *header) clearHTTP10DefaultIfKeepAlive() {
-	if hasConnectionKeepAliveValue(h.h) || hasConnectionKeepAliveValue(h.trailerH) ||
+	if hasConnectionValue(h.h, strKeepAlive) || hasConnectionValue(h.trailerH, strKeepAlive) ||
 		hasConnectionValue(h.h, strClose) || hasConnectionValue(h.trailerH, strClose) {
 		h.http10Close = false
 	}
@@ -355,8 +355,8 @@ func (h *header) ResetConnectionClose() {
 		h.canonicalClose = false
 		h.nonCanonicalClose = false
 		h.closeKeys = h.closeKeys[:0]
-		h.parserClose = false
-		h.eofCloseSuppressed = true
+		// A parser-required close is not owned by any Connection field, so
+		// resetting the field-owned close must not drop it.
 		h.http10Close = false
 		h.hadHTTP10Default = false
 		for i := 0; i < len(h.h); i++ {
@@ -373,6 +373,12 @@ func (h *header) ResetConnectionClose() {
 					h.h[i].value = append(h.h[i].value[:0], val...)
 				}
 			}
+		}
+		if h.parserClose {
+			h.connectionClose = true
+			h.eofCloseSuppressed = false
+		} else {
+			h.eofCloseSuppressed = true
 		}
 	}
 }
@@ -1629,7 +1635,7 @@ func (h *header) protocolChanged(restoreHTTP10Close bool) {
 		// may set the protocol before adding their own Connection field, and
 		// a synthesized close would appear in All() in the meantime.
 		if (restoreHTTP10Close || h.hadHTTP10Default) &&
-			!hasConnectionKeepAliveValue(h.h) && !hasConnectionKeepAliveValue(h.trailerH) {
+			!hasConnectionValue(h.h, strKeepAlive) && !hasConnectionValue(h.trailerH, strKeepAlive) {
 			h.http10Close = true
 			h.connectionClose = true
 		}
@@ -2002,6 +2008,7 @@ func (h *header) copyTo(dst *header) {
 	dst.nonCanonicalClose = h.nonCanonicalClose
 	dst.copyCloseKeysFrom(h)
 	dst.parserClose = h.parserClose
+	dst.eofCloseSuppressed = h.eofCloseSuppressed
 	dst.http10Close = h.http10Close
 	dst.hadHTTP10Default = h.hadHTTP10Default
 	dst.noDefaultContentType = h.noDefaultContentType
@@ -2412,7 +2419,7 @@ func (h *ResponseHeader) del(key []byte) {
 		}
 		closeField := hasConnectionValue(h.h, strClose) || hasConnectionValue(h.trailerH, strClose)
 		noHTTP11Close := bytes.Equal(h.Protocol(), strHTTP10) &&
-			!hasConnectionKeepAliveValue(h.h) && !hasConnectionKeepAliveValue(h.trailerH)
+			!hasConnectionValue(h.h, strKeepAlive) && !hasConnectionValue(h.trailerH, strKeepAlive)
 		if noHTTP11Close {
 			// Remember that this close came from the HTTP/1.0 default so a
 			// later protocol upgrade can drop it.
@@ -2491,7 +2498,7 @@ func (h *RequestHeader) del(key []byte) {
 		}
 		closeField := hasConnectionValue(h.h, strClose) || hasConnectionValue(h.trailerH, strClose)
 		noHTTP11Close := bytes.Equal(h.Protocol(), strHTTP10) &&
-			!hasConnectionKeepAliveValue(h.h) && !hasConnectionKeepAliveValue(h.trailerH)
+			!hasConnectionValue(h.h, strKeepAlive) && !hasConnectionValue(h.trailerH, strKeepAlive)
 		if noHTTP11Close {
 			// Remember that this close came from the HTTP/1.0 default so a
 			// later protocol upgrade can drop it.
@@ -3104,7 +3111,7 @@ func (h *RequestHeader) setCanonical(key, value []byte) {
 		// even though that close is not stored as a field, so keep that too.
 		closeField := hasConnectionValue(h.h, strClose) || hasConnectionValue(h.trailerH, strClose)
 		noHTTP11Close := bytes.Equal(h.Protocol(), strHTTP10) && !closeField &&
-			!hasConnectionKeepAliveValue(h.h) && !hasConnectionKeepAliveValue(h.trailerH)
+			!hasConnectionValue(h.h, strKeepAlive) && !hasConnectionValue(h.trailerH, strKeepAlive)
 		if noHTTP11Close {
 			// Remember that this close came from the HTTP/1.0 default so a
 			// later protocol upgrade can drop it.
@@ -4569,7 +4576,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 		// See: https://github.com/valyala/fasthttp/issues/1909
 		h.connectionClose = true
 	}
-	if h.noHTTP11 && !h.connectionClose && !hasConnectionKeepAliveValue(h.h) {
+	if h.noHTTP11 && !h.connectionClose && !hasConnectionValue(h.h, strKeepAlive) {
 		// close connection for non-http/1.1 response unless 'Connection: keep-alive' is set.
 		h.connectionClose = true
 		h.http10Close = true
@@ -4767,7 +4774,7 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 		// See https://www.rfc-editor.org/rfc/rfc9112#section-6.3
 		h.setParserClose()
 	}
-	if h.noHTTP11 && !h.connectionClose && !hasConnectionKeepAliveValue(h.h) {
+	if h.noHTTP11 && !h.connectionClose && !hasConnectionValue(h.h, strKeepAlive) {
 		// close connection for non-http/1.1 request unless 'Connection: keep-alive' is set.
 		h.connectionClose = true
 		h.http10Close = true
@@ -4864,20 +4871,6 @@ func hasConnectionValue(h []argsKV, value []byte) bool {
 	for i := range h {
 		if caseInsensitiveCompare(h[i].key, strConnection) {
 			if hasHeaderValue(h[i].value, value) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// hasConnectionKeepAliveValue reports whether any of the Connection headers
-// holds the keep-alive option. A header may be repeated, and the option may
-// be one of several in the list.
-func hasConnectionKeepAliveValue(h []argsKV) bool {
-	for i := range h {
-		if caseInsensitiveCompare(h[i].key, strConnection) {
-			if hasHeaderValue(h[i].value, strKeepAlive) {
 				return true
 			}
 		}
