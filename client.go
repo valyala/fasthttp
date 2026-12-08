@@ -1420,8 +1420,21 @@ func doRequestFollowRedirects(
 
 		// A 303, or a POST rewritten to GET on 301/302, retrieves the target
 		// without the original body (RFC 9110 section 15.4).
-		if statusCode == StatusSeeOther ||
-			((statusCode == StatusMovedPermanently || statusCode == StatusFound) && req.Header.IsPost()) {
+		dropBody := statusCode == StatusSeeOther ||
+			((statusCode == StatusMovedPermanently || statusCode == StatusFound) && req.Header.IsPost())
+		if !dropBody && hasBodyStream {
+			// The previous hop consumed the stream this redirect would replay.
+			ReleaseURI(redirectURI)
+			err = ErrRedirectBodyStream
+			break
+		}
+		// Check before the rewrite so the caller gets its request back unchanged.
+		if hc, ok := c.(*HostClient); ok && hc.IsTLS != redirectURI.isHTTPS() {
+			ReleaseURI(redirectURI)
+			err = ErrHostClientRedirectToDifferentScheme
+			break
+		}
+		if dropBody {
 			if !req.Header.IsGet() && !req.Header.IsHead() {
 				req.Header.SetMethod(MethodGet)
 			}
@@ -1432,11 +1445,6 @@ func doRequestFollowRedirects(
 			// The body is gone for the rest of the chain, so later
 			// body-preserving redirects have nothing left to replay.
 			hasBodyStream = false
-		} else if hasBodyStream {
-			// The previous hop consumed the stream this redirect would replay.
-			ReleaseURI(redirectURI)
-			err = ErrRedirectBodyStream
-			break
 		}
 
 		if err = closeOrDrainResponseBody(resp, maxResponseBodyDrainSize); err != nil {
@@ -1444,11 +1452,6 @@ func doRequestFollowRedirects(
 			return statusCode, body, err
 		}
 
-		if hc, ok := c.(*HostClient); ok && hc.IsTLS != redirectURI.isHTTPS() {
-			ReleaseURI(redirectURI)
-			err = ErrHostClientRedirectToDifferentScheme
-			break
-		}
 		stripSensitiveHeadersOnRedirect(req, initialHost, wasHTTPS, redirectURI)
 
 		// Set the URI here and not at the top of the loop: DoRedirects
