@@ -5,6 +5,9 @@ import (
 	"sync"
 )
 
+// removedUserDataKey marks entries removed during Reset. A nil key is valid.
+type removedUserDataKey struct{}
+
 type userDataKV struct {
 	key   any
 	value any
@@ -15,6 +18,9 @@ type userData struct {
 	// Other readers run on the goroutine that owns the request.
 	mu      sync.Mutex
 	entries []userDataKV
+	// resetting is set while Reset walks entries by index; Remove then
+	// clears an entry in place instead of moving another one into its slot.
+	resetting bool
 }
 
 func (d *userData) Set(key, value any) {
@@ -82,18 +88,24 @@ func (d *userData) Reset() {
 		return
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	for i, kv := range d.entries {
-		if vc, ok := kv.value.(io.Closer); ok {
-			// Close may call back into the request.
+	d.resetting = true
+	defer func() {
+		d.resetting = false
+		d.mu.Unlock()
+	}()
+	// Close may append entries and reallocate the slice. Read the current
+	// slice but only visit the original entries so a closer cannot keep
+	// adding itself back indefinitely.
+	for i, n := 0, len(d.entries); i < n && i < len(d.entries); i++ {
+		if vc, ok := d.entries[i].value.(io.Closer); ok {
 			func() {
 				d.mu.Unlock()
 				defer d.mu.Lock()
 				vc.Close()
 			}()
 		}
-		d.entries[i] = userDataKV{}
 	}
+	clear(d.entries)
 	d.entries = d.entries[:0]
 }
 
@@ -108,6 +120,10 @@ func (d *userData) Remove(key any) {
 	for i := 0; i < n; i++ {
 		kv := &args[i]
 		if kv.key == key {
+			if d.resetting {
+				*kv = userDataKV{key: removedUserDataKey{}}
+				return
+			}
 			n--
 			args[i], args[n] = args[n], args[i]
 			args[n].key = nil
