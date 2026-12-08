@@ -991,6 +991,13 @@ var (
 // line carries an unknown HTTP version, without quoting its bytes.
 var errUnsupportedHTTPVersion = errors.New("unsupported http version")
 
+// Secure mode returns these bare, without the value, which can hold
+// credentials.
+var (
+	errInvalidHeaderValue  = errors.New("invalid header value")
+	errInvalidTrailerValue = errors.New("invalid trailer value")
+)
+
 // classifiedError is a header error with a detailed message that errors.Is
 // matches to the sentinel err, so that callers don't have to match the text.
 // The message is the one the error had before it was classified.
@@ -3792,6 +3799,7 @@ func (h *RequestHeader) parse(buf []byte) (int, error) {
 func (h *header) parseTrailer(src []byte) (int, error) {
 	var s headerScanner
 	s.b = src
+	s.secure = h.secureErrorLogMessage
 	var set trailerSet
 
 	for s.next() {
@@ -3809,7 +3817,10 @@ func (h *header) parseTrailer(src []byte) (int, error) {
 			return 0, fmt.Errorf("forbidden trailer key %q", s.key)
 		}
 		if !s.valueValid {
-			return 0, fmt.Errorf("invalid trailer value %q", s.value)
+			if h.secureErrorLogMessage {
+				return 0, errInvalidTrailerValue
+			}
+			return 0, fmt.Errorf("%w %q", errInvalidTrailerValue, s.value)
 		}
 		h.trailerH = appendArgNormalized(h.trailerH, s.key, s.value, disable)
 		// An unannounced field still arrived in the trailer section; the key
@@ -4070,6 +4081,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 
 	var s headerScanner
 	s.b = buf
+	s.secure = h.secureErrorLogMessage
 	var kv *argsKV
 	var trailers trailerSet
 	transferEncodingSeen := false
@@ -4096,7 +4108,10 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 
 		if !s.valueValid {
 			h.connectionClose = true
-			return 0, fmt.Errorf("invalid header value %q", s.value)
+			if h.secureErrorLogMessage {
+				return 0, errInvalidHeaderValue
+			}
+			return 0, fmt.Errorf("%w %q", errInvalidHeaderValue, s.value)
 		}
 
 		switch s.key[0] | 0x20 {
@@ -4224,6 +4239,7 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 	s.b = buf
 	s.raw = &h.rawHeaders
 	s.request = true
+	s.secure = h.secureErrorLogMessage
 	var trailers trailerSet
 
 	for s.next() {
@@ -4241,7 +4257,10 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 
 		if !s.valueValid {
 			h.connectionClose = true
-			return 0, 0, fmt.Errorf("invalid header value %q", s.value)
+			if h.secureErrorLogMessage {
+				return 0, 0, errInvalidHeaderValue
+			}
+			return 0, 0, fmt.Errorf("%w %q", errInvalidHeaderValue, s.value)
 		}
 
 		disableNormalizing := h.disableNormalizing || s.keyHasSpace
