@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // BenchmarkFSSmallFile serves a cached small file over a pipelined
@@ -75,7 +76,7 @@ func BenchmarkFSDirectoryRedirect(b *testing.B) {
 	if err := os.WriteFile(filepath.Join(dir, "docs", "index.html"), []byte("docs"), 0o600); err != nil {
 		b.Fatal(err)
 	}
-	h := (&FS{Root: dir, IndexNames: []string{"index.html"}}).NewRequestHandler()
+	h := (&FS{Root: dir, IndexNames: []string{"index.html"}, CacheDuration: time.Hour}).NewRequestHandler()
 	var ctx RequestCtx
 	var req Request
 	req.SetRequestURI("/docs/")
