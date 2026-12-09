@@ -2328,21 +2328,31 @@ func TestFSDirectoryWithStaleCompressedCopy(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		stale string
+		link  bool
 		paths []string
 	}{
 		{name: "file redirect first", stale: gz, paths: []string{"/docs", "/docs/", "/docs"}},
 		{name: "file index first", stale: gz, paths: []string{"/docs/", "/docs"}},
 		{name: "directory redirect first", stale: gz + "/old.txt", paths: []string{"/docs", "/docs/", "/docs"}},
 		{name: "directory index first", stale: gz + "/old.txt", paths: []string{"/docs/", "/docs"}},
+		{name: "outside link redirect first", link: true, paths: []string{"/docs", "/docs/", "/docs"}},
+		{name: "outside link index first", link: true, paths: []string{"/docs/", "/docs"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			dir := t.TempDir()
-			fsRootTestWriteFiles(t, dir, map[string][]byte{
-				"docs/index.html": []byte(strings.Repeat("<p>docs</p>", 200)),
-				tc.stale:          AppendGzipBytes(nil, []byte("old file")),
-			})
+			files := map[string][]byte{"docs/index.html": []byte(strings.Repeat("<p>docs</p>", 200))}
+			if tc.stale != "" {
+				files[tc.stale] = AppendGzipBytes(nil, []byte("old file"))
+			}
+			fsRootTestWriteFiles(t, dir, files)
+			// FS cannot open a link that leaves Root.
+			if tc.link {
+				if err := os.Symlink(t.TempDir(), filepath.Join(dir, gz)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			h := (&FS{Root: dir, Compress: true, IndexNames: []string{"index.html"}}).NewRequestHandler()
 			for _, path := range tc.paths {
 				want := StatusFound
