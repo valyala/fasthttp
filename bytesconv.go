@@ -416,7 +416,18 @@ var errInvalidQvalue = errors.New("invalid qvalue: expecting 0 or 1 with at most
 // so the result is always in the range [0, 1]. Unlike ParseUfloat it rejects
 // values such as "1.5", "0.1234", "+0.5", "1_000" or "1e-1". On error it
 // returns -1.
+//
+// As a compatibility exception to the grammar, a leading point followed by one
+// to three digits (for example ".2") is accepted and read as 0.2, because some
+// clients send it: OpenJDK 8 sends "*/*; q=.2" in its default Accept header.
 func ParseQvalue(buf []byte) (float64, error) {
+	if len(buf) > 1 && buf[0] == '.' {
+		// ".d", ".dd" or ".ddd" is read as "0.d", "0.dd" or "0.ddd".
+		if len(buf) > 4 {
+			return -1, errInvalidQvalue
+		}
+		return parseQvalueFraction(buf[1:], 0)
+	}
 	if len(buf) == 0 || len(buf) > 5 || (buf[0] != '0' && buf[0] != '1') {
 		return -1, errInvalidQvalue
 	}
@@ -427,16 +438,22 @@ func ParseQvalue(buf []byte) (float64, error) {
 	if buf[1] != '.' {
 		return -1, errInvalidQvalue
 	}
-	frac, scale := 0, 1000
-	for _, c := range buf[2:] {
+	return parseQvalueFraction(buf[2:], whole)
+}
+
+// parseQvalueFraction returns whole plus the digits in frac read as a decimal
+// fraction of at most three digits. A whole part of 1 allows only zeros.
+func parseQvalueFraction(frac []byte, whole int) (float64, error) {
+	val, scale := 0, 1000
+	for _, c := range frac {
 		scale /= 10
 		d := int(c) - '0'
 		if d < 0 || d > 9 || (whole == 1 && d != 0) {
 			return -1, errInvalidQvalue
 		}
-		frac += d * scale
+		val += d * scale
 	}
-	return float64(whole) + float64(frac)/1000, nil
+	return float64(whole) + float64(val)/1000, nil
 }
 
 var (
