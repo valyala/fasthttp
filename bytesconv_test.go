@@ -558,6 +558,12 @@ func TestParseQvalueSuccess(t *testing.T) {
 		{"1.0", 1},
 		{"1.00", 1},
 		{"1.000", 1},
+		{".2", 0.2},
+		{".5", 0.5},
+		{".05", 0.05},
+		{".123", 0.123},
+		{".0", 0},
+		{".000", 0},
 	} {
 		got, err := ParseQvalue([]byte(tc.in))
 		if err != nil {
@@ -575,8 +581,12 @@ func TestParseQvalueError(t *testing.T) {
 	for _, in := range []string{
 		"",
 		".",
-		".5",
 		"2",
+		".1234",
+		".-1",
+		".5 ",
+		"..5",
+		".a",
 		"1.5",
 		"1.001",
 		"1.0001",
