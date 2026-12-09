@@ -2324,20 +2324,24 @@ func TestFSDirectoryTrimmedSlash(t *testing.T) {
 func TestFSDirectoryWithStaleCompressedCopy(t *testing.T) {
 	t.Parallel()
 
+	gz := "docs" + FSCompressedFileSuffixes["gzip"]
 	for _, tc := range []struct {
 		name  string
+		stale string
 		paths []string
 	}{
-		{name: "redirect first", paths: []string{"/docs", "/docs/", "/docs"}},
-		{name: "index first", paths: []string{"/docs/", "/docs"}},
+		{name: "file redirect first", stale: gz, paths: []string{"/docs", "/docs/", "/docs"}},
+		{name: "file index first", stale: gz, paths: []string{"/docs/", "/docs"}},
+		{name: "directory redirect first", stale: gz + "/old.txt", paths: []string{"/docs", "/docs/", "/docs"}},
+		{name: "directory index first", stale: gz + "/old.txt", paths: []string{"/docs/", "/docs"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			dir := t.TempDir()
 			fsRootTestWriteFiles(t, dir, map[string][]byte{
-				"docs/index.html":                         []byte(strings.Repeat("<p>docs</p>", 200)),
-				"docs" + FSCompressedFileSuffixes["gzip"]: AppendGzipBytes(nil, []byte("old file")),
+				"docs/index.html": []byte(strings.Repeat("<p>docs</p>", 200)),
+				tc.stale:          AppendGzipBytes(nil, []byte("old file")),
 			})
 			h := (&FS{Root: dir, Compress: true, IndexNames: []string{"index.html"}}).NewRequestHandler()
 			for _, path := range tc.paths {

@@ -2495,6 +2495,9 @@ func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding 
 	if fileInfo.IsDir() {
 		_ = f.Close()
 		if mustCompress {
+			if info, err := fs.Stat(h.filesystem, filePathOriginal); err == nil && info.IsDir() {
+				return nil, errDirIndexRequired
+			}
 			return nil, fmt.Errorf("directory with unexpected suffix found: %q: suffix: %q",
 				filePath, h.compressedFileSuffixes[fileEncoding])
 		}
