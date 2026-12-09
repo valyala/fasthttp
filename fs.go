@@ -2507,6 +2507,11 @@ func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding 
 			_ = f.Close()
 			return nil, fmt.Errorf("cannot obtain info for original file %q: %w", filePathOriginal, err)
 		}
+		// A directory replaced the file this is a compressed copy of.
+		if fileInfoOriginal.IsDir() {
+			_ = f.Close()
+			return nil, errDirIndexRequired
+		}
 
 		// Only re-create the compressed file if there was more than a second between the mod times.
 		// On macOS the gzip seems to truncate the nanoseconds in the mod time causing the original file

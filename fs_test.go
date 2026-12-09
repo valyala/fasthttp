@@ -2319,6 +2319,40 @@ func TestFSDirectoryTrimmedSlash(t *testing.T) {
 	}
 }
 
+// TestFSDirectoryWithStaleCompressedCopy checks that the compressed copy of a
+// file that a directory replaced doesn't stand in for the directory.
+func TestFSDirectoryWithStaleCompressedCopy(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		paths []string
+	}{
+		{name: "redirect first", paths: []string{"/docs", "/docs/", "/docs"}},
+		{name: "index first", paths: []string{"/docs/", "/docs"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			fsRootTestWriteFiles(t, dir, map[string][]byte{
+				"docs/index.html":                         []byte(strings.Repeat("<p>docs</p>", 200)),
+				"docs" + FSCompressedFileSuffixes["gzip"]: AppendGzipBytes(nil, []byte("old file")),
+			})
+			h := (&FS{Root: dir, Compress: true, IndexNames: []string{"index.html"}}).NewRequestHandler()
+			for _, path := range tc.paths {
+				want := StatusFound
+				if strings.HasSuffix(path, "/") {
+					want = StatusOK
+				}
+				if resp := fsRootTestGet(t, h, path, "gzip", ""); resp.status != want {
+					t.Fatalf("%s: unexpected status code %d. Expecting %d", path, resp.status, want)
+				}
+			}
+		})
+	}
+}
+
 // countingFS counts Open calls, to tell a cache hit from a reopened file.
 type countingFS struct {
 	iofs.FS
