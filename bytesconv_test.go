@@ -537,6 +537,76 @@ func TestParseUfloatSuccess(t *testing.T) {
 	testParseUfloatSuccess(t, "0x1p-2", 0.25)
 }
 
+func TestParseQvalueSuccess(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		in   string
+		want float64
+	}{
+		{"0", 0},
+		{"0.", 0},
+		{"0.0", 0},
+		{"0.000", 0},
+		{"0.5", 0.5},
+		{"0.8", 0.8},
+		{"0.05", 0.05},
+		{"0.123", 0.123},
+		{"0.999", 0.999},
+		{"1", 1},
+		{"1.", 1},
+		{"1.0", 1},
+		{"1.00", 1},
+		{"1.000", 1},
+	} {
+		got, err := ParseQvalue([]byte(tc.in))
+		if err != nil {
+			t.Fatalf("unexpected error when parsing %q: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("unexpected value when parsing %q: %v. Expected %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestParseQvalueError(t *testing.T) {
+	t.Parallel()
+
+	for _, in := range []string{
+		"",
+		".",
+		".5",
+		"2",
+		"1.5",
+		"1.001",
+		"1.0001",
+		"0.1234",
+		"0.0000",
+		"00.5",
+		"+0.5",
+		"-0.5",
+		"1_000",
+		"1e-1",
+		"0x1p-2",
+		"0.5 ",
+		" 0.5",
+		"0.5a",
+		"0,5",
+		"0.-1",
+		"nan",
+		"inf",
+		"1.5e0",
+	} {
+		got, err := ParseQvalue([]byte(in))
+		if err == nil {
+			t.Fatalf("expecting error when parsing %q. obtained %v", in, got)
+		}
+		if got != -1 {
+			t.Fatalf("expecting -1 instead of %v when parsing %q", got, in)
+		}
+	}
+}
+
 func TestParseUfloatError(t *testing.T) {
 	t.Parallel()
 
