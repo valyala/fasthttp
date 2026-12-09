@@ -1644,6 +1644,12 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 				mustCompress = false
 				ff, err = h.openFSFile(filePath, mustCompress, fileEncoding)
 			}
+			// A directory Open refuses is still one: ask Stat like the slash branch.
+			if err != nil && !errors.Is(err, errDirIndexRequired) && !errors.Is(err, fs.ErrNotExist) {
+				if info, statErr := fs.Stat(h.filesystem, filePath); statErr == nil && info.IsDir() {
+					err = errDirIndexRequired
+				}
+			}
 		}
 
 		if errors.Is(err, errDirIndexRequired) {
@@ -2477,10 +2483,6 @@ func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding 
 		if mustCompress && errors.Is(err, fs.ErrNotExist) {
 			return h.compressAndOpenFSFile(filePathOriginal, fileEncoding)
 		}
-		// A compressed path that cannot be opened does not hide a directory.
-		if mustCompress && h.isDir(filePathOriginal) {
-			return nil, errDirIndexRequired
-		}
 
 		// If the file is not found and the path is empty, let's return errDirIndexRequired error.
 		if filePath == "" && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrInvalid)) {
@@ -2499,9 +2501,6 @@ func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding 
 	if fileInfo.IsDir() {
 		_ = f.Close()
 		if mustCompress {
-			if h.isDir(filePathOriginal) {
-				return nil, errDirIndexRequired
-			}
 			return nil, fmt.Errorf("directory with unexpected suffix found: %q: suffix: %q",
 				filePath, h.compressedFileSuffixes[fileEncoding])
 		}
@@ -2537,11 +2536,6 @@ func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding 
 	}
 
 	return h.newFSFile(f, fileInfo, mustCompress, filePath, fileEncoding)
-}
-
-func (h *fsHandler) isDir(path string) bool {
-	info, err := fs.Stat(h.filesystem, path)
-	return err == nil && info.IsDir()
 }
 
 func (h *fsHandler) newFSFile(f fs.File, fileInfo fs.FileInfo, compressed bool, filePath, fileEncoding string) (*fsFile, error) {

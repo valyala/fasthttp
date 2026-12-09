@@ -2319,30 +2319,36 @@ func TestFSDirectoryTrimmedSlash(t *testing.T) {
 	}
 }
 
-// TestFSDirectoryWithStaleCompressedCopy checks that the compressed copy of a
-// file that a directory replaced doesn't stand in for the directory.
-func TestFSDirectoryWithStaleCompressedCopy(t *testing.T) {
+// TestFSDirectoryRedirectInBothOrders checks that /docs is redirected whether
+// or not /docs/ was served first.
+func TestFSDirectoryRedirectInBothOrders(t *testing.T) {
 	t.Parallel()
 
 	gz := "docs" + FSCompressedFileSuffixes["gzip"]
 	for _, tc := range []struct {
-		name  string
-		stale string
-		link  bool
-		paths []string
+		name     string
+		stale    string
+		encoding string
+		link     bool
+		denied   bool
 	}{
-		{name: "file redirect first", stale: gz, paths: []string{"/docs", "/docs/", "/docs"}},
-		{name: "file index first", stale: gz, paths: []string{"/docs/", "/docs"}},
-		{name: "directory redirect first", stale: gz + "/old.txt", paths: []string{"/docs", "/docs/", "/docs"}},
-		{name: "directory index first", stale: gz + "/old.txt", paths: []string{"/docs/", "/docs"}},
-		{name: "outside link redirect first", link: true, paths: []string{"/docs", "/docs/", "/docs"}},
-		{name: "outside link index first", link: true, paths: []string{"/docs/", "/docs"}},
+		{name: "stale compressed file", stale: gz, encoding: "gzip"},
+		{name: "compressed path is a directory", stale: gz + "/old.txt", encoding: "gzip"},
+		{name: "compressed path links out of Root", link: true, encoding: "gzip"},
+		{name: "directory that cannot be opened", denied: true},
+		{name: "gzip directory that cannot be opened", denied: true, encoding: "gzip"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
+			if tc.link && runtime.GOOS == "windows" {
+				t.Skip("creating symlinks needs extra privileges on Windows")
+			}
 			dir := t.TempDir()
-			files := map[string][]byte{"docs/index.html": []byte(strings.Repeat("<p>docs</p>", 200))}
+			files := map[string][]byte{
+				"docs/index.html": []byte(strings.Repeat("<p>docs</p>", 200)),
+				"notes.txt":       []byte("notes"),
+			}
 			if tc.stale != "" {
 				files[tc.stale] = AppendGzipBytes(nil, []byte("old file"))
 			}
@@ -2353,18 +2359,45 @@ func TestFSDirectoryWithStaleCompressedCopy(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			h := (&FS{Root: dir, Compress: true, IndexNames: []string{"index.html"}}).NewRequestHandler()
-			for _, path := range tc.paths {
+			fs := &FS{Root: dir, Compress: true, IndexNames: []string{"index.html"}}
+			if tc.denied {
+				dirFS, ok := os.DirFS(dir).(iofs.StatFS)
+				if !ok {
+					t.Fatal("os.DirFS does not implement fs.StatFS")
+				}
+				fs = &FS{FS: deniedFS{dirFS}, Compress: true, IndexNames: []string{"index.html"}}
+			}
+			h := fs.NewRequestHandler()
+			// A redirect caches nothing, so the last /docs sees /docs/ served first.
+			for _, path := range []string{"/docs", "/docs/", "/docs"} {
 				want := StatusFound
 				if strings.HasSuffix(path, "/") {
 					want = StatusOK
 				}
-				if resp := fsRootTestGet(t, h, path, "gzip", ""); resp.status != want {
+				if resp := fsRootTestGet(t, h, path, tc.encoding, ""); resp.status != want {
 					t.Fatalf("%s: unexpected status code %d. Expecting %d", path, resp.status, want)
+				}
+			}
+			// A file that cannot be opened is not taken for a directory.
+			if tc.denied {
+				if resp := fsRootTestGet(t, h, "/notes.txt", tc.encoding, ""); resp.status != StatusNotFound {
+					t.Fatalf("/notes.txt: unexpected status code %d. Expecting %d", resp.status, StatusNotFound)
 				}
 			}
 		})
 	}
+}
+
+// deniedFS refuses to open docs and notes.txt but still stats them.
+type deniedFS struct {
+	iofs.StatFS
+}
+
+func (d deniedFS) Open(name string) (iofs.File, error) {
+	if name == "docs" || name == "notes.txt" {
+		return nil, &iofs.PathError{Op: "open", Path: name, Err: iofs.ErrPermission}
+	}
+	return d.StatFS.Open(name)
 }
 
 // countingFS counts Open calls, to tell a cache hit from a reopened file.
