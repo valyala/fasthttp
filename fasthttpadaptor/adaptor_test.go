@@ -1963,6 +1963,29 @@ func TestResponseControllerDeadlines(t *testing.T) {
 	}
 }
 
+func TestResponseControllerDeadlinesAfterInit(t *testing.T) {
+	t.Parallel()
+
+	var req fasthttp.Request
+	req.SetRequestURI("http://example.com/")
+	var ctx fasthttp.RequestCtx
+	ctx.Init(&req, nil, nil)
+
+	var readErr, writeErr error
+	h := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		rc := http.NewResponseController(w)
+		readErr = rc.SetReadDeadline(time.Time{})
+		writeErr = rc.SetWriteDeadline(time.Time{})
+	})
+	h(&ctx)
+	if !errors.Is(readErr, http.ErrNotSupported) {
+		t.Errorf("SetReadDeadline: got %v, want http.ErrNotSupported", readErr)
+	}
+	if !errors.Is(writeErr, http.ErrNotSupported) {
+		t.Errorf("SetWriteDeadline: got %v, want http.ErrNotSupported", writeErr)
+	}
+}
+
 func TestResponseControllerStreamingWriteDeadlineOverride(t *testing.T) {
 	t.Parallel()
 

@@ -732,7 +732,11 @@ func (w *writer) SetReadDeadline(deadline time.Time) error {
 	if w.ctx == nil {
 		return fasthttp.ErrNilConnection
 	}
-	return w.ctx.SetReadDeadline(deadline)
+	err := w.ctx.SetReadDeadline(deadline)
+	if err == fasthttp.ErrNilConnection {
+		return http.ErrNotSupported
+	}
+	return err
 }
 
 // SetWriteDeadline sets the write deadline on the underlying connection.
@@ -743,5 +747,9 @@ func (w *writer) SetWriteDeadline(deadline time.Time) error {
 	if w.ctx == nil {
 		return fasthttp.ErrNilConnection
 	}
-	return w.ctx.SetWriteDeadline(deadline)
+	err := w.ctx.SetWriteDeadline(deadline)
+	if err == fasthttp.ErrNilConnection {
+		return http.ErrNotSupported
+	}
+	return err
 }
