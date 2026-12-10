@@ -282,8 +282,10 @@ type proxyInfo struct {
 func addrAndAuth(pu *url.URL, authCache *sync.Map) (proxyAddr, auth string) {
 	// Only the host is dialed: a proxy URL may end in a path, most often the
 	// trailing slash of http://proxy:8080/. Without a port, dial port 80, as
-	// net/http does for an http:// proxy URL.
-	portMissing := pu.Port() == ""
+	// net/http does for an http:// proxy URL. A host that ends in a colon has
+	// an empty or invalid port (httpproxy turns http://proxy:abc into the host
+	// "http:"), so it is dialed as it is and the dial fails.
+	portMissing := pu.Port() == "" && !strings.HasSuffix(pu.Host, ":")
 	if pu.User == nil && !portMissing {
 		return pu.Host, ""
 	}
