@@ -610,9 +610,10 @@ func TestHTTPProxyURLWithInvalidPort(t *testing.T) {
 	t.Parallel()
 
 	// httpproxy parses "http://proxy.example.com:abc" again with another
-	// http:// prefix, which gives the host "http:". A proxy address with an
+	// http:// prefix, which gives the host "http:", and "/proxy" as
+	// "http:///proxy", which has no host. A proxy address with no host or an
 	// empty or invalid port fails to dial without a lookup.
-	for _, proxy := range []string{"http://proxy.example.com:abc", "http://127.0.0.1:"} {
+	for _, proxy := range []string{"http://proxy.example.com:abc", "http://127.0.0.1:", "/proxy"} {
 		resolver := &countingResolver{}
 		d := getDialer(proxy, proxy, "")
 		d.Resolver = resolver
