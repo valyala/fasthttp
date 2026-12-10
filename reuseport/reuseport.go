@@ -1,4 +1,4 @@
-//go:build !windows && !aix && !solaris
+//go:build !windows && !aix && !solaris && !plan9
 
 // Package reuseport provides TCP net.Listener with SO_REUSEPORT support.
 //
