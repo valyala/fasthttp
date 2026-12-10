@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/reuseport"
 )
 
 // noopChildProducer returns a CommandProducer that re-execs the test binary
@@ -275,7 +276,18 @@ func TestListenAndServeStubChildPath(t *testing.T) {
 			}
 
 			addr := "127.0.0.1:0"
-			if err := tc.run(t, p, addr); err != nil {
+			err := tc.run(t, p, addr)
+			if runtime.GOOS == "plan9" {
+				// Plan 9 doesn't support SO_REUSEPORT, so no listener is created.
+				if _, ok := errors.AsType[*reuseport.ErrNoReusePort](err); !ok {
+					t.Fatalf("%s: expected *reuseport.ErrNoReusePort, got %v", tc.name, err)
+				}
+				if got != (call{}) {
+					t.Fatalf("%s: serve callback ran: %+v", tc.name, got)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("%s: %v", tc.name, err)
 			}
 			t.Cleanup(func() {

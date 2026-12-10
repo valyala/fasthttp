@@ -13,8 +13,7 @@ func TestListenNoReusePort(t *testing.T) {
 		ln.Close()
 		t.Fatal("expected no listener")
 	}
-	var errNoReusePort *ErrNoReusePort
-	if !errors.As(err, &errNoReusePort) {
+	if _, ok := errors.AsType[*ErrNoReusePort](err); !ok {
 		t.Fatalf("expected *ErrNoReusePort, got %v", err)
 	}
 }
