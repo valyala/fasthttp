@@ -1624,6 +1624,8 @@ func hasAcceptEncodingValue(b, acceptEncoding []byte) bool {
 
 // hasZeroQualityValue reports whether the given Accept-Encoding member
 // parameters contain a q=0 weight, which marks the coding as not acceptable.
+// A weight ParseQvalue rejects (for example "q=00") is ignored, so the
+// coding stays acceptable.
 func hasZeroQualityValue(params []byte) bool {
 	for len(params) > 0 {
 		var param []byte
@@ -1632,15 +1634,11 @@ func hasZeroQualityValue(params []byte) bool {
 		if len(param) < 2 || param[0]|0x20 != 'q' || param[1] != '=' {
 			continue
 		}
-		qvalue := param[2:]
-		if len(qvalue) == 0 || qvalue[0] != '0' {
+		q, err := ParseQvalue(param[2:])
+		if err != nil {
 			return false
 		}
-		qvalue = qvalue[1:]
-		if len(qvalue) > 0 && qvalue[0] == '.' {
-			qvalue = qvalue[1:]
-		}
-		return len(qvalue) <= 3 && len(bytes.Trim(qvalue, "0")) == 0
+		return q == 0
 	}
 	return false
 }
