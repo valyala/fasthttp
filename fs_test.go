@@ -3822,3 +3822,47 @@ func TestFSCompressedFileSuffixesWithoutZstd(t *testing.T) {
 		t.Fatal("FS wrote its own compressed copy instead of using the .gz suffix")
 	}
 }
+
+func TestFSCompressedFileSuffixesGlobalWithoutZstd(t *testing.T) {
+	// Not parallel: it changes the global FSCompressedFileSuffixes.
+	saved := FSCompressedFileSuffixes
+	FSCompressedFileSuffixes = map[string]string{
+		"gzip": ".fasthttp.gz",
+		"br":   ".fasthttp.br",
+	}
+	defer func() { FSCompressedFileSuffixes = saved }()
+
+	dir := t.TempDir()
+	original := []byte(strings.Repeat("original file content ", 100))
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := &FS{
+		Root:         dir,
+		Compress:     true,
+		CompressZstd: true,
+		CompressedFileSuffixes: map[string]string{
+			"gzip": ".fasthttp.gz",
+			"br":   ".fasthttp.br",
+			"zstd": ".fasthttp.zst",
+		},
+	}
+	h := fs.NewRequestHandler()
+
+	var ctx RequestCtx
+	ctx.Request.SetRequestURI("/a.txt")
+	ctx.Request.Header.Set(HeaderAcceptEncoding, "zstd")
+	h(&ctx)
+
+	if ce := string(ctx.Response.Header.ContentEncoding()); ce != "zstd" {
+		t.Fatalf("unexpected Content-Encoding %q", ce)
+	}
+	body, err := ctx.Response.BodyUnzstd()
+	if err != nil {
+		t.Fatalf("cannot decompress the zstd response: %v", err)
+	}
+	if !bytes.Equal(body, original) {
+		t.Fatalf("decompressed body differs from a.txt")
+	}
+}
