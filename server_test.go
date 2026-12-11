@@ -9737,6 +9737,17 @@ func TestRequestCtxDeadlines(t *testing.T) {
 		t.Fatalf("expected ErrNilConnection, got %v", err)
 	}
 
+	ctx.Init(&Request{}, nil, nil)
+	if err := ctx.Conn().SetDeadline(d); !errors.Is(err, ErrNilConnection) {
+		t.Fatalf("SetDeadline after Init: got %v, want ErrNilConnection", err)
+	}
+	if err := ctx.SetReadDeadline(d); !errors.Is(err, ErrNilConnection) {
+		t.Fatalf("SetReadDeadline after Init: got %v, want ErrNilConnection", err)
+	}
+	if err := ctx.SetWriteDeadline(d); !errors.Is(err, ErrNilConnection) {
+		t.Fatalf("SetWriteDeadline after Init: got %v, want ErrNilConnection", err)
+	}
+
 	// When connection is present
 	rw := &readWriter{}
 	ctx.c = rw

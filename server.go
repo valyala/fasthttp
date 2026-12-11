@@ -25,7 +25,7 @@ var errNoCertOrKeyProvided = errors.New("cert or key has not provided")
 // Deprecated: ErrAlreadyServing is never returned from Serve. See issue #633.
 var ErrAlreadyServing = errors.New("fasthttp: server is already serving connections")
 
-// ErrNilConnection is returned when attempting to set deadlines on a nil connection.
+// ErrNilConnection is returned when attempting to set deadlines without an underlying connection.
 var ErrNilConnection = errors.New("fasthttp: nil connection")
 
 // ErrDeadlineUpdatesDisabled is returned when attempting to set deadlines on a RequestCtx
@@ -3598,8 +3598,6 @@ var fakeServer = func() *Server {
 }()
 
 type fakeAddrer struct {
-	net.Conn
-
 	laddr net.Addr
 	raddr net.Addr
 }
@@ -3610,6 +3608,18 @@ func (fa *fakeAddrer) RemoteAddr() net.Addr {
 
 func (fa *fakeAddrer) LocalAddr() net.Addr {
 	return fa.laddr
+}
+
+func (*fakeAddrer) SetDeadline(time.Time) error {
+	return ErrNilConnection
+}
+
+func (*fakeAddrer) SetReadDeadline(time.Time) error {
+	return ErrNilConnection
+}
+
+func (*fakeAddrer) SetWriteDeadline(time.Time) error {
+	return ErrNilConnection
 }
 
 func (fa *fakeAddrer) Read(p []byte) (int, error) {
