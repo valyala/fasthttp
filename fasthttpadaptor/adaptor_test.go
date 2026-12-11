@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/valyala/fasthttp"
@@ -310,6 +311,76 @@ func TestHijack(t *testing.T) {
 	case <-clientCh:
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
+	}
+}
+
+func TestHijackRequestContextLifetime(t *testing.T) {
+	for _, path := range []string{"handoff", "connection-close", "deadline-error", "canceled"} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var closed bool
+				value := &closeTrackingReader{closed: &closed}
+				closeConn := make(chan struct{})
+				checkContext := make(chan struct{})
+				handler := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requestContext := r.Context()
+					conn, _, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					<-closeConn
+					_ = conn.Close()
+					<-checkContext
+					if got := requestContext.Value("key"); got != value || closed {
+						t.Errorf("context value = %v, closed = %v before ServeHTTP returned", got, closed)
+					}
+				})
+				s := &fasthttp.Server{
+					NoDefaultDate: true,
+					Handler: func(ctx *fasthttp.RequestCtx) {
+						ctx.SetUserValue("key", value)
+						handler(ctx)
+						switch path {
+						case "connection-close":
+							ctx.HijackSetNoResponse(false)
+							ctx.Response.SetConnectionClose()
+						case "deadline-error":
+							// Clearing the deadline during handoff will fail.
+							_ = ctx.Conn().Close()
+						case "canceled":
+							ctx.Hijack(nil)
+						}
+					},
+				}
+				client, server := net.Pipe()
+				defer client.Close()
+				served := make(chan error, 1)
+				go func() { served <- s.ServeConn(server) }()
+				if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				if path == "connection-close" || path == "canceled" {
+					if _, err := io.Copy(io.Discard, client); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var wantErr error
+				if path == "deadline-error" {
+					wantErr = io.ErrClosedPipe
+				}
+				if err := <-served; !errors.Is(err, wantErr) {
+					t.Fatalf("ServeConn returned %v, want %v", err, wantErr)
+				}
+				close(closeConn)
+				synctest.Wait() // Let connection cleanup finish while ServeHTTP is still running.
+				close(checkContext)
+				synctest.Wait()
+				if !closed {
+					t.Error("context value still open after ServeHTTP returned")
+				}
+			})
+		})
 	}
 }
 
