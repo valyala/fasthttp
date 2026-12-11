@@ -223,6 +223,104 @@ func TestUserDataResetCloserAddsItselfBack(t *testing.T) {
 	}
 }
 
+func TestUserDataResetCloserResetsValues(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	var calls int
+	var lateClosed bool
+	req.SetUserValue("a", userValueCloseFunc(func() {
+		calls++
+		req.RemoveUserValue("a")
+		req.ResetUserValues()
+		// These reuse the slots the outer Reset hasn't reached yet.
+		req.SetUserValue("fresh", 42)
+		req.SetUserValue("late", userValueCloseFunc(func() {
+			lateClosed = true
+		}))
+		if got := req.UserValue("fresh"); got != 42 {
+			t.Errorf("UserValue(fresh) = %v, want 42", got)
+		}
+	}))
+	req.SetUserValue("b", 1)
+	req.Reset()
+	if calls != 1 {
+		t.Fatalf("Close called %d times, want 1", calls)
+	}
+	// The nested reset closed the original values. Like any value stored
+	// while Reset runs, the later ones are dropped without being closed.
+	if lateClosed {
+		t.Fatal("Reset closed a value stored after the nested reset")
+	}
+	for _, key := range []string{"b", "fresh", "late"} {
+		if got := req.UserValue(key); got != nil {
+			t.Fatalf("UserValue(%q) = %v after Reset", key, got)
+		}
+	}
+}
+
+func TestUserDataResetCloserRecoversNestedReset(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	var calls [3]int
+	req.SetUserValue("a", userValueCloseFunc(func() {
+		calls[0]++
+		req.RemoveUserValue("a")
+		defer func() {
+			if r := recover(); r != "b" {
+				t.Errorf("recovered %v, want b", r)
+			}
+		}()
+		req.ResetUserValues()
+	}))
+	req.SetUserValue("b", userValueCloseFunc(func() {
+		calls[1]++
+		req.RemoveUserValue("b")
+		panic("b")
+	}))
+	// The nested reset didn't reach c, so the outer Reset closes it.
+	req.SetUserValue("c", userValueCloseFunc(func() {
+		calls[2]++
+		req.RemoveUserValue("c")
+	}))
+	req.Reset()
+	if calls != [3]int{1, 1, 1} {
+		t.Fatalf("Close calls %v, want [1 1 1]", calls)
+	}
+	for _, key := range []string{"a", "b", "c"} {
+		if got := req.UserValue(key); got != nil {
+			t.Fatalf("UserValue(%q) = %v after Reset", key, got)
+		}
+	}
+}
+
+func TestUserDataResetHidesClosedValues(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	req.SetUserValue("a", userValueCloseFunc(func() {}))
+	// A value stored under a closed key is dropped with the closed one.
+	req.SetUserValue("b", userValueCloseFunc(func() {
+		req.SetUserValue("b", "fresh")
+	}))
+	req.SetUserValue("c", userValueCloseFunc(func() {
+		for _, key := range []string{"a", "b"} {
+			if got := req.UserValue(key); got != nil {
+				t.Errorf("UserValue(%q) = %v after Reset closed it", key, got)
+			}
+		}
+		var keys []any
+		req.VisitUserValuesAll(func(key, _ any) {
+			keys = append(keys, key)
+		})
+		if !reflect.DeepEqual(keys, []any{"c"}) {
+			t.Errorf("visited keys %v, want [c]", keys)
+		}
+	}))
+	req.Reset()
+}
+
 func TestUserDataResetCloserRemovesBeforeNilKey(t *testing.T) {
 	t.Parallel()
 
