@@ -7,7 +7,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -504,6 +506,36 @@ func TestHTTPProxyURLWithPath(t *testing.T) {
 	}
 }
 
+func TestHTTPProxyURLWithoutPort(t *testing.T) {
+	t.Parallel()
+
+	// net/http dials port 80 for an http:// proxy URL without a port, and
+	// HTTP_PROXY is often set that way.
+	tests := []struct {
+		proxy string
+		addr  string
+	}{
+		{"http://127.0.0.1", "127.0.0.1:80"},
+		{"http://127.0.0.1/", "127.0.0.1:80"},
+		{"http://127.0.0.1:", "127.0.0.1:"},
+		{"http://user:pass@proxy.example.com", "proxy.example.com:80"},
+		{"http://[::1]", "[::1]:80"},
+		{"http://proxy.example.com:3128", "proxy.example.com:3128"},
+	}
+	for _, tt := range tests {
+		pu, err := url.Parse(tt.proxy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Without and with the auth cache of dial functions that pick the proxy per dial.
+		for _, authCache := range []*sync.Map{nil, {}} {
+			if addr, _ := addrAndAuth(pu, authCache); addr != tt.addr {
+				t.Errorf("proxy %q: dialing %q, want %q", tt.proxy, addr, tt.addr)
+			}
+		}
+	}
+}
+
 func TestProxyDialerConstructorsReturnErroringDialFunc(t *testing.T) {
 	t.Setenv("HTTP_PROXY", "socket6://127.0.0.1:8080")
 	t.Setenv("HTTPS_PROXY", "socket6://127.0.0.1:8080")
@@ -598,6 +630,40 @@ func startProxyServer(t *testing.T, ports []string, counts []atomic.Int64) (lns 
 		}()
 	}
 	return lns
+}
+
+func TestHTTPProxyURLWithInvalidPort(t *testing.T) {
+	t.Parallel()
+
+	// httpproxy parses "http://proxy.example.com:abc" again with another
+	// http:// prefix, which gives the host "http:", and "/proxy" as
+	// "http:///proxy", which has no host. A proxy address with no host or an
+	// empty or invalid port fails to dial without a lookup.
+	for _, proxy := range []string{"http://proxy.example.com:abc", "http://127.0.0.1:", "/proxy"} {
+		resolver := &countingResolver{}
+		d := getDialer(proxy, proxy, "")
+		d.Resolver = resolver
+		dialFunc, err := d.GetDialFunc(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dialFunc("example.com:80"); err == nil {
+			t.Errorf("proxy %q: expected a dial error", proxy)
+		}
+		if n := resolver.lookups.Load(); n != 0 {
+			t.Errorf("proxy %q: expected no lookup, got %d", proxy, n)
+		}
+	}
+}
+
+// countingResolver counts lookups and fails them.
+type countingResolver struct {
+	lookups atomic.Int64
+}
+
+func (r *countingResolver) LookupIPAddr(_ context.Context, _ string) ([]net.IPAddr, error) {
+	r.lookups.Add(1)
+	return nil, errDirectDial
 }
 
 var errDirectDial = errors.New("direct dial")
