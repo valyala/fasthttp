@@ -220,6 +220,7 @@ func TestListenAndServeStubChildPath(t *testing.T) {
 	t.Cleanup(func() { runtime.GOMAXPROCS(prevGOMAXPROCS) })
 
 	type call struct {
+		called   bool
 		listener bool
 		certFile string
 		keyFile  string
@@ -235,21 +236,21 @@ func TestListenAndServeStubChildPath(t *testing.T) {
 		{
 			name:     "listen and serve",
 			run:      func(_ *testing.T, p *Prefork, addr string) error { return p.ListenAndServe(addr) },
-			expected: call{listener: true},
+			expected: call{called: true, listener: true},
 		},
 		{
 			name: "listen and serve tls",
 			run: func(_ *testing.T, p *Prefork, addr string) error {
 				return p.ListenAndServeTLS(addr, "./key", "./cert")
 			},
-			expected: call{listener: true, certFile: "./cert", keyFile: "./key"},
+			expected: call{called: true, listener: true, certFile: "./cert", keyFile: "./key"},
 		},
 		{
 			name: "listen and serve tls embed",
 			run: func(_ *testing.T, p *Prefork, addr string) error {
 				return p.ListenAndServeTLSEmbed(addr, []byte("certPEM"), []byte("keyPEM"))
 			},
-			expected: call{listener: true, certData: "certPEM", keyData: "keyPEM"},
+			expected: call{called: true, listener: true, certData: "certPEM", keyData: "keyPEM"},
 		},
 	}
 
@@ -259,16 +260,19 @@ func TestListenAndServeStubChildPath(t *testing.T) {
 			p := New(&fasthttp.Server{})
 			p.Reuseport = true
 			p.ServeFunc = func(ln net.Listener) error {
+				got.called = true
 				got.listener = ln != nil
 				return nil
 			}
 			p.ServeTLSFunc = func(ln net.Listener, certFile, keyFile string) error {
+				got.called = true
 				got.listener = ln != nil
 				got.certFile = certFile
 				got.keyFile = keyFile
 				return nil
 			}
 			p.ServeTLSEmbedFunc = func(ln net.Listener, certData, keyData []byte) error {
+				got.called = true
 				got.listener = ln != nil
 				got.certData = string(certData)
 				got.keyData = string(keyData)
@@ -282,7 +286,7 @@ func TestListenAndServeStubChildPath(t *testing.T) {
 				if _, ok := errors.AsType[*reuseport.ErrNoReusePort](err); !ok {
 					t.Fatalf("%s: expected *reuseport.ErrNoReusePort, got %v", tc.name, err)
 				}
-				if got != (call{}) {
+				if got.called {
 					t.Fatalf("%s: serve callback ran: %+v", tc.name, got)
 				}
 				return
