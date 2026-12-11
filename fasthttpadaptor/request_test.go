@@ -47,6 +47,36 @@ func TestConvertRequestPreservesDuplicateHeaders(t *testing.T) {
 	}
 }
 
+func TestConvertRequestClose(t *testing.T) {
+	var r http.Request
+	for _, tc := range []struct {
+		proto, connection string
+		wantClose         bool
+	}{
+		{"HTTP/1.1", "TE, close", true},
+		{"HTTP/1.1", "", false},
+		{"HTTP/1.0", "", true},
+		{"HTTP/1.0", "keep-alive", false},
+	} {
+		raw := "GET / " + tc.proto + "\r\nHost: example.com\r\n"
+		if tc.connection != "" {
+			raw += "Connection: " + tc.connection + "\r\n"
+		}
+		var ctx fasthttp.RequestCtx
+		if err := ctx.Request.Read(bufio.NewReader(strings.NewReader(raw + "\r\n"))); err != nil {
+			t.Fatal(err)
+		}
+		for _, forServer := range []bool{true, false} {
+			if err := ConvertRequest(&ctx, &r, forServer); err != nil {
+				t.Fatal(err)
+			}
+			if r.Close != tc.wantClose {
+				t.Errorf("%s Connection %q, forServer=%t: Close = %t, want %t", tc.proto, tc.connection, forServer, r.Close, tc.wantClose)
+			}
+		}
+	}
+}
+
 func TestConvertRequestTarget(t *testing.T) {
 	for _, tc := range []struct {
 		method, target, host, path, query string

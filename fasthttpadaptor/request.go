@@ -71,6 +71,7 @@ func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) e
 		}
 	}
 	r.ContentLength = int64(len(body))
+	r.Close = ctx.Request.ConnectionClose()
 	r.RemoteAddr = ctx.RemoteAddr().String()
 	r.Host = b2s(ctx.Host())
 	r.TLS = ctx.TLSConnectionState()
