@@ -322,12 +322,20 @@ func TestHijackRequestContextLifetime(t *testing.T) {
 				value := &closeTrackingReader{closed: &closed}
 				closeConn := make(chan struct{})
 				checkContext := make(chan struct{})
+				var servedCtx *fasthttp.RequestCtx
 				handler := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					requestContext := r.Context()
+					if got := requestContext.Value(RequestCtxKey); got != servedCtx {
+						t.Errorf("RequestCtxKey = %v before Hijack, want the RequestCtx", got)
+					}
 					conn, _, err := http.NewResponseController(w).Hijack()
 					if err != nil {
 						t.Error(err)
 						return
+					}
+					// The server may reuse the RequestCtx from here on.
+					if got := requestContext.Value(RequestCtxKey); got != nil {
+						t.Errorf("RequestCtxKey = %v after Hijack, want nil", got)
 					}
 					<-closeConn
 					_ = conn.Close()
@@ -339,6 +347,7 @@ func TestHijackRequestContextLifetime(t *testing.T) {
 				s := &fasthttp.Server{
 					NoDefaultDate: true,
 					Handler: func(ctx *fasthttp.RequestCtx) {
+						servedCtx = ctx
 						ctx.SetUserValue("key", value)
 						handler(ctx)
 						switch path {
