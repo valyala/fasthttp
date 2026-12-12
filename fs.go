@@ -693,6 +693,7 @@ func (fs *FS) initRequestHandler() {
 	if compressedFileSuffixes["br"] == compressedFileSuffixes["gzip"] ||
 		compressedFileSuffixes["br"] == compressedFileSuffixes["zstd"] ||
 		compressedFileSuffixes["gzip"] == compressedFileSuffixes["zstd"] {
+		clear(compressedFileSuffixes)
 		maps.Copy(compressedFileSuffixes, FSCompressedFileSuffixes)
 	}
 

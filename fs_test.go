@@ -3866,3 +3866,36 @@ func TestFSCompressedFileSuffixesGlobalWithoutZstd(t *testing.T) {
 		t.Fatalf("decompressed body differs from a.txt")
 	}
 }
+
+func TestFSCompressedFileSuffixesCollisionDropsExtraKeys(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "document.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// gzip and br collide, so the defaults replace the whole map,
+	// including the unknown "other" key.
+	fs := &FS{
+		Root:               dir,
+		GenerateIndexPages: true,
+		CompressedFileSuffixes: map[string]string{
+			"gzip":  ".gz",
+			"br":    ".gz",
+			"other": ".txt",
+		},
+	}
+	h := fs.NewRequestHandler()
+
+	var ctx RequestCtx
+	ctx.Request.SetRequestURI("/")
+	h(&ctx)
+
+	if sc := ctx.Response.StatusCode(); sc != StatusOK {
+		t.Fatalf("unexpected status code %d", sc)
+	}
+	if !bytes.Contains(ctx.Response.Body(), []byte("document.txt")) {
+		t.Fatalf("document.txt missing from the directory index:\n%s", ctx.Response.Body())
+	}
+}
