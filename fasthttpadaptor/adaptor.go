@@ -34,6 +34,8 @@ import (
 //   - Request bodies are fully buffered via ctx.PostBody() before invoking the
 //     adapted handler, even when StreamRequestBody is enabled. As a result,
 //     http.ResponseController.SetReadDeadline cannot control upload read timeouts.
+//   - Hijack after Flush returns http.ErrNotSupported because the server
+//     has already taken over the response stream.
 //
 // So it is advisable using this function only for quick net/http -> fasthttp
 // switching. Then manually convert net/http handlers to fasthttp handlers
@@ -57,6 +59,8 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 //   - Request bodies are fully buffered via ctx.PostBody() before invoking the
 //     adapted handler, even when StreamRequestBody is enabled. As a result,
 //     http.ResponseController.SetReadDeadline cannot control upload read timeouts.
+//   - Hijack after Flush returns http.ErrNotSupported because the server
+//     has already taken over the response stream.
 //
 // The http.Request uses a wrapper around the fasthttp request context.
 // After Hijack, the adapted handler keeps the request's current context values.
@@ -534,6 +538,11 @@ func (c *wrappedConn) Close() (err error) {
 }
 
 func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	// After Flush the server may already be writing the response or
+	// recycling the RequestCtx. Leave the stream and the context alone.
+	if w.pw != nil {
+		return nil, nil, http.ErrNotSupported
+	}
 	if !w.hijacked.CompareAndSwap(false, true) {
 		return nil, nil, http.ErrHijacked
 	}

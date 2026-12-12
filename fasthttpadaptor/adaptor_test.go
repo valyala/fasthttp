@@ -572,6 +572,38 @@ func TestFlushHandlerClosed(t *testing.T) {
 	}
 }
 
+func TestHijackAfterFlush(t *testing.T) {
+	t.Parallel()
+
+	s := &fasthttp.Server{Handler: NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		rc := http.NewResponseController(w)
+		if err := rc.Flush(); err != nil {
+			t.Error(err)
+			return
+		}
+		conn, rw, err := rc.Hijack()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if conn != nil || rw != nil || !errors.Is(err, http.ErrNotSupported) {
+			t.Errorf("Hijack after Flush = (%v, %v, %v), want (nil, nil, ErrNotSupported)", conn, rw, err)
+			return
+		}
+		// A failed hijack must leave the response stream writable.
+		_, _ = io.WriteString(w, "still streaming")
+	})}
+	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
+	go s.Serve(ln) //nolint:errcheck
+
+	req := httptest.NewRequest("GET", "/", http.NoBody)
+	req.Close = true
+	body, err := sendRequest(ln, req, 5*time.Second)
+	if err != nil || string(body) != "still streaming" {
+		t.Fatalf("unexpected response %q, error %v", body, err)
+	}
+}
+
 func TestHijackFlush(t *testing.T) {
 	t.Parallel()
 
