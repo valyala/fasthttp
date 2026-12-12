@@ -1454,8 +1454,8 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		if string(parsed.Body()) != bodyContent {
 			t.Errorf("expected body %q, got %q", bodyContent, parsed.Body())
 		}
-		if string(parsed.Header.Peek("X-Checksum")) != "abc123" {
-			t.Errorf("expected trailer value abc123, got %q", parsed.Header.Peek("X-Checksum"))
+		if string(parsed.Header.PeekTrailer("X-Checksum")) != "abc123" {
+			t.Errorf("expected trailer value abc123, got %q", parsed.Header.PeekTrailer("X-Checksum"))
 		}
 	})
 
@@ -1587,8 +1587,8 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		if string(parsed.Body()) != bodyContent {
 			t.Errorf("expected body %q, got %q", bodyContent, parsed.Body())
 		}
-		if string(parsed.Header.Peek("X-Checksum")) != "abc123" {
-			t.Errorf("expected trailer value abc123, got %q", parsed.Header.Peek("X-Checksum"))
+		if string(parsed.Header.PeekTrailer("X-Checksum")) != "abc123" {
+			t.Errorf("expected trailer value abc123, got %q", parsed.Header.PeekTrailer("X-Checksum"))
 		}
 	})
 
@@ -1627,8 +1627,8 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		if string(parsed.Body()) != "data" {
 			t.Errorf("expected body data, got %q", parsed.Body())
 		}
-		if string(parsed.Header.Peek("X-Final")) != "done" {
-			t.Errorf("expected trailer value done, got %q", parsed.Header.Peek("X-Final"))
+		if string(parsed.Header.PeekTrailer("X-Final")) != "done" {
+			t.Errorf("expected trailer value done, got %q", parsed.Header.PeekTrailer("X-Final"))
 		}
 	})
 
@@ -1651,8 +1651,8 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		if string(req.Body()) != "data" {
 			t.Errorf("expected body data, got %q", req.Body())
 		}
-		if string(req.Header.Peek("X-Final")) != "done" {
-			t.Errorf("expected trailer value done, got %q", req.Header.Peek("X-Final"))
+		if string(req.Header.PeekTrailer("X-Final")) != "done" {
+			t.Errorf("expected trailer value done, got %q", req.Header.PeekTrailer("X-Final"))
 		}
 
 		var buf bytes.Buffer
@@ -1671,8 +1671,8 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		if string(parsed.Body()) != "data" {
 			t.Errorf("expected body data, got %q", parsed.Body())
 		}
-		if string(parsed.Header.Peek("X-Final")) != "done" {
-			t.Errorf("expected trailer value done, got %q", parsed.Header.Peek("X-Final"))
+		if string(parsed.Header.PeekTrailer("X-Final")) != "done" {
+			t.Errorf("expected trailer value done, got %q", parsed.Header.PeekTrailer("X-Final"))
 		}
 	})
 

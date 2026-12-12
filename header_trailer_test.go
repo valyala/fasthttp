@@ -78,10 +78,18 @@ func TestHeaderPeekTrailer(t *testing.T) {
 			if got := string(tc.header.Peek("X-Mixed")); got != "upfront" {
 				t.Fatalf("Peek(X-Mixed) = %q, want upfront", got)
 			}
-			values := tc.header.PeekAll("X-Mixed")
-			if len(values) != 3 || string(values[0]) != "upfront" ||
-				string(values[1]) != "one" || string(values[2]) != "two" {
-				t.Fatalf("PeekAll(X-Mixed) = %q, want [upfront one two]", values)
+			// A request's PeekAll reads the header section only; a
+			// response's also returns its trailers.
+			want := []string{"upfront", "one", "two"}
+			if tc.name == "request" {
+				want = want[:1]
+			}
+			var values []string
+			for _, v := range tc.header.PeekAll("X-Mixed") {
+				values = append(values, string(v))
+			}
+			if !reflect.DeepEqual(values, want) {
+				t.Fatalf("PeekAll(X-Mixed) = %q, want %q", values, want)
 			}
 		})
 	}
@@ -216,4 +224,122 @@ func BenchmarkHeaderPeekTrailer(b *testing.B) {
 			h.PeekAllTrailer("x-trailer")
 		}
 	})
+}
+
+// A received trailer is chosen by the sender of the body, so it must not
+// stand in for a header a proxy in front of the server deleted.
+func TestRequestTrailerDoesNotFillHeaderGetters(t *testing.T) {
+	t.Parallel()
+
+	for _, announce := range []string{"", "Trailer: Remote-User, User-Agent, Referer, Accept-Encoding\r\n"} {
+		s := &Server{Handler: func(ctx *RequestCtx) {
+			h := &ctx.Request.Header
+			if v := h.Peek("Remote-User"); v != nil {
+				t.Errorf("announce %q: Peek(Remote-User) = %q", announce, v)
+			}
+			if v := h.PeekAll("Remote-User"); len(v) != 0 {
+				t.Errorf("announce %q: PeekAll(Remote-User) = %q", announce, v)
+			}
+			if v := h.UserAgent(); len(v) != 0 {
+				t.Errorf("announce %q: UserAgent() = %q", announce, v)
+			}
+			if v := h.Referer(); len(v) != 0 {
+				t.Errorf("announce %q: Referer() = %q", announce, v)
+			}
+			if h.HasAcceptEncoding("gzip") {
+				t.Errorf("announce %q: HasAcceptEncoding(gzip) = true", announce)
+			}
+			if v := string(h.PeekTrailer("Remote-User")); v != "admin" {
+				t.Errorf("announce %q: PeekTrailer(Remote-User) = %q, want admin", announce, v)
+			}
+			var cp RequestHeader
+			h.CopyTo(&cp)
+			if v := cp.Peek("Remote-User"); v != nil {
+				t.Errorf("announce %q: copy Peek(Remote-User) = %q", announce, v)
+			}
+			// Dropping the announcement must not turn trailers into headers.
+			h.Del(HeaderTrailer)
+			if v := h.Peek("Remote-User"); v != nil {
+				t.Errorf("announce %q: after Del(Trailer) Peek(Remote-User) = %q", announce, v)
+			}
+			if v := h.UserAgent(); len(v) != 0 {
+				t.Errorf("announce %q: after Del(Trailer) UserAgent() = %q", announce, v)
+			}
+		}}
+		rw := &readWriter{}
+		rw.r.WriteString("POST / HTTP/1.1\r\nHost: a\r\n" + announce + "Transfer-Encoding: chunked\r\n\r\n" +
+			"1\r\nx\r\n0\r\nRemote-User: admin\r\nUser-Agent: ua\r\nReferer: r\r\nAccept-Encoding: gzip\r\n\r\n")
+		if err := s.ServeConn(rw); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(rw.w.String(), "HTTP/1.1 200 OK") {
+			t.Fatalf("announce %q: response %q", announce, rw.w.String())
+		}
+	}
+}
+
+// Reset forgets that trailers were received, so a reused request reads back
+// a trailer set locally under an announced name.
+func TestRequestTrailerReceivedReset(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	if err := req.Read(bufio.NewReader(strings.NewReader("POST / HTTP/1.1\r\nHost: a\r\n" +
+		"Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\nX-T: wire\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if v := req.Header.Peek("X-T"); v != nil {
+		t.Fatalf("Peek(X-T) = %q, want nil", v)
+	}
+	req.Reset()
+	if err := req.Header.SetTrailer("X-T"); err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-T", "local")
+	if v := string(req.Header.Peek("X-T")); v != "local" {
+		t.Fatalf("Peek(X-T) after Reset = %q, want local", v)
+	}
+}
+
+func TestRequestMixedTrailerValues(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	if err := h.ReadTrailer(bufio.NewReader(strings.NewReader("X-Mixed: wire\r\nX-Only: wire\r\nX-Set: wire\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	h.Add("X-Mixed", "local")
+	h.Set("X-Set", "replacement")
+	if got := h.PeekAllTrailer("X-Mixed"); len(got) != 2 || string(got[0]) != "wire" || string(got[1]) != "local" {
+		t.Fatalf("PeekAllTrailer(X-Mixed) = %q", got)
+	}
+	check := func(h *RequestHeader) {
+		t.Helper()
+		if got := h.Peek("X-Only"); got != nil {
+			t.Fatalf("Peek(X-Only) = %q", got)
+		}
+		if got := string(h.Peek("X-Mixed")); got != "local" {
+			t.Fatalf("Peek(X-Mixed) = %q", got)
+		}
+		if got := h.PeekAll("X-Mixed"); len(got) != 1 || string(got[0]) != "local" {
+			t.Fatalf("PeekAll(X-Mixed) = %q", got)
+		}
+		if got := string(h.Peek("X-Set")); got != "replacement" {
+			t.Fatalf("Peek(X-Set) = %q", got)
+		}
+	}
+	check(&h)
+	var cp RequestHeader
+	h.CopyTo(&cp)
+	check(&cp)
+	cp.Del(HeaderTrailer)
+	check(&cp)
+	if err := h.SetTrailer("X-New"); err != nil {
+		t.Fatal(err)
+	}
+	check(&h)
+	h.Set("X-New", "new")
+	if got := string(h.Peek("X-New")); got != "new" {
+		t.Fatalf("Peek(X-New) = %q", got)
+	}
 }

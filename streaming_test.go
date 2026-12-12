@@ -177,7 +177,7 @@ Trailer: Foo, Bar
 			}
 
 			for k, v := range expectedTrailer {
-				r := ctx.Request.Header.Peek(k)
+				r := ctx.Request.Header.PeekTrailer(k)
 				if string(r) != v {
 					t.Errorf("unexpected trailer %q. Expecting %q. Got %q", k, v, r)
 				}

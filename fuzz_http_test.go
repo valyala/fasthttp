@@ -353,7 +353,7 @@ func FuzzBodyStream(f *testing.F) {
 						}
 						got = bytes.Clone(req.Body())
 					}
-					trailer = bytes.Clone(req.Header.Peek("X-Fuzz-Trailer"))
+					trailer = bytes.Clone(req.Header.PeekTrailer("X-Fuzz-Trailer"))
 					req.Reset()
 				}
 				if truncated {
