@@ -58,7 +58,10 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 //     adapted handler, even when StreamRequestBody is enabled. As a result,
 //     http.ResponseController.SetReadDeadline cannot control upload read timeouts.
 //
-// The http.Request uses a wrapper around the fasthttp request context.
+// The request's Context wraps the RequestCtx rather than being it: a type
+// assertion to *fasthttp.RequestCtx fails, while Value reads the user values
+// set on the RequestCtx, and the RequestCtx itself under RequestCtxKey until
+// Hijack. Deadline, Done and Err are the RequestCtx's.
 // After Hijack, the adapted handler keeps the request's current context values.
 // Ownership of values implementing io.Closer moves to ServeHTTP. They are
 // removed from the fasthttp request and closed when ServeHTTP returns.
@@ -355,6 +358,20 @@ const (
 	modeAborted
 )
 
+// RequestCtxKey is a context key. It can be used in net/http handlers adapted
+// by NewFastHTTPHandler with Context.Value to access the *fasthttp.RequestCtx
+// the request is served on, until the request is hijacked. The server may
+// reuse the RequestCtx from then on, so Value returns nil instead.
+var RequestCtxKey = &contextKey{"fasthttp-request-ctx"}
+
+// contextKey is a value for use with context.WithValue. It's used as
+// a pointer so it fits in an interface{} without allocation.
+type contextKey struct {
+	name string
+}
+
+func (k *contextKey) String() string { return "fasthttpadaptor context value " + k.name }
+
 // Keep contexts derived before Hijack pointing at the same set of values.
 type handlerContext struct {
 	context.Context //nolint:containedctx // Delegate deadlines and cancellation while overriding Value.
@@ -368,6 +385,10 @@ func (c *handlerContext) Value(key any) any {
 	defer c.mu.RUnlock()
 	if c.detached != nil {
 		return c.detached.Value(key)
+	}
+	if key == RequestCtxKey {
+		// The RequestCtx the writer was acquired with.
+		return c.Context
 	}
 	return c.Context.Value(key)
 }
