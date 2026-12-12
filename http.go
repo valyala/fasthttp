@@ -821,6 +821,9 @@ func (req *Request) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
 	switch {
 	case len(ce) == 0:
 		return req.Body(), nil
+	case len(req.Body()) == 0:
+		// An empty body has nothing to decode.
+		return req.Body(), nil
 	case caseInsensitiveCompare(ce, strDeflate):
 		return req.BodyInflateWithLimit(maxBodySize)
 	case caseInsensitiveCompare(ce, strGzip):
@@ -863,6 +866,10 @@ func (resp *Response) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error)
 	ce := resp.Header.ContentEncoding()
 	switch {
 	case len(ce) == 0:
+		return resp.Body(), nil
+	case len(resp.Body()) == 0:
+		// An empty body has nothing to decode. The response to a HEAD
+		// request carries the Content-Encoding of a GET but no body.
 		return resp.Body(), nil
 	case caseInsensitiveCompare(ce, strDeflate):
 		return resp.BodyInflateWithLimit(maxBodySize)
