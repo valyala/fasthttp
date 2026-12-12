@@ -47,6 +47,42 @@ func TestConvertRequestPreservesDuplicateHeaders(t *testing.T) {
 	}
 }
 
+func TestConvertRequestStringsSurviveReuse(t *testing.T) {
+	var ctx fasthttp.RequestCtx
+	read := func(raw string) {
+		t.Helper()
+		ctx.Request.Reset()
+		if err := ctx.Request.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	read("POST /one?q=one HTTP/1.1\r\nHost: one.example\r\nAuthorization: first\r\nContent-Length: 0\r\n\r\n")
+	var r http.Request
+	if err := ConvertRequest(&ctx, &r, true); err != nil {
+		t.Fatal(err)
+	}
+
+	authorization := r.Header.Get("Authorization")
+
+	// Reuse the same buffers for a different request.
+	read("HEAD /two?q=two HTTP/1.0\r\nHost: two.example\r\nX-Other: other\r\n\r\n")
+	_ = ctx.Host()
+
+	if r.Method != "POST" || r.Proto != "HTTP/1.1" || r.Host != "one.example" {
+		t.Errorf("method %q, protocol %q, host %q", r.Method, r.Proto, r.Host)
+	}
+	if r.RequestURI != "/one?q=one" || r.URL.Path != "/one" || r.URL.RawQuery != "q=one" {
+		t.Errorf("request URI %q, URL %q", r.RequestURI, r.URL)
+	}
+	if authorization != "first" {
+		t.Errorf("retained Authorization = %q, want first", authorization)
+	}
+	if got := r.Header.Get("Authorization"); got != "first" {
+		t.Errorf("Authorization = %q, want first", got)
+	}
+}
+
 func TestConvertRequestClose(t *testing.T) {
 	var r http.Request
 	for _, tc := range []struct {
