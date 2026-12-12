@@ -10947,6 +10947,30 @@ func TestClientDoTimeout_TLSHandshakeTimeout_ReturnsErrTimeout(t *testing.T) {
 	if elapsed2 >= time.Second {
 		t.Fatalf("expected Client.DoTimeout in ~50ms, took %v", elapsed2)
 	}
+
+	// Legacy Dial consuming the request timeout before TLS handshake starts with longer WriteTimeout.
+	pc3 := fasthttputil.NewPipeConns()
+	defer pc3.Close()
+
+	hc3 := &HostClient{
+		Addr:                      "example.com:443",
+		IsTLS:                     true,
+		WriteTimeout:              time.Second,
+		TLSConfig:                 &tls.Config{InsecureSkipVerify: true},
+		MaxIdemponentCallAttempts: 1,
+		Dial: func(addr string) (net.Conn, error) {
+			time.Sleep(40 * time.Millisecond)
+			return pc3.Conn1(), nil
+		},
+	}
+	var req3 Request
+	var resp3 Response
+	req3.SetRequestURI("https://example.com/tls-timeout-slow-dial")
+
+	err3 := hc3.DoTimeout(&req3, &resp3, 15*time.Millisecond)
+	if !errors.Is(err3, ErrTimeout) {
+		t.Fatalf("expected ErrTimeout when legacy Dial exceeds DoTimeout before TLS handshake, got %v (%T)", err3, err3)
+	}
 }
 
 func TestClientDoContext_BlockedLegacyDialWaitsForReturn(t *testing.T) {
@@ -11295,7 +11319,7 @@ func TestHostClientDoContext_TLSGetClientCertificateCancel(t *testing.T) {
 		wantErr      error
 	}{
 		{writeTimeout: 0, wantErr: ErrTimeout},
-		{writeTimeout: time.Second, wantErr: ErrTimeout},
+		{writeTimeout: time.Second, wantErr: ErrTLSHandshakeTimeout},
 		{writeTimeout: 25 * time.Millisecond, wantErr: ErrTLSHandshakeTimeout},
 	} {
 		timeoutClient := &HostClient{

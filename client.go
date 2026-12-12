@@ -2920,9 +2920,6 @@ func dialAddrContext(
 		}
 		conn, err = tlsClientHandshake(ctx, hasCallerCtx, conn, tlsConfig, deadline)
 		if err != nil {
-			if errors.Is(err, ErrTLSHandshakeTimeout) && dialDeadlineWon {
-				return nil, ErrTimeout
-			}
 			return nil, err
 		}
 		return conn, nil
@@ -4323,7 +4320,7 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 	hasCertCallback := hc.TLSConfig != nil && hc.TLSConfig.GetClientCertificate != nil
 	if cc.firstRequest {
 		cc.firstRequest = false
-		if hc.IsTLS && (hc.ReadTimeout > 0 || !writeDeadline.IsZero()) && !(hasCallerCtx || hasCertCallback) {
+		if hc.IsTLS && (hc.ReadTimeout > 0 || !writeDeadline.IsZero()) && !hasCallerCtx && !hasCertCallback {
 			handshakeDeadline := writeDeadline
 			if hc.WriteTimeout == 0 {
 				handshakeDeadline = clientDeadline(deadline, hc.ReadTimeout)
