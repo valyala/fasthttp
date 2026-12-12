@@ -21,6 +21,9 @@ type userData struct {
 	// resetting is set while Reset walks entries by index; Remove then
 	// clears an entry in place instead of moving another one into its slot.
 	resetting bool
+	// resets counts completed Resets, so Reset can tell when a closer reset
+	// the values itself.
+	resets uint32
 }
 
 func (d *userData) Set(key, value any) {
@@ -88,25 +91,40 @@ func (d *userData) Reset() {
 		return
 	}
 	d.mu.Lock()
+	// A closer may reset the values itself. Leave the flag as that reset's
+	// caller had it, also when a Close panics through this Reset.
+	resetting := d.resetting
 	d.resetting = true
+	resets := d.resets
 	defer func() {
-		d.resetting = false
+		d.resetting = resetting
 		d.mu.Unlock()
 	}()
 	// Close may append entries and reallocate the slice. Read the current
 	// slice but only visit the original entries so a closer cannot keep
 	// adding itself back indefinitely.
 	for i, n := 0, len(d.entries); i < n && i < len(d.entries); i++ {
-		if vc, ok := d.entries[i].value.(io.Closer); ok {
-			func() {
-				d.mu.Unlock()
-				defer d.mu.Lock()
-				vc.Close()
-			}()
+		vc, ok := d.entries[i].value.(io.Closer)
+		if !ok {
+			continue
 		}
+		func() {
+			d.mu.Unlock()
+			defer d.mu.Lock()
+			vc.Close()
+		}()
+		if d.resets != resets {
+			// The closer reset the values itself, which closed the rest of
+			// the original entries. Any entries now were stored after that.
+			break
+		}
+		// Retire the slot so later closers can't reach the closed value,
+		// nor a value Close stored under its key, which Reset drops anyway.
+		d.entries[i] = userDataKV{key: removedUserDataKey{}}
 	}
 	clear(d.entries)
 	d.entries = d.entries[:0]
+	d.resets++
 }
 
 func (d *userData) Remove(key any) {
