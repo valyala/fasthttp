@@ -11908,3 +11908,330 @@ func TestHostClientDoContext_DialContextTimeoutError(t *testing.T) {
 		}
 	})
 }
+
+func TestHostClient_TLSHandshakeReadTimeoutWithoutWriteTimeout(t *testing.T) {
+	t.Parallel()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("cannot listen: %v", err)
+	}
+	defer ln.Close()
+
+	var connsMu sync.Mutex
+	var conns []net.Conn
+	defer func() {
+		connsMu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		connsMu.Unlock()
+	}()
+
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		for {
+			c, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			connsMu.Lock()
+			conns = append(conns, c)
+			connsMu.Unlock()
+			go func(conn net.Conn) {
+				buf := make([]byte, 512)
+				for {
+					if _, readErr := conn.Read(buf); readErr != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+	defer func() {
+		_ = ln.Close()
+		<-serverDone
+	}()
+
+	t.Run("Do_GetClientCertificate", func(t *testing.T) {
+		client := &HostClient{
+			Addr:                      ln.Addr().String(),
+			IsTLS:                     true,
+			ReadTimeout:               20 * time.Millisecond,
+			WriteTimeout:              0,
+			MaxIdemponentCallAttempts: 1,
+			TLSConfig: &tls.Config{
+				InsecureSkipVerify: true,
+				GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+					return &tls.Certificate{}, nil
+				},
+			},
+		}
+
+		var req Request
+		var resp Response
+		req.SetRequestURI("https://" + ln.Addr().String() + "/stalled-handshake-cert")
+
+		start := time.Now()
+		err := client.Do(&req, &resp)
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected ErrTimeout, got %v", err)
+		}
+		if elapsed >= 200*time.Millisecond {
+			t.Fatalf("expected ReadTimeout to bound TLS handshake, took %v", elapsed)
+		}
+	})
+
+	t.Run("DoContext_Background", func(t *testing.T) {
+		client := &HostClient{
+			Addr:                      ln.Addr().String(),
+			IsTLS:                     true,
+			ReadTimeout:               20 * time.Millisecond,
+			WriteTimeout:              0,
+			MaxIdemponentCallAttempts: 1,
+			TLSConfig: &tls.Config{
+				InsecureSkipVerify: true,
+			},
+		}
+
+		var req Request
+		var resp Response
+		req.SetRequestURI("https://" + ln.Addr().String() + "/stalled-handshake-ctx-bg")
+
+		start := time.Now()
+		err := client.DoContext(context.Background(), &req, &resp)
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected ErrTimeout, got %v", err)
+		}
+		if elapsed >= 200*time.Millisecond {
+			t.Fatalf("expected ReadTimeout to bound TLS handshake, took %v", elapsed)
+		}
+	})
+
+	t.Run("DoContext_CallerDeadlineWins", func(t *testing.T) {
+		client := &HostClient{
+			Addr:                      ln.Addr().String(),
+			IsTLS:                     true,
+			ReadTimeout:               200 * time.Millisecond,
+			WriteTimeout:              0,
+			MaxIdemponentCallAttempts: 1,
+			TLSConfig: &tls.Config{
+				InsecureSkipVerify: true,
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+		defer cancel()
+
+		var req Request
+		var resp Response
+		req.SetRequestURI("https://" + ln.Addr().String() + "/stalled-handshake-ctx-deadline")
+
+		err := client.DoContext(ctx, &req, &resp)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+	})
+
+	t.Run("DoContext_ReadTimeoutBeatsLongerCallerDeadline", func(t *testing.T) {
+		client := &HostClient{
+			Addr:                      ln.Addr().String(),
+			IsTLS:                     true,
+			ReadTimeout:               20 * time.Millisecond,
+			WriteTimeout:              0,
+			MaxIdemponentCallAttempts: 1,
+			TLSConfig: &tls.Config{
+				InsecureSkipVerify: true,
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+
+		var req Request
+		var resp Response
+		req.SetRequestURI("https://" + ln.Addr().String() + "/stalled-handshake-read-wins")
+
+		err := client.DoContext(ctx, &req, &resp)
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected ErrTimeout, got %v", err)
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("expected caller context to remain active, got %v", ctx.Err())
+		}
+	})
+}
+
+func TestTCPDialer_DialContextSlotTimeoutCallerDeadlineWins(t *testing.T) {
+	t.Parallel()
+
+	d := &TCPDialer{
+		Concurrency:          1,
+		DisableDNSResolution: true,
+	}
+	_, _ = d.DialContext(context.Background(), "127.0.0.1:0")
+
+	d.concurrencyCh <- struct{}{}
+	defer func() { <-d.concurrencyCh }()
+
+	for i := range 20 {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		_, err := d.DialContextTimeout(ctx, "127.0.0.1:1", 200*time.Millisecond)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("iteration %d: expected context.DeadlineExceeded when caller deadline wins, got %v", i, err)
+		}
+		if errors.Is(err, ErrDialTimeout) {
+			t.Fatalf("iteration %d: expected caller deadline error rather than ErrDialTimeout, got %v", i, err)
+		}
+	}
+
+	longCtx, longCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer longCancel()
+	_, err := d.DialContextTimeout(longCtx, "127.0.0.1:1", 10*time.Millisecond)
+	if !errors.Is(err, ErrDialTimeout) {
+		t.Fatalf("expected ErrDialTimeout when dial timeout wins, got %v", err)
+	}
+	if longCtx.Err() != nil {
+		t.Fatalf("expected caller context to remain active, got %v", longCtx.Err())
+	}
+}
+
+func TestHostClient_WantConnCancelClearsContext(t *testing.T) {
+	t.Parallel()
+
+	type ctxKey struct{}
+	payload := make([]byte, 1024)
+
+	releaseInFlight := make(chan struct{})
+	inFlightStarted := make(chan struct{})
+	var dialCount atomic.Int32
+
+	client := &HostClient{
+		Addr:               "example.com:80",
+		MaxConns:           1,
+		MaxConnWaitTimeout: 5 * time.Second,
+		DialContext: func(ctx context.Context, addr string) (net.Conn, error) {
+			if dialCount.Add(1) == 1 {
+				close(inFlightStarted)
+				<-releaseInFlight
+			}
+			c1, c2 := net.Pipe()
+			go func() {
+				var req Request
+				br := bufio.NewReader(c2)
+				_ = req.Read(br)
+				var resp Response
+				resp.SetStatusCode(StatusOK)
+				bw := bufio.NewWriter(c2)
+				_ = resp.Write(bw)
+				_ = bw.Flush()
+				_ = c2.Close()
+			}()
+			return c1, nil
+		},
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		var req Request
+		var resp Response
+		req.SetRequestURI("http://example.com/first")
+		firstDone <- client.Do(&req, &resp)
+	}()
+
+	<-inFlightStarted
+
+	waiter1Done := make(chan error, 1)
+	go func() {
+		var req Request
+		var resp Response
+		req.SetRequestURI("http://example.com/waiter1")
+		waiter1Done <- client.DoContext(context.Background(), &req, &resp)
+	}()
+
+	// Wait until waiter1 is queued at the front of connsWait.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		client.connsLock.Lock()
+		qLen := 0
+		if client.connsWait != nil {
+			qLen = client.connsWait.len()
+		}
+		client.connsLock.Unlock()
+		if qLen >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(releaseInFlight)
+			t.Fatal("timed out waiting for first waiter to queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	waiter2Ctx, cancelWaiter2 := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, payload))
+	waiter2Done := make(chan error, 1)
+	go func() {
+		var req Request
+		var resp Response
+		req.SetRequestURI("http://example.com/waiter2")
+		waiter2Done <- client.DoContext(waiter2Ctx, &req, &resp)
+	}()
+
+	// Wait until waiter2 is queued behind waiter1.
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		client.connsLock.Lock()
+		qLen := 0
+		if client.connsWait != nil {
+			qLen = client.connsWait.len()
+		}
+		client.connsLock.Unlock()
+		if qLen >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancelWaiter2()
+			close(releaseInFlight)
+			t.Fatal("timed out waiting for second waiter to queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	cancelWaiter2()
+	if err := <-waiter2Done; !errors.Is(err, context.Canceled) {
+		close(releaseInFlight)
+		t.Fatalf("expected context.Canceled for waiter2, got %v", err)
+	}
+
+	client.connsLock.Lock()
+	var queued []*wantConn
+	if client.connsWait != nil {
+		queued = append(queued, client.connsWait.head[client.connsWait.headPos:]...)
+		queued = append(queued, client.connsWait.tail...)
+	}
+	client.connsLock.Unlock()
+
+	if len(queued) != 2 {
+		close(releaseInFlight)
+		t.Fatalf("expected 2 waiters in queue (live front + canceled second), got %d", len(queued))
+	}
+	queued[1].mu.Lock()
+	secondCtx := queued[1].ctx
+	queued[1].mu.Unlock()
+	if secondCtx != nil {
+		close(releaseInFlight)
+		t.Fatalf("expected canceled waiter to clear ctx, got %v", secondCtx)
+	}
+
+	close(releaseInFlight)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first request failed: %v", err)
+	}
+	if err := <-waiter1Done; err != nil {
+		t.Fatalf("waiter1 request failed: %v", err)
+	}
+}
