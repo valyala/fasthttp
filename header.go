@@ -799,8 +799,8 @@ type dedicated struct {
 	set   *bool
 }
 
-// setTrailerBytes replaces the announced set. Names it drops return to the
-// header section, names it keeps stay put, names it adds take their values
+// setTrailerBytes replaces the announced set. Local values of dropped names return
+// to the header section, names it keeps stay put, names it adds take their values
 // along. d is the header with dedicated storage that may be announced.
 // trailer may alias bufV, so only bufK serves as scratch here.
 func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
@@ -845,7 +845,7 @@ func (h *RequestHeader) dropRedirectBodyHeaders() {
 	h.contentLength = 0
 	h.contentLengthBytes = h.contentLengthBytes[:0]
 	h.contentType = h.contentType[:0]
-	// Del(HeaderTrailer) would move trailer values into the header section.
+	// Del(HeaderTrailer) would move local trailer values into the header section.
 	h.trailer = h.trailer[:0]
 	h.trailerH = h.trailerH[:0]
 
@@ -867,10 +867,13 @@ fields:
 	h.h = h.h[:n]
 }
 
-// unannounceTrailers forgets the announced set. Values already in the trailer
+// unannounceTrailers forgets the announced set. Local values in the trailer
 // section return to the header section, as before they were announced.
 func (h *header) unannounceTrailers() {
 	for i := range h.trailerH {
+		if h.trailerH[i].receivedTrailer {
+			continue
+		}
 		h.h = appendArgBytes(h.h, h.trailerH[i].key, h.trailerH[i].value, h.trailerH[i].noValue)
 	}
 	h.trailerH = h.trailerH[:0]
@@ -889,7 +892,7 @@ func (h *header) migrateTrailer(d dedicated) {
 	*d.set = false
 }
 
-// restoreTrailer returns a special header's first trailer-section value to
+// restoreTrailer returns a special header's first local trailer value to
 // its own storage, if that is free, before the announcement that put it there
 // is dropped. Any other value, and all of them behind an upfront one, join
 // the header section like any other trailer.
@@ -898,7 +901,7 @@ func (h *header) restoreTrailer(d dedicated) {
 		return
 	}
 	for i := range h.trailerH {
-		if bytes.Equal(h.trailerH[i].key, d.key) {
+		if !h.trailerH[i].receivedTrailer && bytes.Equal(h.trailerH[i].key, d.key) {
 			// The header block leaves out an empty dedicated value; such a
 			// value stays an ordinary header, and so do those behind it.
 			if len(h.trailerH[i].value) != 0 {
@@ -916,7 +919,7 @@ func (h *header) trailerValue(key []byte) []byte {
 	if !h.isTrailerKey(key) {
 		return nil
 	}
-	return peekArgBytes(h.trailerH, key)
+	return h.peekHeaderTrailer(key)
 }
 
 // peekSections returns key's first value, from the header section before the
@@ -927,7 +930,29 @@ func (h *header) peekSections(key []byte) []byte {
 			return h.h[i].value
 		}
 	}
-	return peekArgBytes(h.trailerH, key)
+	return h.peekHeaderTrailer(key)
+}
+
+// peekHeaderTrailer returns the first trailer value for key, skipping
+// received request trailers.
+func (h *header) peekHeaderTrailer(key []byte) []byte {
+	for i := range h.trailerH {
+		kv := &h.trailerH[i]
+		if !kv.receivedTrailer && bytes.Equal(kv.key, key) {
+			return kv.value
+		}
+	}
+	return nil
+}
+
+// appendLocalTrailers appends locally set trailer values for key to h.mulHeader.
+func (h *RequestHeader) appendLocalTrailers(key []byte) {
+	for i := range h.trailerH {
+		kv := &h.trailerH[i]
+		if !kv.receivedTrailer && bytes.Equal(kv.key, key) {
+			h.mulHeader = append(h.mulHeader, kv.value)
+		}
+	}
 }
 
 // addParsedTrailers records the names of a parsed Trailer field; repeated
@@ -1155,10 +1180,11 @@ func delArgAt(args []argsKV, i int) []argsKV {
 	return args[:n]
 }
 
-// moveArgs moves every value stored under key from src to dst, keeping order.
+// moveArgs moves values under key in order. Dropping an announcement
+// discards received request trailers instead of promoting them to headers.
 func moveArgs(src, dst []argsKV, key []byte) ([]argsKV, []argsKV) {
 	for i := range src {
-		if bytes.Equal(src[i].key, key) {
+		if !src[i].receivedTrailer && bytes.Equal(src[i].key, key) {
 			dst = appendArgBytes(dst, src[i].key, src[i].value, src[i].noValue)
 		}
 	}
@@ -1405,6 +1431,8 @@ func (h *RequestHeader) SetHostBytes(host []byte) {
 }
 
 // UserAgent returns User-Agent header value.
+//
+// A received User-Agent trailer is not returned; use PeekTrailer for it.
 func (h *RequestHeader) UserAgent() []byte {
 	if h.disableSpecialHeader {
 		return h.peekSections(strUserAgent)
@@ -1433,6 +1461,8 @@ func (h *RequestHeader) SetUserAgentBytes(userAgent []byte) {
 }
 
 // Referer returns Referer header value.
+//
+// A received Referer trailer is not returned; use PeekTrailer for it.
 func (h *RequestHeader) Referer() []byte {
 	return h.peekSections(strReferer)
 }
@@ -1578,7 +1608,7 @@ func (h *RequestHeader) HasAcceptEncoding(acceptEncoding string) bool {
 }
 
 // HasAcceptEncodingBytes returns true if the header contains
-// the given Accept-Encoding value.
+// the given Accept-Encoding value. A received trailer is not consulted.
 //
 // Parameters after the coding, such as a quality value, are ignored,
 // except that a coding with a quality value of 0 is not acceptable.
@@ -1595,7 +1625,7 @@ func (h *RequestHeader) HasAcceptEncodingBytes(acceptEncoding []byte) bool {
 		}
 		found = true
 	}
-	return !found && hasAcceptEncodingValue(peekArgBytes(h.trailerH, strAcceptEncoding), acceptEncoding)
+	return !found && hasAcceptEncodingValue(h.peekHeaderTrailer(strAcceptEncoding), acceptEncoding)
 }
 
 // hasAcceptEncodingValue reports whether the Accept-Encoding field value b
@@ -2819,6 +2849,9 @@ func (h *ResponseHeader) PeekCanonical(key []byte) []byte {
 
 // Peek returns header value for the given key.
 //
+// Peek never returns received request trailers. Use PeekTrailer for those.
+// If the header is absent, Peek still returns a locally set trailer value.
+//
 // The returned value is valid until the request is released,
 // either though ReleaseRequest or your request handler returning.
 // Do not store references to returned value. Make copies instead.
@@ -2828,6 +2861,8 @@ func (h *RequestHeader) Peek(key string) []byte {
 }
 
 // PeekBytes returns header value for the given key.
+//
+// Like Peek, it does not return received trailers.
 //
 // The returned value is valid until the request is released,
 // either though ReleaseRequest or your request handler returning.
@@ -2907,6 +2942,9 @@ func (h *RequestHeader) peek(key []byte) []byte {
 
 // PeekAll returns all header value for the given key.
 //
+// Like Peek, it does not return received trailers; use PeekAllTrailer for
+// them.
+//
 // The returned value is valid until the request is released,
 // either though ReleaseRequest or your request handler returning.
 // Any future calls to the Peek* will modify the returned value.
@@ -2932,7 +2970,7 @@ func (h *RequestHeader) peekAll(key []byte) [][]byte {
 			h.mulHeader = append(h.mulHeader, h.userAgent)
 		}
 		h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.h, key)
-		h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.trailerH, key)
+		h.appendLocalTrailers(key)
 	case HeaderConnection:
 		origLen := len(h.mulHeader)
 		h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.h, key)
@@ -2957,7 +2995,7 @@ func (h *RequestHeader) peekAll(key []byte) [][]byte {
 		}
 	default:
 		h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.h, key)
-		h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.trailerH, key)
+		h.appendLocalTrailers(key)
 	}
 	return h.mulHeader
 }
@@ -3047,9 +3085,9 @@ func (h *ResponseHeader) PeekKeys() [][]byte {
 
 // PeekTrailer returns the first trailer value for the given key.
 //
-// Unlike Peek, it only searches the trailer section, so an ordinary header
-// with the same name is not returned. Received trailers are available after
-// the chunked body has been read.
+// It only searches the trailer section, so an ordinary header with the same
+// name is not returned. Received trailers are available after the chunked
+// body has been read.
 //
 // The returned value is valid until the request or response is reused or
 // released. Do not store references to it. Make copies instead.
@@ -3171,6 +3209,19 @@ func (h *ResponseHeader) tryRead(r *bufio.Reader, n int) error {
 		return headerError("response", err, errParse, b, h.secureErrorLogMessage)
 	}
 	mustDiscard(r, headersLen)
+	return nil
+}
+
+// ReadTrailer reads request trailers from r. Use PeekTrailer or
+// PeekAllTrailer to access the received values.
+func (h *RequestHeader) ReadTrailer(r *bufio.Reader) error {
+	start := len(h.trailerH)
+	if err := h.header.ReadTrailer(r); err != nil {
+		return err
+	}
+	for i := start; i < len(h.trailerH); i++ {
+		h.trailerH[i].receivedTrailer = true
+	}
 	return nil
 }
 

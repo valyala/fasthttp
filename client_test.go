@@ -5609,7 +5609,7 @@ func TestClientRedirectDropsBodyHeaders(t *testing.T) {
 	s := &Server{
 		Handler: func(ctx *RequestCtx) {
 			if string(ctx.Path()) != "/landing" {
-				if got := string(ctx.Request.Header.Peek("X-Sum")); got != "original" {
+				if got := string(ctx.Request.Header.PeekTrailer("X-Sum")); got != "original" {
 					t.Errorf("original trailer = %q", got)
 				}
 			}

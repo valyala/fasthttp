@@ -50,9 +50,10 @@ type Args struct {
 }
 
 type argsKV struct {
-	key     []byte
-	value   []byte
-	noValue bool
+	key             []byte
+	value           []byte
+	noValue         bool
+	receivedTrailer bool // Parsed request trailers stay out of the header section.
 }
 
 // Reset clears query args.
@@ -415,6 +416,7 @@ func copyArgs(dst, src []argsKV) []argsKV {
 			dstKV.value = append(dstKV.value[:0], srcKV.value...)
 		}
 		dstKV.noValue = srcKV.noValue
+		dstKV.receivedTrailer = srcKV.receivedTrailer
 	}
 	return dst
 }
@@ -452,6 +454,7 @@ func setArg(h []argsKV, key, value string, noValue bool) []argsKV {
 				kv.value = append(kv.value[:0], value...)
 			}
 			kv.noValue = noValue
+			kv.receivedTrailer = false
 			tail := delAllArgs(h[i+1:], b2s(kv.key))
 			return h[:i+1+len(tail)]
 		}
@@ -486,6 +489,7 @@ func appendArgNormalized(args []argsKV, key, value []byte, disableNormalizing bo
 	}
 	kv.value = append(kv.value[:0], value...)
 	kv.noValue = argsHasValue
+	kv.receivedTrailer = false
 	return args
 }
 
@@ -499,6 +503,7 @@ func appendArg(args []argsKV, key, value string, noValue bool) []argsKV {
 		kv.value = append(kv.value[:0], value...)
 	}
 	kv.noValue = noValue
+	kv.receivedTrailer = false
 	return args
 }
 
