@@ -362,15 +362,17 @@ func (d *TCPDialer) dialContext(ctx context.Context, addr string, dualStack bool
 		}
 	})
 	deadline := time.Now().Add(timeout)
+	ctxDeadlineWon := false
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
+		ctxDeadlineWon = true
 	}
 	network := "tcp4"
 	if dualStack {
 		network = "tcp"
 	}
 	if d.DisableDNSResolution {
-		return d.tryDialContext(ctx, network, addr, deadline, d.concurrencyCh)
+		return d.tryDialContext(ctx, network, addr, deadline, ctxDeadlineWon, d.concurrencyCh)
 	}
 	addrs, idx, err := d.getTCPAddrsContext(ctx, addr, dualStack, deadline)
 	if err != nil {
@@ -380,7 +382,7 @@ func (d *TCPDialer) dialContext(ctx context.Context, addr string, dualStack bool
 	var conn net.Conn
 	n := uint32(len(addrs)) // #nosec G115
 	for range n {
-		conn, err = d.tryDialContext(ctx, network, addrs[idx%n].String(), deadline, d.concurrencyCh)
+		conn, err = d.tryDialContext(ctx, network, addrs[idx%n].String(), deadline, ctxDeadlineWon, d.concurrencyCh)
 		if err == nil {
 			return conn, nil
 		}
@@ -397,7 +399,7 @@ func (d *TCPDialer) dialContext(ctx context.Context, addr string, dualStack bool
 
 //nolint:contextcheck
 func (d *TCPDialer) tryDialContext(
-	ctx context.Context, network string, addr string, deadline time.Time, concurrencyCh chan struct{},
+	ctx context.Context, network string, addr string, deadline time.Time, ctxDeadlineWon bool, concurrencyCh chan struct{},
 ) (net.Conn, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -409,6 +411,9 @@ func (d *TCPDialer) tryDialContext(
 	if timeout <= 0 {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if ctxDeadlineWon {
+			return nil, context.DeadlineExceeded
 		}
 		return nil, wrapDialWithUpstream(ErrDialTimeout, addr)
 	}
@@ -431,6 +436,12 @@ func (d *TCPDialer) tryDialContext(
 			}
 			ReleaseTimer(tc)
 			if isTimeout {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if ctxDeadlineWon {
+					return nil, context.DeadlineExceeded
+				}
 				return nil, wrapDialWithUpstream(ErrDialTimeout, addr)
 			}
 		}
