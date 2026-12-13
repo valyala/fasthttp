@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -68,9 +70,11 @@ func FuzzURIPath(f *testing.F) {
 }
 
 func FuzzURIResolveReference(f *testing.F) {
-	for _, ref := range []string{"../Next?Key=Value", "./", "/Other", "?Key=Value", "#Fragment", "//other.example/A", "https://other.example/B"} {
+	for _, ref := range []string{"../Next?Key=Value", "../Next%20Page?Key=%2B#A%20B", "./", "/Other", "?Key=Value", "#Fragment", "//other.example/A", "https://other.example/B"} {
 		f.Add("/Base/Dir/index?old=value", ref)
 	}
+	f.Add("/base", "//[fe80::1%25en0]:8080/a")
+	f.Add("/base", "https://[fe80::1%25ethernet%202]/foo")
 	f.Add("/Base/Dir/index?old=value#before", "?next=2#new")
 	// net/url.String loses the empty authority in "//?" and the empty
 	// fragment in "#". Keep these and adjacent update forms as regression
@@ -96,8 +100,13 @@ func FuzzURIResolveReference(f *testing.F) {
 		// fasthttp treats the former as a host replacement, so exclude that
 		// incompatible case. net/url permits raw control bytes in
 		// fragments, which URI.Parse rejects. Keep the subset explicit.
-		if ref == "" || strings.ContainsAny(basePath+ref, "%\\") || strings.Contains(base.Path, "//") ||
-			strings.Contains(reference.Path, "//") || base.Opaque != "" || reference.Opaque != "" ||
+		escapedPath := strings.ToLower(reference.EscapedPath())
+		hostHasPercent := strings.Contains(reference.Host, "%")
+		if ref == "" || strings.ContainsAny(basePath, "%\\") || strings.Contains(ref, "\\") ||
+			strings.Contains(reference.Path, "\\") || (hostHasPercent && !strings.HasPrefix(reference.Host, "[")) ||
+			strings.Contains(escapedPath, "%2f") || strings.Contains(escapedPath, "%2e") ||
+			strings.Contains(base.Path, "//") || strings.Contains(reference.Path, "//") ||
+			base.Opaque != "" || reference.Opaque != "" ||
 			base.User != nil || reference.User != nil ||
 			strings.IndexFunc(ref, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 ||
 			(strings.HasPrefix(ref, "//") && reference.Host == "") ||
@@ -136,7 +145,16 @@ func FuzzURIResolveReference(f *testing.F) {
 		// syntax that selects a different UpdateBytes branch. Compare decoded
 		// fragments because net/url escapes them when serializing, whereas
 		// fasthttp retains their wire representation.
-		u.UpdateBytes([]byte(ref))
+		if err := u.UpdateBytesErr([]byte(ref)); err != nil {
+			t.Fatalf("resolving %q against %q: %v", ref, base, err)
+		}
+		if hostHasPercent {
+			// Host stores the decoded zone, but FullURI must escape it again.
+			var roundTrip URI
+			if err := roundTrip.Parse(nil, u.FullURI()); err != nil || !bytes.Equal(roundTrip.Host(), u.Host()) {
+				t.Fatalf("host %q became %q after parsing %q: %v", u.Host(), roundTrip.Host(), u.FullURI(), err)
+			}
+		}
 		fragment, fragmentErr := url.PathUnescape(string(u.Hash()))
 		if !bytes.Equal(u.Scheme(), normalized.Scheme()) || !bytes.Equal(u.Host(), normalized.Host()) ||
 			!bytes.Equal(u.Path(), normalized.Path()) || !bytes.Equal(u.QueryString(), normalized.QueryString()) ||
@@ -402,6 +420,9 @@ func FuzzAcceptEncoding(f *testing.F) {
 			f.Add([]byte("codec"), q, mode)
 		}
 	}
+	for _, mode := range []uint8{5, 9, 11, 19, 27, 32, 34, 43} {
+		f.Add([]byte("codec"), uint16(0), mode)
+	}
 	f.Fuzz(func(t *testing.T, data []byte, quality uint16, mode uint8) {
 		if len(data) > 128 {
 			return
@@ -411,17 +432,36 @@ func FuzzAcceptEncoding(f *testing.F) {
 		token := fmt.Sprintf("x%x^codec", data)
 		q := int(quality) % 1001
 		weight := fmt.Sprintf("%d.%03d", q/1000, q%1000)
+		if mode&4 != 0 {
+			weight += "x" // Invalid weights are ignored.
+		}
 		member := strings.ToUpper(token)
 		if mode&1 != 0 {
 			member += " \t; Q=" + weight
 		}
 		wire := "br,\t " + token + "-extra, x" + token + ", " + member + " \t, deflate"
-		want := mode&1 == 0 || q > 0
+		want := mode&1 == 0 || q > 0 || mode&4 != 0
+		if mode&8 != 0 {
+			wire += ", " + token + ";q=0"
+		}
+		if mode&16 != 0 {
+			wire += ", " + token + ";q=.2"
+			want = true
+		}
 		var h RequestHeader
+		name := HeaderAcceptEncoding
+		if mode&32 != 0 {
+			// The name keeps its spelling, but still has to be found.
+			h.DisableNormalizing()
+			name = "accept-Encoding"
+		}
 		if mode&2 == 0 {
-			h.Set(HeaderAcceptEncoding, wire)
-		} else if err := h.Read(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: " + wire + "\r\n\r\n"))); err != nil {
-			t.Fatal(err)
+			h.Set(name, wire)
+		} else {
+			wire = strings.ReplaceAll(wire, ", ", "\r\n"+name+": ")
+			if err := h.Read(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost: example.com\r\n" + name + ": " + wire + "\r\n\r\n"))); err != nil {
+				t.Fatal(err)
+			}
 		}
 		for _, query := range []string{token, strings.ToUpper(token)} {
 			if h.HasAcceptEncoding(query) != want || h.HasAcceptEncodingBytes([]byte(query)) != want {
@@ -505,6 +545,47 @@ func FuzzCookieMaxAge(f *testing.F) {
 		}
 		if err := roundTrip.Parse(c.String()); err != nil || roundTrip.MaxAge() != want || roundTrip.String() != c.String() {
 			t.Fatalf("cookie round trip changed result: %v", err)
+		}
+	})
+}
+
+func FuzzParseIPv4(f *testing.F) {
+	for _, ip := range []string{"0.0.0.0", "255.255.255.255", "001.02.3.004", "1..2.3", "256.0.0.1", "::ffff:1.2.3.4"} {
+		f.Add(ip)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		if len(s) > defaultReadBufferSize {
+			return
+		}
+		// ParseIPv4 only accepts dotted decimal, not IPv4-mapped IPv6.
+		var want net.IP
+		if !strings.Contains(s, ":") {
+			want = net.ParseIP(s)
+		}
+		got, err := ParseIPv4(net.IP{1, 2, 3, 4}, []byte(s))
+		if (err == nil) != (want != nil) || err == nil && (!got.Equal(want) || string(AppendIPv4(nil, got)) != want.String()) {
+			t.Fatalf("ParseIPv4(%q) = %v, %v, want %v", s, got, err, want)
+		}
+	})
+}
+
+func FuzzParseQvalue(f *testing.F) {
+	for _, s := range []string{"0", "1.", "1.000", "1.001", "0.123", ".2", ".", "00", "0.1234", "+0.5", "1e-1"} {
+		f.Add(s)
+	}
+	// RFC 9110 section 12.4.2 plus the documented leading-dot exception.
+	grammar := regexp.MustCompile(`^(0(\.\d{0,3})?|1(\.0{0,3})?|\.\d{1,3})$`)
+	f.Fuzz(func(t *testing.T, s string) {
+		got, err := ParseQvalue([]byte(s))
+		if !grammar.MatchString(s) {
+			if err == nil || got != -1 {
+				t.Fatalf("accepted invalid weight %q: %v, %v", s, got, err)
+			}
+			return
+		}
+		want, parseErr := strconv.ParseFloat(s, 64)
+		if parseErr != nil || err != nil || got != want {
+			t.Fatalf("ParseQvalue(%q) = %v, %v, want %v", s, got, err, want)
 		}
 	})
 }
