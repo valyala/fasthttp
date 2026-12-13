@@ -44,12 +44,15 @@ func FuzzBodyDecompression(f *testing.F) {
 		req.SetBody(data)
 		got, err := req.BodyUncompressedWithLimit(maxSize)
 		got = bytes.Clone(got)
+		if len(data) == 0 && (err != nil || len(got) != 0) {
+			t.Fatalf("%s empty request: %q, %v", encoding, got, err)
+		}
 		if err == nil && len(got) > maxSize {
 			t.Fatalf("%s decoder exceeded limit: %d > %d", encoding, len(got), maxSize)
 		}
 		// Alternate the limits and exercise both public request/response paths.
 		// Valid streams must still decode after a malformed or limited stream.
-		for _, n := range []int{1, len(data) + 1, maxSize, len(data) + 1} {
+		for _, n := range []int{1, max(1, len(data)), maxSize, len(data) + 1} {
 			resp.SetBody(valid)
 			body, decodeErr := resp.BodyUncompressedWithLimit(n)
 			if len(data) > n {

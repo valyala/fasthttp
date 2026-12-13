@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/textproto"
+	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/net/http/httpguts"
@@ -77,6 +80,7 @@ func FuzzRequestFraming(f *testing.F) {
 		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 3\r\n\r\nabc",
 		"POST /?q=new HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 8\r\n\r\nname=new",
 		"POST / HTTP/1.1\r\nHost: example.com\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\nabc",
+		"POST / HTTP/1.1\r\nHost: example.com\r\nExpect: 100-continue\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\na=b",
 		"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nTrailer: X-Fuzz-Trailer\r\n\r\n3;ext=value\r\nabc\r\n0\r\nX-Fuzz-Trailer: done\r\n\r\n",
 		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\nContent-Length: 3\r\n\r\nabc",
 		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
@@ -110,6 +114,10 @@ func FuzzRequestFraming(f *testing.F) {
 			br := fuzzReader(wire, fragment)
 			err := req.ReadLimitBody(br, fuzzBodyLimit)
 			if err == nil && req.MayContinue() {
+				if pass == 1 {
+					// An ExpectHandler can call PostArgs before the body arrives.
+					_ = req.PostArgs()
+				}
 				err = req.ContinueReadBody(br, fuzzBodyLimit)
 			}
 			if req.multipartForm != nil {
@@ -184,6 +192,14 @@ func FuzzResponseFraming(f *testing.F) {
 			return
 		}
 		body, rest, status := bytes.Clone(resp.Body()), fuzzRemaining(t, br), resp.StatusCode()
+		fields := func() [][2]string {
+			var values [][2]string
+			for k, v := range resp.Header.All() {
+				values = append(values, [2]string{string(k), string(v)})
+			}
+			return values
+		}
+		header := fields()
 		// Populate different state before reuse, as a keep-alive client does.
 		resp.SkipBody = false
 		old := "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nX-Stale: header\r\nContent-Length: 3\r\n\r\nold"
@@ -192,7 +208,7 @@ func FuzzResponseFraming(f *testing.F) {
 		}
 		resp.SkipBody = head
 		br = fuzzReader(wire, fragment)
-		if err := resp.ReadLimitBody(br, fuzzBodyLimit); err != nil || status != resp.StatusCode() ||
+		if err := resp.ReadLimitBody(br, fuzzBodyLimit); err != nil || status != resp.StatusCode() || !slices.Equal(header, fields()) ||
 			!bytes.Equal(body, resp.Body()) || !bytes.Equal(rest, fuzzRemaining(t, br)) {
 			t.Fatal("reusing response changed parsing")
 		}
@@ -320,6 +336,23 @@ func FuzzBodyStream(f *testing.F) {
 			}
 			var req Request
 			var resp Response
+			// Check the exact buffered limit and the first byte over it.
+			limit := max(1, len(body))
+			if !truncated && len(body) > 1 {
+				br := fuzzReader(wire, fragment)
+				var err error
+				if response {
+					err = resp.ReadLimitBody(br, limit-1)
+				} else {
+					err = req.ReadLimitBody(br, limit-1)
+					if err == nil && req.MayContinue() {
+						err = req.ContinueReadBody(br, limit-1)
+					}
+				}
+				if !errors.Is(err, ErrBodyTooLarge) {
+					t.Fatalf("over limit body: response=%v chunked=%v err=%v", response, chunked, err)
+				}
+			}
 			for _, streaming := range []bool{false, true} {
 				br := fuzzReader(wire, fragment)
 				var got []byte
@@ -328,7 +361,7 @@ func FuzzBodyStream(f *testing.F) {
 				if response {
 					resp.Reset()
 					resp.StreamBody = streaming
-					err = resp.ReadLimitBody(br, fuzzBodyLimit)
+					err = resp.ReadLimitBody(br, limit)
 					if err == nil && streaming {
 						got, err = fuzzReadBodyStream(t, resp.BodyStream(), readSize)
 					} else {
@@ -347,13 +380,19 @@ func FuzzBodyStream(f *testing.F) {
 							got, err = fuzzReadBodyStream(t, req.BodyStream(), readSize)
 						}
 					} else {
-						err = req.ReadLimitBody(br, fuzzBodyLimit)
+						err = req.ReadLimitBody(br, limit)
 						if err == nil && req.MayContinue() {
-							err = req.ContinueReadBody(br, fuzzBodyLimit)
+							err = req.ContinueReadBody(br, limit)
 						}
 						got = bytes.Clone(req.Body())
 					}
+					if err != nil && (string(req.Header.Host()) != "example.com" || string(req.Header.RequestURI()) != "/stream") {
+						t.Fatalf("lost request header after body read failed: host=%q uri=%q err=%v", req.Header.Host(), req.Header.RequestURI(), err)
+					}
 					trailer = bytes.Clone(req.Header.PeekTrailer("X-Fuzz-Trailer"))
+					if req.Header.Peek("X-Fuzz-Trailer") != nil || len(req.Header.PeekAll("X-Fuzz-Trailer")) != 0 {
+						t.Fatal("request trailer visible in headers")
+					}
 					req.Reset()
 				}
 				if truncated {
@@ -436,4 +475,144 @@ func fuzzCloseBodyStream(t *testing.T, wire []byte, response bool, fragment, rea
 	if err != nil || string(got) != "next" {
 		t.Fatalf("closing/resetting a stream leaked body state: %q err=%v", got, err)
 	}
+}
+
+func FuzzRequestTrailer(f *testing.F) {
+	for mode := range uint8(4) {
+		f.Add("Mixed", "first", mode, uint8(1))
+	}
+	f.Fuzz(func(t *testing.T, name, value string, mode, fragment uint8) {
+		if len(name) > 64 || len(value) > 512 {
+			return
+		}
+		key := "X-Fuzz-" + name
+		if !httpguts.ValidHeaderFieldName(key) || !httpguts.ValidHeaderFieldValue(value) {
+			return
+		}
+		value = strings.Trim(value, " \t")
+		wire := "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n"
+		if mode&1 != 0 {
+			wire += "Trailer: " + key + ", Accept-Encoding\r\n"
+		}
+		collision := mode&2 != 0
+		if collision {
+			wire += key + ": upfront\r\n"
+		}
+		wire += "\r\n1\r\nx\r\n0\r\n" + key + ": " + value + "\r\n" + key + ": second\r\nAccept-Encoding: gzip\r\n\r\n"
+		var req Request
+		defer req.Reset()
+		br := fuzzReader([]byte(wire+fuzzNextRequest), fragment)
+		if err := req.ReadLimitBody(br, fuzzBodyLimit); err != nil {
+			t.Fatal(err)
+		}
+		fuzzCheckNextMessage(t, br, false)
+		var cp RequestHeader
+		req.Header.CopyTo(&cp)
+		for _, h := range []*RequestHeader{&req.Header, &cp} {
+			if h.HasAcceptEncoding("gzip") || h.Peek(HeaderAcceptEncoding) != nil {
+				t.Fatal("received trailer visible as Accept-Encoding")
+			}
+			if got := h.PeekAllTrailer(key); len(got) != 2 || string(got[0]) != value || string(got[1]) != "second" {
+				t.Fatalf("unexpected trailers %q", got)
+			}
+			if got := h.PeekAll(key); collision && (len(got) != 1 || string(got[0]) != "upfront") || !collision && len(got) != 0 {
+				t.Fatalf("unexpected header values %q", got)
+			}
+			h.Del(HeaderTrailer)
+			if h.Peek(HeaderAcceptEncoding) != nil {
+				t.Fatal("removing announcement exposed a trailer")
+			}
+			h.Reset()
+			if h.PeekTrailer(key) != nil || h.Peek(key) != nil {
+				t.Fatal("reset retained header or trailer")
+			}
+		}
+	})
+}
+
+func FuzzHeaderRoundTrip(f *testing.F) {
+	for _, disable := range []bool{false, true} {
+		f.Add("miXed-Case", "one\ttwo", disable)
+		f.Add("foo", "", disable)
+	}
+	f.Fuzz(func(t *testing.T, name, value string, disable bool) {
+		if len(name)+len(value) > 1024 {
+			return
+		}
+		key := "x-" + name
+		if !httpguts.ValidHeaderFieldName(key) || !httpguts.ValidHeaderFieldValue(value) {
+			return
+		}
+		value = strings.Trim(value, " \t")
+		wantKey := key
+		if !disable {
+			wantKey = textproto.CanonicalMIMEHeaderKey(key)
+		}
+		var req, reqCopy RequestHeader
+		var resp, respCopy ResponseHeader
+		req.SetHost("example.com")
+		req.SetRequestURI("/")
+		for _, pair := range []struct {
+			src, dst fuzzHeader
+			copyTo   func()
+		}{
+			{&req, &reqCopy, func() { req.CopyTo(&reqCopy) }},
+			{&resp, &respCopy, func() { resp.CopyTo(&respCopy) }},
+		} {
+			if disable {
+				pair.src.DisableNormalizing()
+			}
+			pair.src.Add(key, value)
+			pair.src.Add(key, "second")
+			pair.copyTo()
+			pair.src.Set(key, "changed")
+			if pair.dst.NormalizingDisabled() != disable {
+				t.Fatal("copy lost normalization setting")
+			}
+			wire := bytes.Clone(pair.dst.Header())
+			if !bytes.Contains(wire, []byte("\r\n"+wantKey+": second\r\n")) {
+				t.Fatalf("wrong key casing in %q", wire)
+			}
+			if err := pair.src.Read(bufio.NewReader(bytes.NewReader(wire))); err != nil {
+				t.Fatal(err)
+			}
+			if got := pair.src.PeekAll(key); len(got) != 2 || string(got[0]) != value || string(got[1]) != "second" {
+				t.Fatalf("round trip changed %q to %q", wire, got)
+			}
+		}
+
+		// With special processing disabled even Host and Content-Type are
+		// ordinary fields. All must yield each occurrence once, in order.
+		req.Reset()
+		if disable {
+			req.DisableNormalizing()
+		}
+		req.DisableSpecialHeader()
+		req.Set(HeaderHost, "example.com")
+		req.Add(key, value)
+		req.Set(HeaderContentType, "text/plain")
+		req.Add(key, "second")
+		req.CopyTo(&reqCopy)
+		if !reqCopy.DisableSpecialHeader() {
+			t.Fatal("copy lost DisableSpecialHeader")
+		}
+		want := [][2]string{{HeaderHost, "example.com"}, {wantKey, value}, {HeaderContentType, "text/plain"}, {wantKey, "second"}}
+		var got [][2]string
+		for k, v := range reqCopy.All() {
+			got = append(got, [2]string{string(k), string(v)})
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("All with special headers disabled: got %q, want %q", got, want)
+		}
+	})
+}
+
+type fuzzHeader interface {
+	DisableNormalizing() bool
+	NormalizingDisabled() bool
+	Add(string, string)
+	Set(string, string)
+	Header() []byte
+	Read(*bufio.Reader) error
+	PeekAll(string) [][]byte
 }

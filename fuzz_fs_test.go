@@ -37,6 +37,7 @@ func FuzzFSPathContainment(f *testing.F) {
 		f.Add(s, uint8(0))
 		f.Add(s, uint8(1))
 		f.Add(s, uint8(2))
+		f.Add(s, uint8(7))
 	}
 	f.Fuzz(func(t *testing.T, target string, mode uint8) {
 		if len(target) > defaultReadBufferSize {
@@ -48,11 +49,13 @@ func FuzzFSPathContainment(f *testing.F) {
 		defer ctx.Response.Reset()
 		ctx.Request.SetRequestURI("http://example.com/" + strings.TrimLeft(target, "/"))
 		files := FS{Root: "public", FS: fuzzContainedFS{t: t}, SkipCache: true}
-		switch mode % 3 {
+		switch mode % 4 {
 		case 1:
 			files.PathRewrite = func(*RequestCtx) []byte { return []byte(target) }
 		case 2:
 			files.PathRewrite = NewPathPrefixStripper(len(target) / 2)
+		case 3:
+			files.PathRewrite = NewPathSlashesStripper(int(mode / 4))
 		}
 		files.NewRequestHandler()(&ctx)
 	})
@@ -77,8 +80,9 @@ func (f fuzzVHostFS) Open(name string) (fs.File, error) {
 }
 
 func FuzzFSVHostIsolation(f *testing.F) {
+	hosts := []string{"example.com", "other.example", ".", "..", `bad\host`, "bad/host", "...", "example.com:8080", "[::1]", "%2e%2e", "a..b"}
 	for _, target := range []string{"/public.txt", "/../other.example/private", "/%252e%252e/private", "/safe/%252e%252e/%252e%252e/private", `/a/..%5c../private`, `/a\..\..\private`, "/%00/private"} {
-		for host := range uint8(5) {
+		for host := range uint8(len(hosts)) {
 			f.Add(target, host, uint8(0))
 		}
 	}
@@ -86,10 +90,9 @@ func FuzzFSVHostIsolation(f *testing.F) {
 		if len(target) > defaultReadBufferSize {
 			return
 		}
-		hosts := []string{"example.com", "other.example", ".", "..", `bad\host`}
 		host := hosts[int(hostMode)%len(hosts)]
 		expectedHost := host
-		if hostMode%uint8(len(hosts)) >= 2 {
+		if strings.ContainsAny(host, `/\`) || strings.Trim(host, ".") == "" {
 			expectedHost = "invalid-host"
 		}
 		var ctx RequestCtx
