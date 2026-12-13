@@ -5901,6 +5901,46 @@ func TestClientRedirectSameSchemeRelative(t *testing.T) {
 	}
 }
 
+func TestClientRedirectIPv6Zone(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ location, target string }{
+		{"/bar", "/bar"},
+		{"baz", "/foo/baz"},
+		{"?q=1", "/foo/bar?q=1"},
+	} {
+		var hosts, requested []string
+		transport := &TransportMock{wrapperFunc: func(_ *HostClient, req *Request, resp *Response) (bool, error) {
+			hosts = append(hosts, string(req.URI().Host()))
+			requested = append(requested, string(req.URI().RequestURI()))
+			if len(requested) == 1 {
+				resp.Header.SetStatusCode(StatusFound)
+				resp.Header.Set(HeaderLocation, tc.location)
+			} else {
+				resp.Header.SetStatusCode(StatusOK)
+			}
+			return false, nil
+		}}
+		c := &Client{Transport: transport}
+
+		req := AcquireRequest()
+		resp := AcquireResponse()
+		req.SetRequestURI("http://[fe80::1%25en0]:8080/foo/bar")
+		if err := c.DoRedirects(req, resp, 1); err != nil {
+			t.Fatalf("unexpected error for location %q: %v", tc.location, err)
+		}
+		if len(requested) != 2 || requested[1] != tc.target {
+			t.Fatalf("unexpected requests %q for location %q. Expecting a redirect to %q", requested, tc.location, tc.target)
+		}
+		// The zone stays in the address the redirect is sent to.
+		if hosts[1] != "[fe80::1%en0]:8080" {
+			t.Fatalf("unexpected host %q for location %q. Expecting %q", hosts[1], tc.location, "[fe80::1%en0]:8080")
+		}
+		ReleaseRequest(req)
+		ReleaseResponse(resp)
+	}
+}
+
 func TestClientRedirectInvalidLocation(t *testing.T) {
 	t.Parallel()
 

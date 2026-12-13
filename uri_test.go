@@ -141,6 +141,49 @@ func TestURIRejectInvalidIPv6(t *testing.T) {
 	}
 }
 
+func TestURIIPv6ZoneRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	// Host keeps the zone unescaped, as the address to dial, while the
+	// uri writes it as "%25", as net/url does, so Parse reads it back.
+	for _, tc := range []struct{ raw, host, full string }{
+		{"http://[fe80::1%25en0]/foo", "[fe80::1%en0]", "http://[fe80::1%25en0]/foo"},
+		{"http://[fe80::1%25en0]:8080/foo?bar#baz", "[fe80::1%en0]:8080", "http://[fe80::1%25en0]:8080/foo?bar#baz"},
+		{"http://[::ffff:192.0.2.1%25en0]/", "[::ffff:192.0.2.1%en0]", "http://[::ffff:192.0.2.1%25en0]/"},
+		{"http://[2001:db8::1]:8080/", "[2001:db8::1]:8080", "http://[2001:db8::1]:8080/"},
+	} {
+		var u URI
+		if err := u.Parse(nil, []byte(tc.raw)); err != nil {
+			t.Fatalf("unexpected error for %q: %v", tc.raw, err)
+		}
+		if got := string(u.Host()); got != tc.host {
+			t.Fatalf("unexpected host %q for %q. Expecting %q", got, tc.raw, tc.host)
+		}
+		if got := string(u.FullURI()); got != tc.full {
+			t.Fatalf("unexpected uri %q for %q. Expecting %q", got, tc.raw, tc.full)
+		}
+
+		var u2 URI
+		if err := u2.Parse(nil, u.FullURI()); err != nil {
+			t.Fatalf("cannot parse %q again: %v", tc.full, err)
+		}
+		if got := string(u2.Host()); got != tc.host {
+			t.Fatalf("unexpected host %q after parsing %q again. Expecting %q", got, tc.full, tc.host)
+		}
+
+		// A path is resolved against the uri as it's written out.
+		for _, ref := range []string{"/abs", "rel"} {
+			u.CopyTo(&u2)
+			if err := u2.UpdateBytesErr([]byte(ref)); err != nil {
+				t.Fatalf("cannot update %q with %q: %v", tc.full, ref, err)
+			}
+			if got := string(u2.Host()); got != tc.host {
+				t.Fatalf("unexpected host %q after updating %q with %q. Expecting %q", got, tc.full, ref, tc.host)
+			}
+		}
+	}
+}
+
 func TestURIRejectInvalidScheme(t *testing.T) {
 	t.Parallel()
 
@@ -785,10 +828,10 @@ func TestURIParse(t *testing.T) {
 		"http:///", "", "/", "", "", "")
 
 	testURIParse(t, &u, "", "http://[fe80::1%25en0]/",
-		"http://[fe80::1%en0]/", "[fe80::1%en0]", "/", "/", "", "")
+		"http://[fe80::1%25en0]/", "[fe80::1%en0]", "/", "/", "", "")
 
 	testURIParse(t, &u, "", "http://[fe80::1%25en0]:8080/",
-		"http://[fe80::1%en0]:8080/", "[fe80::1%en0]:8080", "/", "/", "", "")
+		"http://[fe80::1%25en0]:8080/", "[fe80::1%en0]:8080", "/", "/", "", "")
 
 	testURIParse(t, &u, "", "http://hello.世界.com/foo",
 		"http://hello.世界.com/foo", "hello.世界.com", "/foo", "/foo", "", "")
