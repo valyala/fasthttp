@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
+	"strings"
 	"testing"
 )
 
@@ -45,7 +47,9 @@ func FuzzMultipartFraming(f *testing.F) {
 		contentType := mw.FormDataContentType()
 		gzip, chunked, truncated := mode&1 != 0, mode&2 != 0, mode&4 != 0
 		if mode&16 != 0 && checkValues {
-			fuzzMultipartLimit(t, body, contentType, gzip, int(fragment)+1)
+			for _, limit := range []int{int(fragment) + 1, len(body) - 1, len(body)} {
+				fuzzMultipartLimit(t, body, contentType, gzip, limit)
+			}
 		}
 		if gzip {
 			body = AppendGzipBytesLevel(nil, body, CompressBestSpeed)
@@ -156,4 +160,30 @@ func fuzzMultipartRead(t *testing.T, wire, value []byte, streaming, preparse, tr
 		return
 	}
 	fuzzCheckNextMessage(t, br, false)
+}
+
+// A boundary we use must agree with the one a receiver would read from
+// the same Content-Type. fasthttp deliberately declines ambiguous forms.
+func FuzzMultipartFormBoundary(f *testing.F) {
+	for _, params := range []string{"boundary=abc", `boundary="a;b"`, `boundary="a\:b"`, `boundary="abc`, "boundary=a; boundary=b", "boundary=a; boundary*=utf-8''b", "boundary =abc"} {
+		f.Add(params)
+	}
+	f.Fuzz(func(t *testing.T, params string) {
+		if len(params) > defaultReadBufferSize {
+			return
+		}
+		var h RequestHeader
+		// An incomplete quoted value must never produce a boundary.
+		h.SetContentType(`multipart/form-data; boundary="` + strings.ReplaceAll(params, `"`, ""))
+		if got := h.MultipartFormBoundary(); len(got) != 0 {
+			t.Fatalf("unterminated boundary parsed as %q", got)
+		}
+		h.SetContentType("multipart/form-data; " + params)
+		contentType := string(h.ContentType())
+		got := h.MultipartFormBoundary()
+		_, parsed, err := mime.ParseMediaType(contentType)
+		if len(got) > 0 && err == nil && string(got) != parsed["boundary"] {
+			t.Fatalf("%q: got %q, mime reads %q", contentType, got, parsed["boundary"])
+		}
+	})
 }

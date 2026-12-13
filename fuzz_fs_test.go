@@ -2,10 +2,14 @@ package fasthttp
 
 import (
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"path"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
+	"time"
 )
 
 // Check every attempted file access, including nonexistent filenames, without
@@ -37,6 +41,7 @@ func FuzzFSPathContainment(f *testing.F) {
 		f.Add(s, uint8(0))
 		f.Add(s, uint8(1))
 		f.Add(s, uint8(2))
+		f.Add(s, uint8(7))
 	}
 	f.Fuzz(func(t *testing.T, target string, mode uint8) {
 		if len(target) > defaultReadBufferSize {
@@ -48,11 +53,13 @@ func FuzzFSPathContainment(f *testing.F) {
 		defer ctx.Response.Reset()
 		ctx.Request.SetRequestURI("http://example.com/" + strings.TrimLeft(target, "/"))
 		files := FS{Root: "public", FS: fuzzContainedFS{t: t}, SkipCache: true}
-		switch mode % 3 {
+		switch mode % 4 {
 		case 1:
 			files.PathRewrite = func(*RequestCtx) []byte { return []byte(target) }
 		case 2:
 			files.PathRewrite = NewPathPrefixStripper(len(target) / 2)
+		case 3:
+			files.PathRewrite = NewPathSlashesStripper(int(mode / 4))
 		}
 		files.NewRequestHandler()(&ctx)
 	})
@@ -77,8 +84,9 @@ func (f fuzzVHostFS) Open(name string) (fs.File, error) {
 }
 
 func FuzzFSVHostIsolation(f *testing.F) {
+	hosts := []string{"example.com", "other.example", ".", "..", `bad\host`, "bad/host", "...", "example.com:8080", "[::1]", "%2e%2e", "a..b"}
 	for _, target := range []string{"/public.txt", "/../other.example/private", "/%252e%252e/private", "/safe/%252e%252e/%252e%252e/private", `/a/..%5c../private`, `/a\..\..\private`, "/%00/private"} {
-		for host := range uint8(5) {
+		for host := range uint8(len(hosts)) {
 			f.Add(target, host, uint8(0))
 		}
 	}
@@ -86,10 +94,9 @@ func FuzzFSVHostIsolation(f *testing.F) {
 		if len(target) > defaultReadBufferSize {
 			return
 		}
-		hosts := []string{"example.com", "other.example", ".", "..", `bad\host`}
 		host := hosts[int(hostMode)%len(hosts)]
 		expectedHost := host
-		if hostMode%uint8(len(hosts)) >= 2 {
+		if strings.ContainsAny(host, `/\`) || strings.Trim(host, ".") == "" {
 			expectedHost = "invalid-host"
 		}
 		var ctx RequestCtx
@@ -107,5 +114,106 @@ func FuzzFSVHostIsolation(f *testing.F) {
 			PathRewrite: NewVHostPathRewriter(int(strip) % 4),
 		}
 		files.NewRequestHandler()(&ctx)
+	})
+}
+
+// Compare the preconditions with http.ServeContent. The oracle gets the tags
+// of all lines as one list, since net/http only looks at the first line.
+func FuzzFSPreconditions(f *testing.F) {
+	const day = 24 * 60 * 60
+	for flags := range uint8(32) {
+		f.Add(flags, uint8(1), uint8(0), int32(0), int32(0), int32(0))
+		f.Add(flags, uint8(0), uint8(6), int32(-day), int32(day), int32(1))
+	}
+	f.Add(uint8(0), uint8(0), uint8(0), int32(-day), int32(0), int32(0))
+	f.Add(uint8(0), uint8(0), uint8(0), int32(0), int32(-day), int32(0))
+	const body = "0123456789"
+	mtime := time.Unix(1700000000, 5e8)
+	files := func(generateETag bool) RequestHandler {
+		return (&FS{
+			FS:              fstest.MapFS{"file.txt": {Data: []byte(body), ModTime: mtime}},
+			SkipCache:       true,
+			AcceptByteRange: true,
+			GenerateETag:    generateETag,
+		}).NewRequestHandler()
+	}
+	plain, tagged := files(false), files(true)
+	generated := string(appendFSETag(nil, mtime, len(body)))
+	f.Fuzz(func(t *testing.T, flags, match, noneMatch uint8, unmodified, modified, ifRange int32) {
+		generateETag, lower, split := flags&1 != 0, flags&2 != 0, flags&4 != 0
+		method := []string{MethodGet, MethodHead, MethodPost, MethodGet}[flags>>3&3]
+		handler, etag := plain, `"x"`
+		if generateETag {
+			handler, etag = tagged, generated
+		}
+		var ctx RequestCtx
+		ctx.Init(&Request{}, nil, fuzzDiscardLogger{})
+		defer ctx.Request.Reset()
+		defer ctx.Response.Reset()
+		h := &ctx.Request.Header
+		if lower {
+			h.DisableNormalizing()
+		}
+		ctx.Request.SetRequestURI("http://example.com/file.txt")
+		h.SetMethod(method)
+		r := httptest.NewRequest(method, "/file.txt", http.NoBody)
+		add := func(key string, values ...string) {
+			if len(values) == 0 {
+				return
+			}
+			r.Header.Set(key, strings.Join(values, ", "))
+			if lower {
+				key = strings.ToLower(key)
+			}
+			if split {
+				for _, v := range values {
+					h.Add(key, v)
+				}
+			} else {
+				h.Add(key, strings.Join(values, ", "))
+			}
+		}
+		tags := func(mask uint8) (list []string) {
+			if mask == 0xff {
+				return []string{"*"}
+			}
+			for i, tag := range []string{etag, strings.TrimPrefix(etag, "W/"), `"other"`, `W/"other"`, `W/"x"`, `"a,b"`} {
+				if mask>>i&1 != 0 {
+					list = append(list, tag)
+				}
+			}
+			return list
+		}
+		date := func(key string, offset int32) {
+			if offset != 0 {
+				// An offset of one second is sent as the same time.
+				add(key, string(AppendHTTPDate(nil, mtime.Add(time.Duration(offset-1)*time.Second))))
+			}
+		}
+		add(HeaderIfMatch, tags(match)...)
+		if generateETag { // FS only evaluates If-None-Match with its own tags.
+			add(HeaderIfNoneMatch, tags(noneMatch)...)
+		}
+		date(HeaderIfUnmodifiedSince, unmodified)
+		date(HeaderIfModifiedSince, modified)
+		if flags&32 != 0 && method != MethodPost { // FS only serves ranges to GET and HEAD.
+			add(HeaderRange, "bytes=2-4")
+			date(HeaderIfRange, ifRange)
+		}
+
+		if !generateETag {
+			ctx.Response.Header.Set(HeaderETag, etag)
+		}
+		handler(&ctx)
+		w := httptest.NewRecorder()
+		w.Header().Set("Etag", etag)
+		http.ServeContent(w, r, "file.txt", mtime, strings.NewReader(body))
+
+		if got := ctx.Response.StatusCode(); got != w.Code {
+			t.Fatalf("status %d, net/http has %d for %v %v", got, w.Code, method, r.Header)
+		}
+		if got := string(ctx.Response.Body()); method == MethodGet && got != w.Body.String() {
+			t.Fatalf("body %q, net/http has %q for %v", got, w.Body, r.Header)
+		}
 	})
 }

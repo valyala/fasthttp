@@ -15,17 +15,37 @@ import (
 
 func FuzzCookieParse(f *testing.F) {
 	f.Add([]byte(`xxx=yyy`))
+	f.Add([]byte("id=abc; Path=/A; Secure; HttpOnly; SameSite=None; Partitioned"))
 	f.Add([]byte(`xxx=yyy; expires=Tue, 10 Nov 2009 23:00:00 GMT; domain=foobar.com; path=/a/b`))
 	f.Add([]byte(" \n\t\""))
 
 	f.Fuzz(func(t *testing.T, cookie []byte) {
-		var c Cookie
-
-		_ = c.ParseBytes(cookie)
+		var c, fresh Cookie
+		if err := c.Parse("old=state; Domain=old.example; Path=/old; Max-Age=1; Secure; HttpOnly; SameSite=Strict; Partitioned"); err != nil {
+			t.Fatal(err)
+		}
+		err := c.ParseBytes(cookie)
+		if freshErr := fresh.ParseBytes(cookie); (err == nil) != (freshErr == nil) || c.String() != fresh.String() {
+			t.Fatal("reused cookie differs from fresh cookie")
+		}
 
 		w := bytes.Buffer{}
 		if _, err := c.WriteTo(&w); err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(cookie) > defaultReadBufferSize {
+			return
+		}
+		// Generate a valid value even when the original cookie was malformed.
+		value := url.QueryEscape(string(cookie))
+		wire := "id=" + value + "; Domain=example.org; Path=/A; Secure; HttpOnly; SameSite=None; Partitioned"
+		if err := c.Parse(wire); err != nil {
+			t.Fatal(err)
+		}
+		if err := fresh.Parse(c.String()); err != nil || fresh.String() != c.String() ||
+			string(fresh.Value()) != value || string(fresh.Domain()) != "example.org" || string(fresh.Path()) != "/A" ||
+			!fresh.Secure() || !fresh.HTTPOnly() || fresh.SameSite() != CookieSameSiteNoneMode || !fresh.Partitioned() {
+			t.Fatalf("lost attributes in %q: %v", c.String(), err)
 		}
 	})
 }
@@ -36,6 +56,7 @@ func FuzzVisitHeaderParams(f *testing.F) {
 	f.Add([]byte(`\\`))
 	f.Add([]byte(`text/plain; foo="\\\"\'\\''\'"`))
 
+	escape := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 	f.Fuzz(func(t *testing.T, header []byte) {
 		VisitHeaderParams(header, func(key, value []byte) bool {
 			if len(key) == 0 {
@@ -43,6 +64,32 @@ func FuzzVisitHeaderParams(f *testing.F) {
 			}
 			return true
 		})
+		if len(header) > defaultReadBufferSize {
+			return
+		}
+		// The visitor keeps quoted-pair escapes in the returned value.
+		value := escape.Replace(string(header))
+		wire := []byte(`text/plain; a="` + value + `"; b=token; c=last`)
+		calls := 0
+		VisitHeaderParams(wire, func(k, v []byte) bool {
+			calls++
+			switch calls {
+			case 1:
+				if string(k) != "a" || string(v) != value {
+					t.Fatalf("quoted pair %q=%q, want a=%q", k, v, value)
+				}
+			case 2:
+				if string(k) != "b" || string(v) != "token" {
+					t.Fatalf("unexpected parameter %q=%q", k, v)
+				}
+			default:
+				t.Fatal("visitor continued after false")
+			}
+			return calls < 2
+		})
+		if calls != 2 {
+			t.Fatalf("visited %d parameters, want 2", calls)
+		}
 	})
 }
 
@@ -70,7 +117,9 @@ func FuzzResponseReadLimitBody(f *testing.F) {
 		res := AcquireResponse()
 		defer ReleaseResponse(res)
 
-		_ = res.ReadLimitBody(bufio.NewReader(bytes.NewReader(body)), maxBodySize)
+		if err := res.ReadLimitBody(bufio.NewReader(bytes.NewReader(body)), maxBodySize); err == nil && len(res.Body()) > maxBodySize {
+			t.Fatal("response exceeded body limit")
+		}
 	})
 }
 
@@ -89,7 +138,15 @@ func FuzzRequestReadLimitBody(f *testing.F) {
 		req := AcquireRequest()
 		defer ReleaseRequest(req)
 
-		_ = req.ReadLimitBody(bufio.NewReader(bytes.NewReader(body)), maxBodySize)
+		br := bufio.NewReader(bytes.NewReader(body))
+		err := req.ReadLimitBody(br, maxBodySize)
+		if err == nil && req.MayContinue() {
+			err = req.ContinueReadBody(br, maxBodySize)
+		}
+		// Body re-serializes preparsed multipart forms with a different wire size.
+		if err == nil && req.multipartForm == nil && len(req.Body()) > maxBodySize {
+			t.Fatal("request exceeded body limit")
+		}
 	})
 }
 
@@ -98,11 +155,20 @@ func FuzzURIUpdateBytes(f *testing.F) {
 	f.Add([]byte(`//foobar.com/aaa/bb?cc`))
 	f.Add([]byte(`/aaa/bb?cc`))
 	f.Add([]byte(`xx?yy=abc`))
+	f.Add([]byte("?key=VaLue\r"))
+	f.Add([]byte("#hash\x7f"))
+	f.Add([]byte("../a%2Fb?Key=%2B#A%20B"))
 
 	f.Fuzz(func(t *testing.T, uri []byte) {
-		var u URI
-
+		var u, checked URI
 		u.UpdateBytes(uri)
+		err := checked.UpdateBytesErr(uri)
+		if bytes.ContainsFunc(uri, func(r rune) bool { return r < 0x20 || r == 0x7f }) && err != ErrorInvalidURI {
+			t.Fatalf("control character accepted: %v", err)
+		}
+		if err == nil && !bytes.Equal(u.FullURI(), checked.FullURI()) {
+			t.Fatal("URI update methods disagree")
+		}
 
 		w := bytes.Buffer{}
 		if _, err := u.WriteTo(&w); err != nil {
@@ -113,6 +179,7 @@ func FuzzURIUpdateBytes(f *testing.F) {
 
 func FuzzURIParse(f *testing.F) {
 	f.Add(`http://foobar.com/aaa/bb?cc#dd`)
+	f.Add(`HtTpS://FoO.Example/Aa?Key=VaLue#Hash`)
 	f.Add(`http://google.com?github.com`)
 	f.Add(`http://google.com#@github.com`)
 	// Hosts hiding an uppercase letter and a non-UTF-8 byte behind
@@ -130,9 +197,8 @@ func FuzzURIParse(f *testing.F) {
 
 		var u URI
 
-		uri = strings.ToLower(uri)
-
-		if !strings.HasPrefix(uri, "http://") && !strings.HasPrefix(uri, "https://") {
+		scheme, _, ok := strings.Cut(uri, "://")
+		if !ok || (!strings.EqualFold(scheme, "http") && !strings.EqualFold(scheme, "https")) {
 			return
 		}
 
@@ -145,11 +211,7 @@ func FuzzURIParse(f *testing.F) {
 			return
 		}
 
-		// fasthttp lowercases the host after unescaping it, net/url keeps
-		// the case of percent-decoded bytes, and the ToLower above cannot
-		// reach them ("%4c" decodes to 'L'). Lower the expectation the same
-		// way fasthttp does; strings.ToLower would mangle non-UTF-8 bytes
-		// like a decoded "%80".
+		// Match ASCII host folding after decoding, preserving non-UTF-8 bytes.
 		expectedHost := []byte(nu.Host)
 		lowercaseBytes(expectedHost)
 		if !bytes.Equal(u.Host(), expectedHost) {
@@ -218,6 +280,8 @@ func FuzzHeaderScanner(f *testing.F) {
 }
 
 func FuzzRequestReadLimitBodyAllocations(f *testing.F) {
+	f.Add([]byte("POST / HTTP/1.1\r\nHost: example.com\r\nContent-Type: multipart/form-data; boundary=xyz\r\nContent-Length: 9\r\n\r\n--xyz--\r\n"), 1024)
+	f.Add([]byte("POST / HTTP/1.1\r\nHost: example.com\r\nContent-Type: multipart/form-data; boundary=!000\nContent-Length:01\r\n\r\n000000000"), 1068)
 	f.Add([]byte("POST /a HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\nContent-Type: aa\r\n\r\n6\r\nfoobar\r\n3\r\nbaz\r\n0\r\nfoobar\r\n\r\n"), 1024)
 	f.Add([]byte("POST /a HTTP/1.1\r\nHost: a.com\r\nWithTabs: \t v1 \t\r\nWithTabs-Start: \t \t v1 \r\nWithTabs-End: v1 \t \t\t\t\r\nWithTabs-Multi-Line: \t v1 \t;\r\n \t v2 \t;\r\n\t v3\r\n\r\n"), 1024)
 	f.Add([]byte("0 * HTTP/1.1\nHost:0\nTrAnsfer-EnCoding:Chunked\n\n36\r\n"+strings.Repeat("0", 54)+"\r\n2\r\n00\r\nC\r\n000000000000\r\n0\r\n\r\n"), 1101)
@@ -236,6 +300,7 @@ func FuzzRequestReadLimitBodyAllocations(f *testing.F) {
 		// Keep the warmed body buffer on this request. The adaptive global
 		// pool can discard larger buffers after long fuzz runs.
 		req := Request{keepBodyBuffer: true}
+		defer req.Reset()
 		a := bytes.NewReader(body)
 		b := bufio.NewReader(a)
 
@@ -243,6 +308,13 @@ func FuzzRequestReadLimitBodyAllocations(f *testing.F) {
 			return
 		}
 
+		// ReadLimitBody can allocate while decoding and validating a multipart
+		// boundary, even if it leaves the body unparsed. Multipart has its own
+		// fuzz targets.
+		if req.Header.ContentLength() > 0 && !req.MayContinue() &&
+			hasMediaType(req.Header.ContentType(), strMultipartFormData) {
+			return
+		}
 		n := testing.AllocsPerRun(200, func() {
 			req.Reset()
 			a.Reset(body)
