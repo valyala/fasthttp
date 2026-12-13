@@ -406,7 +406,7 @@ func testRequestBodyStreamWithTrailer(t *testing.T, body []byte, disableNormaliz
 	for k, v := range expectedTrailer {
 		kBytes := []byte(k)
 		normalizeHeaderKey(kBytes, disableNormalizing)
-		r := req2.Header.Peek(k)
+		r := req2.Header.PeekTrailer(k)
 		if string(r) != v {
 			t.Fatalf("unexpected trailer header %q: %q. Expecting %q", kBytes, r, v)
 		}
@@ -513,7 +513,7 @@ func TestRequestBufferedBodyWithTrailer(t *testing.T) {
 		if string(req2.Body()) != body {
 			t.Fatalf("unexpected body: %q. Expecting %q", req2.Body(), body)
 		}
-		if got := string(req2.Header.Peek("Foo")); got != "testfoo" {
+		if got := string(req2.Header.PeekTrailer("Foo")); got != "testfoo" {
 			t.Fatalf("unexpected trailer header %q. Expecting %q", got, "testfoo")
 		}
 	}
@@ -3330,7 +3330,7 @@ func testSetRequestBodyStreamChunked(t *testing.T, body string, trailer map[stri
 		t.Fatalf("unexpected body %q. Expecting %q", req1.Body(), body)
 	}
 	for k, v := range trailer {
-		r := req.Header.Peek(k)
+		r := req.Header.PeekTrailer(k)
 		if string(r) != v {
 			t.Fatalf("unexpected trailer %q. Expecting %q. Got %q", k, v, r)
 		}

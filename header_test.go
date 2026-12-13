@@ -4710,12 +4710,12 @@ func verifyRequestHeader(t *testing.T, h *RequestHeader, expectedContentLength i
 }
 
 type peeker interface {
-	Peek(key string) []byte
+	PeekTrailer(key string) []byte
 }
 
 func verifyTrailer(t *testing.T, h peeker, expectedTrailers map[string]string) {
 	for k, v := range expectedTrailers {
-		got := h.Peek(k)
+		got := h.PeekTrailer(k)
 		if !bytes.Equal(got, []byte(v)) {
 			t.Fatalf("Unexpected trailer %q. Expected %q. Got %q", k, v, got)
 		}
@@ -5816,8 +5816,8 @@ func TestTrailerSectionDedupesBeyondIndexThreshold(t *testing.T) {
 			t.Fatalf("trailer key %d = %q, want %q", i, key, names[i])
 		}
 	}
-	if got := string(req.Header.Peek(names[0])); got != "v" {
-		t.Fatalf("Peek(%s) = %q, want v", names[0], got)
+	if got := string(req.Header.PeekTrailer(names[0])); got != "v" {
+		t.Fatalf("PeekTrailer(%s) = %q, want v", names[0], got)
 	}
 }
 
@@ -5847,8 +5847,8 @@ func TestReadTrailerRecordsUnannouncedKeys(t *testing.T) {
 	if len(keys) != 1 || string(keys[0]) != "X-Late" {
 		t.Fatalf("trailer keys = %q, want [X-Late]", keys)
 	}
-	if got := string(h.Peek("X-Late")); got != "v" {
-		t.Fatalf("Peek(X-Late) = %q, want v", got)
+	if got := string(h.PeekTrailer("X-Late")); got != "v" {
+		t.Fatalf("PeekTrailer(X-Late) = %q, want v", got)
 	}
 }
 
@@ -5882,11 +5882,11 @@ func TestTrailerSectionProvenance(t *testing.T) {
 	if got := string(h.Peek("X-Mixed")); got != "upfront" {
 		t.Fatalf("Peek(X-Mixed) = %q, want the upfront value", got)
 	}
-	if got := h.PeekAll("X-Mixed"); len(got) != 2 || string(got[0]) != "upfront" || string(got[1]) != "late" {
-		t.Fatalf("PeekAll(X-Mixed) = %q, want [upfront late]", got)
+	if got := h.PeekAll("X-Mixed"); len(got) != 1 || string(got[0]) != "upfront" {
+		t.Fatalf("PeekAll(X-Mixed) = %q, want [upfront]", got)
 	}
-	if got := string(h.Peek("X-Late")); got != "v" {
-		t.Fatalf("Peek(X-Late) = %q, want v", got)
+	if got := string(h.PeekTrailer("X-Late")); got != "v" {
+		t.Fatalf("PeekTrailer(X-Late) = %q, want v", got)
 	}
 	var section []string
 	for k, v := range h.All() {
@@ -6137,8 +6137,8 @@ func TestTrailerPeekPrefersEmptyUpfrontValue(t *testing.T) {
 	if got := req.Header.Peek("X-E"); len(got) != 0 {
 		t.Fatalf("Peek(X-E) = %q, want the empty upfront value", got)
 	}
-	if got := req.Header.PeekAll("X-E"); len(got) != 2 || string(got[1]) != "late" {
-		t.Fatalf("PeekAll(X-E) = %q, want both sections", got)
+	if got := req.Header.PeekAll("X-E"); len(got) != 1 || len(got[0]) != 0 {
+		t.Fatalf("PeekAll(X-E) = %q, want only the empty upfront value", got)
 	}
 }
 
@@ -6273,8 +6273,9 @@ func TestTrailerSpecialHeaderReceivedOnlyAsTrailer(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := &req.Header
-	if string(h.UserAgent()) != "late" || string(h.Peek(HeaderUserAgent)) != "late" {
-		t.Fatalf("UserAgent() = %q, Peek = %q, want the trailer value", h.UserAgent(), h.Peek(HeaderUserAgent))
+	if len(h.UserAgent()) != 0 || len(h.Peek(HeaderUserAgent)) != 0 || string(h.PeekTrailer(HeaderUserAgent)) != "late" {
+		t.Fatalf("UserAgent() = %q, Peek = %q, PeekTrailer = %q, want only the trailer getter to see it",
+			h.UserAgent(), h.Peek(HeaderUserAgent), h.PeekTrailer(HeaderUserAgent))
 	}
 	if bytes.Contains(h.Header(), []byte("User-Agent:")) {
 		t.Fatalf("header block carries the trailer value: %q", h.Header())
@@ -6327,9 +6328,8 @@ func TestAddTrailerKeepsParsedSpecialSections(t *testing.T) {
 	}
 }
 
-// Dropping the announcement of a special header received several times in
-// the trailer section keeps every value: the first returns to its storage,
-// the rest become ordinary headers.
+// Dropping an announcement restores repeated response and local request
+// values, discarding received request trailers.
 func TestUnannounceKeepsRepeatedSpecialTrailers(t *testing.T) {
 	t.Parallel()
 
@@ -6360,10 +6360,12 @@ func TestUnannounceKeepsRepeatedSpecialTrailers(t *testing.T) {
 
 	var req Request
 	err = req.Read(bufio.NewReader(strings.NewReader(
-		"POST / HTTP/1.1\r\nHost: a\r\nTrailer: User-Agent\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nUser-Agent: ua1\r\nUser-Agent: ua2\r\n\r\n")))
+		"POST / HTTP/1.1\r\nHost: a\r\nTrailer: User-Agent\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nUser-Agent: wire1\r\nUser-Agent: wire2\r\n\r\n")))
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.Header.Add(HeaderUserAgent, "ua1")
+	req.Header.Add(HeaderUserAgent, "ua2")
 	if err := req.Header.SetTrailer("X-Other"); err != nil {
 		t.Fatal(err)
 	}
@@ -6418,8 +6420,11 @@ func TestTrailerSpecialHeaderPeekAllBothSections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := req.Header.PeekAll(HeaderUserAgent); len(got) != 2 || string(got[0]) != "upfront" || string(got[1]) != "late" {
-		t.Fatalf("PeekAll(User-Agent) = %q, want [upfront late]", got)
+	if got := req.Header.PeekAll(HeaderUserAgent); len(got) != 1 || string(got[0]) != "upfront" {
+		t.Fatalf("PeekAll(User-Agent) = %q, want [upfront]", got)
+	}
+	if got := req.Header.PeekAllTrailer(HeaderUserAgent); len(got) != 1 || string(got[0]) != "late" {
+		t.Fatalf("PeekAllTrailer(User-Agent) = %q, want [late]", got)
 	}
 	if string(req.Header.UserAgent()) != "upfront" {
 		t.Fatalf("UserAgent() = %q, want the upfront value", req.Header.UserAgent())
@@ -6560,15 +6565,15 @@ func TestTrailerSpecialHeaderEmptyUpfrontValue(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := "late"
-		if upfront != "" {
-			want = ""
+		// Request getters read the header section only.
+		if got := req.Header.UserAgent(); len(got) != 0 || len(req.Header.Peek(HeaderUserAgent)) != 0 {
+			t.Fatalf("upfront %q: UserAgent() = %q, Peek = %q, want empty", upfront, got, req.Header.Peek(HeaderUserAgent))
 		}
-		if got := string(req.Header.UserAgent()); got != want || string(req.Header.Peek(HeaderUserAgent)) != want {
-			t.Fatalf("upfront %q: UserAgent() = %q, Peek = %q, want %q", upfront, got, req.Header.Peek(HeaderUserAgent), want)
+		if got := req.Header.PeekAll(HeaderUserAgent); len(got) != 0 {
+			t.Fatalf("upfront %q: PeekAll = %q, want none", upfront, got)
 		}
-		if got := req.Header.PeekAll(HeaderUserAgent); len(got) != 1 || string(got[0]) != "late" {
-			t.Fatalf("upfront %q: PeekAll = %q, want [late]", upfront, got)
+		if got := string(req.Header.PeekTrailer(HeaderUserAgent)); got != "late" {
+			t.Fatalf("upfront %q: PeekTrailer = %q, want late", upfront, got)
 		}
 	}
 
