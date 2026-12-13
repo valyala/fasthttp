@@ -3778,3 +3778,124 @@ func TestFSSmallFileWriteToClearsReadAtEOF(t *testing.T) {
 		t.Errorf("startPos = %d, want 10", r.startPos)
 	}
 }
+
+func TestFSCompressedFileSuffixesWithoutZstd(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	original := []byte(strings.Repeat("original file content ", 100))
+	precompressed := []byte(strings.Repeat("precompressed sibling ", 100))
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt.gz"), AppendGzipBytes(nil, precompressed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A map written before zstd support was added.
+	fs := &FS{
+		Root:     dir,
+		Compress: true,
+		CompressedFileSuffixes: map[string]string{
+			"gzip": ".gz",
+			"br":   ".br",
+		},
+	}
+	h := fs.NewRequestHandler()
+
+	var ctx RequestCtx
+	ctx.Request.SetRequestURI("/a.txt")
+	ctx.Request.Header.Set(HeaderAcceptEncoding, "gzip")
+	h(&ctx)
+
+	if ce := string(ctx.Response.Header.ContentEncoding()); ce != "gzip" {
+		t.Fatalf("unexpected Content-Encoding %q", ce)
+	}
+	body, err := ctx.Response.BodyGunzip()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(body, precompressed) {
+		t.Fatalf("served %q..., want the a.txt.gz sibling", body[:22])
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a.txt"+FSCompressedFileSuffixes["gzip"])); err == nil {
+		t.Fatal("FS wrote its own compressed copy instead of using the .gz suffix")
+	}
+}
+
+func TestFSCompressedFileSuffixesGlobalWithoutZstd(t *testing.T) {
+	// Not parallel: it changes the global FSCompressedFileSuffixes.
+	saved := FSCompressedFileSuffixes
+	FSCompressedFileSuffixes = map[string]string{
+		"gzip": ".fasthttp.gz",
+		"br":   ".fasthttp.br",
+	}
+	defer func() { FSCompressedFileSuffixes = saved }()
+
+	dir := t.TempDir()
+	original := []byte(strings.Repeat("original file content ", 100))
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := &FS{
+		Root:         dir,
+		Compress:     true,
+		CompressZstd: true,
+		CompressedFileSuffixes: map[string]string{
+			"gzip": ".fasthttp.gz",
+			"br":   ".fasthttp.br",
+			"zstd": ".fasthttp.zst",
+		},
+	}
+	h := fs.NewRequestHandler()
+
+	var ctx RequestCtx
+	ctx.Request.SetRequestURI("/a.txt")
+	ctx.Request.Header.Set(HeaderAcceptEncoding, "zstd")
+	h(&ctx)
+
+	if ce := string(ctx.Response.Header.ContentEncoding()); ce != "zstd" {
+		t.Fatalf("unexpected Content-Encoding %q", ce)
+	}
+	body, err := ctx.Response.BodyUnzstd()
+	if err != nil {
+		t.Fatalf("cannot decompress the zstd response: %v", err)
+	}
+	if !bytes.Equal(body, original) {
+		t.Fatalf("decompressed body differs from a.txt")
+	}
+}
+
+func TestFSCompressedFileSuffixesCollisionDropsExtraKeys(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "document.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// gzip and br collide, so the defaults replace the whole map,
+	// including the unknown "other" key.
+	fs := &FS{
+		Root:               dir,
+		GenerateIndexPages: true,
+		CompressedFileSuffixes: map[string]string{
+			"gzip":  ".gz",
+			"br":    ".gz",
+			"other": ".txt",
+		},
+	}
+	h := fs.NewRequestHandler()
+
+	var ctx RequestCtx
+	ctx.Request.SetRequestURI("/")
+	h(&ctx)
+
+	if sc := ctx.Response.StatusCode(); sc != StatusOK {
+		t.Fatalf("unexpected status code %d", sc)
+	}
+	if !bytes.Contains(ctx.Response.Body(), []byte("document.txt")) {
+		t.Fatalf("document.txt missing from the directory index:\n%s", ctx.Response.Body())
+	}
+}
