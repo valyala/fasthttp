@@ -818,20 +818,26 @@ func (req *Request) BodyUncompressed() ([]byte, error) {
 func (req *Request) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
 	// Content codings are case-insensitive, see RFC 9110, section 8.4.1.
 	ce := req.Header.ContentEncoding()
+	var decode func(int) ([]byte, error)
 	switch {
 	case len(ce) == 0:
 		return req.Body(), nil
 	case caseInsensitiveCompare(ce, strDeflate):
-		return req.BodyInflateWithLimit(maxBodySize)
+		decode = req.BodyInflateWithLimit
 	case caseInsensitiveCompare(ce, strGzip):
-		return req.BodyGunzipWithLimit(maxBodySize)
+		decode = req.BodyGunzipWithLimit
 	case caseInsensitiveCompare(ce, strBr):
-		return req.BodyUnbrotliWithLimit(maxBodySize)
+		decode = req.BodyUnbrotliWithLimit
 	case caseInsensitiveCompare(ce, strZstd):
-		return req.BodyUnzstdWithLimit(maxBodySize)
+		decode = req.BodyUnzstdWithLimit
 	default:
 		return nil, ErrContentEncodingUnsupported
 	}
+	if body := req.Body(); len(body) == 0 {
+		// An empty body has nothing to decode.
+		return body, nil
+	}
+	return decode(maxBodySize)
 }
 
 // BodyUncompressed returns body data and if needed decompresses it from gzip,
@@ -861,20 +867,27 @@ func (resp *Response) BodyUncompressed() ([]byte, error) {
 func (resp *Response) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
 	// Content codings are case-insensitive, see RFC 9110, section 8.4.1.
 	ce := resp.Header.ContentEncoding()
+	var decode func(int) ([]byte, error)
 	switch {
 	case len(ce) == 0:
 		return resp.Body(), nil
 	case caseInsensitiveCompare(ce, strDeflate):
-		return resp.BodyInflateWithLimit(maxBodySize)
+		decode = resp.BodyInflateWithLimit
 	case caseInsensitiveCompare(ce, strGzip):
-		return resp.BodyGunzipWithLimit(maxBodySize)
+		decode = resp.BodyGunzipWithLimit
 	case caseInsensitiveCompare(ce, strBr):
-		return resp.BodyUnbrotliWithLimit(maxBodySize)
+		decode = resp.BodyUnbrotliWithLimit
 	case caseInsensitiveCompare(ce, strZstd):
-		return resp.BodyUnzstdWithLimit(maxBodySize)
+		decode = resp.BodyUnzstdWithLimit
 	default:
 		return nil, ErrContentEncodingUnsupported
 	}
+	if body := resp.Body(); len(body) == 0 {
+		// An empty body has nothing to decode. The response to a HEAD
+		// request carries the Content-Encoding of a GET but no body.
+		return body, nil
+	}
+	return decode(maxBodySize)
 }
 
 // BodyWriteTo writes request body to w.

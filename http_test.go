@@ -999,6 +999,85 @@ func TestResponseBodyUncompressed(t *testing.T) {
 	}
 }
 
+func TestBodyUncompressedEmptyBody(t *testing.T) {
+	t.Parallel()
+
+	for _, ce := range []string{"gzip", "deflate", "br", "zstd"} {
+		t.Run(ce, func(t *testing.T) {
+			var req Request
+			req.Header.SetContentEncoding(ce)
+			b, err := req.BodyUncompressed()
+			if err != nil || len(b) != 0 {
+				t.Fatalf("request: unexpected body %q, error %v", b, err)
+			}
+
+			// The response to a HEAD request has the headers of a GET but no body.
+			var resp Response
+			resp.SkipBody = true
+			s := "HTTP/1.1 200 OK\r\nContent-Encoding: " + ce + "\r\nContent-Length: 1234\r\n\r\n"
+			if err := resp.Read(bufio.NewReader(strings.NewReader(s))); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			b, err = resp.BodyUncompressed()
+			if err != nil || len(b) != 0 {
+				t.Fatalf("response: unexpected body %q, error %v", b, err)
+			}
+
+			// 204 and 304 responses have no body.
+			for _, status := range []string{"204 No Content", "304 Not Modified"} {
+				var resp Response
+				s := "HTTP/1.1 " + status + "\r\nContent-Encoding: " + ce + "\r\n\r\n"
+				if err := resp.Read(bufio.NewReader(strings.NewReader(s))); err != nil {
+					t.Fatalf("%s: unexpected error: %v", status, err)
+				}
+				b, err = resp.BodyUncompressed()
+				if err != nil || len(b) != 0 {
+					t.Fatalf("%s: unexpected body %q, error %v", status, b, err)
+				}
+			}
+		})
+	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	r.n += n
+	return n, err
+}
+
+func TestBodyUncompressedUnsupportedEncodingSkipsStream(t *testing.T) {
+	t.Parallel()
+
+	const size = 1 << 20
+
+	var req Request
+	req.Header.SetContentEncoding("unknown")
+	reqStream := &countingReader{r: bytes.NewReader(make([]byte, size))}
+	req.SetBodyStream(reqStream, size)
+	if _, err := req.BodyUncompressedWithLimit(16); err != ErrContentEncodingUnsupported {
+		t.Fatalf("request: unexpected error %v, expected %v", err, ErrContentEncodingUnsupported)
+	}
+	if reqStream.n != 0 {
+		t.Fatalf("request: read %d bytes of the body stream, expected 0", reqStream.n)
+	}
+
+	var resp Response
+	resp.Header.SetContentEncoding("unknown")
+	respStream := &countingReader{r: bytes.NewReader(make([]byte, size))}
+	resp.SetBodyStream(respStream, size)
+	if _, err := resp.BodyUncompressedWithLimit(16); err != ErrContentEncodingUnsupported {
+		t.Fatalf("response: unexpected error %v, expected %v", err, ErrContentEncodingUnsupported)
+	}
+	if respStream.n != 0 {
+		t.Fatalf("response: read %d bytes of the body stream, expected 0", respStream.n)
+	}
+}
+
 func TestBodyUncompressedContentEncodingCase(t *testing.T) {
 	t.Parallel()
 
