@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -2546,7 +2547,7 @@ func TestRequestMultipartFormBoundaryForwarding(t *testing.T) {
 
 	for _, tc := range []struct {
 		params   string
-		boundary string // Boundary used by net/http to read the forwarded request.
+		boundary string // What mime.ParseMediaType reads from the forwarded Content-Type.
 		readForm bool
 	}{
 		{"boundary=back; boundary*=utf-8''front", "front", false},
@@ -2613,8 +2614,24 @@ func TestRequestMultipartFormBoundaryForwarding(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer forwarded.Body.Close()
-			if got := forwarded.FormValue("role"); got != "user" {
-				t.Fatalf("net/http read role %q, expected user", got)
+			if tc.readForm {
+				if got := forwarded.FormValue("role"); got != "user" {
+					t.Fatalf("net/http read role %q, expected user", got)
+				}
+				return
+			}
+			// The form was refused because a receiver could read it with
+			// tc.boundary. The header is forwarded as it came, so
+			// mime.ParseMediaType still reads that boundary from it, as
+			// net/http did before Go 1.26.12 and 1.27.5; since then it reads
+			// the plain boundary parameter only, so it isn't the oracle here.
+			_, params, err := mime.ParseMediaType(forwarded.Header.Get("Content-Type"))
+			if err != nil || params["boundary"] != tc.boundary {
+				t.Fatalf("forwarded boundary %q, error %v, expected %q", params["boundary"], err, tc.boundary)
+			}
+			fwd, err := multipart.NewReader(forwarded.Body, tc.boundary).ReadForm(1 << 20)
+			if err != nil || !reflect.DeepEqual(fwd.Value["role"], []string{"user"}) {
+				t.Fatalf("forwarded form %v, error %v", fwd, err)
 			}
 		}
 		t.Run(tc.params, func(t *testing.T) { test(t, "") })

@@ -579,11 +579,10 @@ func (h *RequestHeader) SetMultipartFormBoundaryBytes(boundary []byte) {
 // closing quote included. It returns nil and 0 if the closing quote is
 // missing, and also if a backslash is followed by a byte that is not a
 // tspecial: RFC 9110, section 5.6.4 has a recipient replace every quoted-pair
-// by the byte it escapes, while mime.ParseMediaType, which net/http uses, keeps
-// the backslash of such a pair for MSIE. The two read different values, and
-// a boundary can't hold a backslash anyway (RFC 2046, section 5.1.1), so
-// neither is taken. The content is a slice of b unless a quoted-pair was
-// decoded.
+// by the byte it escapes, while mime.ParseMediaType and net/http keep the
+// backslash of such a pair for MSIE. The two readings differ, and a boundary
+// can't hold a backslash anyway (RFC 2046, section 5.1.1), so neither is
+// taken. The content is a slice of b unless a quoted-pair was decoded.
 func parseQuotedString(b []byte) (content []byte, n int) {
 	// Find the closing quote first, so that the copy made for the quoted-pairs
 	// is as long as the quoted-string and not as the rest of b: a header with
@@ -636,10 +635,10 @@ func isTSpecial(c byte) bool {
 //
 // Nothing is taken when a receiver that follows net/http could read another
 // value. RFC 9110, section 5.6.6 allows no whitespace around the '=', and
-// mime.ParseMediaType skips any, so a value that starts with whitespace is not
-// read: boundary= "abc" is the boundary abc there. It trims the Unicode spaces
-// around an unquoted value too, which are not ASCII bytes, so an unquoted value
-// that starts or ends with one is not read either.
+// mime.ParseMediaType and net/http skip any, so a value that starts with
+// whitespace is not read: boundary= "abc" is the boundary abc there. They trim
+// the Unicode spaces around an unquoted value too, which are not ASCII bytes,
+// so an unquoted value that starts or ends with one is not read either.
 func multipartFormBoundaryValue(v []byte) (value, rest []byte) {
 	if len(v) > 0 && (v[0] == ' ' || v[0] == '\t') {
 		return nil, nil
@@ -1332,10 +1331,12 @@ func (h *RequestHeader) MultipartFormBoundary() []byte {
 		// Only a parameter named boundary is the boundary: boundary2=1 is
 		// skipped like any other parameter. boundary*, boundary*0 and
 		// boundary*0* are the extended form and the first continuation of
-		// RFC 2231, which net/http decodes and takes over boundary=;
-		// fasthttp doesn't read them, so it returns no boundary rather than
-		// one such a receiver wouldn't use. Any other name that starts with
-		// boundary* is another parameter for net/http too.
+		// RFC 2231, which mime.ParseMediaType decodes and takes over
+		// boundary=, as net/http did before Go 1.26.12 and 1.27.5; since
+		// then it ignores them and reads boundary=. Receivers disagree, so
+		// fasthttp returns no boundary rather than one some of them wouldn't
+		// use. Any other name that starts with boundary* is another
+		// parameter for all of them.
 		if caseInsensitiveHasPrefix(b, strBoundary) && len(b) > len(strBoundary) {
 			switch c := b[len(strBoundary)]; {
 			case c == '*':
