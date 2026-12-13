@@ -100,7 +100,12 @@ func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) e
 	r.ContentLength = int64(len(body))
 	r.Close = ctx.Request.ConnectionClose()
 	r.RemoteAddr = ctx.RemoteAddr().String()
-	r.Host = copyString(ctx.Host())
+	if authorityForm && rURL.Host != "" {
+		// Like net/http, take the host of a CONNECT tunnel from its target.
+		r.Host = rURL.Host
+	} else {
+		r.Host = copyString(ctx.Host())
+	}
 	r.TLS = ctx.TLSConnectionState()
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.URL = rURL
