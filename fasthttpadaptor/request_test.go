@@ -123,6 +123,9 @@ func TestConvertRequestTarget(t *testing.T) {
 		{"GET", "http://files.example/p#frag", "files.example", "/p", ""},
 		{"GET", "//internal/report.txt?x=://", "", "/report.txt", "x=://"},
 		{"CONNECT", "x:/admin/users?id=1", "files.example", "/x:/admin/users", "id=1"},
+		{"CONNECT", "example.com:443", "example.com:443", "", ""},
+		{"CONNECT", "127.0.0.1:443", "127.0.0.1:443", "", ""},
+		{"CONNECT", "[::1]:443?x=1", "[::1]:443", "", "x=1"},
 	} {
 		t.Run(tc.method+" "+tc.target, func(t *testing.T) {
 			var ctx fasthttp.RequestCtx
@@ -138,6 +141,10 @@ func TestConvertRequestTarget(t *testing.T) {
 			}
 			if tc.method == "CONNECT" && r.URL.Scheme != "" {
 				t.Errorf("unexpected scheme %q for CONNECT path", r.URL.Scheme)
+			}
+			// net/http puts an authority-form target in URL.Host.
+			if authority, _, _ := strings.Cut(tc.target, "?"); tc.path == "" && r.URL.Host != authority {
+				t.Errorf("URL host %q for CONNECT authority, want %q", r.URL.Host, authority)
 			}
 		})
 	}
