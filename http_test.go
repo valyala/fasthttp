@@ -4390,6 +4390,102 @@ func TestRequestRawBodyReset(t *testing.T) {
 	testBodyWriteTo(t, &r, "", true)
 }
 
+// A body set with SetBodyRaw is the body that AppendBody and its relatives
+// add to and that SwapBody returns. The raw bytes themselves stay unchanged.
+func TestResponseRawBodyAppend(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		append func(resp *Response)
+	}{
+		{"AppendBody", func(resp *Response) { resp.AppendBody([]byte("+more")) }},
+		{"AppendBodyString", func(resp *Response) { resp.AppendBodyString("+more") }},
+		{"BodyWriter", func(resp *Response) { resp.BodyWriter().Write([]byte("+more")) }}, //nolint:errcheck
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw := []byte("raw")
+			var resp Response
+			resp.SetBodyRaw(raw)
+			tc.append(&resp)
+
+			testBodyWriteTo(t, &resp, "raw+more", true)
+			if string(raw) != "raw" {
+				t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw")
+			}
+		})
+	}
+}
+
+func TestRequestRawBodyAppend(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		append func(req *Request)
+	}{
+		{"AppendBody", func(req *Request) { req.AppendBody([]byte("+more")) }},
+		{"AppendBodyString", func(req *Request) { req.AppendBodyString("+more") }},
+		{"BodyWriter", func(req *Request) { req.BodyWriter().Write([]byte("+more")) }}, //nolint:errcheck
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw := []byte("raw")
+			var req Request
+			req.SetBodyRaw(raw)
+			tc.append(&req)
+
+			testBodyWriteTo(t, &req, "raw+more", true)
+			if string(raw) != "raw" {
+				t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw")
+			}
+		})
+	}
+}
+
+func TestResponseRawBodySwap(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte("raw")
+	var resp Response
+	resp.SetBodyRaw(raw)
+
+	old := resp.SwapBody([]byte("new"))
+	if string(old) != "raw" {
+		t.Fatalf("unexpected body returned: %q. Expecting %q", old, "raw")
+	}
+	testBodyWriteTo(t, &resp, "new", true)
+
+	// The caller owns the returned body, the raw one must not be changed.
+	old[0] = 'R'
+	if string(raw) != "raw" {
+		t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw")
+	}
+}
+
+func TestRequestRawBodySwap(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte("raw")
+	var req Request
+	req.SetBodyRaw(raw)
+
+	old := req.SwapBody([]byte("new"))
+	if string(old) != "raw" {
+		t.Fatalf("unexpected body returned: %q. Expecting %q", old, "raw")
+	}
+	testBodyWriteTo(t, &req, "new", true)
+
+	// The caller owns the returned body, the raw one must not be changed.
+	old[0] = 'R'
+	if string(raw) != "raw" {
+		t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw")
+	}
+}
+
 func TestResponseKeepBodyBuffer(t *testing.T) {
 	t.Parallel()
 
