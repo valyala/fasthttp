@@ -2910,6 +2910,15 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				}
 			}
 
+			// A body whose Content-Length is already over the limit would be
+			// rejected once read, so reject it now. Sending 100 Continue first
+			// makes the client upload the body only to find the connection closed.
+			if continueReadingRequest && !s.StreamRequestBody && ctx.Request.Header.ContentLength() > maxRequestBodySize {
+				err = ErrBodyTooLarge
+				bw = s.writeErrorResponse(bw, ctx, serverName, err, writeTimeout, previousWriteTimeout)
+				break
+			}
+
 			if continueReadingRequest {
 				if bw == nil {
 					bw = acquireWriter(ctx)

@@ -3746,6 +3746,36 @@ func TestServerExpect100Continue(t *testing.T) {
 	}
 }
 
+func TestServerExpect100ContinueBodyTooLarge(t *testing.T) {
+	t.Parallel()
+
+	s := &Server{
+		Handler: func(ctx *RequestCtx) {
+			t.Errorf("unexpected handler call")
+		},
+		MaxRequestBodySize: 4,
+	}
+
+	rw := &readWriter{}
+	rw.r.WriteString("POST /foo HTTP/1.1\r\nHost: gle.com\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+
+	if err := s.ServeConn(rw); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("unexpected error from serveConn: %v. Expecting %v", err, ErrBodyTooLarge)
+	}
+
+	// Response.Read skips 1xx responses, so check the first header directly.
+	var h ResponseHeader
+	if err := h.Read(bufio.NewReader(&rw.w)); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if h.StatusCode() == StatusContinue {
+		t.Fatalf("unexpected 100 Continue for a body over MaxRequestBodySize")
+	}
+	if !h.ConnectionClose() {
+		t.Fatalf("expecting Connection: close")
+	}
+}
+
 func TestServerExpect100ContinueHTTP10(t *testing.T) {
 	t.Parallel()
 
