@@ -628,6 +628,41 @@ func parseRequestCookies(cookies []argsKV, src []byte) []argsKV {
 	return releaseArg(cookies)
 }
 
+// delRequestCookie removes the cookies named key from src, the value of a
+// Cookie header, and returns what is left of it there: the other cookies as
+// they are written, or nothing without any. key must not be a part of src.
+func delRequestCookie(src, key []byte) []byte {
+	var s cookieScanner
+	s.b = src
+	var k, v []byte
+	dst, cookies, last := src[:0], 0, false
+	for len(s.b) > 0 {
+		seg := s.b
+		s.nextRaw(&k, &v)
+		// The cookie as it is written, with the separator after it.
+		seg = seg[:len(seg)-len(s.b)]
+		if last = bytes.Equal(k, key); last {
+			continue
+		}
+		dst = append(dst, seg...)
+		if len(k) > 0 || len(v) > 0 {
+			cookies++
+		}
+	}
+	if cookies == 0 {
+		return dst[:0]
+	}
+	if last {
+		// The separator of the cookie before the removed ones goes too.
+		n := len(dst) - 1
+		if dst[n] == ' ' {
+			n--
+		}
+		dst = dst[:n]
+	}
+	return dst
+}
+
 type cookieScanner struct {
 	b []byte
 }
