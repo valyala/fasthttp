@@ -72,13 +72,15 @@ type headerEncoder struct {
 
 // requestAuthority is what a connection keeps to validate the authority of
 // its requests. uri parses one for its structure, valid is the last one that
-// passed, which a connection keeps sending, and wire what is left of one
-// without its zone. None of them holds on to an authority longer than
-// maxRememberedAuthority, which isn't one a connection keeps sending.
+// passed, which a connection keeps sending, wire what is left of one without
+// its zone, and spelled one with its zone as a URI spells it. None of them
+// holds on to an authority longer than maxRememberedAuthority, which isn't
+// one a connection keeps sending.
 type requestAuthority struct {
-	uri   fasthttp.URI
-	valid []byte
-	wire  []byte
+	uri     fasthttp.URI
+	valid   []byte
+	wire    []byte
+	spelled []byte
 }
 
 // maxRememberedAuthority is the bound the URI parser has for the hosts it
@@ -119,15 +121,17 @@ func (h *headerEncoder) encodeRequestHeaders(
 	if len(host) == 0 {
 		host = uri.Host()
 	}
-	if uint64(len(host)) > maxHeaderListSize {
-		return nil, errors.New("http2: request header list exceeds peer limit")
-	}
 	if h.authority == nil {
 		h.authority = new(requestAuthority)
 	}
 	authorityBytes, err := h.authority.withoutZone(host, ofURI)
 	if err != nil {
 		return nil, err
+	}
+	// What goes on the wire, which a zone isn't part of: one that can't
+	// fit isn't looked at any further.
+	if uint64(len(authorityBytes)) > maxHeaderListSize {
+		return nil, errors.New("http2: request header list exceeds peer limit")
 	}
 	authority := stringsCache.value(authorityBytes, false)
 	if authority == "" {
@@ -525,10 +529,13 @@ var rootPath = []byte("/")
 // RFC 6874, Section 4 before it), and a server that parses what it is sent
 // refuses it. What is left is validated like any authority.
 //
-// The zone itself has two forms. A URI's host has it unescaped, and may have
-// any byte in it, a bracket included: it ends at the last one. A Host that
-// its caller wrote has it as a URI spells it, and the parser says whether
-// that is a zone.
+// The zone is validated too, before it is left out, by the URI parser. It
+// has two forms. A Host that its caller wrote has it as a URI spells it. A
+// URI's host has it unescaped, with a bracket in it if it comes to that: it
+// ends at the last one, and is spelled as a URI would for the parser.
+// Request.SetHost stores what it is given as the URI's host, which nothing
+// tells from a parsed one, so that a zone written there is taken for an
+// unescaped one.
 func (a *requestAuthority) withoutZone(host []byte, ofURI bool) ([]byte, error) {
 	if len(host) == 0 || host[0] != '[' {
 		return host, nil
@@ -538,21 +545,41 @@ func (a *requestAuthority) withoutZone(host []byte, ofURI bool) ([]byte, error) 
 	if zone < 0 || end < zone {
 		return host, nil
 	}
-	if !ofURI {
-		if err := a.parse(host); err != nil {
-			return nil, err
+	remember := len(host) <= maxRememberedAuthority
+	spelled := host
+	if ofURI {
+		spelled = a.spelled[:0]
+		if !remember {
+			spelled = nil
+		}
+		spelled = append(append(spelled, host[:zone]...), "%25"...)
+		for _, c := range host[zone+1 : end] {
+			if c >= 0x80 || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' {
+				spelled = append(spelled, c)
+			} else {
+				spelled = append(spelled, '%', upperHex[c>>4], upperHex[c&0xf])
+			}
+		}
+		spelled = append(spelled, host[end:]...)
+		if remember {
+			a.spelled = spelled
 		}
 	}
+	if err := a.parse(spelled); err != nil {
+		return nil, err
+	}
 	wire := a.wire[:0]
-	if len(host) > maxRememberedAuthority {
+	if !remember {
 		wire = nil
 	}
 	wire = append(append(wire, host[:zone]...), host[end:]...)
-	if len(host) <= maxRememberedAuthority {
+	if remember {
 		a.wire = wire
 	}
 	return wire, nil
 }
+
+const upperHex = "0123456789ABCDEF"
 
 // authorityHasPort reports whether authority is a host and a port: a host
 // that isn't empty, one colon after it and digits after that. Any other

@@ -103,7 +103,11 @@ func TestAuthorityRules(t *testing.T) {
 	}{
 		{host: "[fe80::1%en0]:443", ofURI: true, want: "[fe80::1]:443"},
 		{host: "[fe80::1%]en0]:8080", ofURI: true, want: "[fe80::1]:8080"},
-		{host: "[fe80::1%]:443", ofURI: true, want: "[fe80::1]:443"},
+		{host: "[fe80::1%Ethernet 2]:443", ofURI: true, want: "[fe80::1]:443"},
+		{host: "[fe80::1%25en0]:443", ofURI: true, want: "[fe80::1]:443"},
+		{host: "[fe80::1%]:443", ofURI: true, fails: true},
+		{host: "[fe80::1%bad/zone]:443", ofURI: true, fails: true},
+		{host: "[junk%en0]:443", ofURI: true, fails: true},
 		{host: "[fe80::1%25en0]", want: "[fe80::1]"},
 		{host: "[fe80::1%25en0]:8443", want: "[fe80::1]:8443"},
 		{host: "[fe80::1%en0]:443", fails: true},
@@ -302,7 +306,11 @@ func TestClientValidatesAuthorityHoweverSet(t *testing.T) {
 	}
 	for how, set := range setters {
 		for _, method := range []string{fasthttp.MethodGet, fasthttp.MethodConnect} {
-			for _, authority := range []string{"host/path:443", "bad host:443", "[example.com]:443", "user@example.org:443"} {
+			for _, authority := range []string{
+				"host/path:443", "bad host:443", "[example.com]:443", "user@example.org:443",
+				// A zone isn't sent, and still has to be one.
+				"[fe80::1%]:443", "[fe80::1%25bad/zone]:443",
+			} {
 				done := do(method, authority, set)
 				timeout := time.After(2 * time.Second)
 				for returned := false; !returned; {
@@ -418,5 +426,36 @@ func TestOversizeAuthorityIsNotRetained(t *testing.T) {
 		if valid >= size || parsed >= size {
 			t.Fatalf("after rejection and small request: retained valid=%d, URI host=%d bytes", valid, parsed)
 		}
+	}
+}
+
+// The peer's header list limit is for what is sent: the zone of an IPv6
+// address isn't, and doesn't count toward it.
+func TestHeaderListLimitCountsTheAuthoritySent(t *testing.T) {
+	encode := func(limit uint64) ([]byte, error) {
+		var req fasthttp.Request
+		req.SetRequestURI("http://[fe80::1%25" + strings.Repeat("a", 512) + "]:8080/")
+		var client fasthttp.ProtocolClientContext
+		if _, _, err := client.PrepareRequest(&req); err != nil {
+			t.Fatal(err)
+		}
+		var encoder headerEncoder
+		encoder.initHeaderEncoder(defaultHeaderTableSize)
+		return encoder.encodeRequestHeaders(&req, wireOnlyFields{}, limit, false)
+	}
+	block, err := encode(1 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields, err := hpack.NewDecoder(defaultHeaderTableSize, nil).DecodeFull(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var size uint64
+	for _, field := range fields {
+		size += uint64(field.Size())
+	}
+	if _, err = encode(size); err != nil {
+		t.Fatalf("wire header list fits exactly in %d bytes; rejected for bytes not sent: %v", size, err)
 	}
 }
