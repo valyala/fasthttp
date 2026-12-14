@@ -610,8 +610,8 @@ type serverStream struct {
 	responsePumpStarted bool
 	responsePumpDone    bool
 	// pumpReader is the response body stream the pump reads, captured when
-	// it starts; pumpCanceled marks a pump the connection cut short, whose
-	// RequestCtx a body writer may still use.
+	// it starts; pumpCanceled marks a pump the connection cut short, or a
+	// body stream it dropped unread.
 	pumpReader   io.Reader
 	pumpCanceled bool
 	// pumpMu orders the reader's close between the pump and the connection:

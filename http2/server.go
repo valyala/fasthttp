@@ -2721,26 +2721,37 @@ func (c *serverConn) readBodyStream(reader io.Reader, p []byte) (n int, err erro
 }
 
 // closeBodyStream closes requestCtx's response body stream with HTTP/1's
-// recovery.
+// recovery. The response gives the stream up first: resetting its context
+// doesn't close a second time a stream whose Close failed or panicked.
 func (c *serverConn) closeBodyStream(requestCtx *fasthttp.RequestCtx) (err error) {
+	closeStream := c.protocolContext.TakeResponseBodyStream(&requestCtx.Response)
+	if closeStream == nil {
+		return nil
+	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = c.bodyStreamPanicError(recovered)
 		}
 	}()
-	return requestCtx.Response.CloseBodyStream()
+	return closeStream()
 }
 
-// closeBodyStreamAsync closes a body stream from its own goroutine, as a
-// blocked Read requires, with HTTP/1's recovery.
-func (c *serverConn) closeBodyStreamAsync(closer io.Closer) {
+// closeBodyStreamAsync closes requestCtx's response body stream from its own
+// goroutine, as a blocked Read requires, with HTTP/1's recovery. The event
+// loop, which calls it, takes the stream from the response there: nothing
+// else closes it.
+func (c *serverConn) closeBodyStreamAsync(requestCtx *fasthttp.RequestCtx) {
+	closeStream := c.protocolContext.TakeResponseBodyStream(&requestCtx.Response)
+	if closeStream == nil {
+		return
+	}
 	go func() {
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				_ = c.bodyStreamPanicError(recovered)
 			}
 		}()
-		_ = closer.Close()
+		_ = closeStream()
 	}()
 }
 
@@ -2765,15 +2776,13 @@ func (c *serverConn) logf(format string, args ...any) {
 
 // cancelResponsePump marks a started pump as cut short by the connection and,
 // when the reader's type allows a concurrent Close, closes it from a new
-// goroutine so a blocked Read returns. Its RequestCtx is abandoned at
-// finalization: a body writer may still use it.
+// goroutine so a blocked Read returns.
 func (c *serverConn) cancelResponsePump(stream *serverStream) {
 	if !stream.responsePumpStarted || stream.responsePumpDone || stream.pumpCanceled {
 		return
 	}
 	stream.pumpCanceled = true
-	closer := concurrentCloser(stream.pumpReader)
-	if closer == nil {
+	if !canCloseDuringRead(stream.pumpReader) {
 		return
 	}
 	stream.pumpMu.Lock()
@@ -2783,21 +2792,19 @@ func (c *serverConn) cancelResponsePump(stream *serverStream) {
 	}
 	stream.pumpMu.Unlock()
 	if !closed {
-		c.closeBodyStreamAsync(closer)
+		c.closeBodyStreamAsync(stream.request)
 	}
 }
 
-// concurrentCloser returns reader as a Closer that may be called during a
+// canCloseDuringRead reports whether reader's Close may be called during a
 // Read: net.Conn (SetBodyStreamWriter's pipe) and io.PipeReader. Other
 // readers, pooled FS readers among them, are left to the pump as in HTTP/1.
-func concurrentCloser(reader io.Reader) io.Closer {
-	switch reader := reader.(type) {
-	case net.Conn:
-		return reader
-	case *io.PipeReader:
-		return reader
+func canCloseDuringRead(reader io.Reader) bool {
+	switch reader.(type) {
+	case net.Conn, *io.PipeReader:
+		return true
 	}
-	return nil
+	return false
 }
 
 func acquireResponsePumpBuffer() *responsePumpBuffer {
@@ -3134,22 +3141,20 @@ func (c *serverConn) maybeFinalizeStream(stream *serverStream) {
 			// The stream is over: a Close failure has nothing to fail.
 			_ = c.abandonUnpumpedBody(stream)
 		}
-		if stream.pumpCanceled {
-			c.protocolContext.AbandonRequestCtx(stream.request)
-		} else {
-			pooled = c.protocolContext.ReleaseRequestCtx(stream.request)
-		}
+		// Whether something still uses the context is for it to say: a body
+		// stream the server cut short has no user left once its pump has
+		// returned, unless it is a SetBodyStreamWriter writer's.
+		pooled = c.protocolContext.ReleaseRequestCtx(stream.request)
 		stream.request = nil
 	}
 	// A RequestCtx left in use keeps referencing the stream.
-	if pooled && !stream.hasAbandonedRequest && !stream.hasStreamConn && !stream.pumpCanceled {
+	if pooled && !stream.hasAbandonedRequest && !stream.hasStreamConn {
 		releaseServerStream(stream)
 	}
 }
 
 // abandonUnpumpedBody treats a response body stream no pump ever read as a
-// canceled pump: the stream ended before the response started, and a
-// SetBodyStreamWriter goroutine may still write and use the RequestCtx. A
+// canceled pump: the stream ended before the response started. A
 // reader that allows a concurrent Close is closed off the event loop; any
 // other is closed here, as nothing else owns it, and that Close's error, a
 // recovered panic's included, is returned. Handler completion and
@@ -3159,8 +3164,8 @@ func (c *serverConn) abandonUnpumpedBody(stream *serverStream) error {
 		return nil
 	}
 	stream.pumpCanceled = true
-	if closer := concurrentCloser(stream.request.Response.BodyStream()); closer != nil {
-		c.closeBodyStreamAsync(closer)
+	if canCloseDuringRead(stream.request.Response.BodyStream()) {
+		c.closeBodyStreamAsync(stream.request)
 		return nil
 	}
 	return c.closeBodyStream(stream.request)

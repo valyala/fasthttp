@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net"
+	stdhttp "net/http"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -196,6 +197,84 @@ func TestTeardownLeavesTimedOutHandlersResponse(t *testing.T) {
 			// And released once that handler is done with it.
 			if !eventually(2*time.Second, func() bool { return bodyCloses.Load() == 1 }) {
 				t.Fatalf("the body stream was closed %d times after the handler returned, want once", bodyCloses.Load())
+			}
+		})
+	}
+}
+
+// endlessBody yields data until it is closed.
+type endlessBody struct {
+	closed atomic.Bool
+	closes *atomic.Int32
+}
+
+func (b *endlessBody) Read(p []byte) (int, error) {
+	if b.closed.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	for i := range p {
+		p[i] = 'x'
+	}
+	return len(p), nil
+}
+
+func (b *endlessBody) Close() error {
+	b.closed.Store(true)
+	b.closes.Add(1)
+	return nil
+}
+
+// A response body stream the server doesn't send, a HEAD request's, or stops
+// sending, a download the client gave up, leaves a context nothing uses any
+// longer. It is reset like any other, which closes its user values, as the
+// HTTP/1 server resets it.
+func TestUnsentBodyStreamLeavesContextToReset(t *testing.T) {
+	for _, protocol := range []string{"HTTP/1", "HTTP/2"} {
+		t.Run(protocol+"/HEAD", func(t *testing.T) {
+			var valueCloses, bodyCloses atomic.Int32
+			server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("closer", countingCloser{closes: &valueCloses})
+				ctx.SetBodyStream(&countingBody{Reader: strings.NewReader("hello"), closes: &bodyCloses}, 5)
+			}}
+			testServer := newTestServer(t, server, ServerConfig{})
+			client := testServer.client
+			if protocol == "HTTP/1" {
+				client = http1Client(t)
+			}
+			const requests = 3
+			for range requests {
+				if response := doProtocolRequest(t, client, stdhttp.MethodHead, testServer.URL("/"), nil); response.status != fasthttp.StatusOK {
+					t.Fatalf("HEAD status = %d", response.status)
+				}
+			}
+			if !eventually(2*time.Second, func() bool { return valueCloses.Load() == requests && bodyCloses.Load() == requests }) {
+				t.Fatalf("after %d responses: user values closed %d times, body streams %d times",
+					requests, valueCloses.Load(), bodyCloses.Load())
+			}
+		})
+		t.Run(protocol+"/canceled download", func(t *testing.T) {
+			var valueCloses, bodyCloses atomic.Int32
+			server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("closer", countingCloser{closes: &valueCloses})
+				ctx.SetBodyStream(&endlessBody{closes: &bodyCloses}, -1)
+			}}
+			testServer := newTestServer(t, server, ServerConfig{})
+			client := testServer.client
+			if protocol == "HTTP/1" {
+				client = http1Client(t)
+			}
+			response, err := client.Get(testServer.URL("/"))
+			if err != nil {
+				t.Fatalf("Get() error: %v", err)
+			}
+			if _, err := io.ReadFull(response.Body, make([]byte, 1024)); err != nil {
+				t.Fatalf("reading the start of the body: %v", err)
+			}
+			// HTTP/1 closes the connection, HTTP/2 resets the stream.
+			_ = response.Body.Close()
+			if !eventually(3*time.Second, func() bool { return valueCloses.Load() == 1 && bodyCloses.Load() == 1 }) {
+				t.Fatalf("after the download was canceled: user value closed %d times, body stream %d times, want once each",
+					valueCloses.Load(), bodyCloses.Load())
 			}
 		})
 	}

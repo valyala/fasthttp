@@ -321,6 +321,22 @@ func (ctx *ProtocolServerContext) ResponseBodyReader(resp *Response) io.Reader {
 	return sizedBodyStream(resp.bodyStream, resp.Header.ContentLength())
 }
 
+// TakeResponseBodyStream takes resp's body stream from it and returns the
+// function that closes the stream as the server closes one after an HTTP/1
+// response, nil when resp has no stream. The close is the caller's from then
+// on: resp won't close the stream when it is reset, whether the function has
+// run or not, failed or panicked. A protocol that closes a stream under a
+// Read that blocks does it from another goroutine than the one that releases
+// resp's context.
+func (ctx *ProtocolServerContext) TakeResponseBodyStream(resp *Response) func() error {
+	bodyStream := resp.bodyStream
+	if bodyStream == nil {
+		return nil
+	}
+	resp.bodyStream = nil
+	return func() error { return closeBodyStreamReader(bodyStream, nil) }
+}
+
 // ServerDate returns the Server's cached RFC 1123 Date header value. The
 // returned bytes are read-only and remain valid until the next cache refresh.
 func (ctx *ProtocolServerContext) ServerDate() []byte {
@@ -338,8 +354,8 @@ func (ctx *ProtocolServerContext) CleartextPrefaceConsumed() bool {
 }
 
 // AcquireRequestCtx obtains a RequestCtx owned by the Server and binds it to a
-// protocol stream. The caller must pair every call with ReleaseRequestCtx or
-// AbandonRequestCtx once all response and stream work is complete.
+// protocol stream. The caller must pair every call with ReleaseRequestCtx
+// once all response and stream work is complete.
 func (ctx *ProtocolServerContext) AcquireRequestCtx(c net.Conn, stream ProtocolStream) *RequestCtx {
 	return ctx.acquireStreamRequestCtx(c, stream, ctx.requestCount.Add(1))
 }
@@ -369,7 +385,7 @@ func (ctx *ProtocolServerContext) StartHandler(requestCtx *RequestCtx) {
 // AcquireReplacementRequestCtx obtains a RequestCtx that stands in for
 // replaced on stream, as the Server does for a timed-out handler: the same
 // connection and request number, counted as the same request. replaced stays
-// with whoever still uses it; it is released or abandoned on its own.
+// with whoever still uses it; it is released on its own.
 func (ctx *ProtocolServerContext) AcquireReplacementRequestCtx(stream ProtocolStream, replaced *RequestCtx) *RequestCtx {
 	return ctx.acquireStreamRequestCtx(replaced.c, stream, replaced.connRequestNum)
 }
@@ -414,7 +430,9 @@ func (ctx *ProtocolServerContext) acquireStreamRequestCtx(c net.Conn, stream Pro
 // not read its response, which the handler may still be setting.
 //
 // A SetBodyStreamWriter writer whose body was never read runs now, its writes
-// failing.
+// failing. One that is still running, which a reset of its stream doesn't
+// end, may go on using the context: what the context holds is released when
+// the writer returns.
 func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx) bool {
 	ctx.detachRequestCtx(requestCtx)
 	pooled := false
@@ -425,25 +443,15 @@ func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx) bool
 			// connection.
 			go requestCtx.releaseTimeoutResources()
 		}
-	case !requestCtx.Response.releaseStreamWriters():
+	case len(requestCtx.Response.streamWriters) != 0 &&
+		requestCtx.Response.releaseStreamWriters(requestCtx.releaseTimeoutResources):
+		// Released by the last writer, like a timed-out handler's context.
+	default:
 		ctx.recycleRequestCtx(requestCtx)
 		pooled = true
 	}
 	ctx.releaseActive()
 	return pooled
-}
-
-// AbandonRequestCtx releases a context acquired with AcquireRequestCtx that a
-// goroutine outside the protocol's control may still use, such as a response
-// body writer cut short by a stream reset. It is accounted for like a released
-// context but is neither reset nor pooled. Writers whose bodies were never
-// read run as for ReleaseRequestCtx.
-func (ctx *ProtocolServerContext) AbandonRequestCtx(requestCtx *RequestCtx) {
-	ctx.detachRequestCtx(requestCtx)
-	if requestCtx.timeoutResponse == nil {
-		requestCtx.Response.releaseStreamWriters()
-	}
-	ctx.releaseActive()
 }
 
 func (ctx *ProtocolServerContext) detachRequestCtx(requestCtx *RequestCtx) {
@@ -1402,7 +1410,12 @@ type lazyStreamReader struct {
 	pw   net.Conn
 	sw   StreamWriter
 	once sync.Once
-	done atomic.Bool
+
+	// mu guards done and onDone: sw's return and the release of its context
+	// come in either order.
+	mu     sync.Mutex
+	done   bool
+	onDone func()
 }
 
 func newLazyStreamReader(sw StreamWriter) *lazyStreamReader {
@@ -1429,36 +1442,59 @@ func (r *lazyStreamReader) start() {
 		r.sw(bw)
 		bw.Flush()
 		// Before the close that ends the reader's stream.
-		r.done.Store(true)
+		r.mu.Lock()
+		r.done = true
+		onDone := r.onDone
+		r.onDone = nil
+		r.mu.Unlock()
 		r.pw.Close()
 
 		streamWriterBufPool.Put(bw)
+		if onDone != nil {
+			onDone()
+		}
 	}()
 }
 
 // release runs a writer whose body was never read, its writes failing, and
-// reports whether sw may still be running.
-func (r *lazyStreamReader) release() bool {
-	started := false
+// reports whether sw is still running. onDone is called once it has returned
+// then.
+func (r *lazyStreamReader) release(onDone func()) bool {
 	r.once.Do(func() {
 		r.Close()
 		r.start()
-		started = true
 	})
-	return started || !r.done.Load()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.done {
+		return false
+	}
+	r.onDone = onDone
+	return true
 }
 
 // releaseStreamWriters runs the deferred writers whose bodies were never read
-// and reports whether one may still be running.
-func (resp *Response) releaseStreamWriters() bool {
-	busy := false
-	for _, sr := range resp.streamWriters {
-		if sr.release() {
-			busy = true
+// and reports whether one is still running. released is called when the last
+// of those has returned then, on its goroutine.
+func (resp *Response) releaseStreamWriters(released func()) bool {
+	writers := resp.streamWriters
+	resp.streamWriters = nil
+	// One more than the writers that run, until all of them are asked: none
+	// that returns before that is the last.
+	var running atomic.Int32
+	running.Store(1)
+	writerDone := func() {
+		if running.Add(-1) == 0 {
+			released()
 		}
 	}
-	resp.streamWriters = nil
-	return busy
+	for _, sr := range writers {
+		running.Add(1)
+		if !sr.release(writerDone) {
+			running.Add(-1)
+		}
+	}
+	return running.Add(-1) != 0
 }
 
 // sizedBodyStream bounds r to its declared length with writeBodyFixedSize's

@@ -1537,44 +1537,6 @@ func TestServerDetectionRestartsReadTimeoutAtFirstByte(t *testing.T) {
 	<-served
 }
 
-func TestProtocolAbandonRequestCtx(t *testing.T) {
-	var mu sync.Mutex
-	var states []ConnState
-	server := &Server{ConnState: func(_ net.Conn, state ConnState) {
-		mu.Lock()
-		states = append(states, state)
-		mu.Unlock()
-	}}
-	serverConn, clientConn := net.Pipe()
-	defer clientConn.Close()
-	defer serverConn.Close()
-	ctx := newTestProtocolServerContext(server, serverConn)
-	stream := &testProtocolStream{Context: context.Background()}
-
-	first := ctx.AcquireRequestCtx(serverConn, stream)
-	ctx.AbandonRequestCtx(first)
-	mu.Lock()
-	got := slices.Clone(states)
-	mu.Unlock()
-	if want := []ConnState{StateActive, StateIdle}; !slices.Equal(got, want) {
-		t.Fatalf("ConnState sequence %v, want %v", got, want)
-	}
-	second := ctx.AcquireRequestCtx(serverConn, stream)
-	if second == first {
-		t.Fatal("an abandoned request context was reused")
-	}
-	ctx.ReleaseRequestCtx(second)
-	// Its holder may keep using it.
-	first.Response.SetBodyString("still mine")
-
-	defer func() {
-		if recover() == nil {
-			t.Fatal("abandoning a context twice didn't panic")
-		}
-	}()
-	ctx.AbandonRequestCtx(first)
-}
-
 func TestProtocolRequestLogsLikeHTTP1(t *testing.T) {
 	logger := &testLogger{}
 	server := &Server{Logger: logger, StreamRequestBody: true}
@@ -1865,7 +1827,7 @@ func TestProtocolAcquireReplacementRequestCtx(t *testing.T) {
 	if want := []ConnState{StateActive}; !slices.Equal(got, want) {
 		t.Fatalf("ConnState sequence %v, want %v (the replaced context is still active)", got, want)
 	}
-	ctx.AbandonRequestCtx(first)
+	ctx.ReleaseRequestCtx(first)
 	mu.Lock()
 	got = slices.Clone(states)
 	mu.Unlock()
@@ -2373,10 +2335,19 @@ func TestServerShutdownClosesDetectedConnectionPastItsGrace(t *testing.T) {
 	}
 }
 
+// countingCloser is a user value the server closes with its request.
+type countingCloser struct{ closes *atomic.Int32 }
+
+func (c countingCloser) Close() error {
+	c.closes.Add(1)
+	return nil
+}
+
 // A protocol stream's SetBodyStreamWriter writer starts when its body is
 // read, so after the handler. One whose body is never read runs when the
-// RequestCtx is released, its writes failing, and keeps that context out of
-// the pool.
+// RequestCtx is released, its writes failing. While a writer runs it may use
+// its context, which stays out of the pool; what the context holds is
+// released when the writer returns.
 func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 	const wait = 20 * time.Millisecond
 	server := &Server{Logger: &testLogger{}}
@@ -2407,10 +2378,14 @@ func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 		requestCtx = ctx.AcquireRequestCtx(c, stream)
 		started = make(chan struct{})
 		flushed := make(chan error, 1)
+		finish := make(chan struct{})
+		var closes atomic.Int32
+		requestCtx.SetUserValue("closer", countingCloser{closes: &closes})
 		requestCtx.SetBodyStreamWriter(func(w *bufio.Writer) {
 			close(started)
 			_, _ = w.WriteString("data")
 			flushed <- w.Flush()
+			<-finish
 		})
 		requestCtx.Error("replaced", StatusInternalServerError)
 		select {
@@ -2433,6 +2408,15 @@ func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 		defer ctx.ReleaseRequestCtx(next)
 		if next == requestCtx {
 			return errors.New("the replaced writer's context was reused")
+		}
+		if closes.Load() != 0 {
+			return errors.New("the context's user value was closed under its writer")
+		}
+		close(finish)
+		for deadline := time.Now().Add(testTimeout(time.Second)); closes.Load() != 1; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("the context's user value was closed %d times after its writer returned, want once", closes.Load())
+			}
 		}
 		return nil
 	}))
