@@ -1973,16 +1973,21 @@ func (c *serverConn) stopRequestReadTimeout(stream *serverStream) {
 }
 
 // armResponseWriteTimeout starts the response deadline: the whole response
-// must be queued to the connection writer within stream.writeTimeout, as
-// HTTP/1's write deadline set at the handler's return has it. Progress
-// neither re-arms nor stops it. Each arming has its own generation so a
-// timeout that fires as the response completes cannot reset the stream.
+// must be queued to the connection writer within stream.writeTimeout of the
+// handler's return, as HTTP/1's write deadline set there has it. What the
+// event loop took to get to the handler's response is part of that time.
+// Progress neither re-arms nor stops it. Each arming has its own generation
+// so a timeout that fires as the response completes cannot reset the stream.
 func (c *serverConn) armResponseWriteTimeout(stream *serverStream) {
 	if stream.writeTimeout <= 0 || stream.writeTimer != nil {
 		return
 	}
+	timeout := stream.writeTimeout
+	if !stream.handlerReturned.IsZero() {
+		timeout = max(timeout-time.Since(stream.handlerReturned), 0)
+	}
 	stream.writeTimeoutGen++
-	stream.writeTimer = stream.armTimer(c, stream.writeTimeout, serverCommandResponseWriteTimeout, stream.writeTimeoutGen)
+	stream.writeTimer = stream.armTimer(c, timeout, serverCommandResponseWriteTimeout, stream.writeTimeoutGen)
 }
 
 func (c *serverConn) stopResponseWriteTimeout(stream *serverStream) {
@@ -2458,6 +2463,11 @@ func (c *serverConn) runHandler(stream *serverStream) {
 	} else {
 		c.protocolContext.StartHandler(requestCtx)
 		c.server.Handler(requestCtx)
+	}
+	if stream.writeTimeout > 0 {
+		// Where the response deadline counts from; the command that follows
+		// hands it to the event loop.
+		stream.handlerReturned = time.Now()
 	}
 	c.markAbandonedIfTimedOut(stream)
 	select {
@@ -2954,7 +2964,10 @@ func (c *serverConn) flushStream(stream *serverStream, drain bool) (bool, error)
 		if !canSendData {
 			break
 		}
-		amount := c.reserveDataChunk(&stream.streamFlowState, len(stream.pendingData))
+		// No more than the writer takes at once: a frame a peer allows to
+		// be larger would have this loop wait inside it for the writer, past
+		// a deadline it only sees between frames.
+		amount := c.reserveDataChunk(&stream.streamFlowState, min(len(stream.pendingData), c.maxDataChunk()))
 		if amount == 0 {
 			// Flow control blocks the stream; the response deadline keeps running.
 			return false, nil
@@ -3016,6 +3029,16 @@ func (c *serverConn) flushStream(stream *serverStream, drain bool) (bool, error)
 	}
 	stream.localClosed = true
 	return false, c.finishResponse(stream)
+}
+
+// maxDataChunk is the most a DATA frame of a response carries: what the
+// writer takes at once. A connection whose frames go to something else, as a
+// test's may, has no such limit.
+func (c *serverConn) maxDataChunk() int {
+	if c.writer == nil {
+		return math.MaxInt
+	}
+	return c.writer.batchSize
 }
 
 func (c *serverConn) compactFlushQueue() {

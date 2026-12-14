@@ -7884,6 +7884,17 @@ func TestResponseWriteTimeoutOutlivesProgress(t *testing.T) {
 // that waits for room in the write queue, as with a peer that reads slowly,
 // and the flush goes on for as long as it has data to frame.
 func TestResponseWriteTimeoutEndsAFlushTheWriterHoldsUp(t *testing.T) {
+	// The second peer allows frames that take the whole response: the flush
+	// still frames no more at a time than the writer takes, and so still
+	// comes by the deadline.
+	for _, maxFrameSize := range []int{64, defaultMaxFrameSize} {
+		t.Run(fmt.Sprintf("peer frame size %d", maxFrameSize), func(t *testing.T) {
+			testResponseWriteTimeoutEndsHeldUpFlush(t, maxFrameSize)
+		})
+	}
+}
+
+func testResponseWriteTimeoutEndsHeldUpFlush(t *testing.T, maxFrameSize int) {
 	transport, peer := net.Pipe()
 	go func() { _, _ = io.Copy(io.Discard, peer) }()
 	stalled := newStallConn(transport)
@@ -7904,7 +7915,7 @@ func TestResponseWriteTimeoutEndsAFlushTheWriterHoldsUp(t *testing.T) {
 		writer:        writer,
 		framer:        xhttp2.NewFramer(writer, nil),
 		streams:       make(map[uint32]*serverStream),
-		connFlowState: connFlowState{peerMaxFrameSize: 64},
+		connFlowState: connFlowState{peerMaxFrameSize: maxFrameSize},
 	}
 	conn.send.window = 1 << 20
 	stream := newServerStream(conn, 1)
@@ -7936,6 +7947,67 @@ func TestResponseWriteTimeoutEndsAFlushTheWriterHoldsUp(t *testing.T) {
 	}
 	if !stream.isReset {
 		t.Fatal("the response went on past its deadline")
+	}
+}
+
+// The response deadline counts from the handler's return. What the event
+// loop takes to get to the handler's response is part of it, not time on top.
+func TestResponseWriteTimeoutCountsFromHandlerReturn(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	t.Cleanup(func() { cancel(context.Canceled) })
+	conn := &serverConn{ctx: ctx, commands: make(chan serverCommand, 1), streams: make(map[uint32]*serverStream)}
+	stream := newServerStream(conn, 1)
+	stream.writeTimeout = time.Hour
+	// All but a moment of the hour is gone.
+	stream.handlerReturned = time.Now().Add(20*time.Millisecond - time.Hour)
+	conn.streams[stream.id] = stream
+	conn.armResponseWriteTimeout(stream)
+	select {
+	case command := <-conn.commands:
+		if command.kind != serverCommandResponseWriteTimeout || command.streamID != stream.id {
+			t.Fatalf("command = %+v, want stream 1's response deadline", command)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the deadline counts from when it was armed, an hour from now")
+	}
+
+	// And the handler's goroutine records its return: with the event loop
+	// kept busy for the whole of the deadline, the response is over when
+	// the loop is back, not a deadline later.
+	const writeTimeout, busy = time.Second, time.Second
+	loopBusy := make(chan struct{})
+	returned := make(chan time.Time, 1)
+	server := &fasthttp.Server{
+		WriteTimeout: writeTimeout,
+		HeaderReceived: func(header *fasthttp.RequestHeader) fasthttp.RequestConfig {
+			if string(header.RequestURI()) == "/busy" {
+				close(loopBusy)
+				time.Sleep(busy)
+			}
+			return fasthttp.RequestConfig{}
+		},
+		Handler: func(ctx *fasthttp.RequestCtx) {
+			if string(ctx.Path()) == "/first" {
+				<-loopBusy
+				ctx.SetBodyString("held by flow control")
+				returned <- time.Now()
+			}
+		},
+	}
+	testServer := newTestServer(t, server, ServerConfig{})
+	peer := dialRawPeer(t, testServer.listener.Addr().String())
+	// No stream credit: the body can't go out, the deadline has to end it.
+	if err := peer.framer.WriteSettings(xhttp2.Setting{ID: xhttp2.SettingInitialWindowSize, Val: 0}); err != nil {
+		t.Fatalf("WriteSettings() error: %v", err)
+	}
+	peer.request(1, "/first", true)
+	peer.request(3, "/busy", true)
+	if status, reset := streamOutcome(peer, 1); reset == nil || *reset != xhttp2.ErrCodeInternal {
+		t.Fatalf("status %q, reset %v; want RST_STREAM(INTERNAL_ERROR)", status, reset)
+	}
+	if elapsed := time.Since(<-returned); elapsed > busy+writeTimeout/2 {
+		t.Fatalf("the response was reset %v after its handler returned, with a deadline of %v and the event loop busy for %v",
+			elapsed.Round(time.Millisecond), writeTimeout, busy)
 	}
 }
 

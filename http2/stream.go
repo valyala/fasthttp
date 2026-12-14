@@ -582,6 +582,9 @@ type serverStream struct {
 	// returns. HeaderReceived may set either per request.
 	readTimeout  time.Duration
 	writeTimeout time.Duration
+	// handlerReturned is when the handler returned, for a response with a
+	// deadline. The handler's goroutine sets it before it reports back.
+	handlerReturned time.Time
 	// bodyFramed records that DATA arrived: the request had body framing.
 	bodyFramed bool
 	// hijackRejected is written by the handler goroutine and read by the

@@ -254,13 +254,16 @@ CONTINUATIONs, as one connection read deadline) and, from the end of the block,
 its body (a per-stream timer, `HeaderReceived.ReadTimeout` overriding); waiting
 for the next frame header on an active connection is bounded by neither, and a
 CONNECT request, extended or not, carries no body timer. `Server.WriteTimeout`
-(`HeaderReceived.WriteTimeout` overriding) is one deadline per response, armed
-when the handler returns: the whole response must be queued to the connection
-writer by then, also when the peer withholds flow-control credit or reads so
-slowly that the writer has no room for it, or the stream is reset with
+(`HeaderReceived.WriteTimeout` overriding) is one deadline per response,
+counted from the handler's return: the response's body must be queued to the
+connection writer by then, also when the peer withholds flow-control credit or
+reads so slowly that the writer has no room for it, or the stream is reset with
 `INTERNAL_ERROR`. A flush that waits for the writer takes no commands, so it
-checks the deadline itself before it frames more of a response. The socket
-write itself is bounded by `WriteByteTimeout`. A stream a registered `StreamHandler` took over has no
+checks the deadline itself before it frames more of a response, and it frames
+no more at a time than the writer takes. The header block isn't under the
+deadline: once encoded it is owed to the peer, and a response that is nothing
+else, a HEAD request's, has none. The socket write itself is bounded by
+`WriteByteTimeout`. A stream a registered `StreamHandler` took over has no
 response timer. The fixed HTTP/2 client preface has its own 10-second fallback
 when all server read/idle timeouts are zero.
 
