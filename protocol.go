@@ -72,9 +72,12 @@ type ProtocolRegistration struct {
 
 // ProtocolUpgrader accepts HTTP/1.1 Upgrade handshakes for a registered
 // protocol. UpgradeConn reports whether it took over the connection; when
-// false the request is served as ordinary HTTP/1. upgraded is read-only and
-// valid only for the duration of the call; config is what HeaderReceived
-// returned for it (zero when HeaderReceived is nil).
+// false the request is served as ordinary HTTP/1, so it must be left as it
+// is. upgraded is valid only for the duration of the call. A protocol that
+// takes the connection over serves the request itself and may release its
+// body once it has a copy: the request stays with the server until the
+// connection ends. config is what HeaderReceived returned for it (zero when
+// HeaderReceived is nil).
 type ProtocolUpgrader interface {
 	UpgradeConn(ctx *ProtocolServerContext, c net.Conn, upgraded *Request, config RequestConfig) (bool, error)
 }
@@ -599,6 +602,8 @@ func requestCtxRetainedBytes(requestCtx *RequestCtx) int {
 	// arguments of a form or a query string and keeps their storage.
 	retained += argsRetainedBytes(&requestCtx.Request.postArgs)
 	retained += uriRetainedBytes(&requestCtx.Request.uri)
+	// And the array of its user values, which Reset empties and keeps.
+	retained += cap(requestCtx.Request.userValues.entries) * int(unsafe.Sizeof(userDataKV{}))
 	return retained
 }
 

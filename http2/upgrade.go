@@ -94,11 +94,12 @@ func (c *serverConn) bootstrapUpgradedStream(request *fasthttp.Request, config f
 	requestCtx := c.protocolContext.AcquireRequestCtx(c.conn, stream)
 	stream.request = requestCtx
 	request.CopyTo(&requestCtx.Request)
-	// The stream holds its body like one buffered from DATA frames, and the
-	// original, which outlives the connection's streams, has no use for its own.
+	// The stream holds its body like one buffered from DATA frames. The
+	// original outlives the connection's streams and has no use for its
+	// own: its buffer goes, not just what was in it.
 	stream.bufferedBytes = int64(len(requestCtx.Request.Body()))
 	c.bufferedRequestBytes += stream.bufferedBytes
-	request.ResetBody()
+	request.ReleaseBody(0)
 	requestCtx.Request.Header.SetProtocol(protocolName)
 	requestCtx.Request.Header.Del(fasthttp.HeaderConnection)
 	requestCtx.Request.Header.Del(fasthttp.HeaderUpgrade)

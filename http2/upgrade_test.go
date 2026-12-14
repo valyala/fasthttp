@@ -681,3 +681,67 @@ func TestConnRequestNumThroughUpgradeAndTimeoutHandler(t *testing.T) {
 		t.Fatalf("ConnRequestNum per request = %v, want %v", got, want)
 	}
 }
+
+type reviewUpgradeHandler struct {
+	*serverHandler
+	original chan *fasthttp.Request
+}
+
+func (handler *reviewUpgradeHandler) UpgradeConn(owner *fasthttp.ProtocolServerContext, conn net.Conn, req *fasthttp.Request, settings fasthttp.RequestConfig) (bool, error) {
+	handler.original <- req
+	return handler.serverHandler.UpgradeConn(owner, conn, req, settings)
+}
+
+// The request an h2c Upgrade turns into stream 1 stays with the server until
+// the connection ends. Its body is the stream's from then on: the original
+// doesn't keep a buffer of the same size next to it.
+func TestUpgradedRequestLeavesOneBodyBuffer(t *testing.T) {
+	const budget = 32 << 10
+	original := make(chan *fasthttp.Request, 1)
+	observed := make(chan [2]int, 1)
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		observed <- [2]int{cap((<-original).Body()), len(ctx.PostBody())}
+	}}
+	config, err := normalizeServerConfig(server, &ServerConfig{EnableUpgrade: true, MaxBufferedRequestBodyPerConnection: budget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := &reviewUpgradeHandler{serverHandler: &serverHandler{config: config}, original: original}
+	if err := server.RegisterProtocol(fasthttp.ProtocolRegistration{Handler: handler, CleartextPreface: []byte(clientPreface), CleartextUpgradeToken: "h2c"}); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go server.Serve(listener)
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprintf(conn, "POST /up HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n"+
+		"Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: %s\r\n\r\n%s", budget, h2SettingsHeader, strings.Repeat("a", budget)); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	if response := readHTTP1Response(t, reader); !strings.HasPrefix(response, "HTTP/1.1 101 ") {
+		t.Fatalf("upgrade response = %q, want 101", response)
+	}
+	if _, err := io.WriteString(conn, clientPreface); err != nil {
+		t.Fatal(err)
+	}
+	if err := xhttp2.NewFramer(conn, reader).WriteSettings(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case sizes := <-observed:
+		if sizes[1] != budget || sizes[0] != 0 {
+			t.Fatalf("original body capacity=%d, stream-1 body length=%d, budget=%d", sizes[0], sizes[1], budget)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no upgraded handler")
+	}
+}

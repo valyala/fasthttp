@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 type protocolHandlerFunc func(*ProtocolServerContext, net.Conn) error
@@ -2758,5 +2759,28 @@ func TestProtocolHeaderTooLargeError(t *testing.T) {
 	defaultErrorHandler(&reqCtx, err)
 	if reqCtx.Response.StatusCode() != StatusRequestHeaderFieldsTooLarge {
 		t.Fatalf("default ErrorHandler status = %d, want 431", reqCtx.Response.StatusCode())
+	}
+}
+
+// The array of a request's user values stays with its context, emptied, and
+// counts toward MaxProtocolRequestCtxCacheBytes like the rest of what a cached
+// context keeps.
+func TestRequestCtxCacheCountsUserValueStorage(t *testing.T) {
+	const limit = 4 << 10
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	owner := newTestProtocolServerContext(&Server{MaxProtocolRequestCtxCacheBytes: limit}, conn)
+	defer owner.releaseCachedRequestCtxs()
+	request := owner.AcquireRequestCtx(conn, &testProtocolStream{Context: t.Context()})
+	for index := range 512 {
+		request.SetUserValue(index, index)
+	}
+	owner.ReleaseRequestCtx(request, nil)
+	for _, entry := range owner.requestCache {
+		storage := cap(entry.ctx.Request.userValues.entries) * int(unsafe.Sizeof(userDataKV{}))
+		if storage > limit {
+			t.Fatalf("cached user-value backing array alone = %d bytes; recorded = %d, limit = %d", storage, entry.retainedBytes, limit)
+		}
 	}
 }
