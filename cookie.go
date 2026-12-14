@@ -630,7 +630,8 @@ func parseRequestCookies(cookies []argsKV, src []byte) []argsKV {
 
 // delRequestCookie removes the cookies named key from src, the value of a
 // Cookie header, and returns what is left of it there: the other cookies as
-// they are written, or nothing without any. key must not be a part of src.
+// they are written, or nothing when none is left. Without such a cookie src
+// is returned as it is. key must not be a part of src.
 func delRequestCookie(src, key []byte) []byte {
 	var s cookieScanner
 	s.b = src
@@ -649,7 +650,10 @@ func delRequestCookie(src, key []byte) []byte {
 			cookies++
 		}
 	}
-	if cookies == 0 {
+	switch {
+	case len(dst) == len(src):
+		return src
+	case cookies == 0:
 		return dst[:0]
 	}
 	if last {

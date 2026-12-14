@@ -1715,6 +1715,12 @@ func (h *RequestHeader) DisableSpecialHeader() bool {
 func (h *RequestHeader) EnableSpecialHeader() bool {
 	orig := h.disableSpecialHeader
 	h.disableSpecialHeader = false
+	if orig && h.cookiesCollected {
+		// Cookie fields set since special headers were disabled join the
+		// cookies collected before that.
+		h.cookiesCollected = false
+		h.collectCookies()
+	}
 	return orig
 }
 
@@ -2601,7 +2607,8 @@ func (h *RequestHeader) SetCookie(key, value string) {
 	h.bufK = removeSemicolons(initHeaderValueString(h.bufK, key))
 	h.bufV = removeSemicolons(initHeaderValueString(h.bufV, value))
 	if h.disableSpecialHeader {
-		h.setFieldCookie(h.bufK, h.bufV)
+		// A name is read from the field without the space around it.
+		h.setFieldCookie(trimCookieArgNoCopy(h.bufK, false), h.bufV)
 		return
 	}
 	h.cookies = setArgBytes(h.cookies, h.bufK, h.bufV, argsHasValue)
@@ -2680,8 +2687,7 @@ func (h *RequestHeader) DelCookie(key string) {
 	if h.disableSpecialHeader {
 		// The key may be a part of the field it is removed from.
 		h.bufK = append(h.bufK[:0], key...)
-		h.delFieldCookie(h.bufK)
-		h.delCookieFields(false)
+		h.delFieldCookie(trimCookieArgNoCopy(h.bufK, false), false)
 	}
 }
 
@@ -2700,7 +2706,14 @@ func (h *RequestHeader) DelAllCookies() {
 	h.collectCookies()
 	h.cookies = h.cookies[:0]
 	if h.disableSpecialHeader {
-		h.delCookieFields(true)
+		n := 0
+		for i := range h.h {
+			if !caseInsensitiveCompare(h.h[i].key, strCookie) {
+				h.h[n], h.h[i] = h.h[i], h.h[n]
+				n++
+			}
+		}
+		h.h = h.h[:n]
 	}
 }
 
@@ -4541,11 +4554,7 @@ func (h *RequestHeader) fieldCookies(yield func(key, value []byte) bool) {
 // setFieldCookie sets the cookie in the Cookie fields: it replaces the ones
 // named key, at the end of the last field or in a new one.
 func (h *RequestHeader) setFieldCookie(key, value []byte) {
-	h.delFieldCookie(key)
-	i := len(h.h) - 1
-	for i >= 0 && !caseInsensitiveCompare(h.h[i].key, strCookie) {
-		i--
-	}
+	i := h.delFieldCookie(key, true)
 	if i < 0 {
 		h.h = appendArgBytes(h.h, strCookie, nil, argsHasValue)
 		i = len(h.h) - 1
@@ -4556,26 +4565,34 @@ func (h *RequestHeader) setFieldCookie(key, value []byte) {
 	}
 	cookie := [1]argsKV{{key: key, value: value}}
 	kv.value = appendRequestCookieBytes(kv.value, cookie[:])
-	h.delCookieFields(false)
 }
 
-// delFieldCookie removes the cookies named key from the Cookie fields, which
-// may leave one empty. key must not be a part of them.
-func (h *RequestHeader) delFieldCookie(key []byte) {
+// delFieldCookie removes the cookies named key from the Cookie fields, and
+// the fields that leaves without a cookie. With keepLast set the last Cookie
+// field stays even so, and its index is returned, -1 when there is none. key
+// must not be a part of the fields.
+func (h *RequestHeader) delFieldCookie(key []byte, keepLast bool) int {
+	last := len(h.h) - 1
+	for last >= 0 && !caseInsensitiveCompare(h.h[last].key, strCookie) {
+		last--
+	}
+	n, at := 0, -1
 	for i := range h.h {
-		if kv := &h.h[i]; caseInsensitiveCompare(kv.key, strCookie) {
+		if kv := &h.h[i]; i <= last && caseInsensitiveCompare(kv.key, strCookie) {
+			had := len(kv.value) > 0
 			kv.value = delRequestCookie(kv.value, key)
+			switch {
+			case i == last && (keepLast || !had || len(kv.value) > 0):
+				at = n
+			case had && len(kv.value) == 0:
+				continue
+			}
 		}
+		h.h[n], h.h[i] = h.h[i], h.h[n]
+		n++
 	}
-}
-
-// delCookieFields removes the Cookie fields: the empty ones, or all of them.
-func (h *RequestHeader) delCookieFields(all bool) {
-	for i := len(h.h) - 1; i >= 0; i-- {
-		if kv := &h.h[i]; (all || len(kv.value) == 0) && caseInsensitiveCompare(kv.key, strCookie) {
-			h.h = delArgAt(h.h, i)
-		}
-	}
+	h.h = h.h[:n]
+	return at
 }
 
 func parseContentLength(b []byte) (int, error) {
