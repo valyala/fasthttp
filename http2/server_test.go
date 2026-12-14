@@ -2541,6 +2541,7 @@ func TestProcessTrailersPublishesAtRequestBodyEOF(t *testing.T) {
 		streams: map[uint32]*serverStream{stream.id: stream},
 	}
 	stream.conn = conn
+	stream.body.header = &stream.request.Request.Header
 	event := incomingFrame{
 		streamID:  stream.id,
 		endStream: true,
@@ -7960,7 +7961,7 @@ func TestResponseWriteTimeoutCountsFromHandlerReturn(t *testing.T) {
 	stream := newServerStream(conn, 1)
 	stream.writeTimeout = time.Hour
 	// All but a moment of the hour is gone.
-	stream.handlerReturned = time.Now().Add(20*time.Millisecond - time.Hour)
+	stream.jobReturned = time.Now().Add(20*time.Millisecond - time.Hour)
 	conn.streams[stream.id] = stream
 	conn.armResponseWriteTimeout(stream)
 	select {
@@ -11029,7 +11030,7 @@ func TestResponsePastItsDeadlineIsNotSent(t *testing.T) {
 	conn.streams[1] = stream
 	stream.handlerStarted, stream.handlerDone, stream.remoteClosed = true, true, true
 	stream.writeTimeout = time.Second
-	stream.handlerReturned = time.Now().Add(-time.Minute)
+	stream.jobReturned = time.Now().Add(-time.Minute)
 	conn.armResponseWriteTimeout(stream)
 	stream.pendingData = []byte("already late")
 	stream.responseEOF = true

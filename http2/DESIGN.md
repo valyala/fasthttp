@@ -134,7 +134,10 @@ header-section fields stay put); one naming a forbidden field answers 400
 through `ErrorHandler` with `ErrBadTrailer`, as HTTP/1 does. The trailer
 fields a request arrives with are filed as HTTP/1's parser files them: the
 header getters don't return them, so a trailer can't stand in for a header
-the request lacks; `PeekTrailer` and `PeekAllTrailer` return them. An undeclared
+the request lacks; `PeekTrailer` and `PeekAllTrailer` return them. Those of a
+streamed upload appear when its reader reaches the end, in the request the
+body was created with: a handler that timed out reads on with its own request
+while the stream answers with another. An undeclared
 buffered body that completes empty reports `ContentLength()` 0 without a
 `Transfer-Encoding` entry, as HTTP/1's empty chunked body does.
 Header names go on the wire lowercase. Sensitive fields are never-indexed.
@@ -167,7 +170,9 @@ fixed-length writer uses (a bare `*os.File` stops at the declared length).
 Only the bare `io.EOF` followed by a clean Close completes the response: a
 Close error, a read error wrapping `io.EOF`, or a recovered panic in Read or
 Close resets the stream with `INTERNAL_ERROR` before END_STREAM, the panic
-logged through `Server.Logger` as HTTP/1's `*ErrBodyStreamWritePanic`.
+logged through `Server.Logger` as HTTP/1's `*ErrBodyStreamWritePanic`. That
+holds for a body the server compresses too, whose stream is read and closed
+on the compressor's goroutine.
 Handler panics outside the body stream stay process-fatal, as in HTTP/1.
 
 The client reads a request body stream the same way, through
@@ -322,7 +327,8 @@ its body (a per-stream timer, `HeaderReceived.ReadTimeout` overriding); waiting
 for the next frame header on an active connection is bounded by neither, and a
 CONNECT request, extended or not, carries no body timer. `Server.WriteTimeout`
 (`HeaderReceived.WriteTimeout` overriding) is one deadline per response,
-counted from the handler's return: the response's body must be queued to the
+counted from the return of the handler, or of the `ErrorHandler` or the Expect
+callback that answered in its place: the response's body must be queued to the
 connection writer by then, also when the peer withholds flow-control credit or
 reads so slowly that the writer has no room for it, or the stream is reset with
 `INTERNAL_ERROR`. A flush that waits for the writer takes no commands, so it
@@ -378,11 +384,22 @@ who may still use it:
 A response body stream has one owner of its `Close`. The pump closes it at
 the body's end. The owner takes it from the response when it cuts the pump
 short and the stream allows a `Close` under a `Read`, as a `net.Conn`, an
-`io.PipeReader` and the stream the server compresses a body with do; when a
-response without a body drops it, whose header block waits for the `Close`
-and fails with it; and when the stream ends before its response started.
-Those run on goroutines of their own, and the stream isn't finalized before
-they have returned, the compressor of a compressed body included.
+`io.PipeReader`, the reader of `NewBoundedStreamReader` and the stream the
+server compresses a body with do; when a response without a body drops it,
+whose header block waits for the `Close` and fails with it; and when the
+stream ends before its response started. Those run on goroutines of their
+own, and the stream isn't finalized before they have returned.
+
+Which streams those are is the root package's to say, for the server
+(`InterruptResponseBodyStream`) and for the client's upload
+(`RequestBodyClosesDuringRead`); `io.Closer` alone doesn't say it. A
+compressed body has a second reader, the compressor, in the application's
+stream. Ending the body before its end stops the compressed output at once
+and closes the application's stream under the compressor only if that
+stream allows it; otherwise the compressor closes it when its `Read`
+returns. Whoever ends the body waits for the compressor, the pump that
+stopped by itself, at a failed write or a length the body overran, as much
+as the owner that cut it short, and the request stays charged until then.
 
 An accepted `StreamConn` closes in order on the server: END_STREAM, then
 RST_STREAM(NO_ERROR) once the StreamHandler has returned, for a peer that

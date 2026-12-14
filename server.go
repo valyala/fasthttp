@@ -740,7 +740,9 @@ type RequestCtx struct {
 	c net.Conn
 	s *Server
 
-	timeoutResponse *Response
+	// timeoutResponse is set by TimeoutError*, which a handler that goes
+	// on after a timeout may call while the server reads it.
+	timeoutResponse atomic.Pointer[Response]
 	timeoutCh       chan struct{}
 	timeoutTimer    *time.Timer
 	// Counts running TimeoutHandler goroutines. The server also subtracts one
@@ -1148,8 +1150,8 @@ func (ctx *RequestCtx) reset() {
 	// ctx might still be in use for context.Done() and context.Err()
 	// which are safe to use as they only use ctx.s and no other value.
 
-	if ctx.timeoutResponse != nil {
-		ctx.timeoutResponse.Reset()
+	if timeoutResponse := ctx.timeoutResponse.Load(); timeoutResponse != nil {
+		timeoutResponse.Reset()
 	}
 
 	if ctx.timeoutTimer != nil {
@@ -2031,7 +2033,7 @@ func (ctx *RequestCtx) TimeoutErrorWithResponse(resp *Response) {
 }
 
 func (ctx *RequestCtx) setTimeoutResponse(resp *Response) {
-	ctx.timeoutResponse = resp
+	ctx.timeoutResponse.Store(resp)
 	ctx.timedOut.Store(true)
 }
 
@@ -3219,7 +3221,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolSe
 			s.Handler(ctx)
 		}
 
-		timeoutResponse = ctx.timeoutResponse
+		timeoutResponse = ctx.timeoutResponse.Load()
 		if timeoutResponse != nil {
 			// The timed out handler runs in its own goroutine and may still be
 			// reading the streamed body from br, so it cannot be drained here.
@@ -3625,11 +3627,11 @@ func (c *hijackConn) Close() error {
 //
 // This function is intended for custom server implementations.
 func (ctx *RequestCtx) LastTimeoutErrorResponse() *Response {
-	return ctx.timeoutResponse
+	return ctx.timeoutResponse.Load()
 }
 
 func writeResponse(ctx *RequestCtx, w *bufio.Writer) error {
-	if ctx.timeoutResponse != nil {
+	if ctx.timeoutResponse.Load() != nil {
 		return errors.New("cannot write timed out response")
 	}
 	err := ctx.Response.write(ctx.c, w)
@@ -3883,7 +3885,7 @@ func (fa *fakeAddrer) Close() error {
 }
 
 func (s *Server) releaseCtx(ctx *RequestCtx) {
-	if ctx.timeoutResponse != nil {
+	if ctx.timeoutResponse.Load() != nil {
 		// developer sanity-check
 		panic("BUG: cannot release timed out RequestCtx")
 	}

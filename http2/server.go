@@ -1510,6 +1510,7 @@ func (s *serverStream) handlerPending() bool {
 // the pool when it is applied.
 func (c *serverConn) newRequestBodyStream(stream *serverStream) {
 	stream.body = newRequestBody(c, stream.id)
+	stream.body.header = &stream.request.Request.Header
 }
 
 // queueCredit adds body to the credit queue; the body's mutex must be held.
@@ -1602,14 +1603,30 @@ func (c *serverConn) expectStatus(requestCtx *fasthttp.RequestCtx) int {
 
 func (c *serverConn) runExpectJob(stream *serverStream) {
 	statusCode := c.expectStatus(stream.request)
+	if statusCode != fasthttp.StatusContinue {
+		// The callback's answer is the response. An accepted expectation
+		// leaves it to the handler, and its deadline to the handler's return.
+		stream.markJobReturned()
+	}
 	c.markAbandonedIfTimedOut(stream)
 	c.postJobDone(stream, statusCode)
 }
 
 func (c *serverConn) runErrorJob(stream *serverStream) {
 	c.writeErrorResponse(stream.request, stream.jobErr)
+	stream.markJobReturned()
 	c.markAbandonedIfTimedOut(stream)
 	c.postJobDone(stream, 0)
+}
+
+// markJobReturned records when the job that made the stream's response
+// returned, which is where the response's deadline counts from. The job's
+// goroutine calls it; the command that follows hands the time to the event
+// loop.
+func (s *serverStream) markJobReturned() {
+	if s.writeTimeout > 0 {
+		s.jobReturned = time.Now()
+	}
 }
 
 // markAbandonedIfTimedOut keeps a stream whose job set a timeout response out
@@ -1654,8 +1671,9 @@ func (c *serverConn) postJobDone(stream *serverStream, statusCode int) {
 	}
 }
 
-// handleJobDone continues a stream whose Expect or error job returned; the
-// job's worker and slot were released. A reset stream only finalizes.
+// handleJobDone continues a stream whose Expect or error job returned. The
+// job's worker is free; the request keeps its slot, for the job that follows
+// and until its context is released. A reset stream only finalizes.
 func (c *serverConn) handleJobDone(stream *serverStream, statusCode int) error {
 	kind := stream.job
 	stream.job = jobNone
@@ -1807,22 +1825,25 @@ func (c *serverConn) processTrailers(stream *serverStream, event *incomingFrame)
 		}
 		return c.finishRequestBody(stream)
 	}
-	requestHeader := &stream.request.Request.Header
 	if stream.body == nil {
-		// A partial trailer set on error is unobservable: the stream resets and
-		// the RequestCtx is recycled first.
-		if err := applyRequestTrailers(c.protocolContext, requestHeader, event.fields); err != nil {
+		// The request is buffered and no job has it yet. A partial trailer
+		// set on error is unobservable: the stream resets and the RequestCtx
+		// is recycled first.
+		if err := applyRequestTrailers(c.protocolContext, &stream.request.Request.Header, event.fields); err != nil {
 			return c.resetStream(stream.id, xhttp2.ErrCodeProtocol, err)
 		}
 		return c.finishRequestBody(stream)
 	}
 	// A streaming body applies trailers only when its reader drains, too late
-	// to reject the frame.
+	// to reject the frame. They are the trailers of the request the body
+	// belongs to, which stream.request no longer is once its handler timed
+	// out.
 	var validationHeader fasthttp.RequestHeader
 	if err := applyRequestTrailers(c.protocolContext, &validationHeader, event.fields); err != nil {
 		return c.resetStream(stream.id, xhttp2.ErrCodeProtocol, err)
 	}
 	fields := slices.Clone(event.fields)
+	requestHeader := stream.body.header
 	stream.body.setEOFCommit(func() error {
 		return applyRequestTrailers(c.protocolContext, requestHeader, fields)
 	})
@@ -2014,15 +2035,15 @@ func (c *serverConn) stopRequestReadTimeout(stream *serverStream) {
 
 // armResponseWriteTimeout starts the response deadline: the whole response
 // must be queued to the connection writer within stream.writeTimeout of the
-// handler's return, as HTTP/1's write deadline set there has it. What the
-// event loop took to get to the handler's response is part of that time.
+// return of the job that made it, as HTTP/1's write deadline set there has
+// it. What the event loop took to get to the response is part of that time.
 // Progress neither re-arms nor stops it. Each arming has its own generation
 // so a timeout that fires as the response completes cannot reset the stream.
 func (c *serverConn) armResponseWriteTimeout(stream *serverStream) {
 	if stream.writeTimeout <= 0 || stream.writeTimer != nil {
 		return
 	}
-	start := stream.handlerReturned
+	start := stream.jobReturned
 	if start.IsZero() {
 		start = time.Now()
 	}
@@ -2493,11 +2514,7 @@ func (c *serverConn) runHandler(stream *serverStream) {
 		c.protocolContext.StartHandler(requestCtx)
 		c.server.Handler(requestCtx)
 	}
-	if stream.writeTimeout > 0 {
-		// Where the response deadline counts from; the command that follows
-		// hands it to the event loop.
-		stream.handlerReturned = time.Now()
-	}
+	stream.markJobReturned()
 	c.markAbandonedIfTimedOut(stream)
 	select {
 	case c.commands <- serverCommand{
@@ -2655,7 +2672,7 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 	// handler's return. One whose deadline is gone before it starts, with
 	// the event loop held up, isn't started.
 	if !mustNotHaveBody && (response.IsBodyStream() || len(bufferedBody) != 0 || len(response.Header.PeekTrailerKeys()) != 0) &&
-		stream.writeTimeout > 0 && !stream.handlerReturned.IsZero() && time.Since(stream.handlerReturned) >= stream.writeTimeout {
+		stream.writeTimeout > 0 && !stream.jobReturned.IsZero() && time.Since(stream.jobReturned) >= stream.writeTimeout {
 		return c.abortStream(stream.id, xhttp2.ErrCodeInternal, errWriteTimeout)
 	}
 	// Every check that can abort the stream precedes the HPACK encoder: a
@@ -2727,8 +2744,8 @@ func (c *serverConn) startResponsePump(stream *serverStream, requestCtx *fasthtt
 // then closes the body stream. Only a bare io.EOF followed by a nil Close
 // completes the response; any other read error, a wrapped io.EOF and a
 // recovered panic included, and any Close error, io.EOF itself included, is
-// reported through the owner as the stream's failure, an earlier read error
-// winning over the Close's.
+// reported through the owner as the stream's failure. A stream that failed
+// in Read is closed after that report, whatever its Close returns.
 func (c *serverConn) pumpResponse(stream *serverStream, requestCtx *fasthttp.RequestCtx, reader io.Reader) {
 	defer func() {
 		select {
@@ -2754,17 +2771,17 @@ func (c *serverConn) pumpResponse(stream *serverStream, requestCtx *fasthttp.Req
 			select {
 			case c.commands <- command:
 			case <-stream.Done():
-				_ = stream.closePumpReader(requestCtx)
+				_ = stream.closePumpReader(requestCtx, true)
 				return
 			}
 			select {
 			case err := <-result:
 				if err != nil {
-					_ = stream.closePumpReader(requestCtx)
+					_ = stream.closePumpReader(requestCtx, true)
 					return
 				}
 			case <-stream.Done():
-				_ = stream.closePumpReader(requestCtx)
+				_ = stream.closePumpReader(requestCtx, true)
 				return
 			}
 		}
@@ -2773,10 +2790,9 @@ func (c *serverConn) pumpResponse(stream *serverStream, requestCtx *fasthttp.Req
 		}
 		failure := readErr
 		if failure == io.EOF {
-			failure = nil
-		}
-		if closeErr := stream.closePumpReader(requestCtx); failure == nil {
-			failure = closeErr
+			// Only a bare io.EOF is the stream's end, and the Close that
+			// follows it is part of the response.
+			failure = stream.closePumpReader(requestCtx, false)
 		}
 		select {
 		case c.commands <- serverCommand{
@@ -2785,13 +2801,16 @@ func (c *serverConn) pumpResponse(stream *serverStream, requestCtx *fasthttp.Req
 			err:      failure,
 			result:   result,
 		}:
+			select {
+			case <-result:
+			case <-stream.Done():
+			}
 		case <-stream.Done():
-			return
 		}
-		select {
-		case <-result:
-		case <-stream.Done():
-		}
+		// A stream that failed in Read is closed once the peer has been told:
+		// a sized reader fails at the declared length with the stream it
+		// bounds still being written, and that Close waits for the writer.
+		_ = stream.closePumpReader(requestCtx, true)
 		return
 	}
 }
@@ -2810,17 +2829,29 @@ func (c *serverConn) readBodyStream(reader io.Reader, p []byte) (n int, err erro
 // closeBodyStream closes requestCtx's response body stream with HTTP/1's
 // recovery. The response gives the stream up first: resetting its context
 // doesn't close a second time a stream whose Close failed or panicked.
-func (c *serverConn) closeBodyStream(requestCtx *fasthttp.RequestCtx) (err error) {
+func (c *serverConn) closeBodyStream(requestCtx *fasthttp.RequestCtx) error {
 	closeStream := c.protocolContext.TakeResponseBodyStream(&requestCtx.Response)
 	if closeStream == nil {
 		return nil
 	}
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = c.bodyStreamPanicError(recovered)
-		}
-	}()
-	return closeStream()
+	return c.recoverBodyClose(closeStream)
+}
+
+// abandonBodyStream closes requestCtx's response body stream for a pump that
+// stops before the stream's end. The pump isn't in a Read then, and a stream
+// of the application's is closed as closeBodyStream closes it. The stream
+// fasthttp compresses a body with has a reader of its own, the compressor,
+// which may be in a Read of the application's stream: it is interrupted as a
+// cancel by the connection interrupts it, and the pump, which runs in the
+// request's slot, returns only when the compressor has let go of that
+// stream. Whichever of the two takes the Close, the request stays charged
+// for as long as fasthttp reads the application's stream.
+func (c *serverConn) abandonBodyStream(requestCtx *fasthttp.RequestCtx) error {
+	interrupt, ok := c.protocolContext.InterruptResponseBodyStream(&requestCtx.Response)
+	if !ok {
+		return c.closeBodyStream(requestCtx)
+	}
+	return c.recoverBodyClose(interrupt)
 }
 
 // closeBodyOffLoop closes requestCtx's response body stream on a goroutine of
@@ -2838,10 +2869,9 @@ func (c *serverConn) closeBodyStream(requestCtx *fasthttp.RequestCtx) (err error
 // the connection's workers, which the connection waits for.
 func (c *serverConn) closeBodyOffLoop(stream *serverStream, requestCtx *fasthttp.RequestCtx, interrupt bool) bool {
 	var closeStream func() error
-	var stopped <-chan struct{}
 	if interrupt {
 		var ok bool
-		if closeStream, stopped, ok = c.protocolContext.InterruptResponseBodyStream(&requestCtx.Response); !ok {
+		if closeStream, ok = c.protocolContext.InterruptResponseBodyStream(&requestCtx.Response); !ok {
 			return false
 		}
 	} else if closeStream = c.protocolContext.TakeResponseBodyStream(&requestCtx.Response); closeStream == nil {
@@ -2850,9 +2880,6 @@ func (c *serverConn) closeBodyOffLoop(stream *serverStream, requestCtx *fasthttp
 	stream.bodyClosing++
 	c.workers.Go(func() {
 		err := c.recoverBodyClose(closeStream)
-		if stopped != nil {
-			<-stopped
-		}
 		select {
 		case c.commands <- serverCommand{kind: serverCommandBodyClosed, stream: stream, err: err}:
 		case <-c.ctx.Done():
@@ -2861,14 +2888,23 @@ func (c *serverConn) closeBodyOffLoop(stream *serverStream, requestCtx *fasthttp
 	return true
 }
 
-// recoverBodyClose runs a body stream's Close with HTTP/1's recovery.
+// recoverBodyClose runs a body stream's Close with HTTP/1's recovery. A
+// panic that comes back as the Close's error is logged like one recovered
+// here: fasthttp's compressor recovered it, from the application's stream it
+// reads on a goroutine of its own, where there is no logger. Every stream is
+// closed once, which logs such a panic once, whether a Read of the
+// compressed body returned it as well or not.
 func (c *serverConn) recoverBodyClose(closeStream func() error) (err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = c.bodyStreamPanicError(recovered)
 		}
 	}()
-	return closeStream()
+	err = closeStream()
+	if _, ok := errors.AsType[*fasthttp.ErrBodyStreamWritePanic](err); ok {
+		c.logBodyStreamPanic(err)
+	}
+	return err
 }
 
 // handleBodyClosed takes the return of a Close that closeBodyOffLoop started.
@@ -2900,8 +2936,12 @@ func (c *serverConn) handleBodyClosed(stream *serverStream, closeErr error) erro
 // failure never reaches the connection worker's logger.
 func (c *serverConn) bodyStreamPanicError(recovered any) error {
 	err := c.protocolContext.BodyStreamPanicError(recovered)
-	c.logf("error when serving connection %q<->%q: %v", c.conn.LocalAddr(), c.conn.RemoteAddr(), err)
+	c.logBodyStreamPanic(err)
 	return err
+}
+
+func (c *serverConn) logBodyStreamPanic(err error) {
+	c.logf("error when serving connection %q<->%q: %v", c.conn.LocalAddr(), c.conn.RemoteAddr(), err)
 }
 
 // logf writes through Server.Logger, or the standard logger as the Server's
@@ -2928,17 +2968,6 @@ func (c *serverConn) cancelResponsePump(stream *serverStream) {
 		stream.pumpCloseOwned = true
 	}
 	stream.pumpMu.Unlock()
-}
-
-// canCloseDuringRead reports whether reader's Close may be called during a
-// Read: net.Conn (SetBodyStreamWriter's pipe) and io.PipeReader. Other
-// readers, pooled FS readers among them, are left to the pump as in HTTP/1.
-func canCloseDuringRead(reader io.Reader) bool {
-	switch reader.(type) {
-	case net.Conn, *io.PipeReader:
-		return true
-	}
-	return false
 }
 
 func acquireResponsePumpBuffer() *responsePumpBuffer {

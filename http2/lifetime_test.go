@@ -10,7 +10,9 @@ import (
 	"net"
 	stdhttp "net/http"
 	"os"
+	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -904,5 +906,370 @@ func TestResponsePastItsDeadlineIsNotStarted(t *testing.T) {
 	peer.request(3, "/busy", true)
 	if status, reset := streamOutcome(peer, 1); status != "" || reset == nil || *reset != xhttp2.ErrCodeInternal {
 		t.Fatalf("status = %q, reset = %v; want RST_STREAM(INTERNAL_ERROR) and no response", status, reset)
+	}
+}
+
+// The deadline of a response that ErrorHandler made in the handler's place
+// counts from that job's return, as the handler's does from the handler's: with
+// the event loop held up past it, the response isn't started.
+func TestErrorResponsePastItsDeadlineIsNotStarted(t *testing.T) {
+	loopBusy := make(chan struct{})
+	server := &fasthttp.Server{
+		GetOnly:      true,
+		WriteTimeout: 100 * time.Millisecond,
+		HeaderReceived: func(header *fasthttp.RequestHeader) fasthttp.RequestConfig {
+			if string(header.RequestURI()) == "/busy" {
+				close(loopBusy)
+				time.Sleep(400 * time.Millisecond)
+			}
+			return fasthttp.RequestConfig{}
+		},
+		ErrorHandler: func(ctx *fasthttp.RequestCtx, err error) {
+			<-loopBusy
+			ctx.Error("error body", 400)
+		},
+		Handler: func(*fasthttp.RequestCtx) {},
+	}
+	host := newTestServer(t, server, ServerConfig{})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	fields := requestFields("/first")
+	fields[0][1] = "POST"
+	peer.writeHeaders(1, true, fields...)
+	peer.request(3, "/busy", true)
+	if status, reset := streamOutcome(peer, 1); status != "" || reset == nil || *reset != xhttp2.ErrCodeInternal {
+		t.Fatalf("status = %q, reset = %v; want INTERNAL_ERROR without HEADERS", status, reset)
+	}
+}
+
+// A handler that timed out reads its upload on with its own request, while
+// the stream answers with the context that took its place. The trailers the
+// upload ends with are that request's: they belong to the body, not to
+// whichever context the stream answers with.
+func TestTimedOutHandlersUploadKeepsItsTrailers(t *testing.T) {
+	type result struct {
+		trailer string
+		err     error
+	}
+	read := make(chan result, 1)
+	server := &fasthttp.Server{
+		StreamRequestBody: true,
+		Handler: fasthttp.TimeoutHandler(func(ctx *fasthttp.RequestCtx) {
+			_, err := io.ReadAll(ctx.RequestBodyStream())
+			read <- result{string(ctx.Request.Header.PeekTrailer("X-Checksum")), err}
+		}, 50*time.Millisecond, "timeout"),
+	}
+	host, conns := newOwnedTestServer(t, server, ServerConfig{})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	conn := <-conns
+	if err := peer.framer.WriteSettings(xhttp2.Setting{ID: xhttp2.SettingInitialWindowSize, Val: 0}); err != nil {
+		t.Fatal(err)
+	}
+	fields := requestFields("/")
+	fields[0][1] = "POST"
+	peer.writeHeaders(1, false, append(fields, [2]string{"trailer", "x-checksum"})...)
+	if headers := peer.responseFields(1); headers[":status"] != "408" {
+		t.Fatalf("expected timeout, got %v", headers)
+	}
+	peer.writeHeaders(1, true, [2]string{"x-checksum", "ok"})
+	select {
+	case got := <-read:
+		if got.err != nil || got.trailer != "ok" {
+			var replacement string
+			inspectOwner(t, conn, func(owner *serverConn) {
+				replacement = string(owner.streams[1].request.Request.Header.PeekTrailer("X-Checksum"))
+			})
+			t.Fatalf("ReadAll: %v; reader's trailer=%q, replacement's trailer=%q", got.err, got.trailer, replacement)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("handler did not return")
+	}
+}
+
+// The reader of NewBoundedStreamReader allows a Close under its Read, and
+// so does the stream the server compresses it with: a reset ends the pump's
+// Read of either while the application's writer waits for its next event, and
+// the request's slot is free for the next one.
+func TestResetEndsBoundedStreamReaderBody(t *testing.T) {
+	for _, encoding := range []string{"identity", "gzip"} {
+		t.Run(encoding, func(t *testing.T) {
+			release := make(chan struct{})
+			defer close(release)
+			next := make(chan struct{})
+			server := &fasthttp.Server{Handler: fasthttp.CompressHandler(func(ctx *fasthttp.RequestCtx) {
+				if string(ctx.Path()) == "/next" {
+					close(next)
+					return
+				}
+				ctx.SetContentType("text/plain")
+				ctx.SetBodyStream(fasthttp.NewBoundedStreamReader(func(*bufio.Writer) { <-release }), -1)
+			})}
+			host, conns := newOwnedTestServer(t, server, ServerConfig{MaxConcurrentStreams: 1})
+			peer := dialRawPeer(t, host.listener.Addr().String())
+			conn := <-conns
+			peer.writeHeaders(1, true, append(requestFields("/"), [2]string{"accept-encoding", encoding})...)
+			fields := peer.responseFields(1)
+			if err := peer.framer.WriteRSTStream(1, xhttp2.ErrCodeCancel); err != nil {
+				t.Fatal(err)
+			}
+			peer.request(3, "/next", true)
+			select {
+			case <-next:
+			case <-time.After(time.Second):
+				var queued int
+				var pumpRunning bool
+				inspectOwner(t, conn, func(owner *serverConn) {
+					queued = len(owner.jobQueue) - owner.jobQueueHead
+					first := owner.streams[1]
+					pumpRunning = first != nil && first.responsePumpStarted && !first.responsePumpDone
+				})
+				t.Fatalf("after reset, encoding=%q: pump running=%v, queued=%d", fields["content-encoding"], pumpRunning, queued)
+			}
+		})
+	}
+}
+
+// stalledBody is a body stream that isn't known to allow a Close under its
+// Read. Its second Read waits to be released, and then ends the stream or
+// panics with what panics says.
+type stalledBody struct {
+	reading chan struct{}
+	closed  chan struct{}
+	release chan struct{}
+	panics  string
+	read    bool
+}
+
+func newStalledBody() *stalledBody {
+	return &stalledBody{reading: make(chan struct{}), closed: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (body *stalledBody) Read(dst []byte) (int, error) {
+	if !body.read {
+		body.read = true
+		return copy(dst, "a chunk for the compressor"), nil
+	}
+	close(body.reading)
+	<-body.release
+	if body.panics != "" {
+		panic(body.panics)
+	}
+	return 0, io.EOF
+}
+
+func (body *stalledBody) Close() error {
+	close(body.closed)
+	return nil
+}
+
+// A pump that stops before the end of a compressed body leaves the
+// compressor in the application's stream, whoever takes the Close: the pump
+// that woke before the connection canceled it, and the one that stopped by
+// itself where the body overran its declared length, as much as the
+// connection. The stream isn't closed under the compressor's Read, which it
+// isn't known to allow, and the request keeps its slot until the compressor
+// has let go of it. The peer hears of the failure without that wait.
+func TestPumpEndingCompressedBodyWaitsForCompressor(t *testing.T) {
+	for _, scenario := range []struct {
+		name          string
+		declared      int
+		cutBeforePump func(t *testing.T, conn *serverConn, peer *rawPeer, body *stalledBody)
+	}{
+		{
+			name:     "overrun of the declared length",
+			declared: 1,
+			cutBeforePump: func(t *testing.T, _ *serverConn, peer *rawPeer, _ *stalledBody) {
+				t.Helper()
+				if err := peer.framer.WriteWindowUpdate(1, 1); err != nil {
+					t.Fatal(err)
+				}
+				// The compressor is still in its Read.
+				if _, reset := streamOutcome(peer, 1); reset == nil || *reset != xhttp2.ErrCodeInternal {
+					t.Fatalf("reset = %v, want INTERNAL_ERROR", reset)
+				}
+			},
+		},
+		{
+			name:     "pump ahead of the cancel",
+			declared: -1,
+			cutBeforePump: func(t *testing.T, conn *serverConn, _ *rawPeer, body *stalledBody) {
+				t.Helper()
+				if !eventually(time.Second, func() bool {
+					var pending bool
+					inspectOwner(t, conn, func(owner *serverConn) { pending = owner.streams[1].pendingAck != nil })
+					return pending
+				}) {
+					t.Fatal("the pump has no chunk waiting for credit")
+				}
+				// Between the two steps of a teardown the pump is awake and
+				// the connection hasn't taken the stream's Close yet.
+				inspectOwner(t, conn, func(owner *serverConn) {
+					stream := owner.streams[1]
+					cause := peerResetError{code: xhttp2.ErrCodeCancel}
+					stream.cancel(cause)
+					select {
+					case <-body.closed:
+					case <-time.After(100 * time.Millisecond):
+					}
+					owner.teardownStream(stream, cause)
+				})
+			},
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			body := newStalledBody()
+			release := sync.OnceFunc(func() { close(body.release) })
+			defer release()
+			compress := fasthttp.CompressHandler(func(ctx *fasthttp.RequestCtx) {
+				ctx.SetContentType("text/plain")
+				ctx.SetBodyStream(body, -1)
+			})
+			server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+				compress(ctx)
+				if scenario.declared >= 0 {
+					ctx.Response.Header.SetContentLength(scenario.declared)
+				}
+			}}
+			host, conns := newOwnedTestServer(t, server, ServerConfig{MaxConcurrentStreams: 1})
+			peer := dialRawPeer(t, host.listener.Addr().String())
+			conn := <-conns
+			if err := peer.framer.WriteSettings(xhttp2.Setting{ID: xhttp2.SettingInitialWindowSize, Val: 0}); err != nil {
+				t.Fatal(err)
+			}
+			peer.writeHeaders(1, true, append(requestFields("/"), [2]string{"accept-encoding", "gzip"})...)
+			peer.responseFields(1)
+			select {
+			case <-body.reading:
+			case <-time.After(time.Second):
+				t.Fatal("the compressor isn't reading the body stream")
+			}
+			scenario.cutBeforePump(t, conn, peer, body)
+			runningJobs := func() (jobs uint32) {
+				inspectOwner(t, conn, func(owner *serverConn) { jobs = owner.runningJobs })
+				return jobs
+			}
+			select {
+			case <-body.closed:
+				t.Fatal("the body stream was closed under the compressor's Read")
+			case <-time.After(100 * time.Millisecond):
+			}
+			if jobs := runningJobs(); jobs != 1 {
+				t.Fatalf("runningJobs = %d with the compressor in the body stream, want 1", jobs)
+			}
+			release()
+			select {
+			case <-body.closed:
+			case <-time.After(time.Second):
+				t.Fatal("the compressor didn't close the body stream once its Read returned")
+			}
+			if !eventually(time.Second, func() bool { return runningJobs() == 0 }) {
+				t.Fatalf("runningJobs = %d after the compressor returned, want 0", runningJobs())
+			}
+		})
+	}
+}
+
+// A panic of the body stream is the stream's failure for a body the server
+// compresses too: RST_STREAM(INTERNAL_ERROR), logged as HTTP/1's
+// *ErrBodyStreamWritePanic, the connection going on. The compressor reads
+// and closes that stream on a goroutine of its own, which recovers the panic;
+// one that comes after the stream was reset is logged all the same. The
+// exchange runs in a child process, which a panic nothing recovers ends.
+func TestCompressedBodyStreamPanics(t *testing.T) {
+	const child = "FASTHTTP_HTTP2_COMPRESSED_BODY_PANIC_CHILD"
+	if os.Getenv(child) != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCompressedBodyStreamPanics$", "-test.timeout=30s")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("serving the responses: %v\n%s", err, output)
+		}
+		return
+	}
+	logger := &recordingLogger{}
+	late := newStalledBody()
+	late.panics = "late boom"
+	server := &fasthttp.Server{Logger: logger, Handler: fasthttp.CompressHandler(func(ctx *fasthttp.RequestCtx) {
+		ctx.SetContentType("text/plain")
+		switch string(ctx.Path()) {
+		case "/read-panic":
+			ctx.SetBodyStream(&panicReader{}, -1)
+		case "/close-panic", "/unread-close-panic":
+			ctx.SetBodyStream(panicCloser{strings.NewReader("hello")}, -1)
+		case "/late-read-panic":
+			ctx.SetBodyStream(late, -1)
+		default:
+			ctx.SetBodyString("ok")
+		}
+	})}
+	host := newTestServer(t, server, ServerConfig{})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	gzip := [2]string{"accept-encoding", "gzip"}
+	logged := func(message string) int {
+		return strings.Count(logger.String(), "panic while writing body stream: "+message)
+	}
+	streamID := uint32(1)
+	for _, scenario := range []struct{ path, method, encoding, logged string }{
+		{"/read-panic", fasthttp.MethodGet, "gzip", "read boom"},
+		{"/close-panic", fasthttp.MethodGet, "gzip", "close boom"},
+		{"/unread-close-panic", fasthttp.MethodHead, "", "close boom"},
+	} {
+		before := logged(scenario.logged)
+		fields := requestFields(scenario.path)
+		fields[0][1] = scenario.method
+		peer.writeHeaders(streamID, true, append(fields, gzip)...)
+		var encoding string
+		var reset *xhttp2.ErrCode
+		peer.readHeaders(streamID, func(frame xhttp2.Frame) bool {
+			switch frame := frame.(type) {
+			case *xhttp2.MetaHeadersFrame:
+				for _, field := range frame.Fields {
+					if frame.StreamID == streamID && field.Name == "content-encoding" {
+						encoding = field.Value
+					}
+				}
+			case *xhttp2.RSTStreamFrame:
+				if frame.StreamID == streamID {
+					reset = &frame.ErrCode
+					return true
+				}
+			}
+			return false
+		})
+		switch {
+		case reset == nil || *reset != xhttp2.ErrCodeInternal:
+			t.Fatalf("%s: reset = %v, want INTERNAL_ERROR", scenario.path, reset)
+		case encoding != scenario.encoding:
+			t.Fatalf("%s: content-encoding = %q, want %q", scenario.path, encoding, scenario.encoding)
+		}
+		// The Close of the body stream logs what the compressor recovered,
+		// after the peer was told.
+		waitUntil(t, scenario.path+" logs its panic", func() bool { return logged(scenario.logged) == before+1 })
+		streamID += 2
+	}
+
+	peer.writeHeaders(streamID, true, append(requestFields("/late-read-panic"), gzip)...)
+	peer.responseFields(streamID)
+	select {
+	case <-late.reading:
+	case <-time.After(time.Second):
+		t.Fatal("the compressor isn't reading the body stream")
+	}
+	if err := peer.framer.WriteRSTStream(streamID, xhttp2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	// The PING's ACK says the reset was taken.
+	if err := peer.framer.WritePing(false, [8]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	peer.readHeaders(streamID, isPingAck)
+	close(late.release)
+	waitUntil(t, "the panic of the Read that outlasted the reset is logged", func() bool { return logged(late.panics) == 1 })
+	streamID += 2
+
+	peer.request(streamID, "/", true)
+	if status, _, ended, reset := collectStream(peer, streamID); status != "200" || !ended || reset != nil {
+		t.Fatalf("after the panics: status %q, ended %v, reset %v", status, ended, reset)
+	}
+	if read, closed := logged("read boom"), logged("close boom"); read != 1 || closed != 2 || logged(late.panics) != 1 {
+		t.Fatalf("each panic is logged once: log %q", logger.String())
 	}
 }

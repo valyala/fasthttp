@@ -2837,12 +2837,7 @@ func (s *compressedBodyStream) terminalError(err error) error {
 
 func (s *compressedBodyStream) Close() error {
 	s.closeReadOnce.Do(func() {
-		started := true
-		s.startOnce.Do(func() { started = false })
-		if !started {
-			// A body discarded unread, as for HEAD, is closed like an
-			// uncompressed one.
-			s.closeReadErr = s.closeOriginal(nil)
+		if s.closeUnread() {
 			return
 		}
 		s.closeReadErr = s.r.Close()
@@ -2861,36 +2856,80 @@ func (s *compressedBodyStream) Close() error {
 	return err
 }
 
+// closeUnread closes the original stream of a body nothing read, as for
+// HEAD, like one that isn't compressed, and reports whether that was the
+// case. No compressor runs then or later, which done says however the Close
+// of the application's stream ends.
+func (s *compressedBodyStream) closeUnread() bool {
+	started := true
+	s.startOnce.Do(func() { started = false })
+	if started {
+		return false
+	}
+	defer close(s.done)
+	s.closeReadErr = s.closeOriginal(nil)
+	return true
+}
+
 // interrupt is Close for a protocol that stops sending the body while its
-// pump may be in Read: the compressed output ends at once, and the original
+// pump may be in Read. The compressed output ends at once. The original
 // stream is closed under the compressor only if its type allows a Close
-// during a Read. Any other is closed by the compressor, when its Read of it
-// returns.
+// during a Read; any other is closed by the compressor, when its Read of it
+// returns. interrupt returns when the compressor has let go of the original
+// stream, also when a Close of that stream panics here, with the panic the
+// compressor recovered from the stream, if any, or else the Close error.
 func (s *compressedBodyStream) interrupt() error {
-	s.closeReadOnce.Do(func() {
-		started := true
-		s.startOnce.Do(func() { started = false })
-		if !started {
-			// No compressor will run: there is none to wait for.
-			s.closeReadErr = s.closeOriginal(nil)
-			close(s.done)
-			return
-		}
-		s.closeReadErr = s.r.Close()
-		switch s.bodyStream.(type) {
-		case net.Conn, *io.PipeReader:
-			if err := s.closeOriginalForDiscard(); s.closeReadErr == nil {
-				s.closeReadErr = err
+	func() {
+		defer func() { <-s.done }()
+		s.closeReadOnce.Do(func() {
+			if s.closeUnread() {
+				return
 			}
+			s.closeReadErr = s.r.Close()
+			if closesDuringRead(s.bodyStream) {
+				if err := s.closeOriginalForDiscard(); s.closeReadErr == nil {
+					s.closeReadErr = err
+				}
+			}
+		})
+	}()
+	for _, err := range [...]error{s.compressErr, s.closeErr} {
+		if _, ok := errors.AsType[*ErrBodyStreamWritePanic](err); ok {
+			return err
 		}
-	})
-	return s.closeReadErr
+	}
+	if s.closeReadErr != nil {
+		return s.closeReadErr
+	}
+	return s.closeErr
 }
 
 func (s *compressedBodyStream) write(sw *bufio.Writer) {
-	s.compressErr = s.compress(sw, s.bodyStream, s.level)
-	s.closeErr = s.closeOriginal(s.compressErr)
-	close(s.done)
+	// done is closed however the compressor ends. A Read or a Close of the
+	// application's stream that panics is the body stream's failure, as it
+	// is for a body that isn't compressed: on this goroutine nothing else
+	// would recover it.
+	defer close(s.done)
+	s.compressErr = s.recoverCompress(sw)
+	s.closeErr = s.recoverCloseOriginal(s.compressErr)
+}
+
+func (s *compressedBodyStream) recoverCompress(sw *bufio.Writer) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = newBodyStreamWritePanic(recovered)
+		}
+	}()
+	return s.compress(sw, s.bodyStream, s.level)
+}
+
+func (s *compressedBodyStream) recoverCloseOriginal(wErr error) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = newBodyStreamWritePanic(recovered)
+		}
+	}()
+	return s.closeOriginal(wErr)
 }
 
 func (s *compressedBodyStream) closeOriginal(wErr error) error {
@@ -2899,10 +2938,11 @@ func (s *compressedBodyStream) closeOriginal(wErr error) error {
 
 	var err error
 	if !s.originalClosed {
+		// Before the call: a Close that panicked isn't tried again.
+		s.originalClosed = true
 		if bsc, ok := s.bodyStream.(io.Closer); ok {
 			err = bsc.Close()
 		}
-		s.originalClosed = true
 	}
 	if bsc, ok := s.bodyStream.(ReadCloserWithError); ok {
 		if errc := bsc.CloseWithError(wErr); err == nil {

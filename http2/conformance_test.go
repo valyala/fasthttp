@@ -18,7 +18,9 @@ import (
 // An :authority that is present isn't empty: Host stands in for one that is
 // absent, and not for that (RFC 9113, Section 8.3.1). The authority of a
 // CONNECT is the host and port to connect to (Section 8.5), which the server
-// requires of a request and the client of the one it sends.
+// requires of a request and the client of the one it sends: a host, one
+// colon and digits, any other colon being inside the brackets of an IP
+// literal.
 func TestAuthorityRules(t *testing.T) {
 	protocol := testProtocolContext(t)
 	for _, scenario := range []struct {
@@ -44,26 +46,44 @@ func TestAuthorityRules(t *testing.T) {
 			}
 		})
 	}
-	t.Run("outbound plain CONNECT without port", func(t *testing.T) {
-		var encoder headerEncoder
-		encoder.initHeaderEncoder(defaultHeaderTableSize)
-		var req fasthttp.Request
-		req.SetRequestURI("https://example.com/")
-		req.Header.SetMethod(fasthttp.MethodConnect)
-		block, err := encoder.encodeRequestHeaders(&req, wireOnlyFields{}, 1<<20, false)
-		if err != nil {
-			return
-		}
-		fields, err := hpack.NewDecoder(defaultHeaderTableSize, nil).DecodeFull(block)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, field := range fields {
-			if field.Name == ":authority" && field.Value == "example.com" {
-				t.Fatalf("encoded plain CONNECT with :authority=%q", field.Value)
+	for _, authority := range []string{"example.com", "2001:db8::1", "example.com:80:443"} {
+		t.Run("outbound plain CONNECT to "+authority, func(t *testing.T) {
+			var encoder headerEncoder
+			encoder.initHeaderEncoder(defaultHeaderTableSize)
+			var req fasthttp.Request
+			req.SetRequestURI("https://example.com/")
+			req.Header.SetMethod(fasthttp.MethodConnect)
+			req.Header.SetHost(authority)
+			req.UseHostHeader = true
+			var protocolClient fasthttp.ProtocolClientContext
+			if _, _, err := protocolClient.PrepareRequest(&req); err != nil {
+				return
 			}
+			block, err := encoder.encodeRequestHeaders(&req, wireOnlyFields{}, 1<<20, false)
+			if err != nil {
+				return
+			}
+			fields, err := hpack.NewDecoder(defaultHeaderTableSize, nil).DecodeFull(block)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, field := range fields {
+				if field.Name == ":authority" && field.Value == authority {
+					t.Fatalf("encoded plain CONNECT with :authority=%q", field.Value)
+				}
+			}
+		})
+	}
+	for authority, want := range map[string]bool{
+		"example.com:443": true, "[2001:db8::1]:443": true, "127.0.0.1:80": true,
+		"": false, "example.com": false, "example.com:": false, ":443": false, "example.com:8a": false,
+		"example.com:+80": false, "example.com:80:443": false,
+		"2001:db8::1": false, "[2001:db8::1]": false, "[2001:db8::1]:": false, "[]:443": false,
+	} {
+		if got := authorityHasPort(authority); got != want {
+			t.Errorf("authorityHasPort(%q) = %v, want %v", authority, got, want)
 		}
-	})
+	}
 }
 
 // SETTINGS_ENABLE_CONNECT_PROTOCOL isn't withdrawn once it was sent (RFC 8441,

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -446,16 +447,16 @@ func (h *headerEncoder) encodeTrailerSection(
 	return buffer.Bytes(), nil
 }
 
-// authorityHasPort reports whether authority ends in a port: a colon and
-// digits after the host, the brackets of an IP literal being part of the
-// host.
+// authorityHasPort reports whether authority is a host and a port: a host
+// that isn't empty, one colon after it and digits after that. Any other
+// colon is inside the brackets of an IP literal, which are part of the host.
 func authorityHasPort(authority string) bool {
-	colon := strings.LastIndexByte(authority, ':')
-	if colon <= 0 || colon == len(authority)-1 || strings.IndexByte(authority[colon:], ']') >= 0 {
+	host, port, err := net.SplitHostPort(authority)
+	if err != nil || host == "" || port == "" {
 		return false
 	}
-	for _, c := range authority[colon+1:] {
-		if c < '0' || c > '9' {
+	for i := range len(port) {
+		if port[i] < '0' || port[i] > '9' {
 			return false
 		}
 	}

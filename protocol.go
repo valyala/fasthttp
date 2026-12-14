@@ -346,28 +346,46 @@ func (ctx *ProtocolServerContext) TakeResponseBodyStream(resp *Response) func() 
 // Close during a Read: that one is closed by whoever reads it, once the Read
 // returns. Otherwise it takes the stream from resp like
 // TakeResponseBodyStream and returns interrupt, which ends the Read and
-// closes the stream, to be called from a goroutine of its own.
+// closes the stream, to be called from a goroutine that may wait.
 //
-// A net.Conn, as SetBodyStreamWriter's pipe is, and an io.PipeReader allow
-// it. So does the stream fasthttp compresses a body with: interrupt ends the
-// Read of the compressed bytes at once, and closes the application's stream
-// under the compressor only if that is of one of those two types. Otherwise
-// the compressor closes it when its own Read returns. stopped, when it isn't
-// nil, is closed once interrupt has been called and the compressor has
-// returned: until then a goroutine of the server's reads the application's
-// stream for this response.
-func (ctx *ProtocolServerContext) InterruptResponseBodyStream(
-	resp *Response,
-) (interrupt func() error, stopped <-chan struct{}, ok bool) {
+// A net.Conn, as SetBodyStreamWriter's pipe is, an io.PipeReader and the
+// reader of NewBoundedStreamReader allow it. So does the stream fasthttp
+// compresses a body with, which has a reader of fasthttp's own in the
+// application's stream, the compressor: interrupt ends the Read of the
+// compressed bytes at once, and closes the application's stream under the
+// compressor only if that is of one of those types. Otherwise the compressor
+// closes it when its own Read returns. Either way interrupt returns only
+// when the compressor has let go of the application's stream, and returns a
+// panic of that stream which the compressor recovered, as
+// *ErrBodyStreamWritePanic.
+func (ctx *ProtocolServerContext) InterruptResponseBodyStream(resp *Response) (interrupt func() error, ok bool) {
 	switch bodyStream := resp.bodyStream.(type) {
 	case *compressedBodyStream:
 		resp.bodyStream = nil
-		return bodyStream.interrupt, bodyStream.done, true
-	case net.Conn, *io.PipeReader:
+		return bodyStream.interrupt, true
+	case *boundedCompressedBodyStream:
 		resp.bodyStream = nil
-		return func() error { return closeBodyStreamReader(bodyStream, nil) }, nil, true
+		return bodyStream.interrupt, true
 	}
-	return nil, nil, false
+	if !closesDuringRead(resp.bodyStream) {
+		return nil, false
+	}
+	bodyStream := resp.bodyStream
+	resp.bodyStream = nil
+	return func() error { return closeBodyStreamReader(bodyStream, nil) }, true
+}
+
+// closesDuringRead reports whether bodyStream's Close may be called while a
+// Read of it is in progress, and ends that Read: a net.Conn, as
+// SetBodyStreamWriter's pipe is, an io.PipeReader, and the reader
+// NewBoundedStreamReader returns. For any other reader io.Closer doesn't say,
+// and its Close is left to whoever reads it.
+func closesDuringRead(bodyStream io.Reader) bool {
+	switch bodyStream.(type) {
+	case net.Conn, *io.PipeReader, *streamPipe:
+		return true
+	}
+	return false
 }
 
 // ServerDate returns the Server's cached RFC 1123 Date header value. The
@@ -499,7 +517,7 @@ func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, rele
 	ctx.detachRequestCtx(requestCtx)
 	defer ctx.releaseActive()
 	switch {
-	case requestCtx.timeoutResponse != nil:
+	case requestCtx.timeoutResponse.Load() != nil:
 		// Published before the reference goes: the handler may find itself
 		// the last one at once.
 		requestCtx.protocolReleased = released

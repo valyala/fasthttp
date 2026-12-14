@@ -9186,3 +9186,35 @@ func TestClientDetachedControlBatchIsCounted(t *testing.T) {
 		})
 	}
 }
+
+// An upload that waits in the reader of NewBoundedStreamReader ends at the
+// write deadline too: that reader allows a Close under its Read, as an
+// io.PipeReader does.
+func TestClientWriteTimeoutInterruptsBoundedUploadRead(t *testing.T) {
+	listener := listenPeer(t)
+	client, _ := newPeerClient(t, listener, &ClientConfig{})
+	client.WriteTimeout = 150 * time.Millisecond
+	release := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	reader := fasthttp.NewBoundedStreamReader(func(*bufio.Writer) { <-release })
+	done := make(chan error, 1)
+	go func() {
+		var req fasthttp.Request
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.SetRequestURI("http://" + client.Addr + "/upload")
+		req.SetBodyStream(reader, -1)
+		done <- client.Do(&req, nil)
+	}()
+	peer := acceptPeer(t, listener)
+	peer.nextHeaders()
+	select {
+	case err := <-done:
+		if !errors.Is(err, fasthttp.ErrTimeout) {
+			t.Fatalf("Do returned %v, want timeout", err)
+		}
+	case <-time.After(5 * client.WriteTimeout):
+		resume()
+		t.Fatalf("Do blocked for five WriteTimeout periods; producer release unblocked it with %v", waitResultOf(t, done))
+	}
+}

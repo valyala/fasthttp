@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/textproto"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -6274,6 +6275,46 @@ func TestResponseCompressedBodyStreamCloseKeepsWriteError(t *testing.T) {
 		t.Fatalf("timeout waiting for original body stream close")
 	}
 }
+
+// A panic of the body stream is the stream's failure for a compressed body
+// too, whose stream is read and closed on the compressor's goroutine: the
+// write fails with *ErrBodyStreamWritePanic, as it does for a body that
+// isn't compressed. The responses are written in a child process, which a
+// panic nothing recovers ends.
+func TestResponseCompressedBodyStreamPanic(t *testing.T) {
+	const child = "FASTHTTP_COMPRESSED_BODY_PANIC_CHILD"
+	if os.Getenv(child) != "1" {
+		t.Parallel()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestResponseCompressedBodyStreamPanic$", "-test.timeout=30s")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("writing the responses: %v\n%s", err, output)
+		}
+		return
+	}
+	var closes atomic.Int32
+	for name, bodyStream := range map[string]io.Reader{
+		"Read":  panicBodyReader{},
+		"Close": panicBodyCloser{strings.NewReader(strings.Repeat("body", 1024)), &closes},
+	} {
+		var resp Response
+		resp.Header.SetContentType("text/plain")
+		resp.SetBodyStream(bodyStream, -1)
+		resp.gzipBody(CompressDefaultCompression)
+		err := resp.Write(bufio.NewWriter(io.Discard))
+		if _, ok := errors.AsType[*ErrBodyStreamWritePanic](err); !ok {
+			t.Errorf("a body stream whose %s panics: Write returned %v, want *ErrBodyStreamWritePanic", name, err)
+		}
+	}
+	// A Close that panicked isn't tried again.
+	if closes.Load() != 1 {
+		t.Errorf("the body stream was closed %d times, want once", closes.Load())
+	}
+}
+
+type panicBodyReader struct{}
+
+func (panicBodyReader) Read([]byte) (int, error) { panic("read boom") }
 
 func TestResponseCompressedBodyStreamCloseDoesNotReleaseRequestStreamBeforeReadDone(t *testing.T) {
 	t.Parallel()

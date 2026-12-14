@@ -200,6 +200,11 @@ type requestBody struct {
 	// without an owner.
 	conn     *serverConn
 	streamID uint32
+	// header is the header of the request the body was created for, where
+	// the upload's trailers go. A stream answers with another context once
+	// its handler timed out, and the handler still reads this body with its
+	// own.
+	header *fasthttp.RequestHeader
 	// pendingCredit and closeRequested are what the owner hasn't applied
 	// yet: bytes the reader consumed and the reader's Close, once; a body
 	// the owner dropped itself (ownerDiscarded) reports no close.
@@ -596,13 +601,14 @@ type serverStream struct {
 	// returns. HeaderReceived may set either per request.
 	readTimeout  time.Duration
 	writeTimeout time.Duration
-	// handlerReturned is when the handler returned, for a response with a
-	// deadline. The handler's goroutine sets it before it reports back.
+	// jobReturned is when the job that made the response returned, the
+	// handler or one that answered in its place, for a response with a
+	// deadline. The job's goroutine sets it before it reports back.
 	// writeDeadline is the deadline itself while the response is under it:
 	// its timer reports the expiry to the event loop, which a flush that
 	// waits for the writer, or one that starts late, checks for itself.
-	handlerReturned time.Time
-	writeDeadline   time.Time
+	jobReturned   time.Time
+	writeDeadline time.Time
 	// bodyFramed records that DATA arrived: the request had body framing.
 	bodyFramed bool
 	// hijackRejected is written by the handler goroutine and read by the
@@ -757,10 +763,12 @@ func (s *serverStream) HijackRejected(noResponse bool) {
 }
 
 // closePumpReader closes the response body stream from the pump, once, unless
-// the connection took the reader over when it canceled the pump. It returns
-// the Close error, a recovered panic's included; a Close that already ran,
-// or panicked, isn't retried.
-func (s *serverStream) closePumpReader(request *fasthttp.RequestCtx) error {
+// the connection took the reader over when it canceled the pump. premature
+// says that the pump stops before the stream's end, where a reader of
+// fasthttp's own may still be in the application's stream: see
+// abandonBodyStream. It returns the Close error, a recovered panic's
+// included; a Close that already ran, or panicked, isn't retried.
+func (s *serverStream) closePumpReader(request *fasthttp.RequestCtx, premature bool) error {
 	s.pumpMu.Lock()
 	skip := s.pumpCloseOwned || s.pumpClosedReader
 	if !skip {
@@ -769,6 +777,9 @@ func (s *serverStream) closePumpReader(request *fasthttp.RequestCtx) error {
 	s.pumpMu.Unlock()
 	if skip {
 		return nil
+	}
+	if premature {
+		return s.conn.abandonBodyStream(request)
 	}
 	return s.conn.closeBodyStream(request)
 }

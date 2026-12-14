@@ -204,6 +204,15 @@ func (ctx *ProtocolClientContext) RequestAuthorization(req *Request, dst []byte)
 	return req.basicAuth(dst), true
 }
 
+// RequestBodyClosesDuringRead reports whether req's body stream can be closed
+// while a Read of it is in progress, which ends that Read: a net.Conn, an
+// io.PipeReader, or the reader of NewBoundedStreamReader. A protocol that
+// stops an upload whose exchange is over, or past its deadline, closes such a
+// stream under the Read it waits in; any other is left to return by itself.
+func (ctx *ProtocolClientContext) RequestBodyClosesDuringRead(req *Request) bool {
+	return closesDuringRead(req.bodyStream)
+}
+
 // prepareBodyStreamLength applies bodyStreamLength's header changes for a
 // protocol that frames the body itself.
 func (req *Request) prepareBodyStreamLength() error {

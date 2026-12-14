@@ -205,12 +205,15 @@ type clientStream struct {
 	bodyDone               bool
 	isOpenStream           bool
 	// uploadPending lasts through the sender's Close, past localClosed.
-	// Only an interruptible Read sets readingBody. Taking it over leaves
-	// bodyCloseDone for the sender to join before giving req back.
-	uploadPending       bool
-	readingBody         bool
-	bodyCloseDone       chan struct{}
-	callerWriteDeadline bool
+	// bodyClosesDuringRead is fasthttp's word on the request body stream:
+	// its Close may run under a Read, and ends it. Only a Read of such a
+	// stream sets readingBody. Taking it over leaves bodyCloseDone for the
+	// sender to join before giving req back.
+	uploadPending        bool
+	bodyClosesDuringRead bool
+	readingBody          bool
+	bodyCloseDone        chan struct{}
+	callerWriteDeadline  bool
 	// callerClosed marks an OpenStream stream its caller closed: data the
 	// peer still sends resets it.
 	callerClosed bool
@@ -573,6 +576,7 @@ func (c *clientConn) sendRequest(
 		// Bounded to the declared length with Request.Write's rules; the
 		// stream itself is closed by finishRequestSend or its interrupter.
 		reader = ctx.RequestBodyReader(stream.req)
+		stream.bodyClosesDuringRead = ctx.RequestBodyClosesDuringRead(stream.req)
 	}
 	return c.writeRequest(stream, body, wire, reader, false, deadline)
 }

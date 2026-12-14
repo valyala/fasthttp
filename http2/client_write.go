@@ -335,7 +335,7 @@ func (c *clientConn) sendRequestStream(
 	bufferOwner := acquireRequestStreamBuffer()
 	defer releaseRequestStreamBuffer(bufferOwner)
 	buffer := bufferOwner.data
-	interruptible := canCloseDuringRead(stream.req.BodyStream())
+	interruptible := stream.bodyClosesDuringRead
 	if interruptible && !stream.callerWriteDeadline {
 		streamID := stream.id
 		timer := time.AfterFunc(time.Until(deadline), func() { c.expireUploadRead(streamID) })
