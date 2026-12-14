@@ -6180,6 +6180,37 @@ func TestClientStreamConnCloseBoundsSilentPeer(t *testing.T) {
 	waitUntil(t, "the connection is closed", func() bool { return hc.ConnsCount() == 0 })
 }
 
+// A response whose one header value is over MaxHeaderListSize fails its
+// request and no other on the connection, also when the value is one Huffman
+// coding packs best: its block is within the bound on blocks, twice the list
+// size, with the value more than twice the list size.
+func TestClientOversizedHeaderValueFailsOnlyItsStream(t *testing.T) {
+	for name, value := range map[string]string{
+		"plain":   strings.Repeat("v", 12<<10),
+		"huffman": strings.Repeat("a", 20<<10),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ln := listenPeer(t)
+			hc, _ := newPeerClient(t, ln, &ClientConfig{MaxHeaderListSize: 8 << 10})
+			// POSTs: a failed one isn't sent again on a new connection.
+			first := doAsync(hc, fasthttp.MethodPost, "/big", nil, nil)
+			peer := acceptPeer(t, ln)
+			big := peer.nextHeaders()
+			second := doAsync(hc, fasthttp.MethodPost, "/ok", nil, nil)
+			ok := peer.nextHeaders()
+
+			peer.writeHeaders(big.streamID, true, ":status", "200", "x-big", value)
+			if err := waitResultOf(t, first); err == nil {
+				t.Fatal("a response over MaxHeaderListSize was accepted")
+			}
+			peer.writeHeaders(ok.streamID, true, ":status", "200")
+			if err := waitResultOf(t, second); err != nil {
+				t.Fatalf("the other request on the connection failed too: %v", err)
+			}
+		})
+	}
+}
+
 // windowSettingsFrame returns one SETTINGS frame of INITIAL_WINDOW_SIZE
 // entries as a client reads it.
 func windowSettingsFrame(t *testing.T, values ...uint32) *xhttp2.SettingsFrame {
