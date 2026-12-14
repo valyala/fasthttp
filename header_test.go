@@ -734,11 +734,12 @@ func TestRequestHeaderDisableSpecialHeaderKeepsCookieField(t *testing.T) {
 		},
 		// A cookie is a part of the field, with the rest of it after.
 		"appending to a cookie": func(h *RequestHeader) {
-			appended := string(append(h.Cookie("a"), '1'))
+			appended := append([]byte(nil), append(h.Cookie("a"), '1')...)
 			for k, v := range h.Cookies() {
-				appended += string(append(k, '2')) + string(append(v, '3'))
+				appended = append(appended, append(k, '2')...)
+				appended = append(appended, append(v, '3')...)
 			}
-			if appended != "b1a2b3c2d3" {
+			if string(appended) != "b1a2b3c2d3" {
 				t.Errorf("appending to the cookies made %q", appended)
 			}
 		},
