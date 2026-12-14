@@ -64,6 +64,9 @@ type headerEncoder struct {
 	date string
 	// scratchHeader holds the copy explicitContentType inspects.
 	scratchHeader fasthttp.ResponseHeader
+	// authority parses a Host that a request carries in its URI's place.
+	// It remembers the last one, which a connection keeps sending.
+	authority fasthttp.URI
 }
 
 func (h *headerEncoder) initHeaderEncoder(maxTableSize uint32) {
@@ -94,8 +97,13 @@ func (h *headerEncoder) encodeRequestHeaders(
 	method := stringsCache.value(req.Header.Method(), false)
 	uri := req.URI()
 	authorityBytes := req.Header.Host()
-	if len(authorityBytes) == 0 {
+	switch {
+	case len(authorityBytes) == 0:
 		authorityBytes = uri.Host()
+	case !bytes.Equal(authorityBytes, uri.Host()):
+		if err := h.checkAuthority(authorityBytes); err != nil {
+			return nil, err
+		}
 	}
 	authority := stringsCache.value(authorityBytes, false)
 	if authority == "" {
@@ -446,6 +454,23 @@ func (h *headerEncoder) encodeTrailerSection(
 	}
 	return buffer.Bytes(), nil
 }
+
+// checkAuthority validates an authority that didn't come out of the
+// request's URI, a Host set in its place, as fasthttp's URI parser validates
+// a host and port: the characters of a host, an IP literal in its brackets,
+// one port delimiter. An :authority has no userinfo (RFC 9113, Section
+// 8.3.1), which that parser would take off and accept.
+func (h *headerEncoder) checkAuthority(authority []byte) error {
+	if bytes.IndexByte(authority, '@') >= 0 {
+		return errors.New("http2: request authority has userinfo")
+	}
+	if err := h.authority.Parse(authority, rootPath); err != nil {
+		return fmt.Errorf("http2: invalid request authority: %w", err)
+	}
+	return nil
+}
+
+var rootPath = []byte("/")
 
 // authorityHasPort reports whether authority is a host and a port: a host
 // that isn't empty, one colon after it and digits after that. Any other

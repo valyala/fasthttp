@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/valyala/bytebufferpool"
+	"github.com/valyala/fasthttp/fasthttputil"
 )
 
 var (
@@ -2793,7 +2794,11 @@ type compressedBodyStream struct {
 	level      int
 	compress   compressBodyStream
 
+	// done is closed when the compressor has let go of bodyStream, or when
+	// it is settled that none will run. failed says before that, as soon as
+	// it is known, that compression failed with compressErr.
 	done        chan struct{}
+	failed      atomic.Bool
 	compressErr error
 
 	startOnce     sync.Once
@@ -2808,8 +2813,26 @@ type compressedBodyStream struct {
 // Read starts compressing on the first call, so the body stream is read only
 // once the server writes the body, after the headers.
 func (s *compressedBodyStream) Read(p []byte) (int, error) {
-	s.startOnce.Do(func() { s.r = NewStreamReader(s.write) })
+	s.startOnce.Do(s.start)
 	return s.read(p)
+}
+
+// start runs the compressor as NewStreamReader runs a StreamWriter, with the
+// end of the output left to the compressor.
+func (s *compressedBodyStream) start() {
+	pc := fasthttputil.NewPipeConns()
+	pw := pc.Conn1()
+	s.r = pc.Conn2()
+	bw, ok := streamWriterBufPool.Get().(*bufio.Writer)
+	if ok {
+		bw.Reset(pw)
+	} else {
+		bw = bufio.NewWriter(pw)
+	}
+	go func() {
+		s.write(bw, pw)
+		streamWriterBufPool.Put(bw)
+	}()
 }
 
 func (s *compressedBodyStream) read(p []byte) (int, error) {
@@ -2825,12 +2848,8 @@ func (s *compressedBodyStream) read(p []byte) (int, error) {
 
 // A concurrent Close can end the pipe before compression finishes.
 func (s *compressedBodyStream) terminalError(err error) error {
-	select {
-	case <-s.done:
-		if s.compressErr != nil {
-			return s.compressErr
-		}
-	default:
+	if s.failed.Load() {
+		return s.compressErr
 	}
 	return err
 }
@@ -2871,13 +2890,14 @@ func (s *compressedBodyStream) closeUnread() bool {
 	return true
 }
 
-// interrupt is Close for a protocol that stops sending the body while its
-// pump may be in Read. The compressed output ends at once. The original
-// stream is closed under the compressor only if its type allows a Close
-// during a Read; any other is closed by the compressor, when its Read of it
-// returns. interrupt returns when the compressor has let go of the original
-// stream, also when a Close of that stream panics here, with the panic the
-// compressor recovered from the stream, if any, or else the Close error.
+// interrupt is Close for a caller that reads no more of the body, at its end
+// or before, while the compressor may be in a Read of the original stream.
+// The compressed output ends at once. The original stream is closed under
+// the compressor only if its type allows a Close during a Read; any other is
+// closed by the compressor, when its Read of it returns. interrupt returns
+// when the compressor has let go of the original stream, also when a Close
+// of that stream panics here, with what the compressor recovered from the
+// stream's Read and Close, if they panicked, or else the Close error.
 func (s *compressedBodyStream) interrupt() error {
 	func() {
 		defer func() { <-s.done }()
@@ -2893,25 +2913,60 @@ func (s *compressedBodyStream) interrupt() error {
 			}
 		})
 	}()
-	for _, err := range [...]error{s.compressErr, s.closeErr} {
-		if _, ok := errors.AsType[*ErrBodyStreamWritePanic](err); ok {
-			return err
-		}
-	}
-	if s.closeReadErr != nil {
+	readPanic, _ := errors.AsType[*ErrBodyStreamWritePanic](s.compressErr)
+	closePanic, _ := errors.AsType[*ErrBodyStreamWritePanic](s.closeErr)
+	switch {
+	case readPanic != nil && closePanic != nil:
+		// Two failures of the application's stream, and one error to
+		// report them with.
+		return &ErrBodyStreamWritePanic{error: fmt.Errorf("%w; %w", readPanic.error, closePanic.error)}
+	case readPanic != nil:
+		return readPanic
+	case closePanic != nil:
+		return closePanic
+	case s.closeReadErr != nil:
 		return s.closeReadErr
 	}
 	return s.closeErr
 }
 
-func (s *compressedBodyStream) write(sw *bufio.Writer) {
-	// done is closed however the compressor ends. A Read or a Close of the
-	// application's stream that panics is the body stream's failure, as it
-	// is for a body that isn't compressed: on this goroutine nothing else
-	// would recover it.
-	defer close(s.done)
-	s.compressErr = s.recoverCompress(sw)
+// discardBodyStream closes a body stream for a caller that isn't in a Read
+// of it and reads no more of it, at its end or before. The stream a body is
+// compressed with may have its compressor in the application's stream all
+// the same, whoever read from it first: that one is interrupted and waited
+// for.
+func discardBodyStream(bodyStream io.Reader) error {
+	switch bodyStream := bodyStream.(type) {
+	case *compressedBodyStream:
+		return bodyStream.interrupt()
+	case *boundedCompressedBodyStream:
+		return bodyStream.interrupt()
+	}
+	return closeBodyStreamReader(bodyStream, nil)
+}
+
+// write compresses the original stream into bw and ends the output, which
+// out closes. A body that compressed to its end is complete only with the
+// Close of the original stream: the output ends after it, and after done, so
+// that whoever reads the end finds the result of that Close. A failure is
+// the reader's to hear of at once, since that Close may take its time.
+//
+// A Read or a Close of the application's stream that panics is the body
+// stream's failure, as it is for a body that isn't compressed: on this
+// goroutine nothing else would recover it.
+func (s *compressedBodyStream) write(bw *bufio.Writer, out io.Closer) {
+	s.compressErr = s.recoverCompress(bw)
+	if s.compressErr != nil {
+		s.failed.Store(true)
+		_ = bw.Flush()
+		_ = out.Close()
+	}
 	s.closeErr = s.recoverCloseOriginal(s.compressErr)
+	close(s.done)
+	if s.compressErr == nil {
+		_ = bw.Flush()
+		_ = out.Close()
+	}
 }
 
 func (s *compressedBodyStream) recoverCompress(sw *bufio.Writer) (err error) {

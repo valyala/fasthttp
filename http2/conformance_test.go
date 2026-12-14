@@ -74,6 +74,23 @@ func TestAuthorityRules(t *testing.T) {
 			}
 		})
 	}
+	// What a Host set in the URI's place has to be, for any method.
+	var encoder headerEncoder
+	for authority, want := range map[string]bool{
+		"example.com": true, "example.com:443": true, "EXAMPLE.com": true, "my_host:80": true, "b\xc3\xbccher.example": true,
+		"127.0.0.1:8080": true, "[::1]:443": true, "[2001:db8::1]": true, "example.com:": true,
+		"host/path:443": false, "bad host:443": false, "exa\tmple.com": false, "example.com?x": false, "http://example.com": false,
+		"user@example.org:443": false, "example.com:80:443": false, "example.com:8a": false,
+		"[example.com]:443": false, "2001:db8::1": false, "[::1": false,
+	} {
+		// The second time is answered from what the parser remembers.
+		for range 2 {
+			if err := encoder.checkAuthority([]byte(authority)); (err == nil) != want {
+				t.Errorf("checkAuthority(%q) = %v, want valid: %v", authority, err, want)
+			}
+		}
+	}
+	// And a CONNECT's on top of that.
 	for authority, want := range map[string]bool{
 		"example.com:443": true, "[2001:db8::1]:443": true, "127.0.0.1:80": true,
 		"": false, "example.com": false, "example.com:": false, ":443": false, "example.com:8a": false,
@@ -213,4 +230,62 @@ func TestServerWindowSettingSkipsStreamDoneSending(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForAck()
+}
+
+// A Host the caller sets in the URI's place (UseHostHeader) becomes the
+// :authority, and isn't parsed with the URI. The client validates it as a
+// host and port before anything is sent, whatever the method: a malformed
+// :authority is the peer's to reject otherwise (RFC 9113, Section 8.3.1),
+// userinfo included.
+func TestClientRejectsInvalidHostOverride(t *testing.T) {
+	listener := listenPeer(t)
+	client, _ := newPeerClient(t, listener, &ClientConfig{})
+	do := func(method, authority string) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			var request fasthttp.Request
+			request.SetRequestURI("http://" + client.Addr + "/")
+			request.Header.SetMethod(method)
+			request.Header.SetHost(authority)
+			request.UseHostHeader = true
+			done <- client.Do(&request, &fasthttp.Response{})
+		}()
+		return done
+	}
+	const alias = "Alias.example:8443"
+	sent := do(fasthttp.MethodGet, alias)
+	peer := acceptPeer(t, listener)
+	request := peer.nextHeaders()
+	if got := request.header(":authority"); got != alias {
+		t.Fatalf(":authority = %q, want the Host set in the URI's place, %q", got, alias)
+	}
+	peer.writeHeaders(request.streamID, true, ":status", "200")
+	if err := waitResultOf(t, sent); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{fasthttp.MethodGet, fasthttp.MethodConnect} {
+		for _, authority := range []string{"host/path:443", "bad host:443", "[example.com]:443", "user@example.org:443"} {
+			done := do(method, authority)
+			timeout := time.After(2 * time.Second)
+			for returned := false; !returned; {
+				select {
+				case frame, ok := <-peer.frames:
+					if !ok {
+						t.Fatal("connection closed")
+					}
+					if frame.typ == xhttp2.FrameHeaders {
+						peer.writeHeaders(frame.streamID, true, ":status", "403")
+						t.Errorf("sent %s with :authority=%q", frame.header(":method"), frame.header(":authority"))
+					}
+				case err := <-done:
+					if err == nil {
+						t.Errorf("Do(%s, Host %q) returned nil", method, authority)
+					}
+					returned = true
+				case <-timeout:
+					t.Fatalf("Do(%s, Host %q) didn't return", method, authority)
+				}
+			}
+		}
+	}
 }

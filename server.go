@@ -2070,8 +2070,33 @@ func (ctx *RequestCtx) releaseResources() {
 	ctx.Request.ResetUserValues()
 	ctx.Request.RemoveMultipartFormFiles()
 	_ = ctx.Request.CloseBodyStream()
-	_ = ctx.Response.CloseBodyStream()
+	ctx.discardResponseBodyStream()
 	ctx.reportProtocolRelease()
+}
+
+// discardResponseBodyStream closes the body stream of a response that is
+// never written, its handler having timed out. The stream a body is
+// compressed with is waited for, as discardBodyStream has it. A panic of the
+// application's stream is the stream's failure here too, logged as the
+// *ErrBodyStreamWritePanic the write of a response reports.
+func (ctx *RequestCtx) discardResponseBodyStream() {
+	bodyStream := ctx.Response.bodyStream
+	if bodyStream == nil {
+		return
+	}
+	// A Close that panicked isn't tried again when the response is reset.
+	ctx.Response.bodyStream = nil
+	err := func() (err error) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				err = newBodyStreamWritePanic(recovered)
+			}
+		}()
+		return discardBodyStream(bodyStream)
+	}()
+	if _, ok := errors.AsType[*ErrBodyStreamWritePanic](err); ok {
+		ctx.s.logger().Printf("error when releasing the response of a timed out handler: %v", err)
+	}
 }
 
 // reportProtocolRelease calls the function a protocol gave ReleaseRequestCtx

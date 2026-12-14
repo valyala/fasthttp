@@ -284,12 +284,30 @@ func newBoundedCompressedBodyStream(bodyStream io.Reader, level int, compress co
 }
 
 func (s *boundedCompressedBodyStream) Read(p []byte) (int, error) {
-	s.startOnce.Do(func() { s.r = NewBoundedStreamReader(s.write) })
+	s.startOnce.Do(s.start)
 	return s.read(p)
 }
 
+// start runs the compressor as NewBoundedStreamReader runs a StreamWriter,
+// with the end of the output left to the compressor.
+func (s *boundedCompressedBodyStream) start() {
+	pr := newStreamPipe()
+	s.r = pr
+	bw, ok := boundedStreamWriterBufPool.Get().(*bufio.Writer)
+	if ok {
+		bw.Reset(pr)
+	} else {
+		bw = bufio.NewWriter(pr)
+	}
+	go func() {
+		s.write(bw, pr)
+		bw.Reset(nil)
+		boundedStreamWriterBufPool.Put(bw)
+	}()
+}
+
 func (s *boundedCompressedBodyStream) WriteTo(w io.Writer) (int64, error) {
-	s.startOnce.Do(func() { s.r = NewBoundedStreamReader(s.write) })
+	s.startOnce.Do(s.start)
 	if s.r == nil {
 		return 0, io.ErrClosedPipe
 	}

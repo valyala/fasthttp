@@ -6282,14 +6282,7 @@ func TestResponseCompressedBodyStreamCloseKeepsWriteError(t *testing.T) {
 // isn't compressed. The responses are written in a child process, which a
 // panic nothing recovers ends.
 func TestResponseCompressedBodyStreamPanic(t *testing.T) {
-	const child = "FASTHTTP_COMPRESSED_BODY_PANIC_CHILD"
-	if os.Getenv(child) != "1" {
-		t.Parallel()
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestResponseCompressedBodyStreamPanic$", "-test.timeout=30s")
-		cmd.Env = append(os.Environ(), child+"=1")
-		if output, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("writing the responses: %v\n%s", err, output)
-		}
+	if !inChildProcess(t) {
 		return
 	}
 	var closes atomic.Int32
@@ -6315,6 +6308,67 @@ func TestResponseCompressedBodyStreamPanic(t *testing.T) {
 type panicBodyReader struct{}
 
 func (panicBodyReader) Read([]byte) (int, error) { panic("read boom") }
+
+// inChildProcess runs the calling top-level test once more in a child
+// process and reports whether this is that process. A panic nothing recovers
+// ends the child, and fails the test in the parent with the child's output.
+func inChildProcess(t *testing.T) bool {
+	t.Helper()
+	const env = "FASTHTTP_TEST_CHILD_PROCESS"
+	if os.Getenv(env) == t.Name() {
+		return true
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=30s")
+	cmd.Env = append(os.Environ(), env+"="+t.Name())
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("in a child process: %v\n%s", err, output)
+	}
+	return false
+}
+
+// A compressed body whose stream failed in Read is over for its reader at
+// once: the Close of that stream, which the compressor makes, may take its
+// time, and the failure doesn't wait for it.
+func TestResponseCompressedBodyStreamFailsBeforeOriginalClose(t *testing.T) {
+	t.Parallel()
+
+	readErr := errors.New("read failed")
+	closing, release := make(chan struct{}), make(chan struct{})
+	freeClose := sync.OnceFunc(func() { close(release) })
+	defer freeClose()
+	var resp Response
+	resp.Header.SetContentType("text/plain")
+	resp.SetBodyStream(newCloseReaderWithError(iotest.ErrReader(readErr), func(error) error {
+		close(closing)
+		<-release
+		return nil
+	}), -1)
+	resp.gzipBody(CompressDefaultCompression)
+	compressed := resp.BodyStream()
+	read := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, compressed)
+		read <- err
+	}()
+	select {
+	case <-closing:
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("the compressor didn't close the stream that failed")
+	}
+	select {
+	case err := <-read:
+		if !errors.Is(err, readErr) {
+			t.Fatalf("the reader of the compressed body got %v, want %v", err, readErr)
+		}
+	case <-time.After(testTimeout(time.Second)):
+		freeClose()
+		t.Fatalf("the reader of the compressed body heard of the failure only after the Close: %v", <-read)
+	}
+	freeClose()
+	if err := resp.CloseBodyStream(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestResponseCompressedBodyStreamCloseDoesNotReleaseRequestStreamBeforeReadDone(t *testing.T) {
 	t.Parallel()

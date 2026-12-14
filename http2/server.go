@@ -2771,17 +2771,17 @@ func (c *serverConn) pumpResponse(stream *serverStream, requestCtx *fasthttp.Req
 			select {
 			case c.commands <- command:
 			case <-stream.Done():
-				_ = stream.closePumpReader(requestCtx, true)
+				_ = stream.closePumpReader(requestCtx)
 				return
 			}
 			select {
 			case err := <-result:
 				if err != nil {
-					_ = stream.closePumpReader(requestCtx, true)
+					_ = stream.closePumpReader(requestCtx)
 					return
 				}
 			case <-stream.Done():
-				_ = stream.closePumpReader(requestCtx, true)
+				_ = stream.closePumpReader(requestCtx)
 				return
 			}
 		}
@@ -2792,7 +2792,7 @@ func (c *serverConn) pumpResponse(stream *serverStream, requestCtx *fasthttp.Req
 		if failure == io.EOF {
 			// Only a bare io.EOF is the stream's end, and the Close that
 			// follows it is part of the response.
-			failure = stream.closePumpReader(requestCtx, false)
+			failure = stream.closePumpReader(requestCtx)
 		}
 		select {
 		case c.commands <- serverCommand{
@@ -2810,7 +2810,7 @@ func (c *serverConn) pumpResponse(stream *serverStream, requestCtx *fasthttp.Req
 		// A stream that failed in Read is closed once the peer has been told:
 		// a sized reader fails at the declared length with the stream it
 		// bounds still being written, and that Close waits for the writer.
-		_ = stream.closePumpReader(requestCtx, true)
+		_ = stream.closePumpReader(requestCtx)
 		return
 	}
 }
@@ -2827,31 +2827,23 @@ func (c *serverConn) readBodyStream(reader io.Reader, p []byte) (n int, err erro
 }
 
 // closeBodyStream closes requestCtx's response body stream with HTTP/1's
-// recovery. The response gives the stream up first: resetting its context
-// doesn't close a second time a stream whose Close failed or panicked.
+// recovery, for a caller that isn't in a Read of it: the pump, at the body's
+// end or where it stops before that. The response gives the stream up first:
+// resetting its context doesn't close a second time a stream whose Close
+// failed or panicked.
+//
+// The stream fasthttp compresses a body with has a reader of its own, the
+// compressor, which may still be in a Read of the application's stream. It
+// is ended as a cancel by the connection ends it, and the call returns only
+// when the compressor has let go of that stream. So the pump, which runs in
+// the request's slot, keeps the request charged for as long as fasthttp
+// reads the application's stream, whichever of the two took the Close.
 func (c *serverConn) closeBodyStream(requestCtx *fasthttp.RequestCtx) error {
 	closeStream := c.protocolContext.TakeResponseBodyStream(&requestCtx.Response)
 	if closeStream == nil {
 		return nil
 	}
 	return c.recoverBodyClose(closeStream)
-}
-
-// abandonBodyStream closes requestCtx's response body stream for a pump that
-// stops before the stream's end. The pump isn't in a Read then, and a stream
-// of the application's is closed as closeBodyStream closes it. The stream
-// fasthttp compresses a body with has a reader of its own, the compressor,
-// which may be in a Read of the application's stream: it is interrupted as a
-// cancel by the connection interrupts it, and the pump, which runs in the
-// request's slot, returns only when the compressor has let go of that
-// stream. Whichever of the two takes the Close, the request stays charged
-// for as long as fasthttp reads the application's stream.
-func (c *serverConn) abandonBodyStream(requestCtx *fasthttp.RequestCtx) error {
-	interrupt, ok := c.protocolContext.InterruptResponseBodyStream(&requestCtx.Response)
-	if !ok {
-		return c.closeBodyStream(requestCtx)
-	}
-	return c.recoverBodyClose(interrupt)
 }
 
 // closeBodyOffLoop closes requestCtx's response body stream on a goroutine of

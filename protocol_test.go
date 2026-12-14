@@ -2900,16 +2900,16 @@ func TestProtocolReleaseRacesLateRetention(t *testing.T) {
 }
 
 // stalledBody is a body stream whose second Read waits to be released and
-// then ends, or panics. It counts its Closes.
+// then ends, or panics with what panics says. It counts its Closes.
 type stalledBody struct {
 	reading chan struct{}
 	release chan struct{}
+	panics  string
 	closes  atomic.Int32
 	read    bool
-	panics  bool
 }
 
-func newStalledBody(panics bool) *stalledBody {
+func newStalledBody(panics string) *stalledBody {
 	return &stalledBody{reading: make(chan struct{}), release: make(chan struct{}), panics: panics}
 }
 
@@ -2920,8 +2920,8 @@ func (b *stalledBody) Read(p []byte) (int, error) {
 	}
 	close(b.reading)
 	<-b.release
-	if b.panics {
-		panic("read boom")
+	if b.panics != "" {
+		panic(b.panics)
 	}
 	return 0, io.EOF
 }
@@ -2943,63 +2943,97 @@ func (c panicBodyCloser) Close() error {
 	panic("close boom")
 }
 
+// gzippedResponse returns a response whose body stream is bodyStream,
+// compressed.
+func gzippedResponse(bodyStream io.Reader) *Response {
+	resp := &Response{}
+	resp.Header.SetContentType("text/plain")
+	resp.SetBodyStream(bodyStream, -1)
+	resp.gzipBody(CompressDefaultCompression)
+	return resp
+}
+
+// startCompressor makes the compressor of resp read body up to its stalled
+// Read, as a first Read of the compressed body does.
+func startCompressor(t *testing.T, resp *Response, body *stalledBody) {
+	t.Helper()
+	_, _ = resp.BodyStream().Read(nil)
+	select {
+	case <-body.reading:
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("the compressor isn't reading the body stream")
+	}
+}
+
+// closing runs closeStream on a goroutine of its own and returns where its
+// result goes, a panic's included.
+func closing(closeStream func() error) <-chan error {
+	returned := make(chan error, 1)
+	go func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				returned <- fmt.Errorf("panic: %v", recovered)
+			}
+		}()
+		returned <- closeStream()
+	}()
+	return returned
+}
+
+func awaitClose(t *testing.T, returned <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-returned:
+		return err
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("the close didn't return")
+		return nil
+	}
+}
+
+// waitsForCompressor checks that returned, the result of a close under which
+// the compressor is in body's stalled Read, comes only once that Read has
+// returned, and that the compressor is the one that closes body, once.
+func waitsForCompressor(t *testing.T, returned <-chan error, body *stalledBody) {
+	t.Helper()
+	select {
+	case err := <-returned:
+		t.Fatalf("the close returned %v with the compressor in a Read of the body stream", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if closes := body.closes.Load(); closes != 0 {
+		t.Fatalf("the body stream was closed %d times under a Read it doesn't allow that for", closes)
+	}
+	close(body.release)
+	if err := awaitClose(t, returned); err != nil {
+		t.Fatal(err)
+	}
+	if closes := body.closes.Load(); closes != 1 {
+		t.Fatalf("the body stream was closed %d times, want once, by the compressor", closes)
+	}
+}
+
 // InterruptResponseBodyStream takes the streams a Close ends the Read of and
 // leaves the others to their reader. The stream a body is compressed with
 // has the compressor in the application's stream: interrupt ends the
 // compressed output and returns when the compressor has let go of that
 // stream, which it closes itself unless the stream allows a Close under its
-// Read.
+// Read. What the compressor recovered from the stream comes back with it.
 func TestProtocolInterruptResponseBodyStream(t *testing.T) {
 	t.Parallel()
 	protocol := newTestProtocolServerContext(&Server{}, nil)
-	compressed := func(bodyStream io.Reader) *Response {
-		resp := &Response{}
-		resp.Header.SetContentType("text/plain")
-		resp.SetBodyStream(bodyStream, -1)
-		resp.gzipBody(CompressDefaultCompression)
-		return resp
-	}
-	// start makes the compressor read body up to its stalled Read.
-	start := func(t *testing.T, resp *Response, body *stalledBody) {
-		t.Helper()
-		_, _ = resp.BodyStream().Read(nil)
-		select {
-		case <-body.reading:
-		case <-time.After(testTimeout(time.Second)):
-			t.Fatal("the compressor isn't reading the body stream")
-		}
-	}
 	interruptOf := func(t *testing.T, resp *Response) <-chan error {
 		t.Helper()
 		interrupt, ok := protocol.InterruptResponseBodyStream(resp)
 		if !ok || resp.IsBodyStream() {
 			t.Fatalf("InterruptResponseBodyStream() = %v with the stream left in the response: %v", ok, resp.IsBodyStream())
 		}
-		returned := make(chan error, 1)
-		go func() {
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					returned <- fmt.Errorf("panic: %v", recovered)
-				}
-			}()
-			returned <- interrupt()
-		}()
-		return returned
-	}
-	wait := func(t *testing.T, returned <-chan error) error {
-		t.Helper()
-		select {
-		case err := <-returned:
-			return err
-		case <-time.After(testTimeout(time.Second)):
-			t.Fatal("interrupt didn't return")
-			return nil
-		}
+		return closing(interrupt)
 	}
 
 	t.Run("left to its reader", func(t *testing.T) {
 		var resp Response
-		resp.SetBodyStream(newStalledBody(false), -1)
+		resp.SetBodyStream(newStalledBody(""), -1)
 		if _, ok := protocol.InterruptResponseBodyStream(&resp); ok || !resp.IsBodyStream() {
 			t.Fatalf("InterruptResponseBodyStream() = %v for a stream that doesn't say it allows a Close under a Read", ok)
 		}
@@ -3015,67 +3049,155 @@ func TestProtocolInterruptResponseBodyStream(t *testing.T) {
 			_, err := reader.Read(make([]byte, 1))
 			read <- err
 		}()
-		if err := wait(t, interruptOf(t, &resp)); err != nil {
+		if err := awaitClose(t, interruptOf(t, &resp)); err != nil {
 			t.Fatal(err)
 		}
-		if err := wait(t, read); err != io.EOF {
+		if err := awaitClose(t, read); err != io.EOF {
 			t.Fatalf("Read under the interrupt returned %v, want io.EOF", err)
 		}
 	})
 	t.Run("compressor in a Read", func(t *testing.T) {
-		body := newStalledBody(false)
-		resp := compressed(body)
-		start(t, resp, body)
-		returned := interruptOf(t, resp)
-		select {
-		case err := <-returned:
-			t.Fatalf("interrupt returned %v with the compressor in a Read of the body stream", err)
-		case <-time.After(50 * time.Millisecond):
-		}
-		if closes := body.closes.Load(); closes != 0 {
-			t.Fatalf("the body stream was closed %d times under a Read it doesn't allow that for", closes)
-		}
-		close(body.release)
-		if err := wait(t, returned); err != nil {
-			t.Fatal(err)
-		}
-		if closes := body.closes.Load(); closes != 1 {
-			t.Fatalf("the body stream was closed %d times, want once, by the compressor", closes)
-		}
+		body := newStalledBody("")
+		resp := gzippedResponse(body)
+		startCompressor(t, resp, body)
+		waitsForCompressor(t, interruptOf(t, resp), body)
 	})
 	t.Run("compressor recovers a panic", func(t *testing.T) {
-		body := newStalledBody(true)
-		resp := compressed(body)
-		start(t, resp, body)
+		body := newStalledBody("read boom")
+		resp := gzippedResponse(body)
+		startCompressor(t, resp, body)
 		returned := interruptOf(t, resp)
 		close(body.release)
-		err := wait(t, returned)
+		err := awaitClose(t, returned)
 		if _, ok := errors.AsType[*ErrBodyStreamWritePanic](err); !ok || !strings.Contains(err.Error(), "read boom") {
 			t.Fatalf("interrupt returned %v, want the *ErrBodyStreamWritePanic of the Read", err)
+		}
+	})
+	t.Run("compressor recovers two panics", func(t *testing.T) {
+		var closes atomic.Int32
+		resp := gzippedResponse(panicBodyCloser{panicBodyReader{}, &closes})
+		_, _ = io.Copy(io.Discard, resp.BodyStream())
+		err := awaitClose(t, interruptOf(t, resp))
+		if _, ok := errors.AsType[*ErrBodyStreamWritePanic](err); !ok ||
+			!strings.Contains(err.Error(), "read boom") || !strings.Contains(err.Error(), "close boom") {
+			t.Fatalf("interrupt returned %v, want one *ErrBodyStreamWritePanic for the Read's panic and the Close's", err)
+		}
+		if closes.Load() != 1 {
+			t.Fatalf("the body stream was closed %d times, want once", closes.Load())
 		}
 	})
 	t.Run("compressor of a bounded stream reader", func(t *testing.T) {
 		release := make(chan struct{})
 		defer close(release)
-		resp := compressed(NewBoundedStreamReader(func(*bufio.Writer) { <-release }))
+		resp := gzippedResponse(NewBoundedStreamReader(func(*bufio.Writer) { <-release }))
 		if _, ok := resp.bodyStream.(*boundedCompressedBodyStream); !ok {
 			t.Fatalf("body stream is %T", resp.bodyStream)
 		}
 		_, _ = resp.BodyStream().Read(nil)
-		if err := wait(t, interruptOf(t, resp)); err != nil {
+		if err := awaitClose(t, interruptOf(t, resp)); err != nil {
 			t.Fatal(err)
 		}
 	})
 	t.Run("unread, Close panics", func(t *testing.T) {
 		var closes atomic.Int32
-		resp := compressed(panicBodyCloser{strings.NewReader("body"), &closes})
-		if err := wait(t, interruptOf(t, resp)); err == nil || !strings.Contains(err.Error(), "close boom") {
+		resp := gzippedResponse(panicBodyCloser{strings.NewReader("body"), &closes})
+		if err := awaitClose(t, interruptOf(t, resp)); err == nil || !strings.Contains(err.Error(), "close boom") {
 			t.Fatalf("interrupt returned %v, want the panic of the Close", err)
 		}
 		if closes.Load() != 1 {
 			t.Fatalf("the body stream was closed %d times, want once", closes.Load())
 		}
 	})
+}
+
+// TakeResponseBodyStream gives its caller the Close of a stream it isn't
+// reading. The compressor of a compressed body may be in the application's
+// stream all the same, started by a Read of the application's: the close
+// waits for it, and doesn't close that stream under its Read.
+func TestProtocolTakeResponseBodyStream(t *testing.T) {
+	t.Parallel()
+	protocol := newTestProtocolServerContext(&Server{}, nil)
+	if closeStream := protocol.TakeResponseBodyStream(&Response{}); closeStream != nil {
+		t.Fatal("a response without a body stream has one to close")
+	}
+	t.Run("stream of the application", func(t *testing.T) {
+		body := newStalledBody("")
+		var resp Response
+		resp.SetBodyStream(body, -1)
+		closeStream := protocol.TakeResponseBodyStream(&resp)
+		if closeStream == nil || resp.IsBodyStream() {
+			t.Fatal("the stream wasn't taken from the response")
+		}
+		resp.Reset()
+		if closes := body.closes.Load(); closes != 0 {
+			t.Fatalf("the response closed a stream it gave up, %d times", closes)
+		}
+		if err := awaitClose(t, closing(closeStream)); err != nil || body.closes.Load() != 1 {
+			t.Fatalf("close returned %v after %d Closes, want one", err, body.closes.Load())
+		}
+	})
+	t.Run("compressor in a Read", func(t *testing.T) {
+		body := newStalledBody("")
+		resp := gzippedResponse(body)
+		startCompressor(t, resp, body)
+		waitsForCompressor(t, closing(protocol.TakeResponseBodyStream(resp)), body)
+	})
+	t.Run("compressed, unread", func(t *testing.T) {
+		body := newStalledBody("")
+		resp := gzippedResponse(body)
+		if err := awaitClose(t, closing(protocol.TakeResponseBodyStream(resp))); err != nil || body.closes.Load() != 1 {
+			t.Fatalf("close returned %v after %d Closes, want one", err, body.closes.Load())
+		}
+	})
+}
+
+// The response of a handler that timed out is never written. Its body
+// stream is closed when the handler is done with the context, and a panic of
+// that Close is the stream's failure: logged like one in the write of a
+// response, with the release still reported to the protocol. The handlers
+// run in a child process, which a panic nothing recovers ends.
+func TestProtocolReleaseRecoversResponseBodyClosePanic(t *testing.T) {
+	if !inChildProcess(t) {
+		return
+	}
+	for _, compress := range []bool{false, true} {
+		logger := &testLogger{}
+		serverConn, clientConn := net.Pipe()
+		ctx := newTestProtocolServerContext(&Server{Logger: logger}, serverConn)
+		requestCtx := ctx.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
+		var closes atomic.Int32
+		proceed := make(chan struct{})
+		handler := TimeoutHandler(func(ctx *RequestCtx) {
+			ctx.SetContentType("text/plain")
+			ctx.SetBodyStream(panicBodyCloser{strings.NewReader("late"), &closes}, -1)
+			if compress {
+				ctx.Response.gzipBody(CompressDefaultCompression)
+			}
+			<-proceed
+		}, 10*time.Millisecond, "timeout")
+		handler(requestCtx)
+		if requestCtx.LastTimeoutErrorResponse() == nil {
+			t.Fatal("the handler didn't time out")
+		}
+		reported := make(chan ProtocolStream, 1)
+		if got := ctx.ReleaseRequestCtx(requestCtx, func(stream ProtocolStream) { reported <- stream }); got != RequestCtxReleasing {
+			t.Fatalf("ReleaseRequestCtx() = %d under a handler that still runs, want RequestCtxReleasing", got)
+		}
+		close(proceed)
+		select {
+		case <-reported:
+		case <-time.After(testTimeout(time.Second)):
+			t.Fatalf("compress=%v: the release wasn't reported after the Close panicked", compress)
+		}
+		logger.lock.Lock()
+		logged := strings.Count(logger.out, "panic while writing body stream: close boom")
+		logger.lock.Unlock()
+		if closes.Load() != 1 || logged != 1 {
+			t.Fatalf("compress=%v: %d Closes, logged %d times, want one of each", compress, closes.Load(), logged)
+		}
+		serverConn.Close()
+		clientConn.Close()
+	}
 }
 
 // RequestBodyClosesDuringRead says the same of a request's body stream.

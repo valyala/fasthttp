@@ -325,19 +325,22 @@ func (ctx *ProtocolServerContext) ResponseBodyReader(resp *Response) io.Reader {
 }
 
 // TakeResponseBodyStream takes resp's body stream from it and returns the
-// function that closes the stream as the server closes one after an HTTP/1
-// response, nil when resp has no stream. The close is the caller's from then
-// on: resp won't close the stream when it is reset, whether the function has
-// run or not, failed or panicked. A protocol that closes a stream under a
-// Read that blocks does it from another goroutine than the one that releases
-// resp's context.
+// function that closes the stream, nil when resp has no stream. It is for a
+// stream no Read of the caller's is in progress on, read to its end or not at
+// all. The close is the caller's from then on: resp won't close the stream
+// when it is reset, whether the function has run or not, failed or panicked.
+//
+// The function may wait, and is called from a goroutine that can: the
+// stream fasthttp compresses a body with ends as InterruptResponseBodyStream
+// ends it, with the compressor waited for, which a Read by the application
+// may have started.
 func (ctx *ProtocolServerContext) TakeResponseBodyStream(resp *Response) func() error {
 	bodyStream := resp.bodyStream
 	if bodyStream == nil {
 		return nil
 	}
 	resp.bodyStream = nil
-	return func() error { return closeBodyStreamReader(bodyStream, nil) }
+	return func() error { return discardBodyStream(bodyStream) }
 }
 
 // InterruptResponseBodyStream is for a protocol that stops sending resp's

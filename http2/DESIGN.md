@@ -182,7 +182,11 @@ EOF go out without END_STREAM and the reader's error fails the request
 locally (not normalized as a connection error, not retried). The default
 `Content-Type` of a bodied request goes on the wire without being stored in
 the caller's header, as HTTP/1 writes it, and so does the `Authorization`
-made of a URL's credentials, under HTTP/1's rule for when it applies. A response's `StatusMessage()` is
+made of a URL's credentials, under HTTP/1's rule for when it applies. A
+`Host` set in the URI's place (`UseHostHeader`) becomes the `:authority`; it
+wasn't parsed with the URI, so the client validates it as a host and port
+first, and refuses userinfo, where HTTP/1 writes the field as it is. A
+CONNECT's authority has a port besides. A response's `StatusMessage()` is
 the standard text for its code (HTTP/1's "Unknown Status Code" fallback
 included). A second `content-length` field in a response or promised request
 block is malformed. Response `Trailer` declarations follow the HTTP/1 parser
@@ -400,6 +404,16 @@ stream allows it; otherwise the compressor closes it when its `Read`
 returns. Whoever ends the body waits for the compressor, the pump that
 stopped by itself, at a failed write or a length the body overran, as much
 as the owner that cut it short, and the request stays charged until then.
+
+That the connection started no pump doesn't say that nothing reads the
+body: a `Read` by the application starts the compressor too. So every
+`Close` of a compressed body is that one, `TakeResponseBodyStream`'s for a
+body the connection drops included, and so is the Server's own for the
+response of a handler that timed out, which is never sent: a panic of that
+`Close` is recovered and logged there as well, and the release is still
+reported. A compression that failed is over for its reader before the
+application's stream is closed, as a `Read` that failed is reported to the
+peer before the pump closes its stream: that `Close` may take its time.
 
 An accepted `StreamConn` closes in order on the server: END_STREAM, then
 RST_STREAM(NO_ERROR) once the StreamHandler has returned, for a peer that

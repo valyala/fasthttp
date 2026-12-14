@@ -763,12 +763,10 @@ func (s *serverStream) HijackRejected(noResponse bool) {
 }
 
 // closePumpReader closes the response body stream from the pump, once, unless
-// the connection took the reader over when it canceled the pump. premature
-// says that the pump stops before the stream's end, where a reader of
-// fasthttp's own may still be in the application's stream: see
-// abandonBodyStream. It returns the Close error, a recovered panic's
-// included; a Close that already ran, or panicked, isn't retried.
-func (s *serverStream) closePumpReader(request *fasthttp.RequestCtx, premature bool) error {
+// the connection took the reader over when it canceled the pump. It returns
+// the Close error, a recovered panic's included; a Close that already ran,
+// or panicked, isn't retried.
+func (s *serverStream) closePumpReader(request *fasthttp.RequestCtx) error {
 	s.pumpMu.Lock()
 	skip := s.pumpCloseOwned || s.pumpClosedReader
 	if !skip {
@@ -777,9 +775,6 @@ func (s *serverStream) closePumpReader(request *fasthttp.RequestCtx, premature b
 	s.pumpMu.Unlock()
 	if skip {
 		return nil
-	}
-	if premature {
-		return s.conn.abandonBodyStream(request)
 	}
 	return s.conn.closeBodyStream(request)
 }
