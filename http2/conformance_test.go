@@ -75,7 +75,7 @@ func TestAuthorityRules(t *testing.T) {
 		})
 	}
 	// What an authority has to be, for any method and wherever it is from.
-	var encoder headerEncoder
+	var checker requestAuthority
 	for authority, want := range map[string]bool{
 		"example.com": true, "example.com:443": true, "EXAMPLE.com": true, "my_host:80": true,
 		"127.0.0.1:8080": true, "[::1]:443": true, "[2001:db8::1]": true, "example.com:": true,
@@ -86,8 +86,8 @@ func TestAuthorityRules(t *testing.T) {
 	} {
 		// The second time a valid one is the one remembered.
 		for range 2 {
-			if err := encoder.checkAuthority(authority, []byte(authority)); (err == nil) != want {
-				t.Errorf("checkAuthority(%q) = %v, want valid: %v", authority, err, want)
+			if err := checker.check(authority, []byte(authority)); (err == nil) != want {
+				t.Errorf("check(%q) = %v, want valid: %v", authority, err, want)
 			}
 		}
 	}
@@ -96,7 +96,7 @@ func TestAuthorityRules(t *testing.T) {
 		"[fe80::1%en0]:443": "[fe80::1]:443", "[fe80::1%25en0]": "[fe80::1]", "[fe80::1]:443": "[fe80::1]:443",
 		"example.com:443": "example.com:443", "100%.example": "100%.example", "": "",
 	} {
-		if got := string(encoder.withoutZone([]byte(authority))); got != want {
+		if got := string(checker.withoutZone([]byte(authority))); got != want {
 			t.Errorf("withoutZone(%q) = %q, want %q", authority, got, want)
 		}
 	}

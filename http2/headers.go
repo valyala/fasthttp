@@ -64,12 +64,20 @@ type headerEncoder struct {
 	date string
 	// scratchHeader holds the copy explicitContentType inspects.
 	scratchHeader fasthttp.ResponseHeader
-	// authority parses the authority of a request for its structure.
-	// validAuthority is the last one that passed, which a connection keeps
-	// sending, and wireAuthority what is left of one without its zone.
-	authority      fasthttp.URI
-	validAuthority []byte
-	wireAuthority  []byte
+	// authority checks the authority of the requests the connection
+	// encodes: a client's, and those a server promises. It is made with the
+	// first of them.
+	authority *requestAuthority
+}
+
+// requestAuthority is what a connection keeps to validate the authority of
+// its requests. uri parses one for its structure, valid is the last one that
+// passed, which a connection keeps sending, and wire what is left of one
+// without its zone.
+type requestAuthority struct {
+	uri   fasthttp.URI
+	valid []byte
+	wire  []byte
 }
 
 func (h *headerEncoder) initHeaderEncoder(maxTableSize uint32) {
@@ -103,12 +111,15 @@ func (h *headerEncoder) encodeRequestHeaders(
 	if len(authorityBytes) == 0 {
 		authorityBytes = uri.Host()
 	}
-	authorityBytes = h.withoutZone(authorityBytes)
+	if h.authority == nil {
+		h.authority = new(requestAuthority)
+	}
+	authorityBytes = h.authority.withoutZone(authorityBytes)
 	authority := stringsCache.value(authorityBytes, false)
 	if authority == "" {
 		return nil, errors.New("http2: request authority is empty")
 	}
-	if err := h.checkAuthority(authority, authorityBytes); err != nil {
+	if err := h.authority.check(authority, authorityBytes); err != nil {
 		return nil, err
 	}
 
@@ -457,24 +468,24 @@ func (h *headerEncoder) encodeTrailerSection(
 	return buffer.Bytes(), nil
 }
 
-// checkAuthority validates the authority of a request as this package's
-// server validates the one it receives, so that the client sends none it
-// would refuse itself: the bytes of a host, which leave out userinfo (RFC
-// 9113, Section 8.3.1), and its structure by fasthttp's URI parser, an IP
-// literal in its brackets and one port delimiter. Where the authority came
-// from doesn't say that it was parsed: Request.SetHost and a Host set in the
+// check validates the authority of a request as this package's server
+// validates the one it receives, so that the client sends none it would
+// refuse itself: the bytes of a host, which leave out userinfo (RFC 9113,
+// Section 8.3.1), and its structure by fasthttp's URI parser, an IP literal
+// in its brackets and one port delimiter. Where the authority came from
+// doesn't say that it was parsed: Request.SetHost and a Host set in the
 // URI's place (UseHostHeader) store what they are given.
-func (h *headerEncoder) checkAuthority(authority string, authorityBytes []byte) error {
-	if bytes.Equal(authorityBytes, h.validAuthority) {
+func (a *requestAuthority) check(authority string, authorityBytes []byte) error {
+	if bytes.Equal(authorityBytes, a.valid) {
 		return nil
 	}
 	if !httpguts.ValidHostHeader(authority) {
 		return errors.New("http2: invalid request authority")
 	}
-	if err := h.authority.Parse(authorityBytes, rootPath); err != nil {
+	if err := a.uri.Parse(authorityBytes, rootPath); err != nil {
 		return fmt.Errorf("http2: invalid request authority: %w", err)
 	}
-	h.validAuthority = append(h.validAuthority[:0], authorityBytes...)
+	a.valid = append(a.valid[:0], authorityBytes...)
 	return nil
 }
 
@@ -484,7 +495,7 @@ var rootPath = []byte("/")
 // a URI's host keeps unescaped ("[fe80::1%en0]:443"). A zone has a meaning at
 // the sender only, isn't an authority's to carry (RFC 9844, as RFC 6874,
 // Section 4 before it), and a server that parses what it is sent refuses it.
-func (h *headerEncoder) withoutZone(authority []byte) []byte {
+func (a *requestAuthority) withoutZone(authority []byte) []byte {
 	if len(authority) == 0 || authority[0] != '[' {
 		return authority
 	}
@@ -493,8 +504,8 @@ func (h *headerEncoder) withoutZone(authority []byte) []byte {
 	if zone < 0 || end < zone {
 		return authority
 	}
-	h.wireAuthority = append(append(h.wireAuthority[:0], authority[:zone]...), authority[end:]...)
-	return h.wireAuthority
+	a.wire = append(append(a.wire[:0], authority[:zone]...), authority[end:]...)
+	return a.wire
 }
 
 // authorityHasPort reports whether authority is a host and a port: a host

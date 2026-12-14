@@ -538,11 +538,6 @@ type serverStream struct {
 	id         uint32
 	handlerGen uint32
 	conn       *serverConn
-	// work counts what runs for the stream off the event loop: its job, its
-	// StreamHandler, the pump of its response, a Close of a body stream.
-	// When the connection ends, the stream is finalized once that is back,
-	// whatever still runs for another one.
-	work sync.WaitGroup
 	// readTimer and writeTimer are the armed request and response deadlines.
 	// spareTimers holds the stopped ones: they stay with the stream through
 	// the pool, so that arming a deadline allocates nothing.
@@ -663,6 +658,14 @@ type serverStream struct {
 
 	acceptMu      sync.Mutex
 	streamHandler fasthttp.StreamHandler
+
+	// work counts what runs for the stream off the event loop: its job, its
+	// StreamHandler, the pump of its response, a Close of a body stream.
+	// When the connection ends, the stream is finalized once that is back,
+	// whatever still runs for another one. Those goroutines write it: it
+	// sits at the end, with what else they touch, away from the fields the
+	// event loop works on, where it cost a few percent of the request rate.
+	work sync.WaitGroup
 }
 
 var serverStreamPool sync.Pool
