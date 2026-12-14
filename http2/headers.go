@@ -592,8 +592,9 @@ type parsedRequest struct {
 	// priority is the Priority field value, its lines combined.
 	priority string
 	// refusal is ErrBadTrailer for a Trailer declaration naming a forbidden
-	// field: the request is well-formed and answered through ErrorHandler,
-	// as HTTP/1 answers it.
+	// field, or the error of a URI that doesn't parse: the request is
+	// well-formed HTTP/2 and answered through ErrorHandler, as HTTP/1
+	// answers it.
 	refusal error
 }
 
@@ -782,16 +783,23 @@ func populateRequest(
 		ctx.Request.Header.SetContentLength(-2)
 		ctx.Request.Header.Del(fasthttp.HeaderTransferEncoding)
 	}
-	// The lazy URI parse yields the transport's scheme; :scheme overrides it
+	result := parsedRequest{contentLength: contentLength, priority: priority}
+	// An authority can hold only the bytes a host may and still not be one,
+	// "[::1" or "example.com:port". The server parses an HTTP/1 request's URI
+	// before the handler and answers such a request itself.
+	result.refusal = protocolContext.ParseRequestURI(&ctx.Request)
+	// The URI parse yields the transport's scheme; :scheme overrides it
 	// only when it differs, as HTTP/1's absolute-form does.
 	if scheme != "" && scheme != transportScheme(ctx.IsTLS()) {
 		ctx.Request.URI().SetScheme(scheme)
 	}
-	result := parsedRequest{contentLength: contentLength, priority: priority}
 	// Declared last: no header-section field is routed by a declaration. A
-	// forbidden name is an error; the valid ones are still recorded.
+	// forbidden name is an error, the one HTTP/1's header parser stops at
+	// before the URI; the valid ones are still recorded.
 	if len(trailers) != 0 {
-		result.refusal = protocolContext.ParseTrailer(&ctx.Request.Header, trailerDeclarations(trailers))
+		if err := protocolContext.ParseTrailer(&ctx.Request.Header, trailerDeclarations(trailers)); err != nil {
+			result.refusal = err
+		}
 	}
 	return result, nil
 }

@@ -506,6 +506,46 @@ func TestServerKeepsResponseValuesInTheirSection(t *testing.T) {
 	}
 }
 
+// An :authority made of the bytes a host may hold isn't a host yet. A request
+// whose URI doesn't parse is answered through ErrorHandler without its
+// handler, as the server answers it over HTTP/1.
+func TestRequestWithUnparsableAuthorityIsAnswered400(t *testing.T) {
+	var handled, refused atomic.Int32
+	server := &fasthttp.Server{
+		Logger:  &recordingLogger{},
+		Handler: func(*fasthttp.RequestCtx) { handled.Add(1) },
+		ErrorHandler: func(ctx *fasthttp.RequestCtx, _ error) {
+			refused.Add(1)
+			ctx.Error("bad request", fasthttp.StatusBadRequest)
+		},
+	}
+	testServer := newTestServer(t, server, ServerConfig{})
+	addr := testServer.listener.Addr().String()
+	for i, authority := range []string{"[broken", "example.com:bad"} {
+		wire := http1Exchange(t, addr, "GET /x HTTP/1.1\r\nHost: "+authority+"\r\nConnection: close\r\n\r\n")
+		if !strings.HasPrefix(wire, "HTTP/1.1 400 ") {
+			t.Fatalf("HTTP/1 control for %q: %q, want a 400", authority, wire)
+		}
+		peer := dialRawPeer(t, addr)
+		peer.writeHeaders(1, true, [2]string{":method", "GET"}, [2]string{":scheme", "http"},
+			[2]string{":authority", authority}, [2]string{":path", "/x"})
+		if status, reset := streamOutcome(peer, 1); status != "400" || reset != nil {
+			t.Fatalf("authority %q: status = %q, reset = %v, want 400", authority, status, reset)
+		}
+		// The connection goes on.
+		peer.request(3, "/ok", true)
+		if statuses := peer.readHeaders(3, isStreamEnd(3)); !slices.Equal(statuses, []string{"200"}) {
+			t.Fatalf("authority %q: next request statuses = %q, want [200]", authority, statuses)
+		}
+		if got, want := refused.Load(), int32(2*(i+1)); got != want {
+			t.Fatalf("authority %q: ErrorHandler ran %d times, want %d", authority, got, want)
+		}
+	}
+	if got := handled.Load(); got != 2 {
+		t.Fatalf("the handler ran %d times, want only for the 2 requests that are well-formed", got)
+	}
+}
+
 // RequestCtx.Time is when the handler is called, as on HTTP/1, and not when
 // the request's header arrived: a body the server reads into memory first
 // isn't time the handler took.

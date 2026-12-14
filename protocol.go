@@ -344,6 +344,15 @@ func (ctx *ProtocolServerContext) AcquireRequestCtx(c net.Conn, stream ProtocolS
 	return ctx.acquireStreamRequestCtx(c, stream, ctx.requestCount.Add(1))
 }
 
+// ParseRequestURI parses req's URI from its header, as the server does
+// before it calls an HTTP/1 request's handler, and returns the error that
+// request is answered with through Server.ErrorHandler instead: a host or a
+// request target that isn't one. Otherwise the URI is parsed on its first
+// use, where the error has nowhere to go.
+func (ctx *ProtocolServerContext) ParseRequestURI(req *Request) error {
+	return req.parseURI()
+}
+
 // StartHandler sets the time RequestCtx.Time reports to now. Call it right
 // before requestCtx's handler: a context is acquired when a request's header
 // arrives, and a body read into memory or a wait for a free worker can put
