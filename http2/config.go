@@ -70,7 +70,9 @@ type PushHandler interface {
 	// It runs on the connection's read loop and must not block.
 	Accept(parent, promised *fasthttp.Request) bool
 	// Handle receives an accepted push's complete response, on its own
-	// goroutine.
+	// goroutine. A push it hasn't returned from counts toward the
+	// connection's limit on pushes, ClientConfig.MaxConcurrentStreams: with
+	// that many arriving or being handled, further promises are canceled.
 	Handle(promised *fasthttp.Request, response *fasthttp.Response)
 }
 

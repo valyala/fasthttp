@@ -998,7 +998,7 @@ func (c *clientConn) processPushPromise(frame *xhttp2.PushPromiseFrame) error {
 	}
 	c.lastPromisedStreamID = frame.PromiseID
 	pushDisabled := c.config.pushHandler == nil
-	reject := parent == nil || c.activePushStreams >= c.config.maxConcurrentStreams
+	reject := parent == nil || c.pushesAtLimitLocked()
 	c.mu.Unlock()
 	if pushDisabled {
 		return xhttp2.ConnectionError(xhttp2.ErrCodeProtocol)
@@ -1009,6 +1009,12 @@ func (c *clientConn) processPushPromise(frame *xhttp2.PushPromiseFrame) error {
 	}
 	c.finishPushPromise(frame.StreamID, frame.PromiseID, decoded, truncated, invalid)
 	return nil
+}
+
+// pushesAtLimitLocked reports whether the connection has as many pushes as it
+// takes: those still arriving and those whose handler hasn't returned.
+func (c *clientConn) pushesAtLimitLocked() bool {
+	return c.activePushStreams+c.pushCallbacks >= c.config.maxConcurrentStreams
 }
 
 func (c *clientConn) finishPushPromise(
@@ -1062,7 +1068,7 @@ func (c *clientConn) finishPushPromise(
 
 	response := fasthttp.AcquireResponse()
 	c.mu.Lock()
-	if c.closed || c.activePushStreams >= c.config.maxConcurrentStreams {
+	if c.closed || c.pushesAtLimitLocked() {
 		c.mu.Unlock()
 		fasthttp.ReleaseRequest(promised)
 		fasthttp.ReleaseResponse(response)

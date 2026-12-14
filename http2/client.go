@@ -266,6 +266,10 @@ type clientConn struct {
 	nextStreamID      uint32
 	activeStreams     uint32
 	activePushStreams uint32
+	// pushCallbacks counts PushHandler.Handle calls that haven't returned.
+	// Each holds a response as a push stream does, so they count with those
+	// toward the limit on pushes.
+	pushCallbacks uint32
 
 	peerExtendedConnect bool
 	goAway              bool
@@ -838,10 +842,14 @@ func (c *clientConn) maybeFinalizeStreamLocked(stream *clientStream) {
 		response := stream.resp
 		if stream.pushComplete {
 			handler := c.config.pushHandler
+			c.pushCallbacks++
 			go func() {
 				handler.Handle(request, response)
 				fasthttp.ReleaseRequest(request)
 				fasthttp.ReleaseResponse(response)
+				c.mu.Lock()
+				c.pushCallbacks--
+				c.mu.Unlock()
 			}()
 		} else {
 			fasthttp.ReleaseRequest(request)

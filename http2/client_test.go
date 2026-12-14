@@ -6129,6 +6129,74 @@ func TestClientStreamConnCloseBoundsSilentPeer(t *testing.T) {
 	waitUntil(t, "the connection is closed", func() bool { return hc.ConnsCount() == 0 })
 }
 
+type blockingPushHandler struct {
+	release chan struct{}
+	running atomic.Int64
+	peak    atomic.Int64
+}
+
+func (*blockingPushHandler) Accept(_, _ *fasthttp.Request) bool { return true }
+
+func (h *blockingPushHandler) Handle(_ *fasthttp.Request, _ *fasthttp.Response) {
+	n := h.running.Add(1)
+	for peak := h.peak.Load(); n > peak && !h.peak.CompareAndSwap(peak, n); peak = h.peak.Load() {
+	}
+	select {
+	case <-h.release:
+	case <-time.After(20 * time.Second):
+	}
+	h.running.Add(-1)
+}
+
+// A push whose response is complete leaves the stream limit's count, but its
+// response is held until PushHandler.Handle returns. A server that completes
+// each push before promising the next is still held to the limit: promises
+// are canceled while Handle calls take it up.
+func TestClientPushCallbacksCountTowardPushLimit(t *testing.T) {
+	const pushLimit, pushes = 2, 20
+	ln := listenPeer(t)
+	handler := &blockingPushHandler{release: make(chan struct{})}
+	defer close(handler.release)
+	hc, _ := newPeerClient(t, ln, &ClientConfig{PushHandler: handler, MaxConcurrentStreams: pushLimit})
+	addr := ln.Addr().String()
+
+	// The parent request stays open for the promises.
+	parentDone := doAsync(hc, fasthttp.MethodGet, "/", nil, nil)
+	peer := acceptPeer(t, ln)
+	parent := peer.nextHeaders()
+	for i := range pushes {
+		promiseID := uint32(2 + 2*i)
+		peer.wmu.Lock()
+		_ = peer.framer.WritePushPromise(xhttp2.PushPromiseParam{
+			StreamID:  parent.streamID,
+			PromiseID: promiseID,
+			BlockFragment: peer.encode(
+				":method", "GET", ":scheme", "http", ":authority", addr, ":path", fmt.Sprintf("/pushed/%d", i)),
+			EndHeaders: true,
+		})
+		peer.wmu.Unlock()
+		peer.writeHeaders(promiseID, false, ":status", "200")
+		peer.writeData(promiseID, true, []byte("pushed"))
+	}
+	// The client has handled every frame above once it acks this PING.
+	canceled := 0
+	for _, frame := range peer.sync() {
+		if frame.typ == xhttp2.FrameRSTStream {
+			canceled++
+		}
+	}
+	peer.writeHeaders(parent.streamID, true, ":status", "200")
+	if err := waitResultOf(t, parentDone); err != nil {
+		t.Fatalf("parent Do() error: %v", err)
+	}
+	if canceled != pushes-pushLimit {
+		t.Fatalf("%d of %d promises were canceled, want all but the %d the limit allows", canceled, pushes, pushLimit)
+	}
+	if peak := handler.peak.Load(); peak > pushLimit {
+		t.Fatalf("%d PushHandler.Handle calls ran at once, the push limit is %d", peak, pushLimit)
+	}
+}
+
 // An accepted push whose response never comes is bounded by ReadTimeout, after
 // which the connection goes idle; without a ReadTimeout CloseIdleConnections
 // cancels it and closes the connection.
