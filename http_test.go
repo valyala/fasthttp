@@ -4406,14 +4406,14 @@ func TestResponseRawBodyAppend(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			raw := []byte("raw")
+			raw := []byte("raw-----")
 			var resp Response
-			resp.SetBodyRaw(raw)
+			resp.SetBodyRaw(raw[:3])
 			tc.append(&resp)
 
 			testBodyWriteTo(t, &resp, "raw+more", true)
-			if string(raw) != "raw" {
-				t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw")
+			if string(raw) != "raw-----" {
+				t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw-----")
 			}
 		})
 	}
@@ -4433,14 +4433,14 @@ func TestRequestRawBodyAppend(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			raw := []byte("raw")
+			raw := []byte("raw-----")
 			var req Request
-			req.SetBodyRaw(raw)
+			req.SetBodyRaw(raw[:3])
 			tc.append(&req)
 
 			testBodyWriteTo(t, &req, "raw+more", true)
-			if string(raw) != "raw" {
-				t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw")
+			if string(raw) != "raw-----" {
+				t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw-----")
 			}
 		})
 	}
@@ -4484,6 +4484,63 @@ func TestRequestRawBodySwap(t *testing.T) {
 	if string(raw) != "raw" {
 		t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw")
 	}
+}
+
+func BenchmarkRawBodyAppend(b *testing.B) {
+	raw := make([]byte, 1<<20)
+	suffix := []byte("!")
+
+	b.Run("Response/AppendBody", func(b *testing.B) {
+		var resp Response
+		resp.KeepBodyBuffer = true
+		resp.body = &bytebufferpool.ByteBuffer{}
+
+		b.ReportAllocs()
+		for b.Loop() {
+			resp.body.B = nil
+			resp.SetBodyRaw(raw)
+			resp.AppendBody(suffix)
+		}
+	})
+
+	b.Run("Response/AppendBodyString", func(b *testing.B) {
+		var resp Response
+		resp.KeepBodyBuffer = true
+		resp.body = &bytebufferpool.ByteBuffer{}
+
+		b.ReportAllocs()
+		for b.Loop() {
+			resp.body.B = nil
+			resp.SetBodyRaw(raw)
+			resp.AppendBodyString("!")
+		}
+	})
+
+	b.Run("Request/AppendBody", func(b *testing.B) {
+		var req Request
+		req.KeepBodyBuffer = true
+		req.body = &bytebufferpool.ByteBuffer{}
+
+		b.ReportAllocs()
+		for b.Loop() {
+			req.body.B = nil
+			req.SetBodyRaw(raw)
+			req.AppendBody(suffix)
+		}
+	})
+
+	b.Run("Request/AppendBodyString", func(b *testing.B) {
+		var req Request
+		req.KeepBodyBuffer = true
+		req.body = &bytebufferpool.ByteBuffer{}
+
+		b.ReportAllocs()
+		for b.Loop() {
+			req.body.B = nil
+			req.SetBodyRaw(raw)
+			req.AppendBodyString("!")
+		}
+	})
 }
 
 func TestResponseKeepBodyBuffer(t *testing.T) {

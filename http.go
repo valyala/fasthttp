@@ -598,20 +598,30 @@ func (req *Request) bodyBuffer() *bytebufferpool.ByteBuffer {
 	return req.body
 }
 
-// bufferBodyRaw copies the body set with SetBodyRaw into the body buffer. The
-// callers that add to the body or hand it out need it there: bodyBuffer alone
-// drops it, and the raw body itself must not be changed.
-func (resp *Response) bufferBodyRaw() {
+// bufferBodyRaw copies the body set with SetBodyRaw into the body buffer,
+// reserving space for extra bytes to be appended so the buffer does not
+// immediately grow and copy bodyRaw a second time.
+func (resp *Response) bufferBodyRaw(extra int) {
 	bodyRaw := resp.bodyRaw
-	resp.bodyBuffer().Set(bodyRaw)
+	copyBodyRaw(resp.bodyBuffer(), bodyRaw, extra)
 }
 
-// bufferBodyRaw copies the body set with SetBodyRaw into the body buffer. The
-// callers that add to the body or hand it out need it there: bodyBuffer alone
-// drops it, and the raw body itself must not be changed.
-func (req *Request) bufferBodyRaw() {
+// bufferBodyRaw copies the body set with SetBodyRaw into the body buffer,
+// reserving space for extra bytes to be appended so the buffer does not
+// immediately grow and copy bodyRaw a second time.
+func (req *Request) bufferBodyRaw(extra int) {
 	bodyRaw := req.bodyRaw
-	req.bodyBuffer().Set(bodyRaw)
+	copyBodyRaw(req.bodyBuffer(), bodyRaw, extra)
+}
+
+func copyBodyRaw(bb *bytebufferpool.ByteBuffer, bodyRaw []byte, extra int) {
+	n := len(bodyRaw) + extra
+	if cap(bb.B) < n {
+		bb.B = make([]byte, len(bodyRaw), n)
+		copy(bb.B, bodyRaw)
+		return
+	}
+	bb.B = append(bb.B[:0], bodyRaw...)
 }
 
 var (
@@ -936,7 +946,7 @@ func (resp *Response) BodyWriteTo(w io.Writer) error {
 // It is safe re-using p after the function returns.
 func (resp *Response) AppendBody(p []byte) {
 	if resp.bodyRaw != nil {
-		resp.bufferBodyRaw()
+		resp.bufferBodyRaw(len(p))
 	}
 	resp.closeBodyStream(nil)  //nolint:errcheck
 	resp.bodyBuffer().Write(p) //nolint:errcheck
@@ -945,7 +955,7 @@ func (resp *Response) AppendBody(p []byte) {
 // AppendBodyString appends s to response body.
 func (resp *Response) AppendBodyString(s string) {
 	if resp.bodyRaw != nil {
-		resp.bufferBodyRaw()
+		resp.bufferBodyRaw(len(s))
 	}
 	resp.closeBodyStream(nil)        //nolint:errcheck
 	resp.bodyBuffer().WriteString(s) //nolint:errcheck
@@ -1042,7 +1052,7 @@ func (req *Request) ReleaseBody(size int) {
 // the function returns.
 func (resp *Response) SwapBody(body []byte) []byte {
 	if resp.bodyRaw != nil {
-		resp.bufferBodyRaw()
+		resp.bufferBodyRaw(0)
 	}
 	bb := resp.bodyBuffer()
 
@@ -1070,7 +1080,7 @@ func (resp *Response) SwapBody(body []byte) []byte {
 // the function returns.
 func (req *Request) SwapBody(body []byte) []byte {
 	if req.bodyRaw != nil {
-		req.bufferBodyRaw()
+		req.bufferBodyRaw(0)
 	}
 	bb := req.bodyBuffer()
 
@@ -1122,7 +1132,7 @@ func (req *Request) Body() []byte {
 func (req *Request) AppendBody(p []byte) {
 	req.RemoveMultipartFormFiles()
 	if req.bodyRaw != nil {
-		req.bufferBodyRaw()
+		req.bufferBodyRaw(len(p))
 	}
 	req.closeBodyStream()     //nolint:errcheck
 	req.bodyBuffer().Write(p) //nolint:errcheck
@@ -1132,7 +1142,7 @@ func (req *Request) AppendBody(p []byte) {
 func (req *Request) AppendBodyString(s string) {
 	req.RemoveMultipartFormFiles()
 	if req.bodyRaw != nil {
-		req.bufferBodyRaw()
+		req.bufferBodyRaw(len(s))
 	}
 	req.closeBodyStream()           //nolint:errcheck
 	req.bodyBuffer().WriteString(s) //nolint:errcheck
