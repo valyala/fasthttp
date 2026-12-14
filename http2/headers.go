@@ -73,12 +73,17 @@ type headerEncoder struct {
 // requestAuthority is what a connection keeps to validate the authority of
 // its requests. uri parses one for its structure, valid is the last one that
 // passed, which a connection keeps sending, and wire what is left of one
-// without its zone.
+// without its zone. None of them holds on to an authority longer than
+// maxRememberedAuthority, which isn't one a connection keeps sending.
 type requestAuthority struct {
 	uri   fasthttp.URI
 	valid []byte
 	wire  []byte
 }
+
+// maxRememberedAuthority is the bound the URI parser has for the hosts it
+// remembers: a real authority is far shorter.
+const maxRememberedAuthority = 256
 
 func (h *headerEncoder) initHeaderEncoder(maxTableSize uint32) {
 	h.encoder = hpack.NewEncoder(&h.buffer)
@@ -107,14 +112,23 @@ func (h *headerEncoder) encodeRequestHeaders(
 	encoder, buffer, stringsCache, scratch := h.encoder, &h.buffer, &h.strings, &h.fields
 	method := stringsCache.value(req.Header.Method(), false)
 	uri := req.URI()
-	authorityBytes := req.Header.Host()
-	if len(authorityBytes) == 0 {
-		authorityBytes = uri.Host()
+	host := req.Header.Host()
+	// A Host that is absent, or the copy of the URI's host that it is unless
+	// the caller set one in its place, has the form of a URI's host.
+	ofURI := len(host) == 0 || bytes.Equal(host, uri.Host())
+	if len(host) == 0 {
+		host = uri.Host()
+	}
+	if uint64(len(host)) > maxHeaderListSize {
+		return nil, errors.New("http2: request header list exceeds peer limit")
 	}
 	if h.authority == nil {
 		h.authority = new(requestAuthority)
 	}
-	authorityBytes = h.authority.withoutZone(authorityBytes)
+	authorityBytes, err := h.authority.withoutZone(host, ofURI)
+	if err != nil {
+		return nil, err
+	}
 	authority := stringsCache.value(authorityBytes, false)
 	if authority == "" {
 		return nil, errors.New("http2: request authority is empty")
@@ -482,30 +496,62 @@ func (a *requestAuthority) check(authority string, authorityBytes []byte) error 
 	if !httpguts.ValidHostHeader(authority) {
 		return errors.New("http2: invalid request authority")
 	}
-	if err := a.uri.Parse(authorityBytes, rootPath); err != nil {
+	if err := a.parse(authorityBytes); err != nil {
+		return err
+	}
+	if len(authorityBytes) <= maxRememberedAuthority {
+		a.valid = append(a.valid[:0], authorityBytes...)
+	}
+	return nil
+}
+
+// parse reports whether the URI parser takes authority for a host and port.
+func (a *requestAuthority) parse(authority []byte) error {
+	uri := &a.uri
+	if len(authority) > maxRememberedAuthority {
+		// The parser keeps the buffer it parsed into.
+		uri = new(fasthttp.URI)
+	}
+	if err := uri.Parse(authority, rootPath); err != nil {
 		return fmt.Errorf("http2: invalid request authority: %w", err)
 	}
-	a.valid = append(a.valid[:0], authorityBytes...)
 	return nil
 }
 
 var rootPath = []byte("/")
 
-// withoutZone returns authority without the zone of an IPv6 address, which
-// a URI's host keeps unescaped ("[fe80::1%en0]:443"). A zone has a meaning at
-// the sender only, isn't an authority's to carry (RFC 9844, as RFC 6874,
-// Section 4 before it), and a server that parses what it is sent refuses it.
-func (a *requestAuthority) withoutZone(authority []byte) []byte {
-	if len(authority) == 0 || authority[0] != '[' {
-		return authority
+// withoutZone returns host without the zone of an IPv6 address: a zone has
+// a meaning at the sender only, isn't an authority's to carry (RFC 9844, as
+// RFC 6874, Section 4 before it), and a server that parses what it is sent
+// refuses it. What is left is validated like any authority.
+//
+// The zone itself has two forms. A URI's host has it unescaped, and may have
+// any byte in it, a bracket included: it ends at the last one. A Host that
+// its caller wrote has it as a URI spells it, and the parser says whether
+// that is a zone.
+func (a *requestAuthority) withoutZone(host []byte, ofURI bool) ([]byte, error) {
+	if len(host) == 0 || host[0] != '[' {
+		return host, nil
 	}
-	zone := bytes.IndexByte(authority, '%')
-	end := bytes.IndexByte(authority, ']')
+	zone := bytes.IndexByte(host, '%')
+	end := bytes.LastIndexByte(host, ']')
 	if zone < 0 || end < zone {
-		return authority
+		return host, nil
 	}
-	a.wire = append(append(a.wire[:0], authority[:zone]...), authority[end:]...)
-	return a.wire
+	if !ofURI {
+		if err := a.parse(host); err != nil {
+			return nil, err
+		}
+	}
+	wire := a.wire[:0]
+	if len(host) > maxRememberedAuthority {
+		wire = nil
+	}
+	wire = append(append(wire, host[:zone]...), host[end:]...)
+	if len(host) <= maxRememberedAuthority {
+		a.wire = wire
+	}
+	return wire, nil
 }
 
 // authorityHasPort reports whether authority is a host and a port: a host

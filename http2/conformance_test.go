@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -91,13 +92,32 @@ func TestAuthorityRules(t *testing.T) {
 			}
 		}
 	}
-	// The zone of an IPv6 address stays with the sender.
-	for authority, want := range map[string]string{
-		"[fe80::1%en0]:443": "[fe80::1]:443", "[fe80::1%25en0]": "[fe80::1]", "[fe80::1]:443": "[fe80::1]:443",
-		"example.com:443": "example.com:443", "100%.example": "100%.example", "": "",
+	// The zone of an IPv6 address stays with the sender. A URI's host has it
+	// unescaped and ends it at the last bracket; a Host its caller wrote has
+	// it as a URI spells it, or isn't one.
+	for _, scenario := range []struct {
+		host  string
+		ofURI bool
+		want  string
+		fails bool
+	}{
+		{host: "[fe80::1%en0]:443", ofURI: true, want: "[fe80::1]:443"},
+		{host: "[fe80::1%]en0]:8080", ofURI: true, want: "[fe80::1]:8080"},
+		{host: "[fe80::1%]:443", ofURI: true, want: "[fe80::1]:443"},
+		{host: "[fe80::1%25en0]", want: "[fe80::1]"},
+		{host: "[fe80::1%25en0]:8443", want: "[fe80::1]:8443"},
+		{host: "[fe80::1%en0]:443", fails: true},
+		{host: "[fe80::1%]:443", fails: true},
+		{host: "[fe80::1%25bad/zone]:443", fails: true},
+		{host: "[fe80::1]:443", want: "[fe80::1]:443"},
+		{host: "example.com:443", want: "example.com:443"},
+		{host: "100%.example", want: "100%.example"},
+		{host: ""},
 	} {
-		if got := string(checker.withoutZone([]byte(authority))); got != want {
-			t.Errorf("withoutZone(%q) = %q, want %q", authority, got, want)
+		got, err := checker.withoutZone([]byte(scenario.host), scenario.ofURI)
+		if (err != nil) != scenario.fails || string(got) != scenario.want {
+			t.Errorf("withoutZone(%q, of a URI: %v) = %q, %v; want %q, failing: %v",
+				scenario.host, scenario.ofURI, got, err, scenario.want, scenario.fails)
 		}
 	}
 	// And a CONNECT's on top of that.
@@ -324,6 +344,11 @@ func TestClientSendsNoAuthorityItsServerRefuses(t *testing.T) {
 		{uri: "https://example.org/", override: "b\xc3\xbccher.example:443"},
 		{uri: "https://[fe80::1%25en0]:443/", sent: "[fe80::1]:443"},
 		{uri: "https://example.org/", override: "[fe80::1%25en0]:8443", sent: "[fe80::1]:8443"},
+		// A zone is unescaped in a URI's host and may have a bracket in it.
+		{uri: "http://[fe80::1%25%5Den0]:8080/", sent: "[fe80::1]:8080"},
+		// What a caller wrote for one has to be a zone, though it isn't sent.
+		{uri: "https://example.org/", override: "[fe80::1%]:443"},
+		{uri: "https://example.org/", override: "[fe80::1%25bad/zone]:443"},
 	} {
 		var req fasthttp.Request
 		req.SetRequestURI(scenario.uri)
@@ -358,6 +383,40 @@ func TestClientSendsNoAuthorityItsServerRefuses(t *testing.T) {
 		}
 		if got := string(incoming.Host()); got != scenario.sent {
 			t.Errorf("URI=%q Host=%q: the server got the host %q, want %q", scenario.uri, scenario.override, got, scenario.sent)
+		}
+	}
+}
+
+// What validates a connection's authorities remembers the one it keeps
+// sending, not whatever it was given: an authority longer than any real one,
+// refused here for the peer's header list limit, leaves no buffer of its size
+// behind.
+func TestOversizeAuthorityIsNotRetained(t *testing.T) {
+	var encoder headerEncoder
+	encoder.initHeaderEncoder(defaultHeaderTableSize)
+	encode := func(host string) error {
+		var req fasthttp.Request
+		req.SetRequestURI("https://example.org/")
+		req.Header.SetHost(host)
+		req.UseHostHeader = true
+		var client fasthttp.ProtocolClientContext
+		if _, _, err := client.PrepareRequest(&req); err != nil {
+			t.Fatal(err)
+		}
+		_, err := encoder.encodeRequestHeaders(&req, wireOnlyFields{}, 1024, false)
+		return err
+	}
+	const size = 1 << 20
+	if err := encode(strings.Repeat("a", size)); err == nil || !strings.Contains(err.Error(), "peer limit") {
+		t.Fatalf("expected peer size limit, got %v", err)
+	}
+	if err := encode("example.org"); err != nil {
+		t.Fatal(err)
+	}
+	if checker := encoder.authority; checker != nil {
+		valid, parsed := cap(checker.valid), cap(checker.uri.Host())
+		if valid >= size || parsed >= size {
+			t.Fatalf("after rejection and small request: retained valid=%d, URI host=%d bytes", valid, parsed)
 		}
 	}
 }
