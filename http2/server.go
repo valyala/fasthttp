@@ -1953,22 +1953,12 @@ func reportUndeclaredLength(stream *serverStream) {
 }
 
 func (c *serverConn) armRequestReadTimeout(stream *serverStream) {
-	streamID := stream.id
-	stream.readTimer = time.AfterFunc(stream.readTimeout, func() {
-		select {
-		case c.commands <- serverCommand{
-			kind:     serverCommandRequestReadTimeout,
-			streamID: streamID,
-			err:      fasthttp.ErrTimeout,
-		}:
-		case <-c.ctx.Done():
-		}
-	})
+	stream.readTimer = stream.armTimer(c, stream.readTimeout, serverCommandRequestReadTimeout, 0)
 }
 
 func (c *serverConn) stopRequestReadTimeout(stream *serverStream) {
 	if stream.readTimer != nil {
-		stream.readTimer.Stop()
+		stream.stopTimer(stream.readTimer)
 		stream.readTimer = nil
 	}
 }
@@ -1983,23 +1973,12 @@ func (c *serverConn) armResponseWriteTimeout(stream *serverStream) {
 		return
 	}
 	stream.writeTimeoutGen++
-	streamID, generation := stream.id, stream.writeTimeoutGen
-	stream.writeTimer = time.AfterFunc(stream.writeTimeout, func() {
-		select {
-		case c.commands <- serverCommand{
-			kind:       serverCommandResponseWriteTimeout,
-			streamID:   streamID,
-			generation: generation,
-			err:        errWriteTimeout,
-		}:
-		case <-c.ctx.Done():
-		}
-	})
+	stream.writeTimer = stream.armTimer(c, stream.writeTimeout, serverCommandResponseWriteTimeout, stream.writeTimeoutGen)
 }
 
 func (c *serverConn) stopResponseWriteTimeout(stream *serverStream) {
 	if stream.writeTimer != nil {
-		stream.writeTimer.Stop()
+		stream.stopTimer(stream.writeTimer)
 		stream.writeTimer = nil
 	}
 }

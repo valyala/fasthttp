@@ -2,6 +2,7 @@ package http2
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -212,4 +213,78 @@ func TestReadUnderDeadlineRace(t *testing.T) {
 			t.Fatalf("readUnderDeadline() = %d, %v; want the byte", n, err)
 		}
 	}
+}
+
+// timerTestConn is a connection that only takes its streams' timer commands.
+func timerTestConn(t *testing.T) *serverConn {
+	t.Helper()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	t.Cleanup(func() { cancel(context.Canceled) })
+	return &serverConn{ctx: ctx, commands: make(chan serverCommand, 4)}
+}
+
+// A request's read deadline and its response's write deadline allocate
+// nothing: the timers stay with the pooled stream.
+func TestStreamDeadlinesDoNotAllocate(t *testing.T) {
+	conn := timerTestConn(t)
+	stream := &serverStream{}
+	streamID := uint32(1)
+	serve := func() {
+		stream.reset(conn, streamID)
+		streamID += 2
+		stream.readTimeout, stream.writeTimeout = time.Hour, time.Hour
+		conn.armRequestReadTimeout(stream)
+		conn.armResponseWriteTimeout(stream)
+		conn.stopRequestReadTimeout(stream)
+		conn.stopResponseWriteTimeout(stream)
+	}
+	serve() // The stream has its timers from here on.
+	if allocs := testing.AllocsPerRun(100, serve); allocs != 0 {
+		t.Fatalf("a request's deadlines cost %v allocations, want none", allocs)
+	}
+}
+
+// A stopped timer serves the stream's next deadline, for the stream it is by
+// then. One that fired is not armed again: its function may still be posting
+// its command.
+func TestStreamTimerReuse(t *testing.T) {
+	conn := timerTestConn(t)
+	stream := &serverStream{}
+	timeoutOf := func(streamID uint32) {
+		t.Helper()
+		select {
+		case command := <-conn.commands:
+			if command.kind != serverCommandRequestReadTimeout || command.streamID != streamID {
+				t.Fatalf("command %d for stream %d, want the read timeout of stream %d",
+					command.kind, command.streamID, streamID)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the timer didn't fire")
+		}
+	}
+
+	stream.reset(conn, 1)
+	stream.readTimeout = time.Hour
+	conn.armRequestReadTimeout(stream)
+	stopped := stream.readTimer
+	conn.stopRequestReadTimeout(stream)
+
+	stream.reset(conn, 3)
+	stream.readTimeout = time.Millisecond
+	conn.armRequestReadTimeout(stream)
+	if stream.readTimer != stopped {
+		t.Fatal("the stopped timer wasn't armed again")
+	}
+	timeoutOf(3)
+	fired := stream.readTimer
+	conn.stopRequestReadTimeout(stream)
+
+	stream.reset(conn, 5)
+	stream.readTimeout = time.Millisecond
+	conn.armRequestReadTimeout(stream)
+	if stream.readTimer == fired {
+		t.Fatal("a timer that fired was armed again")
+	}
+	timeoutOf(5)
+	conn.stopRequestReadTimeout(stream)
 }

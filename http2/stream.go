@@ -530,11 +530,15 @@ func releaseRequestBodyChunk(chunk *requestBodyChunk) {
 type serverStream struct {
 	streamFlowState
 
-	id             uint32
-	handlerGen     uint32
-	conn           *serverConn
-	readTimer      *time.Timer
-	writeTimer     *time.Timer
+	id         uint32
+	handlerGen uint32
+	conn       *serverConn
+	// readTimer and writeTimer are the armed request and response deadlines.
+	// spareTimers holds the stopped ones: they stay with the stream through
+	// the pool, so that arming a deadline allocates nothing.
+	readTimer      *streamTimer
+	writeTimer     *streamTimer
+	spareTimers    [2]*streamTimer
 	cancelMu       sync.Mutex
 	done           chan struct{}
 	cancelCause    error
@@ -642,7 +646,13 @@ func newServerStream(conn *serverConn, id uint32) *serverStream {
 	} else {
 		stream = &serverStream{}
 	}
-	*stream = serverStream{
+	stream.reset(conn, id)
+	return stream
+}
+
+// reset makes s the stream id of conn. Only its spare timers survive.
+func (s *serverStream) reset(conn *serverConn, id uint32) {
+	*s = serverStream{
 		id:   id,
 		conn: conn,
 		streamFlowState: streamFlowState{
@@ -651,13 +661,72 @@ func newServerStream(conn *serverConn, id uint32) *serverStream {
 		},
 		expectedBody:     -1,
 		expectedResponse: -1,
+		spareTimers:      s.spareTimers,
 	}
-	return stream
 }
 
 func releaseServerStream(stream *serverStream) {
-	*stream = serverStream{}
+	*stream = serverStream{spareTimers: stream.spareTimers}
 	serverStreamPool.Put(stream)
+}
+
+// streamTimer posts a stream's read or write timeout to its connection when
+// it expires. A stream keeps its timers when they are stopped and arms them
+// again for its next deadline, for the next request it serves too.
+type streamTimer struct {
+	timer *time.Timer
+	conn  *serverConn
+	// kind is serverCommandRequestReadTimeout or
+	// serverCommandResponseWriteTimeout.
+	kind       serverCommandKind
+	streamID   uint32
+	generation uint32
+}
+
+func (t *streamTimer) expire() {
+	command := serverCommand{kind: t.kind, streamID: t.streamID, generation: t.generation, err: errWriteTimeout}
+	if t.kind == serverCommandRequestReadTimeout {
+		command.err = fasthttp.ErrTimeout
+	}
+	select {
+	case t.conn.commands <- command:
+	case <-t.conn.ctx.Done():
+	}
+}
+
+// armTimer starts a timer that posts the stream's timeout of kind to conn
+// after timeout.
+func (s *serverStream) armTimer(
+	conn *serverConn, timeout time.Duration, kind serverCommandKind, generation uint32,
+) *streamTimer {
+	for i, timer := range s.spareTimers {
+		if timer != nil {
+			s.spareTimers[i] = nil
+			// Nothing reads these: the timer was stopped before it fired.
+			timer.conn, timer.kind, timer.streamID, timer.generation = conn, kind, s.id, generation
+			timer.timer.Reset(timeout)
+			return timer
+		}
+	}
+	timer := &streamTimer{conn: conn, kind: kind, streamID: s.id, generation: generation}
+	timer.timer = time.AfterFunc(timeout, timer.expire)
+	return timer
+}
+
+// stopTimer stops timer and keeps it for the stream's next deadline. A timer
+// that fired is dropped instead: its function may still be posting the
+// command, which the next arming would overwrite under it.
+func (s *serverStream) stopTimer(timer *streamTimer) {
+	if !timer.timer.Stop() {
+		return
+	}
+	timer.conn = nil
+	for i := range s.spareTimers {
+		if s.spareTimers[i] == nil {
+			s.spareTimers[i] = timer
+			return
+		}
+	}
 }
 
 // HijackRejected records a handler's hijack attempt so the response can explain
