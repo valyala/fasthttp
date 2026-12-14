@@ -74,20 +74,30 @@ func TestAuthorityRules(t *testing.T) {
 			}
 		})
 	}
-	// What a Host set in the URI's place has to be, for any method.
+	// What an authority has to be, for any method and wherever it is from.
 	var encoder headerEncoder
 	for authority, want := range map[string]bool{
-		"example.com": true, "example.com:443": true, "EXAMPLE.com": true, "my_host:80": true, "b\xc3\xbccher.example": true,
+		"example.com": true, "example.com:443": true, "EXAMPLE.com": true, "my_host:80": true,
 		"127.0.0.1:8080": true, "[::1]:443": true, "[2001:db8::1]": true, "example.com:": true,
 		"host/path:443": false, "bad host:443": false, "exa\tmple.com": false, "example.com?x": false, "http://example.com": false,
 		"user@example.org:443": false, "example.com:80:443": false, "example.com:8a": false,
-		"[example.com]:443": false, "2001:db8::1": false, "[::1": false,
+		"[example.com]:443": false, "2001:db8::1": false, "[::1": false, "[fe80::1%en0]:443": false,
+		`a"b:443`: false, "a<b>:443": false, "b\xc3\xbccher.example": false,
 	} {
-		// The second time is answered from what the parser remembers.
+		// The second time a valid one is the one remembered.
 		for range 2 {
-			if err := encoder.checkAuthority([]byte(authority)); (err == nil) != want {
+			if err := encoder.checkAuthority(authority, []byte(authority)); (err == nil) != want {
 				t.Errorf("checkAuthority(%q) = %v, want valid: %v", authority, err, want)
 			}
+		}
+	}
+	// The zone of an IPv6 address stays with the sender.
+	for authority, want := range map[string]string{
+		"[fe80::1%en0]:443": "[fe80::1]:443", "[fe80::1%25en0]": "[fe80::1]", "[fe80::1]:443": "[fe80::1]:443",
+		"example.com:443": "example.com:443", "100%.example": "100%.example", "": "",
+	} {
+		if got := string(encoder.withoutZone([]byte(authority))); got != want {
+			t.Errorf("withoutZone(%q) = %q, want %q", authority, got, want)
 		}
 	}
 	// And a CONNECT's on top of that.
@@ -232,28 +242,35 @@ func TestServerWindowSettingSkipsStreamDoneSending(t *testing.T) {
 	waitForAck()
 }
 
-// A Host the caller sets in the URI's place (UseHostHeader) becomes the
-// :authority, and isn't parsed with the URI. The client validates it as a
-// host and port before anything is sent, whatever the method: a malformed
-// :authority is the peer's to reject otherwise (RFC 9113, Section 8.3.1),
-// userinfo included.
-func TestClientRejectsInvalidHostOverride(t *testing.T) {
+// The :authority of a request is its Host header, or else its URI's host. A
+// Host set in the URI's place (UseHostHeader) and one set with
+// Request.SetHost are stored as given, not parsed with the URI: the client
+// validates what it is about to send, wherever that is from and whatever the
+// method, before anything goes out. A malformed :authority is the peer's to
+// reject otherwise (RFC 9113, Section 8.3.1), userinfo included.
+func TestClientValidatesAuthorityHoweverSet(t *testing.T) {
 	listener := listenPeer(t)
 	client, _ := newPeerClient(t, listener, &ClientConfig{})
-	do := func(method, authority string) <-chan error {
+	setters := map[string]func(req *fasthttp.Request, authority string){
+		"Host in the URI's place": func(req *fasthttp.Request, authority string) {
+			req.Header.SetHost(authority)
+			req.UseHostHeader = true
+		},
+		"Request.SetHost": (*fasthttp.Request).SetHost,
+	}
+	do := func(method, authority string, set func(*fasthttp.Request, string)) <-chan error {
 		done := make(chan error, 1)
 		go func() {
 			var request fasthttp.Request
 			request.SetRequestURI("http://" + client.Addr + "/")
 			request.Header.SetMethod(method)
-			request.Header.SetHost(authority)
-			request.UseHostHeader = true
+			set(&request, authority)
 			done <- client.Do(&request, &fasthttp.Response{})
 		}()
 		return done
 	}
 	const alias = "Alias.example:8443"
-	sent := do(fasthttp.MethodGet, alias)
+	sent := do(fasthttp.MethodGet, alias, setters["Host in the URI's place"])
 	peer := acceptPeer(t, listener)
 	request := peer.nextHeaders()
 	if got := request.header(":authority"); got != alias {
@@ -263,29 +280,84 @@ func TestClientRejectsInvalidHostOverride(t *testing.T) {
 	if err := waitResultOf(t, sent); err != nil {
 		t.Fatal(err)
 	}
-	for _, method := range []string{fasthttp.MethodGet, fasthttp.MethodConnect} {
-		for _, authority := range []string{"host/path:443", "bad host:443", "[example.com]:443", "user@example.org:443"} {
-			done := do(method, authority)
-			timeout := time.After(2 * time.Second)
-			for returned := false; !returned; {
-				select {
-				case frame, ok := <-peer.frames:
-					if !ok {
-						t.Fatal("connection closed")
+	for how, set := range setters {
+		for _, method := range []string{fasthttp.MethodGet, fasthttp.MethodConnect} {
+			for _, authority := range []string{"host/path:443", "bad host:443", "[example.com]:443", "user@example.org:443"} {
+				done := do(method, authority, set)
+				timeout := time.After(2 * time.Second)
+				for returned := false; !returned; {
+					select {
+					case frame, ok := <-peer.frames:
+						if !ok {
+							t.Fatal("connection closed")
+						}
+						if frame.typ == xhttp2.FrameHeaders {
+							peer.writeHeaders(frame.streamID, true, ":status", "403")
+							t.Errorf("%s: sent %s with :authority=%q", how, frame.header(":method"), frame.header(":authority"))
+						}
+					case err := <-done:
+						if err == nil {
+							t.Errorf("%s: Do(%s, %q) returned nil", how, method, authority)
+						}
+						returned = true
+					case <-timeout:
+						t.Fatalf("%s: Do(%s, %q) didn't return", how, method, authority)
 					}
-					if frame.typ == xhttp2.FrameHeaders {
-						peer.writeHeaders(frame.streamID, true, ":status", "403")
-						t.Errorf("sent %s with :authority=%q", frame.header(":method"), frame.header(":authority"))
-					}
-				case err := <-done:
-					if err == nil {
-						t.Errorf("Do(%s, Host %q) returned nil", method, authority)
-					}
-					returned = true
-				case <-timeout:
-					t.Fatalf("Do(%s, Host %q) didn't return", method, authority)
 				}
 			}
+		}
+	}
+}
+
+// The client sends no :authority that this package's server refuses: one
+// that the URI parser lets through as a host, but that isn't one on the
+// wire, fails before it is sent, and the zone of an IPv6 address, which a
+// URI's host keeps unescaped, stays with the sender.
+func TestClientSendsNoAuthorityItsServerRefuses(t *testing.T) {
+	protocol := testProtocolContext(t)
+	for _, scenario := range []struct {
+		uri, override string
+		sent          string
+	}{
+		{uri: "https://example.org/", override: `a"b:443`},
+		{uri: "https://example.org/", override: "a<b>:443"},
+		{uri: "https://example.org/", override: "b\xc3\xbccher.example:443"},
+		{uri: "https://[fe80::1%25en0]:443/", sent: "[fe80::1]:443"},
+		{uri: "https://example.org/", override: "[fe80::1%25en0]:8443", sent: "[fe80::1]:8443"},
+	} {
+		var req fasthttp.Request
+		req.SetRequestURI(scenario.uri)
+		if scenario.override != "" {
+			req.Header.SetHost(scenario.override)
+			req.UseHostHeader = true
+		}
+		var client fasthttp.ProtocolClientContext
+		if _, _, err := client.PrepareRequest(&req); err != nil {
+			t.Fatalf("URI=%q Host=%q: %v", scenario.uri, scenario.override, err)
+		}
+		var encoder headerEncoder
+		encoder.initHeaderEncoder(defaultHeaderTableSize)
+		block, err := encoder.encodeRequestHeaders(&req, wireOnlyFields{}, 1<<20, false)
+		if err != nil {
+			if scenario.sent != "" {
+				t.Errorf("URI=%q Host=%q: %v, want :authority %q", scenario.uri, scenario.override, err, scenario.sent)
+			}
+			continue
+		}
+		fields, err := hpack.NewDecoder(defaultHeaderTableSize, nil).DecodeFull(block)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var incoming fasthttp.RequestCtx
+		parsed, err := populateRequest(&incoming, fields, protocol, false)
+		if err == nil {
+			err = parseRequestURI(&incoming, protocol, "https")
+		}
+		if err != nil || parsed.refusal != nil {
+			t.Errorf("URI=%q Host=%q: sent %v, which the server refuses: %v, %v", scenario.uri, scenario.override, fields, err, parsed.refusal)
+		}
+		if got := string(incoming.Host()); got != scenario.sent {
+			t.Errorf("URI=%q Host=%q: the server got the host %q, want %q", scenario.uri, scenario.override, got, scenario.sent)
 		}
 	}
 }

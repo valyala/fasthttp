@@ -590,6 +590,10 @@ type serverStream struct {
 	// waits for one of them, a body that a response without one dropped.
 	bodyClosing int
 	discarding  *fasthttp.RequestCtx
+	// replacingResponse says that the response to send is the 501 of a
+	// rejected hijack, which takes the handler's place once the body stream
+	// of that one is closed.
+	replacingResponse bool
 	// stagedBuffered marks a body staging a buffered request's upload for an
 	// Expect job; its bytes count toward the buffered budget.
 	stagedBuffered bool

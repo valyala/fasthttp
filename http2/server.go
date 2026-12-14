@@ -2581,12 +2581,8 @@ func (c *serverConn) handleHandlerDone(stream *serverStream, requestCtx *fasthtt
 			}
 			return nil
 		}
-		// The handler's response is replaced. A body stream it set is closed
-		// like any the server drops; the Close's failure isn't the 501's.
-		c.closeBodyOffLoop(stream, requestCtx, false)
-		requestCtx.Response.Reset()
-		requestCtx.Response.SetStatusCode(fasthttp.StatusNotImplemented)
-		requestCtx.Response.SetBodyString("connection hijacking isn't supported for HTTP/2 requests")
+		// The handler's response is replaced, where it is sent.
+		stream.replacingResponse = true
 	}
 	if err := c.sendResponse(stream, requestCtx); err != nil {
 		return err
@@ -2601,6 +2597,22 @@ func (c *serverConn) handleHandlerDone(stream *serverStream, requestCtx *fasthtt
 // now, the body through the flush queue or the pump.
 func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.RequestCtx) error {
 	response := &requestCtx.Response
+	if stream.replacingResponse {
+		// A rejected hijack: the 501 takes the place of the handler's
+		// response. A body stream that one has is closed like any the
+		// server drops, and the response is reset only when that is done:
+		// Reset tells the application, by its completion callback, that the
+		// response and what it holds are done with. handleBodyClosed comes
+		// back here, and the Close's failure isn't the 501's.
+		if c.closeBodyOffLoop(stream, requestCtx, false) {
+			stream.discarding = requestCtx
+			return nil
+		}
+		stream.replacingResponse = false
+		response.Reset()
+		response.SetStatusCode(fasthttp.StatusNotImplemented)
+		response.SetBodyString("connection hijacking isn't supported for HTTP/2 requests")
+	}
 	statusCode := response.StatusCode()
 	if statusCode >= 100 && statusCode < 200 {
 		return c.abortStream(stream.id, xhttp2.ErrCodeInternal, errors.New("http2: final response cannot be informational"))
@@ -2901,7 +2913,8 @@ func (c *serverConn) recoverBodyClose(closeStream func() error) (err error) {
 
 // handleBodyClosed takes the return of a Close that closeBodyOffLoop started.
 // A response that waited for it, to go out without the body it dropped, is
-// sent now, or fails with the Close.
+// sent now, or fails with the Close. One that is replaced is sent whatever
+// the Close of the body it had returned.
 func (c *serverConn) handleBodyClosed(stream *serverStream, closeErr error) error {
 	stream.bodyClosing--
 	if c.streams[stream.id] != stream {
@@ -2917,7 +2930,7 @@ func (c *serverConn) handleBodyClosed(stream *serverStream, closeErr error) erro
 		c.maybeFinalizeStream(stream)
 		return nil
 	}
-	if closeErr != nil {
+	if closeErr != nil && !stream.replacingResponse {
 		return c.abortStream(stream.id, xhttp2.ErrCodeInternal, closeErr)
 	}
 	return c.sendResponse(stream, requestCtx)

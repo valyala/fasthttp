@@ -1567,14 +1567,13 @@ func (r *lazyStreamReader) start() {
 	}()
 }
 
-// release runs a writer whose body was never read, its writes failing, and
-// reports whether sw is still running. onDone is called once it has returned
-// then.
+// release is for a response nobody reads any more. It closes the reader, so
+// that the writes of a writer that runs fail and it returns, runs a writer
+// whose body was never read, its writes failing from the first, and reports
+// whether sw is still running. onDone is called once it has returned then.
 func (r *lazyStreamReader) release(onDone func()) bool {
-	r.once.Do(func() {
-		r.Close()
-		r.start()
-	})
+	r.Close()
+	r.once.Do(r.start)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.done {
@@ -1584,9 +1583,11 @@ func (r *lazyStreamReader) release(onDone func()) bool {
 	return true
 }
 
-// releaseStreamWriters runs the deferred writers whose bodies were never read
-// and reports whether one is still running. released is called when the last
-// of those has returned then, on its goroutine.
+// releaseStreamWriters ends the deferred writers of a response nobody reads
+// any more: those that run find their writes failing, those whose bodies were
+// never read run with their writes failing. It reports whether one is still
+// running. released is called when the last of those has returned then, on
+// its goroutine.
 func (resp *Response) releaseStreamWriters(released func()) bool {
 	writers := resp.streamWriters
 	resp.streamWriters = nil

@@ -2895,35 +2895,46 @@ func (s *compressedBodyStream) closeUnread() bool {
 // The compressed output ends at once. The original stream is closed under
 // the compressor only if its type allows a Close during a Read; any other is
 // closed by the compressor, when its Read of it returns. interrupt returns
-// when the compressor has let go of the original stream, also when a Close
-// of that stream panics here, with what the compressor recovered from the
-// stream's Read and Close, if they panicked, or else the Close error.
+// when the compressor has let go of the original stream.
+//
+// A panic of the original stream doesn't get out of it, whether the Close
+// made here panicked or the compressor recovered one from the stream's Read
+// or Close: interrupt returns them as one *ErrBodyStreamWritePanic, and
+// otherwise the Close error.
 func (s *compressedBodyStream) interrupt() error {
-	func() {
-		defer func() { <-s.done }()
-		s.closeReadOnce.Do(func() {
-			if s.closeUnread() {
-				return
+	s.closeReadOnce.Do(func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				s.closeReadErr = newBodyStreamWritePanic(recovered)
 			}
-			s.closeReadErr = s.r.Close()
-			if closesDuringRead(s.bodyStream) {
-				if err := s.closeOriginalForDiscard(); s.closeReadErr == nil {
-					s.closeReadErr = err
-				}
+		}()
+		if s.closeUnread() {
+			return
+		}
+		s.closeReadErr = s.r.Close()
+		if closesDuringRead(s.bodyStream) {
+			if err := s.closeOriginalForDiscard(); s.closeReadErr == nil {
+				s.closeReadErr = err
 			}
-		})
-	}()
-	readPanic, _ := errors.AsType[*ErrBodyStreamWritePanic](s.compressErr)
-	closePanic, _ := errors.AsType[*ErrBodyStreamWritePanic](s.closeErr)
+		}
+	})
+	<-s.done
+	// In the order they happen in: a Read fails, the interrupter closes the
+	// stream, or else the compressor does.
+	var panics error
+	for _, err := range [...]error{s.compressErr, s.closeReadErr, s.closeErr} {
+		recovered, ok := errors.AsType[*ErrBodyStreamWritePanic](err)
+		switch {
+		case !ok:
+		case panics == nil:
+			panics = recovered
+		default:
+			panics = &ErrBodyStreamWritePanic{error: fmt.Errorf("%w; %w", panics, recovered)}
+		}
+	}
 	switch {
-	case readPanic != nil && closePanic != nil:
-		// Two failures of the application's stream, and one error to
-		// report them with.
-		return &ErrBodyStreamWritePanic{error: fmt.Errorf("%w; %w", readPanic.error, closePanic.error)}
-	case readPanic != nil:
-		return readPanic
-	case closePanic != nil:
-		return closePanic
+	case panics != nil:
+		return panics
 	case s.closeReadErr != nil:
 		return s.closeReadErr
 	}
@@ -2943,6 +2954,19 @@ func discardBodyStream(bodyStream io.Reader) error {
 		return bodyStream.interrupt()
 	}
 	return closeBodyStreamReader(bodyStream, nil)
+}
+
+// compressorStarted reports whether bodyStream is one a body is compressed
+// with whose compressor was started, by a first Read of the compressed body:
+// something of fasthttp's reads the application's stream then, or did.
+func compressorStarted(bodyStream io.Reader) bool {
+	switch bodyStream := bodyStream.(type) {
+	case *compressedBodyStream:
+		return bodyStream.r != nil
+	case *boundedCompressedBodyStream:
+		return bodyStream.r != nil
+	}
+	return false
 }
 
 // write compresses the original stream into bw and ends the output, which

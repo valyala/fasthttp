@@ -3013,6 +3013,26 @@ func waitsForCompressor(t *testing.T, returned <-chan error, body *stalledBody) 
 	}
 }
 
+// panicUnderCloseConn is a body stream that allows a Close under its Read, as
+// a net.Conn does: the Close ends the Read, and both panic.
+type panicUnderCloseConn struct {
+	net.Conn
+
+	reading chan struct{}
+	closed  chan struct{}
+}
+
+func (c *panicUnderCloseConn) Read([]byte) (int, error) {
+	close(c.reading)
+	<-c.closed
+	panic("read boom")
+}
+
+func (c *panicUnderCloseConn) Close() error {
+	close(c.closed)
+	panic("close boom")
+}
+
 // InterruptResponseBodyStream takes the streams a Close ends the Read of and
 // leaves the others to their reader. The stream a body is compressed with
 // has the compressor in the application's stream: interrupt ends the
@@ -3084,6 +3104,21 @@ func TestProtocolInterruptResponseBodyStream(t *testing.T) {
 		}
 		if closes.Load() != 1 {
 			t.Fatalf("the body stream was closed %d times, want once", closes.Load())
+		}
+	})
+	t.Run("Close made here and the Read it ends both panic", func(t *testing.T) {
+		body := &panicUnderCloseConn{reading: make(chan struct{}), closed: make(chan struct{})}
+		resp := gzippedResponse(body)
+		_, _ = resp.BodyStream().Read(nil)
+		select {
+		case <-body.reading:
+		case <-time.After(testTimeout(time.Second)):
+			t.Fatal("the compressor isn't reading the body stream")
+		}
+		err := awaitClose(t, interruptOf(t, resp))
+		if _, ok := errors.AsType[*ErrBodyStreamWritePanic](err); !ok ||
+			!strings.Contains(err.Error(), "read boom") || !strings.Contains(err.Error(), "close boom") {
+			t.Fatalf("interrupt returned %v, want one *ErrBodyStreamWritePanic for the Close's panic and the Read's", err)
 		}
 	})
 	t.Run("compressor of a bounded stream reader", func(t *testing.T) {
@@ -3197,6 +3232,110 @@ func TestProtocolReleaseRecoversResponseBodyClosePanic(t *testing.T) {
 		}
 		serverConn.Close()
 		clientConn.Close()
+	}
+}
+
+// timedOutProtocolRequest runs inner under a TimeoutHandler that has expired
+// on a context of a protocol stream, and releases the context as a protocol
+// does that is done with it while the handler still runs. It returns where
+// the release is reported.
+func timedOutProtocolRequest(t *testing.T, server *Server, inner RequestHandler) <-chan ProtocolStream {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() {
+		serverConn.Close()
+		clientConn.Close()
+	})
+	protocol := newTestProtocolServerContext(server, serverConn)
+	requestCtx := protocol.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
+	TimeoutHandler(inner, 10*time.Millisecond, "timeout")(requestCtx)
+	if requestCtx.LastTimeoutErrorResponse() == nil {
+		t.Fatal("the handler didn't time out")
+	}
+	reported := make(chan ProtocolStream, 1)
+	if got := protocol.ReleaseRequestCtx(requestCtx, func(stream ProtocolStream) { reported <- stream }); got != RequestCtxReleasing {
+		t.Fatalf("ReleaseRequestCtx() = %d under a handler that still runs, want RequestCtxReleasing", got)
+	}
+	return reported
+}
+
+// The response of a handler that timed out is never sent. A body writer of
+// it that already runs, started by a Read of the application's, is told so:
+// its writes fail and it returns, where it would wait for a reader that
+// never comes, and the context's release with it.
+func TestProtocolReleaseEndsStartedBodyWriter(t *testing.T) {
+	t.Parallel()
+	for _, compress := range []bool{false, true} {
+		proceed, finished := make(chan struct{}), make(chan struct{})
+		reported := timedOutProtocolRequest(t, &Server{}, func(ctx *RequestCtx) {
+			ctx.SetContentType("text/plain")
+			ctx.SetBodyStreamWriter(func(w *bufio.Writer) {
+				defer close(finished)
+				chunk := make([]byte, 32<<10)
+				for range 256 {
+					if _, err := w.Write(chunk); err != nil || w.Flush() != nil {
+						return
+					}
+				}
+			})
+			if compress {
+				ctx.Response.gzipBody(CompressDefaultCompression)
+			}
+			_, _ = ctx.Response.BodyStream().Read(make([]byte, 1))
+			<-proceed
+		})
+		close(proceed)
+		select {
+		case <-finished:
+		case <-time.After(testTimeout(time.Second)):
+			t.Fatalf("compress=%v: the body writer waits for a reader of a response nobody sends", compress)
+		}
+		select {
+		case <-reported:
+		case <-time.After(testTimeout(time.Second)):
+			t.Fatalf("compress=%v: the release wasn't reported", compress)
+		}
+	}
+}
+
+// What a context holds is released when nothing of its response reads any
+// more: a compressor that the application started is in the application's
+// stream, which may use what the request's user values hold.
+func TestProtocolReleaseEndsCompressorBeforeUserValues(t *testing.T) {
+	t.Parallel()
+	body := newStalledBody("")
+	var closes atomic.Int32
+	proceed := make(chan struct{})
+	reported := timedOutProtocolRequest(t, &Server{}, func(ctx *RequestCtx) {
+		ctx.SetUserValue("resource", countingCloser{closes: &closes})
+		ctx.SetContentType("text/plain")
+		ctx.SetBodyStream(body, -1)
+		ctx.Response.gzipBody(CompressDefaultCompression)
+		_, _ = ctx.Response.BodyStream().Read(make([]byte, 1))
+		<-proceed
+	})
+	select {
+	case <-body.reading:
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("the compressor isn't reading the body stream")
+	}
+	close(proceed)
+	select {
+	case <-reported:
+		t.Fatal("the release was reported with the compressor in the body stream")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if closes.Load() != 0 || body.closes.Load() != 0 {
+		t.Fatalf("with the compressor in a Read: %d user values closed, body stream closed %d times", closes.Load(), body.closes.Load())
+	}
+	close(body.release)
+	select {
+	case <-reported:
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("the release wasn't reported once the compressor returned")
+	}
+	if closes.Load() != 1 || body.closes.Load() != 1 {
+		t.Fatalf("after the release: %d user values closed, body stream closed %d times, want one of each", closes.Load(), body.closes.Load())
 	}
 }
 

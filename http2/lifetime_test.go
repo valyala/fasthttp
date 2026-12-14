@@ -1430,3 +1430,225 @@ func TestBodyStreamReadFailureDoesNotWaitForClose(t *testing.T) {
 		})
 	}
 }
+
+// The response of a handler that timed out is never sent. A body writer of
+// it that already runs, because the handler read from its own response, would
+// wait for a reader that never comes: when the handler is done with the
+// context the writer's writes fail, it returns, and the request's user values
+// and its slot are released.
+func TestTimedOutHandlersStartedBodyWriterIsEnded(t *testing.T) {
+	for _, encoding := range []string{"identity", "gzip"} {
+		t.Run(encoding, func(t *testing.T) {
+			var cleaned atomic.Int32
+			finished := make(chan struct{})
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			primed := make(chan io.Reader, 1)
+			compress := fasthttp.CompressHandler(func(ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("cleanup", countingCloser{closes: &cleaned})
+				ctx.SetContentType("text/plain")
+				ctx.SetBodyStreamWriter(func(writer *bufio.Writer) {
+					defer close(finished)
+					chunk := make([]byte, 32768)
+					for range 256 {
+						if _, err := writer.Write(chunk); err != nil || writer.Flush() != nil {
+							return
+						}
+					}
+				})
+			})
+			inner := func(ctx *fasthttp.RequestCtx) {
+				compress(ctx)
+				body := ctx.Response.BodyStream()
+				_, _ = body.Read(make([]byte, 1))
+				primed <- body
+				<-release
+			}
+			server := &fasthttp.Server{Handler: fasthttp.TimeoutHandler(inner, 100*time.Millisecond, "timeout")}
+			host, conns := newOwnedTestServer(t, server, ServerConfig{MaxConcurrentStreams: 1})
+			peer := dialRawPeer(t, host.listener.Addr().String())
+			conn := <-conns
+			peer.writeHeaders(1, true, append(requestFields("/"), [2]string{"accept-encoding", encoding})...)
+			var body io.Reader
+			select {
+			case body = <-primed:
+			case <-time.After(time.Second):
+				t.Fatal("body didn't start")
+			}
+			if status, reset := streamOutcome(peer, 1); status != "408" || reset != nil {
+				t.Fatalf("status=%q, reset=%v", status, reset)
+			}
+			unblock()
+			select {
+			case <-finished:
+			case <-time.After(500 * time.Millisecond):
+				t.Errorf("writer stuck after 408: jobs=%d, user value closes=%d", runningJobsOf(t, conn), cleaned.Load())
+				// So that the test ends.
+				if closer, ok := body.(io.Closer); ok {
+					_ = closer.Close()
+				}
+			}
+			waitUntil(t, "release after writer exits", func() bool { return runningJobsOf(t, conn) == 0 && cleaned.Load() == 1 })
+		})
+	}
+}
+
+// What a timed-out handler's context holds is released when nothing reads
+// its response any more: a compressor the handler started is in the
+// application's stream, which may use what the user values hold. They are
+// closed after it has returned, and the slot comes back then.
+func TestTimedOutHandlersCompressorEndsBeforeItsResources(t *testing.T) {
+	body := newStalledBody()
+	release := sync.OnceFunc(func() { close(body.release) })
+	defer release()
+	var cleaned atomic.Int32
+	gate := make(chan struct{})
+	finish := sync.OnceFunc(func() { close(gate) })
+	defer finish()
+	compress := fasthttp.CompressHandler(func(ctx *fasthttp.RequestCtx) {
+		ctx.SetUserValue("resource", countingCloser{closes: &cleaned})
+		ctx.SetContentType("text/plain")
+		ctx.SetBodyStream(body, -1)
+	})
+	inner := func(ctx *fasthttp.RequestCtx) {
+		compress(ctx)
+		_, _ = ctx.Response.BodyStream().Read(make([]byte, 1))
+		<-gate
+	}
+	server := &fasthttp.Server{Handler: fasthttp.TimeoutHandler(inner, 100*time.Millisecond, "timeout")}
+	host, conns := newOwnedTestServer(t, server, ServerConfig{MaxConcurrentStreams: 1})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	conn := <-conns
+	peer.writeHeaders(1, true, append(requestFields("/"), [2]string{"accept-encoding", "gzip"})...)
+	select {
+	case <-body.reading:
+	case <-time.After(time.Second):
+		t.Fatal("compressor didn't start")
+	}
+	if status, reset := streamOutcome(peer, 1); status != "408" || reset != nil {
+		t.Fatalf("status=%q, reset=%v", status, reset)
+	}
+	finish()
+	if eventually(200*time.Millisecond, func() bool { return cleaned.Load() != 0 }) {
+		t.Errorf("user value closed while compressor is reading; jobs=%d", runningJobsOf(t, conn))
+	}
+	release()
+	waitUntil(t, "context release", func() bool { return cleaned.Load() == 1 && runningJobsOf(t, conn) == 0 })
+}
+
+// panicUnderCloseBody is a body stream that allows a Close under its Read,
+// as a net.Conn does: the Close ends the Read, and both panic.
+type panicUnderCloseBody struct {
+	net.Conn
+
+	reading chan struct{}
+	closed  chan struct{}
+}
+
+func (body *panicUnderCloseBody) Read([]byte) (int, error) {
+	close(body.reading)
+	<-body.closed
+	panic("interrupted read boom")
+}
+
+func (body *panicUnderCloseBody) Close() error {
+	close(body.closed)
+	panic("interrupting close boom")
+}
+
+// A reset closes a compressed body's stream under the compressor's Read
+// when the stream allows that. A Close that panics there and the Read it ends,
+// panicking too, are both the stream's failure and both logged, once: the
+// Close's panic doesn't take the Read's away. The exchange runs in a child
+// process, which a panic nothing recovers ends.
+func TestCompressedBodyStreamPanicsUnderInterrupt(t *testing.T) {
+	if !inChildProcess(t) {
+		return
+	}
+	body := &panicUnderCloseBody{reading: make(chan struct{}), closed: make(chan struct{})}
+	logger := &recordingLogger{}
+	server := &fasthttp.Server{Logger: logger, Handler: fasthttp.CompressHandler(func(ctx *fasthttp.RequestCtx) {
+		ctx.SetContentType("text/plain")
+		ctx.SetBodyStream(body, -1)
+	})}
+	host, conns := newOwnedTestServer(t, server, ServerConfig{MaxConcurrentStreams: 1})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	conn := <-conns
+	peer.writeHeaders(1, true, append(requestFields("/"), [2]string{"accept-encoding", "gzip"})...)
+	peer.responseFields(1)
+	select {
+	case <-body.reading:
+	case <-time.After(time.Second):
+		t.Fatal("compressor didn't start")
+	}
+	if err := peer.framer.WriteRSTStream(1, xhttp2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "stream release", func() bool { return runningJobsOf(t, conn) == 0 })
+	log := logger.String()
+	if strings.Count(log, "interrupted read boom") != 1 || strings.Count(log, "interrupting close boom") != 1 {
+		t.Fatalf("want both panics exactly once, got %q", log)
+	}
+}
+
+// runningJobsOf returns the number of job slots taken on conn.
+func runningJobsOf(t *testing.T, conn *serverConn) uint32 {
+	t.Helper()
+	var jobs uint32
+	inspectOwner(t, conn, func(owner *serverConn) { jobs = owner.runningJobs })
+	return jobs
+}
+
+// A rejected hijack's 501 takes the place of the handler's response, and
+// the connection is the one that replaces it. It resets that response, which
+// tells the application by its completion callback that the response and
+// what it holds are done with, only when the body stream it had is closed:
+// here a compressor the handler started is still in the application's
+// stream. Until then that stream isn't closed under the Read, and the request
+// keeps its slot.
+func TestRejectedHijackResetsResponseAfterItsBodyIsClosed(t *testing.T) {
+	body := newStalledBody()
+	release := sync.OnceFunc(func() { close(body.release) })
+	defer release()
+	completed := make(chan struct{})
+	compress := fasthttp.CompressHandler(func(ctx *fasthttp.RequestCtx) {
+		ctx.SetContentType("text/plain")
+		ctx.SetBodyStream(body, -1)
+		ctx.Response.SetCompletionCallback(func() { close(completed) })
+	})
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		compress(ctx)
+		_, _ = ctx.Response.BodyStream().Read(make([]byte, 1))
+		<-body.reading
+		ctx.Hijack(func(net.Conn) {})
+	}}
+	host, conns := newOwnedTestServer(t, server, ServerConfig{MaxConcurrentStreams: 1})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	conn := <-conns
+	peer.writeHeaders(1, true, append(requestFields("/"), [2]string{"accept-encoding", "gzip"})...)
+	select {
+	case <-body.reading:
+	case <-time.After(time.Second):
+		t.Fatal("the compressor isn't reading the body stream")
+	}
+	select {
+	case <-body.closed:
+		t.Error("the body stream was closed under the compressor's Read")
+	case <-completed:
+		t.Error("the response was reset with the compressor in its body stream")
+	case <-time.After(200 * time.Millisecond):
+	}
+	if jobs := runningJobsOf(t, conn); jobs != 1 {
+		t.Errorf("runningJobs = %d with the compressor in the body stream, want 1", jobs)
+	}
+	release()
+	if status, reset := streamOutcome(peer, 1); status != "501" || reset != nil {
+		t.Fatalf("status = %q, reset = %v, want the 501", status, reset)
+	}
+	select {
+	case <-completed:
+	case <-time.After(time.Second):
+		t.Fatal("the replaced response's completion callback didn't run")
+	}
+}

@@ -182,11 +182,16 @@ EOF go out without END_STREAM and the reader's error fails the request
 locally (not normalized as a connection error, not retried). The default
 `Content-Type` of a bodied request goes on the wire without being stored in
 the caller's header, as HTTP/1 writes it, and so does the `Authorization`
-made of a URL's credentials, under HTTP/1's rule for when it applies. A
-`Host` set in the URI's place (`UseHostHeader`) becomes the `:authority`; it
-wasn't parsed with the URI, so the client validates it as a host and port
-first, and refuses userinfo, where HTTP/1 writes the field as it is. A
-CONNECT's authority has a port besides. A response's `StatusMessage()` is
+made of a URL's credentials, under HTTP/1's rule for when it applies. The
+`:authority` is the request's `Host`, or else its URI's host. Where it came
+from doesn't say that it was parsed: a `Host` set in the URI's place
+(`UseHostHeader`) and `Request.SetHost` store what they are given. So the
+client validates what it is about to send as this package's server validates
+what it receives, the bytes of a host, which leave out userinfo and anything
+not ASCII, and its structure by the URI parser, and sends none it would
+refuse itself, where HTTP/1 writes the field as it is. The zone of an IPv6
+address, which a URI's host keeps, has a meaning at the sender only and
+isn't sent. A CONNECT's authority has a port besides. A response's `StatusMessage()` is
 the standard text for its code (HTTP/1's "Unknown Status Code" fallback
 included). A second `content-length` field in a response or promised request
 block is malformed. Response `Trailer` declarations follow the HTTP/1 parser
@@ -408,12 +413,30 @@ as the owner that cut it short, and the request stays charged until then.
 That the connection started no pump doesn't say that nothing reads the
 body: a `Read` by the application starts the compressor too. So every
 `Close` of a compressed body is that one, `TakeResponseBodyStream`'s for a
-body the connection drops included, and so is the Server's own for the
-response of a handler that timed out, which is never sent: a panic of that
-`Close` is recovered and logged there as well, and the release is still
-reported. A compression that failed is over for its reader before the
-application's stream is closed, as a `Read` that failed is reported to the
-peer before the pump closes its stream: that `Close` may take its time.
+body the connection drops included. A compression that failed is over for
+its reader before the application's stream is closed, as a `Read` that
+failed is reported to the peer before the pump closes its stream: that
+`Close` may take its time.
+
+Starting a disposal, waiting for it and releasing what it may still use are
+three things. The response of a handler that timed out is never sent, and
+the Server releases what its context holds in that order: body writers find
+their writes failing, those that already run as much as those that never
+started, which run all the same; they and a compressor that was started are
+waited for; then the user values, the multipart files and the body streams
+go, and the release is reported. A panic of the stream's `Close` is recovered
+and logged there too. The 501 of a rejected hijack takes the place of the
+handler's response, which the connection resets, telling the application by
+its completion callback that it is done with, only when the body stream it
+had is closed.
+
+The connection answers for the bodies it is handed and for what it replaces
+itself. A response the application replaces, with `ctx.Error`, `SetBody` or
+`Response.Reset` inside its handler, is the `Response`'s to close, as it is
+over HTTP/1: its completion callback runs in that call, and a compressor
+the handler had started by reading its own response is closed under, not
+waited for. That is the application's goroutine to account for, like one it
+starts itself.
 
 An accepted `StreamConn` closes in order on the server: END_STREAM, then
 RST_STREAM(NO_ERROR) once the StreamHandler has returned, for a peer that

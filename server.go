@@ -2054,9 +2054,12 @@ func (ctx *RequestCtx) dropTimeoutHandlerRef() bool {
 }
 
 // releaseTimeoutResources releases what a context holds whose handler timed
-// out, once nothing uses it. A protocol stream's body writers that were never
-// started run first, their writes failing, and are waited for: they are the
-// application's code, which may use what is released.
+// out, once nothing uses it, in three steps. The response is never sent, so
+// what produces its body is told so first: a protocol stream's body writers
+// find their writes failing, those that were never started included, which
+// run all the same. They are waited for, and so is the compressor of a
+// compressed body: both are code that may use what the context holds. Only
+// then is that released.
 func (ctx *RequestCtx) releaseTimeoutResources() {
 	if len(ctx.Response.streamWriters) != 0 && ctx.Response.releaseStreamWriters(ctx.releaseResources) {
 		return
@@ -2065,8 +2068,13 @@ func (ctx *RequestCtx) releaseTimeoutResources() {
 }
 
 // releaseResources releases what a context that isn't reset holds, and tells
-// the protocol that waits for it.
+// the protocol that waits for it. A compressor that reads the response's
+// body stream is done with it first, being code that may use what the
+// context holds. A stream nothing reads is closed last, as it always was.
 func (ctx *RequestCtx) releaseResources() {
+	if compressorStarted(ctx.Response.bodyStream) {
+		ctx.discardResponseBodyStream()
+	}
 	ctx.Request.ResetUserValues()
 	ctx.Request.RemoveMultipartFormFiles()
 	_ = ctx.Request.CloseBodyStream()
