@@ -506,6 +506,40 @@ func TestServerKeepsResponseValuesInTheirSection(t *testing.T) {
 	}
 }
 
+// RequestCtx.Time is when the handler is called, as on HTTP/1, and not when
+// the request's header arrived: a body the server reads into memory first
+// isn't time the handler took.
+func TestRequestTimeIsHandlerCallTime(t *testing.T) {
+	for _, lazy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("LazyRequestTime=%v", lazy), func(t *testing.T) {
+			times := make(chan time.Time, 1)
+			server := &fasthttp.Server{
+				LazyRequestTime: lazy,
+				Handler:         func(ctx *fasthttp.RequestCtx) { times <- ctx.Time() },
+			}
+			testServer := newTestServer(t, server, ServerConfig{})
+			peer := dialRawPeer(t, testServer.listener.Addr().String())
+			peer.writeHeaders(1, false, [2]string{":method", fasthttp.MethodPost}, [2]string{":scheme", "http"},
+				[2]string{":authority", "example.com"}, [2]string{":path", "/upload"}, [2]string{"content-length", "3"})
+			// The server has the header long before the body ends.
+			time.Sleep(100 * time.Millisecond)
+			bodySent := time.Now()
+			if err := peer.framer.WriteData(1, true, []byte("abc")); err != nil {
+				t.Fatalf("WriteData() error: %v", err)
+			}
+			select {
+			case called := <-times:
+				if called.Before(bodySent) {
+					t.Fatalf("Time() is %v before the request's body was sent, when no handler had been called",
+						bodySent.Sub(called))
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the handler didn't run")
+			}
+		})
+	}
+}
+
 // A response that announces a trailer and sets no value for it has no trailer
 // section to send. Its stream ends with an empty DATA frame, not with a header
 // block without a field: that one has no room for the table size update the

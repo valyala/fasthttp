@@ -2429,6 +2429,7 @@ func (c *serverConn) runHandler(stream *serverStream) {
 		requestCtx.Request.Reset()
 		c.writeErrorResponse(requestCtx, err)
 	} else {
+		c.protocolContext.StartHandler(requestCtx)
 		c.server.Handler(requestCtx)
 	}
 	c.markAbandonedIfTimedOut(stream)

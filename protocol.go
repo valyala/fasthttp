@@ -344,6 +344,19 @@ func (ctx *ProtocolServerContext) AcquireRequestCtx(c net.Conn, stream ProtocolS
 	return ctx.acquireStreamRequestCtx(c, stream, ctx.requestCount.Add(1))
 }
 
+// StartHandler sets the time RequestCtx.Time reports to now. Call it right
+// before requestCtx's handler: a context is acquired when a request's header
+// arrives, and a body read into memory or a wait for a free worker can put
+// any amount of time between that and the handler. With
+// Server.LazyRequestTime the clock is read on the handler's first Time call
+// instead, as it is for HTTP/1.
+func (ctx *ProtocolServerContext) StartHandler(requestCtx *RequestCtx) {
+	requestCtx.time = time.Time{}
+	if !ctx.server.LazyRequestTime {
+		requestCtx.time = time.Now()
+	}
+}
+
 // AcquireReplacementRequestCtx obtains a RequestCtx that stands in for
 // replaced on stream, as the Server does for a timed-out handler: the same
 // connection and request number, counted as the same request. replaced stays
