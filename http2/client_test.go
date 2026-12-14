@@ -3645,6 +3645,57 @@ func TestClientCommitAfterCancelWritesHeadersThenReset(t *testing.T) {
 	}
 }
 
+// The first GOAWAY of a graceful shutdown names every stream: the peer
+// processes one that is opened after it. A request whose block was encoded
+// when it arrived is committed as that stream. Sent as HEADERS and RST_STREAM
+// and reported as one the connection didn't take, it could run twice.
+func TestClientCommitAfterGracefulGoAwayKeepsRequest(t *testing.T) {
+	conn, open, finish := newGatedClientConn(t)
+	req := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(req)
+	req.Header.SetMethod(fasthttp.MethodPost)
+	req.SetRequestURI("http://example.com/charge")
+	stream := &clientStream{conn: conn, req: req, result: make(chan clientResult, 1), expectedResponseBytes: -1}
+	conn.activeStreams = 2
+	block, err := conn.encodeRequestHeaders(req, wireOnlyFields{}, math.MaxUint32, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.processGoAway(makeClientTestGoAwayFrame(t, math.MaxInt32, xhttp2.ErrCodeNo)); err != nil {
+		t.Fatalf("processGoAway() error: %v", err)
+	}
+	written := make(chan error, 1)
+	go func() {
+		if err := conn.lockWrite(time.Time{}, nil); err != nil {
+			written <- err
+			return
+		}
+		written <- conn.commitRequestHeaders(stream, true, block)
+	}()
+	waitUntil(t, "the block was committed", func() bool {
+		conn.mu.Lock()
+		defer conn.mu.Unlock()
+		return conn.nextStreamID == 3
+	})
+	open()
+	if err := waitResultOf(t, written); err != nil {
+		t.Fatalf("commitRequestHeaders() error = %v, want the request committed", err)
+	}
+	frames := finish()
+	conn.mu.Lock()
+	registered, streamErr := conn.streams[1] == stream, stream.err
+	conn.mu.Unlock()
+	if !registered || streamErr != nil {
+		t.Fatalf("stream 1 registered = %v, error = %v; want it open", registered, streamErr)
+	}
+	if len(frames) != 1 {
+		t.Fatalf("frames = %d, want the HEADERS alone", len(frames))
+	}
+	if headers, ok := frames[0].(*xhttp2.HeadersFrame); !ok || headers.StreamID != 1 || !headers.StreamEnded() {
+		t.Fatalf("frame = %#v, want HEADERS ending stream 1", frames[0])
+	}
+}
+
 // ReadIdleTimeout must never cut a frame read short: a frame that arrives
 // slower than the timeout is still parsed whole.
 func TestClientReadIdleTimeoutDoesNotInterruptFrame(t *testing.T) {

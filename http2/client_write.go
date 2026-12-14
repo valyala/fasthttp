@@ -211,9 +211,14 @@ func (c *clientConn) commitRequestHeaders(stream *clientStream, endStream bool, 
 		_ = c.unlockWrite(nil)
 		return err
 	}
-	if c.goAway && stream.err == nil {
-		// The streams a GOAWAY let through still encode trailers, so the
-		// block goes out like a canceled stream's.
+	if c.goAway && stream.err == nil && c.nextStreamID > c.goAwayLastStreamID {
+		// The peer won't process a stream past the one its GOAWAY names, so
+		// the request can go to another connection. The streams the GOAWAY
+		// let through still encode trailers, so the block goes out like a
+		// canceled stream's. A stream within the GOAWAY's range is one the
+		// peer may process, with its END_STREAM before any reset, as during
+		// a graceful shutdown that names every stream first: it is committed
+		// like any other, and how it ends is what the peer says of it.
 		c.failStreamLocked(stream, ErrConnectionDraining, failureConnection)
 	}
 	streamID := c.nextStreamID
