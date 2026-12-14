@@ -125,8 +125,10 @@ type ClientConfig struct {
 	// the connection for this long. Zero disables the health check.
 	ReadIdleTimeout time.Duration
 
-	// PingTimeout bounds how long a health-check PING may stay unanswered
-	// before the connection is torn down. Zero means 15 seconds.
+	// PingTimeout bounds how long the connection may stay silent after a
+	// health-check PING before it is torn down. Any frame from the server in
+	// that time shows the connection alive, not only the PING's
+	// acknowledgment. Zero means 15 seconds.
 	PingTimeout time.Duration
 
 	// WriteByteTimeout bounds each write to the connection, of at most two
@@ -282,7 +284,12 @@ func isTypedNil(value any) bool {
 // disabled.
 type ServerConfig struct {
 	// MaxConcurrentStreams advertises SETTINGS_MAX_CONCURRENT_STREAMS: the
-	// request streams one client connection may have in flight. Zero means 250.
+	// request streams one client connection may have in flight. It also
+	// bounds what runs for a connection's streams at once, since a stream
+	// the client resets stops counting on the wire while its handler, the
+	// reading of its response body stream or its SetBodyStreamWriter writer
+	// may go on: requests past the bound wait for one of those to return.
+	// Zero means 250.
 	MaxConcurrentStreams uint32
 
 	// MaxHeaderListSize advertises SETTINGS_MAX_HEADER_LIST_SIZE: the maximum
@@ -309,7 +316,8 @@ type ServerConfig struct {
 	// MaxRapidResetsPerSecond caps peer RST_STREAM frames plus RST_STREAM
 	// responses induced by invalid peer input per second before the connection
 	// is closed with ENHANCE_YOUR_CALM, mitigating rapid-cancellation and
-	// reset-oracle attacks. Zero means 1000.
+	// reset-oracle attacks. A peer's RST_STREAM for a stream the server has
+	// reset already isn't counted again. Zero means 1000.
 	MaxRapidResetsPerSecond uint32
 
 	// MaxUploadBufferPerConnection is the connection-level flow-control
@@ -336,6 +344,8 @@ type ServerConfig struct {
 	// acknowledge the shutdown PING. A peer that never sent its SETTINGS is
 	// closed without the PING. Zero falls back to Server.IdleTimeout, then
 	// to Server.ReadTimeout; if all are zero, idle connections are kept open.
+	// On a cleartext listener a connection's first bytes, which tell HTTP/2
+	// from HTTP/1, are read under Server.ReadTimeout and not under this.
 	IdleTimeout time.Duration
 
 	// PingTimeout bounds how long a shutdown PING may stay unanswered before

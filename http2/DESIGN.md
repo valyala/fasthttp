@@ -17,6 +17,17 @@ The other goroutines per connection are:
   owner
 - one worker goroutine per active stream to run the handler; workers are
   reused between streams
+- one goroutine per streamed response body, the pump, which reads the body
+  stream and hands its chunks to the owner
+
+The application's code runs on the workers and the pumps, and on goroutines
+of its own where it has to outlive a stream: a `SetBodyStreamWriter` writer,
+and the closing of a request's user values once its stream is over. Two
+things run on the owner, which serves nothing else of the connection
+meanwhile, so they must not block: `Server.HeaderReceived`, which decides how
+a stream's body is read before any worker has the stream, and the `Close` of
+a body stream that a response without a body drops, a HEAD request's or a
+204's, whose failure fails the stream as it fails the HTTP/1 response.
 
 Response scheduling uses RFC 9218 urgency. Within the same urgency,
 non-incremental responses are sent one at a time in stream ID order and
@@ -60,6 +71,23 @@ the connection write slot. Results:
 Request timeouts reset only their own stream. A producer parked on a full
 write queue is bounded by `WriteByteTimeout` instead of its request deadline:
 abandoning a partly queued frame would fail the connection.
+
+A GOAWAY that arrives while a request's header block is being encoded finds
+that block owed to the peer, for the HPACK state it changed. A stream the
+GOAWAY still covers, as the first GOAWAY of a graceful shutdown covers every
+stream, is committed like any other. One past it is sent and reset, and
+reported as a request the connection didn't take.
+
+`Do` sends the whole request before it reads the response, as it does over
+HTTP/1. With a streamed response body, a server that answers while it reads
+a large upload can fill the response's flow-control window before the upload
+is done: the caller, who would read the response, is still inside `Do`, and
+neither side moves until `HostClient.WriteTimeout` or the request's deadline
+ends it. An exchange in which both directions flow at once is what
+`OpenStream` is for. Once an exchange is over, by its deadline, a reset or a
+response that came first, a request body read from a `net.Conn` or an
+`io.PipeReader` is closed under the Read it may be waiting in; any other
+reader returns by itself.
 
 ## Dependencies
 
@@ -172,9 +200,14 @@ header list size, cached header strings, push depth (fixed at one level), pendin
 updates, closed-stream tombstones. More than 1000 peer or peer-induced
 RST_STREAM/s, or a CONTINUATION run longer than 64 frames, closes the
 connection with `ENHANCE_YOUR_CALM`. `SETTINGS_MAX_CONCURRENT_STREAMS` counts
-streams open on the wire; a stream the peer reset keeps its handler, and the
-same number bounds the handlers running at once, with later ones queued in
-order. Refusals for capacity don't count as rapid resets.
+streams open on the wire. A reset by the peer frees a stream's place there
+and ends nothing that runs for it, so the same number also bounds what runs
+for streams at once, with later handlers queued in order: a handler, then the
+pump of its response body, whose reader may stay blocked, then whatever still
+uses the request's context when the stream is over, a `SetBodyStreamWriter`
+writer that hasn't returned or the closing of its user values. Refusals for
+capacity don't count as rapid resets, and neither do the peer's resets of
+streams the server has reset already.
 
 `MaxRequestBodySize` applies to buffered bodies: a request over it is
 answered through `ErrorHandler` with `ErrBodyTooLarge` before the handler, as
@@ -264,8 +297,12 @@ no more at a time than the writer takes. The header block isn't under the
 deadline: once encoded it is owed to the peer, and a response that is nothing
 else, a HEAD request's, has none. The socket write itself is bounded by
 `WriteByteTimeout`. A stream a registered `StreamHandler` took over has no
-response timer. The fixed HTTP/2 client preface has its own 10-second fallback
-when all server read/idle timeouts are zero.
+response timer. On a connection known to be HTTP/2, by ALPN or after an h2c
+Upgrade, the client preface has its own 10-second fallback when all server
+read/idle timeouts are zero. A cleartext listener tells HTTP/2 from HTTP/1 by
+a connection's first bytes, which the server reads under `Server.ReadTimeout`
+like the start of an HTTP/1 request: with that zero, a peer that sends part
+of the preface and stops is kept as one that sends part of a request line is.
 
 A fully handshaken idle HTTP/2 connection still retains frame, HPACK, read, and
 write state and is materially larger than an idle HTTP/1 connection. Deployments
@@ -281,6 +318,21 @@ forced shutdown) go through one finalizer owned by the connection. A stream
 returns to the pool only after the handler and the response pump have
 finished and the wire state is terminal; a stream whose job set a timeout
 response and may still be using its RequestCtx stays out of the pool.
+
+The finalizer gives the stream's RequestCtx back through
+`ProtocolServerContext.ReleaseRequestCtx`, and what becomes of it is decided
+there, by who may still use it:
+
+- nobody: it is reset and pooled. That includes a response body stream the
+  server dropped unread or stopped reading, once its pump has returned.
+- a handler that timed out and still runs: what the context holds, its user
+  values, multipart files and body streams, is released by whichever of the
+  server and that handler is done with it last, as the server releases an
+  HTTP/1 request's. The finalizer doesn't look at its response, which the
+  handler may be setting.
+- a `SetBodyStreamWriter` writer that hasn't returned, or user values to
+  close: the context is released on that goroutine, and counts toward the
+  bound on jobs until it is.
 
 An accepted `StreamConn` closes in order on the server: END_STREAM, then
 RST_STREAM(NO_ERROR) once the StreamHandler has returned, for a peer that
