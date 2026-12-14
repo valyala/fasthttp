@@ -129,17 +129,30 @@ func TestLBClientAddRemoveBeforeFirstRequest(t *testing.T) {
 	t.Run("RemoveClients", func(t *testing.T) {
 		t.Parallel()
 
+		var req Request
+		var resp Response
 		removed := &mockBalancingClient{err: errors.New("request sent to the removed client")}
-		lbc := &LBClient{Clients: []BalancingClient{removed, &mockBalancingClient{}}}
+		healthCheckCalls := 0
+		lbc := &LBClient{
+			Clients: []BalancingClient{removed, &mockBalancingClient{}},
+			HealthCheck: func(hcReq *Request, hcResp *Response, err error) bool {
+				healthCheckCalls++
+				if hcReq != &req || hcResp != &resp || err != nil {
+					t.Errorf("unexpected HealthCheck args: req=%p resp=%p err=%v", hcReq, hcResp, err)
+				}
+				return err == nil
+			},
+		}
 
 		if n := lbc.RemoveClients(func(c BalancingClient) bool { return c == removed }); n != 1 {
 			t.Errorf("unexpected client count after removal: %d. Expecting 1", n)
 		}
 
-		var req Request
-		var resp Response
 		if err := lbc.DoDeadline(&req, &resp, time.Now().Add(time.Second)); err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		if healthCheckCalls != 1 {
+			t.Fatalf("unexpected HealthCheck call count: %d. Expecting 1", healthCheckCalls)
 		}
 	})
 

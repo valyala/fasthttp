@@ -26,6 +26,10 @@ type BalancingClient interface {
 //     hybrid technique.
 //   - Dynamically decreases load on unhealthy clients.
 //
+// Clients and HealthCheck must be set before calling any LBClient methods.
+// Calling any method with an empty Clients panics, and setting HealthCheck
+// afterwards does not apply to Clients.
+//
 // It is forbidden copying LBClient instances. Create new instances instead.
 //
 // It is safe calling LBClient methods from concurrently running goroutines.
