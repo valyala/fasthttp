@@ -123,8 +123,16 @@ var (
 //   - CompressBrotliBestCompression
 //   - CompressBrotliDefaultCompression
 func AppendBrotliBytesLevel(dst, src []byte, level int) []byte {
+	return appendBrotliBytesLevel(dst, src, level, false)
+}
+
+// appendBrotliBytesLevel is AppendBrotliBytesLevel, except that with inline
+// set it compresses on the calling goroutine while an inline slot is free.
+func appendBrotliBytesLevel(dst, src []byte, level int, inline bool) []byte {
 	w := &byteSliceWriter{b: dst}
-	WriteBrotliLevel(w, src, level) //nolint:errcheck
+	if !inline || !inlineCompressSlots.run(writeBrotliNow, w, src, level) {
+		WriteBrotliLevel(w, src, level) //nolint:errcheck
+	}
 	return w.b
 }
 
@@ -174,11 +182,17 @@ func stacklessWriteBrotli(ctx any) {
 
 func nonblockingWriteBrotli(ctxv any) {
 	ctx := ctxv.(*compressCtx) //nolint:forcetypeassert
-	zw := acquireRealBrotliWriter(ctx.w, ctx.level)
+	writeBrotliNow(ctx.w, ctx.p, ctx.level)
+}
 
-	zw.Write(ctx.p) //nolint:errcheck // no way to handle this error anyway
+// writeBrotliNow brotlies p to w, which must not block, on the calling
+// goroutine.
+func writeBrotliNow(w io.Writer, p []byte, level int) {
+	zw := acquireRealBrotliWriter(w, level)
 
-	releaseRealBrotliWriter(zw, ctx.level)
+	zw.Write(p) //nolint:errcheck // no way to handle this error anyway
+
+	releaseRealBrotliWriter(zw, level)
 }
 
 // WriteBrotli writes brotlied p to w and returns the number of compressed
