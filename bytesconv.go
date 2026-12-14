@@ -18,32 +18,29 @@ import (
 
 // AppendHTMLEscape appends html-escaped s to dst and returns the extended dst.
 func AppendHTMLEscape(dst []byte, s string) []byte {
-	var (
-		prev int
-		sub  string
-	)
-
-	for i, n := 0, len(s); i < n; i++ {
-		sub = ""
-		switch s[i] {
-		case '&':
-			sub = "&amp;"
-		case '<':
-			sub = "&lt;"
-		case '>':
-			sub = "&gt;"
-		case '"':
-			sub = "&#34;" // "&#34;" is shorter than "&quot;".
-		case '\'':
-			sub = "&#39;" // "&#39;" is shorter than "&apos;" and apos was not in HTML until HTML5.
+	prev := 0
+	for i := 0; i < len(s); i++ {
+		n := htmlEscapeIndex[s[i]]
+		if n == 0 {
+			continue
 		}
-		if sub != "" {
-			dst = append(dst, s[prev:i]...)
-			dst = append(dst, sub...)
-			prev = i + 1
-		}
+		dst = append(dst, s[prev:i]...)
+		dst = append(dst, htmlEscapes[n]...)
+		prev = i + 1
 	}
 	return append(dst, s[prev:]...)
+}
+
+// htmlEscapeIndex maps each byte that AppendHTMLEscape replaces
+// to its replacement in htmlEscapes.
+var htmlEscapeIndex = [256]uint8{'&': 1, '<': 2, '>': 3, '"': 4, '\'': 5}
+
+var htmlEscapes = [...]string{
+	1: "&amp;",
+	2: "&lt;",
+	3: "&gt;",
+	4: "&#34;", // "&#34;" is shorter than "&quot;".
+	5: "&#39;", // "&#39;" is shorter than "&apos;" and apos was not in HTML until HTML5.
 }
 
 // AppendHTMLEscapeBytes appends html-escaped s to dst and returns
