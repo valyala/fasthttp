@@ -51,6 +51,7 @@ func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) e
 	// A raw fragment ends the path or query in fasthttp. ParseRequestURI
 	// would treat it as part of the resource passed to the handler.
 	target, _, _ := strings.Cut(strRequestURI, "#")
+	authorityForm := false
 	switch {
 	case strings.HasPrefix(target, "//") && len(ctx.Request.Header.Host()) == 0:
 		// Without a Host header fasthttp resolves a network-path reference.
@@ -61,12 +62,20 @@ func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) e
 		path, _, _ := strings.Cut(target, "?")
 		if strings.Contains(path, "/") {
 			target = "/" + target
+		} else {
+			// An authority-form target ("example.com:443") is not a URL.
+			// Like net/http, parse it as the authority of one.
+			authorityForm = true
+			target = "http://" + target
 		}
 	}
 
 	rURL, err := url.ParseRequestURI(target)
 	if err != nil {
 		return err
+	}
+	if authorityForm {
+		rURL.Scheme = ""
 	}
 
 	// Reuse the header map and transfer encoding storage, but discard parsed
@@ -91,7 +100,12 @@ func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) e
 	r.ContentLength = int64(len(body))
 	r.Close = ctx.Request.ConnectionClose()
 	r.RemoteAddr = ctx.RemoteAddr().String()
-	r.Host = copyString(ctx.Host())
+	if authorityForm && rURL.Host != "" {
+		// Like net/http, take the host of a CONNECT tunnel from its target.
+		r.Host = rURL.Host
+	} else {
+		r.Host = copyString(ctx.Host())
+	}
 	r.TLS = ctx.TLSConnectionState()
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.URL = rURL
