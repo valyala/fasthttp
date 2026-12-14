@@ -30,10 +30,17 @@ outgoing burst.
 
 - The reader uses a buffered reader and marks each event if the next frame is
   already in the buffer, so the owner knows more input is coming.
-- The owner counts started handlers and delays the flush while their
-  completions keep arriving. The wait is bounded by 1ms of silence. Streams
-  written off by the timeout are tagged with a generation counter so their
-  late completions don't extend the next batch's wait.
+- The owner counts started handlers and delays the flush until they have
+  reported back, for 1ms at most. The wait is for a burst of fast handlers:
+  what the connection receives meanwhile doesn't extend it, so a finished
+  response is never held longer than that. The handlers still running at the
+  deadline are written off, tagged by a generation counter.
+- A written-off handler's response goes out when the handler returns, without
+  waiting for the handlers started since; those are written off with it. The
+  same goes for a chunk or the end of a streamed response, and for an
+  informational response, once the batch their stream started in is over. On
+  a connection whose handlers outlast the wait, every response is therefore
+  flushed as soon as it is ready.
 - A batch is capped at 64 events. Larger batches benchmarked slower.
 - The write loop collects all batches queued during the previous syscall and
   writes them with a single syscall.

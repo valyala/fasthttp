@@ -240,14 +240,20 @@ type serverConn struct {
 	// openStreams counts client streams open on the wire, the quantity
 	// SETTINGS_MAX_CONCURRENT_STREAMS bounds; runningJobs and jobQueue bound
 	// the workers, as a stream the peer reset keeps its job.
-	openStreams     uint32
-	runningJobs     uint32
-	jobQueue        []*serverStream
-	jobQueueHead    int
-	flushQueue      []uint32
-	flushBuckets    [maxUrgency + 1][]uint32
+	openStreams  uint32
+	runningJobs  uint32
+	jobQueue     []*serverStream
+	jobQueueHead int
+	flushQueue   []uint32
+	flushBuckets [maxUrgency + 1][]uint32
+	// pendingHandlers counts the handlers a flush waits for: those started
+	// since the last write-off that haven't reported back. handlerGen tells
+	// them from the written-off ones, whose completions set flushSoon: output
+	// is buffered that the pending handlers will add nothing to, so the flush
+	// stops waiting for them.
 	pendingHandlers int
 	handlerGen      uint32
+	flushSoon       bool
 	cycleTime       time.Time
 	// idleSince is when the last stream closed; idleRearm asks the event
 	// loop to measure the idle timeout from it. lastWorkerReap bounds how
@@ -585,20 +591,20 @@ func (c *serverConn) eventLoop() error {
 			}
 		}
 		// One burst becomes one write. Dry channels don't end the batch while
-		// frames are buffered or started handlers haven't reported back.
-		coalesceProgress := false
+		// frames are buffered or started handlers haven't reported back. That
+		// wait is for a burst of fast handlers: it ends at a deadline nothing
+		// in the batch moves, and at once when a response is ready that the
+		// pending handlers have no part in.
 	drain:
 		for range maxCoalescedEvents {
 			select {
 			case event := <-c.events:
 				expectMore = event.morePending
-				coalesceProgress = true
 				if closeConnection, err := c.handleIncomingEvent(&event); closeConnection {
 					return err
 				}
 				continue
 			case command := <-c.commands:
-				coalesceProgress = true
 				if err := c.processCommand(&command); err != nil {
 					return c.failCommand(err)
 				}
@@ -606,14 +612,13 @@ func (c *serverConn) eventLoop() error {
 			case <-c.creditWake:
 				// Credit joins the batch so its WINDOW_UPDATE goes out with
 				// this flush.
-				coalesceProgress = true
 				if err := c.applyQueuedCredit(); err != nil {
 					return c.failCommand(err)
 				}
 				continue
 			default:
 			}
-			if !expectMore && c.pendingHandlers == 0 {
+			if !expectMore && (c.pendingHandlers == 0 || c.flushSoon) {
 				break
 			}
 			if !coalesceArmed {
@@ -623,43 +628,37 @@ func (c *serverConn) eventLoop() error {
 					coalesceTimer.Reset(flushCoalesceTimeout)
 				}
 				coalesceArmed = true
-				coalesceProgress = false
 			}
 			select {
 			case event := <-c.events:
 				expectMore = event.morePending
-				coalesceProgress = true
 				if closeConnection, err := c.handleIncomingEvent(&event); closeConnection {
 					return err
 				}
 			case command := <-c.commands:
-				coalesceProgress = true
 				if err := c.processCommand(&command); err != nil {
 					return c.failCommand(err)
 				}
 			case <-c.creditWake:
-				coalesceProgress = true
 				if err := c.applyQueuedCredit(); err != nil {
 					return c.failCommand(err)
 				}
 			case <-coalesceTimer.C:
-				// The timer bounds silence, not the batch: handlers that keep
-				// reporting back extend it, and a silent interval writes off
-				// the stragglers so they don't delay later flushes.
-				if coalesceProgress {
-					coalesceProgress = false
-					coalesceTimer.Reset(flushCoalesceTimeout)
-					continue
-				}
-				c.pendingHandlers = 0
-				c.handlerGen++
+				// The timer bounds the wait, not a silence: what the batch
+				// goes on to receive doesn't extend it, or steady traffic
+				// would hold a finished response for as long as it lasts.
 				coalesceArmed = false
+				c.writeOffPendingHandlers()
 				break drain
 			}
 		}
 		if coalesceArmed {
 			coalesceTimer.Stop()
 			coalesceArmed = false
+		}
+		if c.flushSoon {
+			c.flushSoon = false
+			c.writeOffPendingHandlers()
 		}
 		if err := c.flushResponses(); err != nil {
 			return err
@@ -2222,10 +2221,35 @@ func (c *serverConn) prunePriorityUpdates() {
 	}
 }
 
+// writeOffPendingHandlers stops the flush from waiting for the handlers that
+// haven't reported back. They proved slow, or a response is going out without
+// them: either way their own responses go out as they complete.
+func (c *serverConn) writeOffPendingHandlers() {
+	if c.pendingHandlers == 0 {
+		return
+	}
+	c.pendingHandlers = 0
+	c.handlerGen++
+}
+
+// streamedOutput records output a stream produces apart from its handler's
+// return: a chunk or the end of a streamed body, an informational response.
+// The flush waits for the batch that stream's handler started in, and for no
+// later one.
+func (c *serverConn) streamedOutput(stream *serverStream) {
+	if stream.handlerGen != c.handlerGen {
+		c.flushSoon = true
+	}
+}
+
 func (c *serverConn) processCommand(command *serverCommand) error {
-	if (command.kind == serverCommandHandlerDone || command.kind == serverCommandJobDone) &&
-		command.generation == c.handlerGen && c.pendingHandlers > 0 {
-		c.pendingHandlers--
+	if command.kind == serverCommandHandlerDone || command.kind == serverCommandJobDone {
+		if command.generation == c.handlerGen && c.pendingHandlers > 0 {
+			c.pendingHandlers--
+		} else {
+			// A written-off handler's response waits for nobody.
+			c.flushSoon = true
+		}
 	}
 	// A write its StreamConn already cut reports the cut whatever became of
 	// the stream.
@@ -2275,6 +2299,7 @@ func (c *serverConn) processCommand(command *serverCommand) error {
 		}
 		err = c.writeHeaderBlock(stream.id, false, block)
 		command.result <- err
+		c.streamedOutput(stream)
 		return err
 	case serverCommandResponseData:
 		if stream.isReset || stream.localClosed {
@@ -2300,6 +2325,7 @@ func (c *serverConn) processCommand(command *serverCommand) error {
 		}
 		stream.responseBytes += int64(len(command.data))
 		c.queueFlush(stream)
+		c.streamedOutput(stream)
 		return nil
 	case serverCommandResponseEOF:
 		if stream.isReset || stream.localClosed {
@@ -2319,6 +2345,7 @@ func (c *serverConn) processCommand(command *serverCommand) error {
 		}
 		stream.responseEOF = true
 		c.queueFlush(stream)
+		c.streamedOutput(stream)
 		if stream.pendingData == nil {
 			command.result <- nil
 		} else {
@@ -2338,6 +2365,7 @@ func (c *serverConn) processCommand(command *serverCommand) error {
 		}
 		stream.responseEOF = true
 		c.queueFlush(stream)
+		c.streamedOutput(stream)
 		return nil
 	case serverCommandPush:
 		err := c.handlePush(stream, command.target, command.pushOpts)

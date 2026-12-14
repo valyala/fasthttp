@@ -44,8 +44,8 @@ const defaultPingTimeout = 15 * time.Second
 // server's read and idle timeouts are zero.
 const defaultPrefaceTimeout = 10 * time.Second
 
-// flushCoalesceTimeout is the silence that ends a flush's wait for the
-// handlers started in its batch.
+// flushCoalesceTimeout bounds a flush's wait for the handlers started in its
+// batch, and with it the time a finished response is held back.
 const flushCoalesceTimeout = time.Millisecond
 
 // ClientMode selects how an HTTP/2 transport negotiates a connection.
