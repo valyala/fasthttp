@@ -310,6 +310,124 @@ func TestUpgradeH2C(t *testing.T) {
 	}
 }
 
+// The upgraded request's body is one the connection buffers: it counts
+// against MaxBufferedRequestBodyPerConnection while its handler runs, so a
+// later stream can't buffer the whole budget on top of it.
+func TestUpgradedRequestBodyCountsAsBuffered(t *testing.T) {
+	const budget = 60000
+	release := make(chan struct{})
+	entered := make(chan string, 2)
+	server := &fasthttp.Server{
+		Handler: func(ctx *fasthttp.RequestCtx) {
+			entered <- string(ctx.Path())
+			select {
+			case <-release:
+			case <-time.After(10 * time.Second):
+			}
+		},
+	}
+	if err := ConfigureServer(server, ServerConfig{
+		EnableUpgrade:                       true,
+		MaxBufferedRequestBodyPerConnection: budget,
+	}); err != nil {
+		t.Fatalf("ConfigureServer() error: %v", err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listening: %v", err)
+	}
+	go server.Serve(listener) //nolint:errcheck
+	defer listener.Close()
+	defer close(release)
+
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dialing: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	fmt.Fprintf(conn, "POST /up HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n"+
+		"Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: %s\r\n\r\n%s",
+		budget/2, h2SettingsHeader, strings.Repeat("a", budget/2))
+	reader := bufio.NewReader(conn)
+	if response := readHTTP1Response(t, reader); !strings.HasPrefix(response, "HTTP/1.1 101 ") {
+		t.Fatalf("upgrade response = %q, want 101", response)
+	}
+	if _, err := io.WriteString(conn, clientPreface); err != nil {
+		t.Fatalf("writing preface: %v", err)
+	}
+	framer := xhttp2.NewFramer(conn, reader)
+	if err := framer.WriteSettings(); err != nil {
+		t.Fatalf("writing settings: %v", err)
+	}
+	if path := <-entered; path != "/up" {
+		t.Fatalf("the first handler serves %q, want the upgraded request", path)
+	}
+
+	// With half of the budget taken, a body of the whole budget doesn't fit.
+	var block bytes.Buffer
+	encoder := hpack.NewEncoder(&block)
+	for _, field := range [][2]string{
+		{":method", "POST"}, {":scheme", "http"}, {":authority", "example.com"}, {":path", "/second"},
+	} {
+		_ = encoder.WriteField(hpack.HeaderField{Name: field[0], Value: field[1]})
+	}
+	if err := framer.WriteHeaders(xhttp2.HeadersFrameParam{StreamID: 3, BlockFragment: block.Bytes(), EndHeaders: true}); err != nil {
+		t.Fatalf("writing headers: %v", err)
+	}
+	for body := bytes.Repeat([]byte{'b'}, budget); len(body) > 0; {
+		n := min(len(body), 16384)
+		if err := framer.WriteData(3, n == len(body), body[:n]); err != nil {
+			break // The server may have reset the stream and gone on.
+		}
+		body = body[n:]
+	}
+	for {
+		frame, err := framer.ReadFrame()
+		if err != nil {
+			select {
+			case path := <-entered:
+				t.Fatalf("the handler of %q runs with both bodies buffered", path)
+			default:
+			}
+			t.Fatalf("reading frames: %v", err)
+		}
+		switch frame := frame.(type) {
+		case *xhttp2.SettingsFrame:
+			if !frame.IsAck() {
+				_ = framer.WriteSettingsAck()
+			}
+		case *xhttp2.RSTStreamFrame:
+			if frame.StreamID != 3 || frame.ErrCode != xhttp2.ErrCodeEnhanceYourCalm {
+				t.Fatalf("stream %d was reset with %v, want stream 3 with ENHANCE_YOUR_CALM", frame.StreamID, frame.ErrCode)
+			}
+			return
+		}
+	}
+}
+
+// A request whose body is larger than the connection may buffer isn't
+// upgraded: it is served as the HTTP/1 request it is.
+func TestUpgradeH2CBodyOverBufferedBudgetServesHTTP1(t *testing.T) {
+	const budget = 1000
+	listener := upgradeTestServerConfig(t, &ServerConfig{EnableUpgrade: true, MaxBufferedRequestBodyPerConnection: budget})
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dialing: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	fmt.Fprintf(conn, "POST /plain HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n"+
+		"Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: %s\r\n\r\n%s",
+		budget+1, h2SettingsHeader, strings.Repeat("a", budget+1))
+	response := readHTTP1Response(t, bufio.NewReader(conn))
+	if !strings.HasPrefix(response, "HTTP/1.1 200 ") {
+		t.Fatalf("response = %q, want plain HTTP/1 200", response)
+	}
+}
+
 func TestUpgradeH2CInvalidSettingsServesHTTP1(t *testing.T) {
 	listener := upgradeTestServer(t)
 	conn, err := net.Dial("tcp", listener.Addr().String())

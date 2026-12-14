@@ -26,7 +26,8 @@ type serverUpgrade struct {
 
 // UpgradeConn serves an h2c Upgrade (RFC 7540, Section 3.2). A malformed
 // HTTP2-Settings header declines the upgrade and the request is served as
-// HTTP/1.
+// HTTP/1. So does a body larger than the connection may buffer for its
+// requests, which the request would bring along as stream 1.
 func (h *serverHandler) UpgradeConn(
 	ctx *fasthttp.ProtocolServerContext,
 	c net.Conn,
@@ -34,7 +35,7 @@ func (h *serverHandler) UpgradeConn(
 	config fasthttp.RequestConfig,
 ) (bool, error) {
 	settings, ok := upgradeSettings(upgraded)
-	if !ok {
+	if !ok || len(upgraded.Body()) > int(h.config.maxBufferedRequestBody) {
 		return false, nil
 	}
 	conn := newServerConn(ctx, c, &h.config)
@@ -93,6 +94,11 @@ func (c *serverConn) bootstrapUpgradedStream(request *fasthttp.Request, config f
 	requestCtx := c.protocolContext.AcquireRequestCtx(c.conn, stream)
 	stream.request = requestCtx
 	request.CopyTo(&requestCtx.Request)
+	// The stream holds its body like one buffered from DATA frames, and the
+	// original, which outlives the connection's streams, has no use for its own.
+	stream.bufferedBytes = int64(len(requestCtx.Request.Body()))
+	c.bufferedRequestBytes += stream.bufferedBytes
+	request.ResetBody()
 	requestCtx.Request.Header.SetProtocol(protocolName)
 	requestCtx.Request.Header.Del(fasthttp.HeaderConnection)
 	requestCtx.Request.Header.Del(fasthttp.HeaderUpgrade)
