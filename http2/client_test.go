@@ -5931,6 +5931,42 @@ func TestClientRequestEncodingMatchesHTTP1(t *testing.T) {
 	}
 }
 
+// An Authorization set on the request is the one sent, not the URL's
+// credentials, however its name is spelled: on the wire it is the same field.
+func TestClientURLCredentialsKeepAuthorizationOfAnyCase(t *testing.T) {
+	ln := listenPeer(t)
+	hc, _ := newPeerClient(t, ln, &ClientConfig{})
+	addr := ln.Addr().String()
+
+	done := make(chan error, 1)
+	go func() {
+		req := fasthttp.AcquireRequest()
+		resp := fasthttp.AcquireResponse()
+		defer fasthttp.ReleaseRequest(req)
+		defer fasthttp.ReleaseResponse(resp)
+		req.Header.DisableNormalizing()
+		req.SetRequestURI("http://user:pass@" + addr + "/secret")
+		req.Header.Set("authorization", "Bearer token")
+		done <- hc.Do(req, resp)
+	}()
+
+	peer := acceptPeer(t, ln)
+	request := peer.nextHeaders()
+	var got []string
+	for _, field := range request.fields {
+		if field.Name == "authorization" {
+			got = append(got, field.Value)
+		}
+	}
+	peer.writeHeaders(request.streamID, true, ":status", "200")
+	if err := waitResultOf(t, done); err != nil {
+		t.Fatalf("Do() error: %v", err)
+	}
+	if len(got) != 1 || got[0] != "Bearer token" {
+		t.Fatalf("the peer received authorization %q, want the one that was set, %q", got, "Bearer token")
+	}
+}
+
 // Declared request trailers reach the server after buffered, streamed and
 // empty bodies, as they do over HTTP/1.
 func TestClientSendsRequestTrailers(t *testing.T) {

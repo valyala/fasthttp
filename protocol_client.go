@@ -1,7 +1,6 @@
 package fasthttp
 
 import (
-	"bytes"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -186,14 +185,16 @@ func (ctx *ProtocolClientContext) PrepareRequest(req *Request) (body, defaultCon
 // makes of the credentials in req's URL, and reports whether it applies. The
 // value goes on the wire without being stored in the header. It applies when
 // the URL has credentials and the header's first Authorization field, if it
-// has one, is empty; it is then the request's only Authorization field. Call
-// it after PrepareRequest.
+// has one, is empty; it is then the request's only Authorization field. The
+// field counts however its name is spelled, since a protocol that writes
+// names in one case has one Authorization field to send. Call it after
+// PrepareRequest.
 func (ctx *ProtocolClientContext) RequestAuthorization(req *Request, dst []byte) ([]byte, bool) {
 	if !req.parsedURI || len(req.uri.username) == 0 {
 		return dst, false
 	}
 	for i := range req.Header.h {
-		if bytes.Equal(req.Header.h[i].key, strAuthorization) {
+		if caseInsensitiveCompare(req.Header.h[i].key, strAuthorization) {
 			if len(req.Header.h[i].value) != 0 {
 				return dst, false
 			}
