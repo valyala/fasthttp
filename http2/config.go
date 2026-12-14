@@ -135,6 +135,9 @@ type ClientConfig struct {
 	// write buffers; one that doesn't complete in time tears the connection
 	// down. It also bounds how long a request waits for space in the
 	// connection's write queue, which a request deadline never cuts short.
+	// It is a limit on the connection, not a deadline for an upload:
+	// HostClient.WriteTimeout bounds one request's write phase, the reads of
+	// a body stream that can be closed under a Read included.
 	// Zero falls back to HostClient.WriteTimeout, then to 15 seconds.
 	WriteByteTimeout time.Duration
 

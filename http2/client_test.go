@@ -4801,7 +4801,7 @@ func TestClientRequestBodyCloseErrorReplacesQueuedResponse(t *testing.T) {
 			request := peer.nextHeaders()
 			peer.until(func(frame peerFrame) bool { return frame.typ == xhttp2.FrameData && frame.endStream })
 			peer.writeHeaders(request.streamID, tc.endStream, ":status", "200")
-			// The response is processed, and its result queued, before the ack.
+			// The response is processed before the ack, while Close is pending.
 			peer.sync()
 			close(release)
 			if err := waitResultOf(t, done); !errors.Is(err, errClose) {
@@ -6261,6 +6261,259 @@ func TestClientResponseTrailersMatchHTTP1WithoutNormalizing(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// observedUploadConn is a request body stream that tells of its Reads and
+// Closes, and can fail or hold up a Close.
+type observedUploadConn struct {
+	net.Conn
+
+	reading  chan struct{}
+	closing  chan struct{}
+	release  <-chan struct{}
+	closes   atomic.Int32
+	closeErr error
+}
+
+func (body *observedUploadConn) Read(buf []byte) (int, error) {
+	close(body.reading)
+	return body.Conn.Read(buf)
+}
+
+func (body *observedUploadConn) Close() error {
+	if body.closes.Add(1) == 1 {
+		_ = body.Conn.Close()
+		if body.release != nil {
+			close(body.closing)
+			<-body.release
+		}
+	}
+	return body.closeErr
+}
+
+// Once the last Read has returned, even a response that beats the sender
+// out of its final Flush cannot interrupt the producer's normal Close.
+func TestClientUploadCloseErrorAfterFinalData(t *testing.T) {
+	listener := listenPeer(t)
+	client, transport := newPeerClient(t, listener, &ClientConfig{})
+	reader, writer := net.Pipe()
+	defer writer.Close()
+	cause := errors.New("normal close failed")
+	body := &observedUploadConn{Conn: reader, reading: make(chan struct{}), closeErr: cause}
+	done := make(chan error, 1)
+	go func() {
+		var req fasthttp.Request
+		var resp fasthttp.Response
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.SetRequestURI("http://" + client.Addr + "/upload")
+		req.SetBodyStream(body, -1)
+		done <- client.Do(&req, &resp)
+	}()
+	peer := acceptPeer(t, listener)
+	request := peer.nextHeaders()
+	peer.sync()
+	conn := poolConns(transport, client)[0]
+	conn.writeSem <- struct{}{}
+	paused := &pauseAfterFlush{flushWriter: conn.bufferedWriter, queued: make(chan struct{}), resume: make(chan struct{})}
+	resume := sync.OnceFunc(func() { close(paused.resume) })
+	defer resume()
+	conn.bufferedWriter = paused
+	<-conn.writeSem
+	_ = writer.Close()
+	peer.until(func(frame peerFrame) bool {
+		return frame.typ == xhttp2.FrameData && frame.streamID == request.streamID && frame.endStream
+	})
+	peer.writeHeaders(request.streamID, true, ":status", "200")
+	waitUntil(t, "response received", func() bool {
+		conn.mu.Lock()
+		defer conn.mu.Unlock()
+		stream := conn.streams[request.streamID]
+		return stream == nil || stream.remoteClosed
+	})
+	resume()
+	if err := waitResultOf(t, done); !errors.Is(err, cause) {
+		t.Fatalf("Do returned %v after the entire upload, want %v", err, cause)
+	}
+}
+
+// A complete early response interrupts the upload, even if followed by a
+// reset. Do must join the one Close before returning the request to its owner.
+func TestClientUploadInterruptedReadClosesOnce(t *testing.T) {
+	listener := listenPeer(t)
+	client, _ := newPeerClient(t, listener, &ClientConfig{})
+	client.StreamResponseBody = true
+	reader, writer := net.Pipe()
+	defer writer.Close()
+	release := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	body := &observedUploadConn{
+		Conn: reader, reading: make(chan struct{}), closing: make(chan struct{}), release: release,
+		closeErr: errors.New("interrupted close"),
+	}
+	done := make(chan error, 1)
+	var req fasthttp.Request
+	var resp fasthttp.Response
+	go func() {
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.SetRequestURI("http://" + client.Addr + "/upload")
+		req.SetBodyStream(body, -1)
+		done <- client.Do(&req, &resp)
+	}()
+	peer := acceptPeer(t, listener)
+	request := peer.nextHeaders()
+	select {
+	case <-body.reading:
+	case <-time.After(time.Second):
+		t.Fatal("upload did not start")
+	}
+	peer.writeHeaders(request.streamID, true, ":status", "413")
+	select {
+	case <-body.closing:
+	case <-time.After(time.Second):
+		t.Fatal("upload Close did not start")
+	}
+	peer.write(func(framer *xhttp2.Framer) error {
+		return framer.WriteRSTStream(request.streamID, xhttp2.ErrCodeNo)
+	})
+	peer.sync()
+	select {
+	case err := <-done:
+		t.Fatalf("Do returned %v before Close returned", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	resume()
+	if err := waitResultOf(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode() != 413 || req.IsBodyStream() {
+		t.Fatalf("status = %d, request still has body stream = %v", resp.StatusCode(), req.IsBodyStream())
+	}
+	_ = resp.CloseBodyStream()
+	req.Reset()
+	if got := body.closes.Load(); got != 1 {
+		t.Fatalf("body Close called %d times, want 1", got)
+	}
+}
+
+// Streaming response headers alone aren't success. A failed upload must
+// fail Do and return unread connection credit even if no response was wanted.
+func TestClientUploadFailureAfterResponseHeaders(t *testing.T) {
+	for _, scenario := range []struct {
+		name    string
+		timeout time.Duration
+		want    error
+		ignore  bool
+	}{
+		{"request deadline", 500 * time.Millisecond, fasthttp.ErrTimeout, false},
+		{"producer failed", 0, errors.New("producer failed"), false},
+		{"no response object", 0, errors.New("producer failed"), true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			listener := listenPeer(t)
+			client, transport := newPeerClient(t, listener, &ClientConfig{})
+			client.StreamResponseBody = true
+			reader, writer := io.Pipe()
+			defer writer.Close()
+			done := make(chan error, 1)
+			var resp *fasthttp.Response
+			if !scenario.ignore {
+				resp = new(fasthttp.Response)
+			}
+			go func() {
+				var req fasthttp.Request
+				req.Header.SetMethod(fasthttp.MethodPost)
+				req.SetRequestURI("http://" + client.Addr + "/upload")
+				req.SetBodyStream(reader, -1)
+				if scenario.timeout > 0 {
+					done <- client.DoTimeout(&req, resp, scenario.timeout)
+				} else {
+					done <- client.Do(&req, resp)
+				}
+			}()
+			peer := acceptPeer(t, listener)
+			request := peer.nextHeaders()
+			peer.writeHeaders(request.streamID, false, ":status", "200")
+			peer.writeData(request.streamID, false, []byte("unread"))
+			peer.sync()
+			if scenario.timeout == 0 {
+				_ = writer.CloseWithError(scenario.want)
+			}
+			err := waitResultOf(t, done)
+			if !errors.Is(err, scenario.want) {
+				t.Fatalf("Do returned %v, want %v", err, scenario.want)
+			}
+			conn := poolConns(transport, client)[0]
+			conn.mu.Lock()
+			credit, active := conn.recv.window+conn.recv.pending, conn.activeStreams
+			conn.mu.Unlock()
+			if credit != int64(conn.config.connectionWindowSize) || active != 0 {
+				t.Fatalf("after failed upload: connection credit = %d, active streams = %d", credit, active)
+			}
+		})
+	}
+}
+
+// A peer reset while the fully sent upload is closing is the first failure.
+// A later Close error must not replace it, even after streaming headers.
+func TestClientUploadKeepsResetBeforeCloseError(t *testing.T) {
+	listener := listenPeer(t)
+	client, _ := newPeerClient(t, listener, &ClientConfig{})
+	client.StreamResponseBody = true
+	release := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	done := make(chan error, 1)
+	go func() {
+		var req fasthttp.Request
+		var resp fasthttp.Response
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.SetRequestURI("http://" + client.Addr + "/upload")
+		req.SetBodyStream(&closeFailingReader{Reader: strings.NewReader("data"), release: release, err: errors.New("close failed")}, 4)
+		done <- client.Do(&req, &resp)
+	}()
+	peer := acceptPeer(t, listener)
+	request := peer.nextHeaders()
+	peer.until(func(frame peerFrame) bool { return frame.typ == xhttp2.FrameData && frame.endStream })
+	peer.writeHeaders(request.streamID, false, ":status", "200")
+	peer.write(func(framer *xhttp2.Framer) error {
+		return framer.WriteRSTStream(request.streamID, xhttp2.ErrCodeCancel)
+	})
+	peer.sync()
+	resume()
+	err := waitResultOf(t, done)
+	if reset, ok := errors.AsType[*StreamError](err); !ok || reset.ErrCode != uint32(xhttp2.ErrCodeCancel) {
+		t.Fatalf("Do returned %v, want the peer's CANCEL", err)
+	}
+}
+
+// WriteTimeout includes a pipe producer's Read: no peer frame or caller
+// deadline should be needed to end an upload waiting for its producer.
+func TestClientWriteTimeoutInterruptsUploadRead(t *testing.T) {
+	listener := listenPeer(t)
+	client, _ := newPeerClient(t, listener, &ClientConfig{})
+	client.WriteTimeout = 150 * time.Millisecond
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	done := make(chan error, 1)
+	go func() {
+		var req fasthttp.Request
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.SetRequestURI("http://" + client.Addr + "/upload")
+		req.SetBodyStream(reader, -1)
+		done <- client.Do(&req, nil)
+	}()
+	peer := acceptPeer(t, listener)
+	request := peer.nextHeaders()
+	select {
+	case err := <-done:
+		if !errors.Is(err, fasthttp.ErrTimeout) {
+			t.Fatalf("Do returned %v, want timeout", err)
+		}
+	case <-time.After(5 * client.WriteTimeout):
+		peer.writeHeaders(request.streamID, true, ":status", "413")
+		t.Fatalf("Do blocked for five WriteTimeout periods; peer response unblocked it with %v", waitResultOf(t, done))
 	}
 }
 

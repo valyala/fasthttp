@@ -77,16 +77,29 @@ GOAWAY still covers, as the first GOAWAY of a graceful shutdown covers every
 stream, is committed like any other. One past it is sent and reset, and
 reported as a request the connection didn't take.
 
-`Do` sends the whole request before it reads the response, as it does over
-HTTP/1. With a streamed response body, a server that answers while it reads
-a large upload can fill the response's flow-control window before the upload
-is done: the caller, who would read the response, is still inside `Do`, and
-neither side moves until `HostClient.WriteTimeout` or the request's deadline
-ends it. An exchange in which both directions flow at once is what
-`OpenStream` is for. Once an exchange is over, by its deadline, a reset or a
-response that came first, a request body read from a `net.Conn` or an
-`io.PipeReader` is closed under the Read it may be waiting in; any other
-reader returns by itself.
+`Do` sends the whole request before it hands the response to its caller, as
+it does over HTTP/1. A response can arrive while the upload goes on, and its
+header block alone isn't success: with a streamed response body, `Do` returns
+once the upload and the `Close` of the request's body stream have settled,
+and a failure of either fails it. A response that is complete before the
+upload ends stops the rest of the upload and stands; a `Close` that fails
+after a body that went out whole fails `Do`, as it does over HTTP/1. The
+first error a stream ends with is the one `Do` returns.
+
+Since the caller reads a streamed response only after `Do` has returned, a
+server that answers while it reads a large upload can fill the response's
+flow-control window before the upload is done, and neither side moves until
+the write deadline or the request's deadline ends it. `Do` isn't full duplex.
+`OpenStream` gives both directions at once for an extended CONNECT; there is
+no equivalent for an ordinary request.
+
+`HostClient.WriteTimeout` is one deadline for a request's write phase: the
+waits for the write slot and for flow-control credit, and the Reads of the
+request's body stream. A Read that waits for its producer can only be ended
+if the stream allows a `Close` under it, as a `net.Conn` and an
+`io.PipeReader` do: the write deadline, the request's deadline, a reset or a
+response that came first closes such a stream, once, and `Do` waits for the
+`Close` to return. Any other reader returns by itself.
 
 ## Dependencies
 

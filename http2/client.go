@@ -169,7 +169,7 @@ const (
 	// StreamConn, a request that can't be prepared or encoded.
 	failureLocal failureKind = iota
 	// failureWriteTimeout is a write deadline passed waiting for the write
-	// slot or the peer's window.
+	// slot, the peer's window or an interruptible request body.
 	failureWriteTimeout
 	// failureReadTimeout is a read deadline passed before the response, or
 	// the rest of it, arrived.
@@ -204,17 +204,19 @@ type clientStream struct {
 	informationalResponses uint8
 	bodyDone               bool
 	isOpenStream           bool
-	// bodyCloser is the request's body stream while it is read, when its
-	// Close may be called during a Read; bodyInterrupted records that the
-	// end of the exchange closed it.
-	bodyCloser      io.Closer
-	bodyInterrupted bool
+	// uploadPending lasts through the sender's Close, past localClosed.
+	// Only an interruptible Read sets readingBody. Taking it over leaves
+	// bodyCloseDone for the sender to join before giving req back.
+	uploadPending       bool
+	readingBody         bool
+	bodyCloseDone       chan struct{}
+	callerWriteDeadline bool
 	// callerClosed marks an OpenStream stream its caller closed: data the
 	// peer still sends resets it.
 	callerClosed bool
 	isStreaming  bool
-	// Snapshots: with a streaming response body Do returns at the headers,
-	// after which the caller owns req again and may release it.
+	// Snapshots: with a streaming response body Do can return after the
+	// upload and response headers, when the caller owns req again.
 	isHead        bool
 	isConnect     bool
 	hasBodyStream bool
@@ -529,20 +531,10 @@ func (c *clientConn) roundTrip(
 	// Read before the stream is registered: processResponseHeaders clears it
 	// for a bodyless status.
 	streaming := stream.isStreaming
-	writeDeadline, callerWriteDeadline := phaseDeadline(deadline, ctx.WriteTimeout())
-	if err := c.sendRequest(ctx, stream, writeDeadline); err != nil {
-		if closeErr, ok := errors.AsType[*requestBodyCloseError](err); ok {
-			c.failRequestBodyClose(stream, closeErr.err)
-		} else {
-			// ErrTimeout here is the write deadline passing at the slot or
-			// the peer's window: WriteTimeout's, or the caller's own.
-			// Anything else is the request's own.
-			kind := failureLocal
-			if errors.Is(err, fasthttp.ErrTimeout) && !callerWriteDeadline {
-				kind = failureWriteTimeout
-			}
-			c.cancelStream(stream, err, kind)
-		}
+	var writeDeadline time.Time
+	writeDeadline, stream.callerWriteDeadline = phaseDeadline(deadline, ctx.WriteTimeout())
+	if err := c.sendRequest(ctx, stream, writeDeadline); err != nil || stream.uploadPending {
+		c.finishRequestSend(stream, err)
 	}
 	readDeadline, callerReadDeadline := phaseDeadline(deadline, ctx.ReadTimeout())
 	timeoutKind := failureReadTimeout
@@ -579,15 +571,45 @@ func (c *clientConn) sendRequest(
 	var reader io.Reader
 	if stream.hasBodyStream {
 		// Bounded to the declared length with Request.Write's rules; the
-		// stream itself is closed by writeRequest.
+		// stream itself is closed by finishRequestSend or its interrupter.
 		reader = ctx.RequestBodyReader(stream.req)
-		if raw := stream.req.BodyStream(); canCloseDuringRead(raw) {
-			c.mu.Lock()
-			stream.bodyCloser, _ = raw.(io.Closer)
-			c.mu.Unlock()
-		}
 	}
 	return c.writeRequest(stream, body, wire, reader, false, deadline)
+}
+
+// finishRequestSend settles a send error before closing the producer. A
+// complete response stops an unfinished upload, but a body sent in full
+// still has to close successfully before its response can be handed out.
+func (c *clientConn) finishRequestSend(stream *clientStream, sendErr error) {
+	if sendErr != nil {
+		c.mu.Lock()
+		if stream.remoteClosed && stream.err == nil {
+			c.abandonRequestBodyAndUnlock(stream)
+		} else {
+			kind := failureLocal
+			if errors.Is(sendErr, fasthttp.ErrTimeout) && !stream.callerWriteDeadline {
+				kind = failureWriteTimeout
+			}
+			c.cancelStreamAndUnlock(stream, xhttp2.ErrCodeCancel, sendErr, kind)
+		}
+	}
+	if !stream.uploadPending {
+		return
+	}
+	var closeErr error
+	if stream.bodyCloseDone != nil {
+		<-stream.bodyCloseDone
+	} else if stream.hasBodyStream {
+		closeErr = stream.req.CloseBodyStream()
+	}
+	c.mu.Lock()
+	stream.uploadPending = false
+	if closeErr != nil && sendErr == nil && stream.err == nil {
+		c.cancelStreamAndUnlock(stream, xhttp2.ErrCodeCancel, closeErr, failureLocal)
+		return
+	}
+	c.maybeSendResponseLocked(stream)
+	c.mu.Unlock()
 }
 
 // attachParentRequest copies the request for PUSH_PROMISE handling, which
@@ -683,6 +705,9 @@ func (c *clientConn) waitResult(stream *clientStream, deadline time.Time, timeou
 func (c *clientConn) takeResult(stream *clientStream, resultChannel chan clientResult, result clientResult) clientResult {
 	releaseClientResultChannel(resultChannel)
 	if !stream.isOpenStream {
+		if result.err != nil && stream.responseBody != nil {
+			_ = stream.responseBody.Close()
+		}
 		c.finishClientStreamUse(stream)
 	}
 	return result
@@ -717,24 +742,6 @@ func (c *clientConn) cancelStreamAndUnlock(stream *clientStream, code xhttp2.Err
 		c.queueControlLocked(controlFrame{kind: controlReset, streamID: streamID, code: code})
 	}
 	c.mu.Unlock()
-}
-
-// failRequestBodyClose fails stream with its request body's Close error. The
-// body went out whole, so the response may already have queued a success;
-// the error replaces it, as HTTP/1 reports a Close error over the response.
-// roundTrip hasn't entered waitResult, so nothing else reads the result.
-func (c *clientConn) failRequestBodyClose(stream *clientStream, cause error) {
-	c.mu.Lock()
-	if stream.resultSent {
-		<-stream.result
-		stream.resultSent = false
-	}
-	body := stream.responseBody
-	c.cancelStreamAndUnlock(stream, xhttp2.ErrCodeCancel, cause, failureLocal)
-	// Outside c.mu, which Close takes; unread bytes return their credit.
-	if body != nil {
-		_ = body.Close()
-	}
 }
 
 // resetAllowedLocked reports whether RST_STREAM may follow the committed
@@ -772,6 +779,13 @@ func (c *clientConn) armCloseGrace(stream *clientStream) {
 
 // failStreamLocked fails stream with cause, a failure of kind.
 func (c *clientConn) failStreamLocked(stream *clientStream, cause error, kind failureKind) {
+	// A reset after a complete response can stop the upload, not revoke
+	// the response (RFC 9113, Section 8.1). Its sender still settles Close.
+	if stream.uploadPending && stream.remoteClosed && stream.err == nil {
+		stream.localClosed = true
+		c.maybeFinalizeStreamLocked(stream)
+		return
+	}
 	// A connection's errors are reported as HTTP/1 reports them: an EOF is
 	// the connection closed before the response or the body cut short, and a
 	// request reports a transport timeout as ErrTimeout; a StreamConn reports
@@ -809,16 +823,17 @@ func (c *clientConn) failStreamLocked(stream *clientStream, cause error, kind fa
 // from a goroutine of its own, which a net.Conn and an io.PipeReader allow
 // during a Read. Any other reader is left to return by itself, as on HTTP/1.
 func (c *clientConn) interruptRequestBodyLocked(stream *clientStream) {
-	closer := stream.bodyCloser
-	if closer == nil {
+	if !stream.readingBody {
 		return
 	}
-	stream.bodyCloser = nil
-	stream.bodyInterrupted = true
+	stream.readingBody = false
+	done := make(chan struct{})
+	stream.bodyCloseDone = done
+	req := stream.req
 	go func() {
-		// The sender closes the stream too, and reports what ended it.
+		defer close(done)
 		defer func() { _ = recover() }()
-		_ = closer.Close()
+		_ = req.CloseBodyStream()
 	}()
 }
 

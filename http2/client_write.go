@@ -11,15 +11,6 @@ import (
 	xhttp2 "golang.org/x/net/http2"
 )
 
-// requestBodyCloseError is the request body stream's Close error after the
-// body went out whole.
-type requestBodyCloseError struct {
-	err error
-}
-
-func (e *requestBodyCloseError) Error() string { return e.err.Error() }
-func (e *requestBodyCloseError) Unwrap() error { return e.err }
-
 // writeRequest sends stream's request: the header block, then body (the
 // buffered body PrepareRequest selected) or reader (the body stream, bounded
 // by RequestBodyReader), then the trailers. keepOpen leaves the request side
@@ -72,21 +63,6 @@ func (c *clientConn) writeRequest(
 	}
 	if err == nil && hasTrailers {
 		err = c.writeRequestTrailers(stream, req, deadline)
-	}
-	if reader != nil {
-		c.mu.Lock()
-		interrupted := stream.bodyInterrupted
-		stream.bodyCloser = nil
-		c.mu.Unlock()
-		// Closed once, after the trailers, as Request.writeBodyStream closes
-		// it; a send error wins over the Close error. So does the end of the
-		// exchange, which closed the stream first when it interrupted a Read.
-		if closeErr := req.CloseBodyStream(); err == nil && closeErr != nil && !interrupted {
-			err = &requestBodyCloseError{err: closeErr}
-		}
-	}
-	if errors.Is(err, errResponseComplete) {
-		return c.abandonRequestBody(stream)
 	}
 	return err
 }
@@ -149,13 +125,12 @@ func (c *clientConn) writeRequestTrailers(stream *clientStream, req *fasthttp.Re
 	return nil
 }
 
-// abandonRequestBody stops a request body once its response is complete. A
-// reset, unlike an early END_STREAM, cannot pass for a shorter body.
-func (c *clientConn) abandonRequestBody(stream *clientStream) error {
-	c.mu.Lock()
+// abandonRequestBodyAndUnlock stops an upload its complete response beat.
+// A reset, unlike an early END_STREAM, cannot pass for a shorter body.
+func (c *clientConn) abandonRequestBodyAndUnlock(stream *clientStream) {
 	if stream.localClosed {
 		c.mu.Unlock()
-		return nil
+		return
 	}
 	sendReset := c.resetAllowedLocked(stream)
 	stream.localClosed = true
@@ -163,16 +138,14 @@ func (c *clientConn) abandonRequestBody(stream *clientStream) error {
 	c.mu.Unlock()
 	// Written before the stream is finalized: an idle drain must not close
 	// the connection under the reset.
-	var err error
 	if sendReset {
-		err = c.writeControl(func() error {
+		_ = c.writeControl(func() error {
 			return c.framer.WriteRSTStream(streamID, xhttp2.ErrCodeCancel)
 		})
 	}
 	c.mu.Lock()
 	c.maybeFinalizeStreamLocked(stream)
 	c.mu.Unlock()
-	return err
 }
 
 func (c *clientConn) writeRequestHeaders(
@@ -249,6 +222,7 @@ func (c *clientConn) commitRequestHeaders(stream *clientStream, endStream bool, 
 		stream.send.window = c.peerInitialStreamWindow
 		stream.requestStarted = true
 		stream.localClosed = endStream
+		stream.uploadPending = !endStream && !stream.isOpenStream
 	}
 	maxFrameSize := c.peerMaxFrameSize
 	c.mu.Unlock()
@@ -337,6 +311,18 @@ func releaseRequestStreamBuffer(buffer *requestStreamBuffer) {
 	requestStreamBufferPool.Put(buffer)
 }
 
+// expireUploadRead interrupts only a producer Read. A late callback looks up
+// the stream by ID, never through a pointer its sender may have given back.
+func (c *clientConn) expireUploadRead(streamID uint32) {
+	c.mu.Lock()
+	stream := c.streams[streamID]
+	if stream == nil || !stream.readingBody {
+		c.mu.Unlock()
+		return
+	}
+	c.cancelStreamAndUnlock(stream, xhttp2.ErrCodeCancel, fasthttp.ErrTimeout, failureWriteTimeout)
+}
+
 // sendRequestStream sends reader as the request body; endStream reports
 // whether its end also ends the stream. Only a bare io.EOF completes the body;
 // any other error, one wrapping io.EOF included, is the reader's failure.
@@ -349,17 +335,34 @@ func (c *clientConn) sendRequestStream(
 	bufferOwner := acquireRequestStreamBuffer()
 	defer releaseRequestStreamBuffer(bufferOwner)
 	buffer := bufferOwner.data
+	interruptible := canCloseDuringRead(stream.req.BodyStream())
+	if interruptible && !stream.callerWriteDeadline {
+		streamID := stream.id
+		timer := time.AfterFunc(time.Until(deadline), func() { c.expireUploadRead(streamID) })
+		defer timer.Stop()
+	}
 	for {
 		c.mu.Lock()
-		streamErr, responseComplete := stream.err, stream.remoteClosed
-		c.mu.Unlock()
-		if streamErr != nil {
-			return streamErr
+		if err := stream.err; err != nil {
+			c.mu.Unlock()
+			return err
 		}
-		if responseComplete {
+		if stream.remoteClosed {
+			c.mu.Unlock()
 			return errResponseComplete
 		}
+		if interruptible && !deadline.IsZero() && !time.Now().Before(deadline) {
+			c.mu.Unlock()
+			return fasthttp.ErrTimeout
+		}
+		stream.readingBody = interruptible
+		c.mu.Unlock()
 		n, readErr := reader.Read(buffer)
+		if interruptible {
+			c.mu.Lock()
+			stream.readingBody = false
+			c.mu.Unlock()
+		}
 		if n > 0 {
 			end := readErr == io.EOF
 			if _, err := c.sendData(stream, buffer[:n], end && endStream, deadline, nil); err != nil {
@@ -371,16 +374,6 @@ func (c *clientConn) sendRequestStream(
 		}
 		if readErr != nil {
 			if readErr != io.EOF {
-				// A Read the end of the exchange interrupted failed for that.
-				c.mu.Lock()
-				streamErr, responseComplete = stream.err, stream.remoteClosed
-				c.mu.Unlock()
-				switch {
-				case streamErr != nil:
-					return streamErr
-				case responseComplete:
-					return errResponseComplete
-				}
 				return readErr
 			}
 			if !endStream {
@@ -427,6 +420,11 @@ func (c *clientConn) sendData(
 			c.mu.Lock()
 			if stream.err != nil {
 				streamErr = stream.err
+				c.mu.Unlock()
+				break
+			}
+			if stream.remoteClosed && !stream.isOpenStream {
+				streamErr = errResponseComplete
 				c.mu.Unlock()
 				break
 			}

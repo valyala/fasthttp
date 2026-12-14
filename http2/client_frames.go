@@ -494,7 +494,7 @@ func (c *clientConn) processResponseHeaders(frame *decodedClientHeaders) error {
 			c.sendResultLocked(stream, clientResult{streamConn: newClientStreamConn(c.lease.Conn(), stream)})
 		}
 	} else if stream.isStreaming {
-		c.sendResultLocked(stream, clientResult{})
+		c.maybeSendResponseLocked(stream)
 	}
 	if frame.endStream {
 		c.endResponseLocked(stream, nil)
@@ -867,9 +867,21 @@ func (c *clientConn) endResponseLocked(stream *clientStream, responseErr error) 
 	case stream.isPush:
 		stream.pushComplete = true
 	case !stream.isStreaming:
-		c.sendResultLocked(stream, clientResult{})
+		c.maybeSendResponseLocked(stream)
 	}
 	c.maybeFinalizeStreamLocked(stream)
+}
+
+// maybeSendResponseLocked publishes Do's success once both sides are ready:
+// the sender has settled, and the response has headers (streamed) or ended
+// (buffered). Either side may get there first; failures needn't wait.
+func (c *clientConn) maybeSendResponseLocked(stream *clientStream) {
+	if stream.uploadPending || stream.err != nil {
+		return
+	}
+	if stream.remoteClosed || stream.isStreaming && stream.responseHeader {
+		c.sendResultLocked(stream, clientResult{})
+	}
 }
 
 func (c *clientConn) consumeResponseBytes(streamID uint32, amount int) {
