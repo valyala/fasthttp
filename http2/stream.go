@@ -568,8 +568,23 @@ type serverStream struct {
 	// pending Expect job's completion to run that job instead.
 	jobErr           error
 	refusedDuringJob bool
-	// holdsJobSlot counts the stream toward the running-job bound.
-	holdsJobSlot bool
+	// holdsJobSlot counts the stream's request toward the job bound, and
+	// holdsPushWork a push toward the bound on pushes whose work isn't
+	// over. With bufferedBytes they are what the request is charged for.
+	holdsJobSlot  bool
+	holdsPushWork bool
+	// deferred is what a RequestCtx of the stream that is released later
+	// took along of those charges: the one of a handler that timed out,
+	// while the stream goes on with a replacement, or the stream's own when
+	// it was finalized. hasDeferred marks it outstanding.
+	deferred    requestCharges
+	hasDeferred bool
+	// bodyClosing counts the Closes of response body streams that run for
+	// the stream on goroutines of their own. The stream isn't finalized
+	// before they have returned. discarding is the response whose sending
+	// waits for one of them, a body that a response without one dropped.
+	bodyClosing int
+	discarding  *fasthttp.RequestCtx
 	// stagedBuffered marks a body staging a buffered request's upload for an
 	// Expect job; its bytes count toward the buffered budget.
 	stagedBuffered bool
@@ -615,10 +630,7 @@ type serverStream struct {
 	expectedResponse    int64
 	responsePumpStarted bool
 	responsePumpDone    bool
-	// pumpReader is the response body stream the pump reads, captured when
-	// it starts; pumpCanceled marks a pump the connection cut short, or a
-	// body stream it dropped unread.
-	pumpReader   io.Reader
+	// pumpCanceled marks a pump the connection cut short.
 	pumpCanceled bool
 	// pumpMu orders the reader's close between the pump and the connection:
 	// pumpCloseOwned gives it to the connection, pumpClosedReader records
@@ -759,6 +771,12 @@ func (s *serverStream) closePumpReader(request *fasthttp.RequestCtx) error {
 		return nil
 	}
 	return s.conn.closeBodyStream(request)
+}
+
+// requestCharges is what a request holds of its connection's bounds.
+type requestCharges struct {
+	job, pushWork bool
+	bufferedBytes int64
 }
 
 // sendClosed reports whether the server is done sending on the stream: it

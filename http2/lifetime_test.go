@@ -453,3 +453,456 @@ func TestUserValueCloserLeavesConnectionServing(t *testing.T) {
 		t.Fatal("an upload's DATA wasn't delivered while another stream's user value was being closed")
 	}
 }
+
+// A SetBodyStreamWriter writer whose body is never read still runs, its writes
+// failing: what it releases is released. That holds for a handler that timed
+// out as well, whose response nobody sends: its writer runs once the handler
+// has returned, before the context's user values are closed, as over HTTP/1.
+func TestTimedOutHandlersBodyWriterStillRuns(t *testing.T) {
+	for _, name := range []string{"HTTP1", "HTTP2"} {
+		t.Run(name, func(t *testing.T) {
+			gate := make(chan struct{})
+			var cleaned, ran atomic.Int32
+			inner := func(ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("resource", countingCloser{closes: &cleaned})
+				ctx.SetBodyStreamWriter(func(*bufio.Writer) { ran.Add(1) })
+				<-gate
+			}
+			server := &fasthttp.Server{Handler: fasthttp.TimeoutHandler(inner, 30*time.Millisecond, "timeout")}
+			host := newTestServer(t, server, ServerConfig{})
+			client := host.client
+			if name == "HTTP1" {
+				client = http1Client(t)
+			}
+			response := postMultipart(t, client, host.URL("/"), "text/plain", []byte("post"))
+			close(gate)
+			if response.status != 408 || !eventually(time.Second, func() bool { return cleaned.Load() == 1 }) {
+				t.Fatalf("status=%d, user value closes=%d", response.status, cleaned.Load())
+			}
+			if !eventually(time.Second, func() bool { return ran.Load() == 1 }) {
+				t.Fatalf("after timeout cleanup: writer calls=%d, want 1", ran.Load())
+			}
+		})
+	}
+}
+
+// A handler that fasthttp.TimeoutHandler gave up on goes on with its request:
+// it still runs, and it still holds the body the server buffered for it. The
+// request stays charged for both, its slot of the job bound and its part of
+// MaxBufferedRequestBodyPerConnection, until that handler returns, and not
+// only until the timeout response has gone out.
+func TestTimedOutHandlerKeepsRequestCharged(t *testing.T) {
+	var held atomic.Int32
+	gate := make(chan struct{})
+	defer close(gate)
+	const budget = 8
+	inner := func(ctx *fasthttp.RequestCtx) {
+		held.Add(int32(len(ctx.PostBody())))
+		<-gate
+		held.Add(-int32(len(ctx.PostBody())))
+	}
+	server := &fasthttp.Server{Handler: fasthttp.TimeoutHandler(inner, 30*time.Millisecond, "timeout")}
+	host, conns := newOwnedTestServer(t, server, ServerConfig{MaxConcurrentStreams: 1, MaxBufferedRequestBodyPerConnection: budget})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	conn := <-conns
+	for _, streamID := range []uint32{1, 3} {
+		peer.writeHeaders(streamID, false, [2]string{":method", "POST"}, [2]string{":scheme", "http"}, [2]string{":authority", "example.com"}, [2]string{":path", "/"})
+		if err := peer.framer.WriteData(streamID, true, []byte("12345678")); err != nil {
+			t.Fatal(err)
+		}
+		if streamID == 1 {
+			statuses := peer.readHeaders(streamID, isStreamEnd(streamID))
+			if len(statuses) != 1 || statuses[0] != "408" {
+				t.Fatalf("response = %v", statuses)
+			}
+			var jobs uint32
+			var buffered int64
+			inspectOwner(t, conn, func(owner *serverConn) { jobs, buffered = owner.runningJobs, owner.bufferedRequestBytes })
+			t.Logf("after 408: jobs=%d, buffered=%d, handler still holds %d bytes", jobs, buffered, held.Load())
+		}
+	}
+	if eventually(time.Second, func() bool { return held.Load() > budget }) {
+		t.Fatalf("handlers hold %d buffered bytes on one connection, limit=%d", held.Load(), budget)
+	}
+}
+
+// A request holds its slot of the job bound from its first job until its
+// context is released. A handler that has returned keeps it while its response
+// waits for the peer's credit: given up there, it would be taken by the next
+// request, and the closing of this one's user values would run on top of a
+// bound that is already full.
+func TestRequestKeepsItsSlotUntilReleased(t *testing.T) {
+	gate := make(chan struct{})
+	defer close(gate)
+	started := make(chan struct{}, 2)
+	closing := make(chan struct{}, 1)
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		if string(ctx.Path()) == "/close" {
+			ctx.SetUserValue("resource", blockingCloser{entered: closing, gate: gate})
+			ctx.SetBodyString("x")
+			return
+		}
+		started <- struct{}{}
+		<-gate
+	}}
+	const limit = 2
+	host, conns := newOwnedTestServer(t, server, ServerConfig{MaxConcurrentStreams: limit})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	conn := <-conns
+	if err := peer.framer.WriteSettings(xhttp2.Setting{ID: xhttp2.SettingInitialWindowSize, Val: 0}); err != nil {
+		t.Fatal(err)
+	}
+	peer.request(1, "/close", true)
+	if !peer.waitForStreamHeaders(1, time.Second) {
+		t.Fatal("no response headers")
+	}
+	for _, streamID := range []uint32{3, 5} {
+		peer.request(streamID, "/wait", true)
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			if streamID == 5 {
+				return
+			}
+			t.Fatal("handler not started")
+		}
+		if streamID == 3 {
+			if err := peer.framer.WriteRSTStream(streamID, xhttp2.ErrCodeCancel); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := peer.framer.WriteWindowUpdate(1, 1); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-closing:
+		var running uint32
+		inspectOwner(t, conn, func(owner *serverConn) { running = owner.runningJobs })
+		t.Fatalf("two handlers and a user-value closer running, runningJobs=%d, limit=%d", running, limit)
+	case <-time.After(time.Second):
+	}
+}
+
+type signalingConn struct {
+	net.Conn
+
+	reading chan struct{}
+}
+
+func (body *signalingConn) Read(dst []byte) (int, error) {
+	select {
+	case body.reading <- struct{}{}:
+	default:
+	}
+	return body.Conn.Read(dst)
+}
+
+// A response body stream that can be closed under a Read, a net.Conn, is
+// closed when its stream is reset, so that the pump blocked in it returns. It
+// still is when the server compresses the response: the stream the pump reads
+// is fasthttp's compressor then, which ends its output and closes the
+// application's stream underneath.
+func TestResetInterruptsCompressedBodyStream(t *testing.T) {
+	for _, name := range []string{"identity", "gzip"} {
+		t.Run(name, func(t *testing.T) {
+			reader, writer := net.Pipe()
+			defer writer.Close()
+			body := &signalingConn{Conn: reader, reading: make(chan struct{}, 1)}
+			next := make(chan struct{})
+			server := &fasthttp.Server{Handler: fasthttp.CompressHandler(func(ctx *fasthttp.RequestCtx) {
+				if string(ctx.Path()) == "/next" {
+					close(next)
+					return
+				}
+				ctx.SetContentType("text/plain")
+				ctx.SetBodyStream(body, -1)
+			})}
+			host, conns := newOwnedTestServer(t, server, ServerConfig{MaxConcurrentStreams: 1})
+			peer := dialRawPeer(t, host.listener.Addr().String())
+			conn := <-conns
+			peer.writeHeaders(1, true, append(requestFields("/"), [2]string{"accept-encoding", name})...)
+			fields := peer.responseFields(1)
+			select {
+			case <-body.reading:
+			case <-time.After(time.Second):
+				t.Fatal("reader never started")
+			}
+			if err := peer.framer.WriteRSTStream(1, xhttp2.ErrCodeCancel); err != nil {
+				t.Fatal(err)
+			}
+			peer.request(3, "/next", true)
+			select {
+			case <-next:
+			case <-time.After(time.Second):
+				var jobs uint32
+				var queued int
+				inspectOwner(t, conn, func(owner *serverConn) {
+					jobs, queued = owner.runningJobs, len(owner.jobQueue)-owner.jobQueueHead
+				})
+				t.Fatalf("after reset of %q response: jobs=%d, requests still queued=%d", fields["content-encoding"], jobs, queued)
+			}
+		})
+	}
+}
+
+// The job that answers an Expect: 100-continue is the first of its request,
+// which keeps the slot for what follows: the handler, or, when the stream was
+// reset meanwhile, the closing of what the job left in the context. A queued
+// request doesn't get in between.
+func TestExpectJobKeepsSlotForWhatFollows(t *testing.T) {
+	started, finish := make(chan struct{}), make(chan struct{})
+	closing, unblock := make(chan struct{}, 1), make(chan struct{})
+	defer close(unblock)
+	server, conns := newOwnedTestServer(t, &fasthttp.Server{
+		ExpectHandler: func(ctx *fasthttp.RequestCtx) int {
+			ctx.SetUserValue("resource", blockingCloser{entered: closing, gate: unblock})
+			close(started)
+			<-finish
+			return fasthttp.StatusContinue
+		},
+		Handler: func(*fasthttp.RequestCtx) { <-unblock },
+	}, ServerConfig{MaxConcurrentStreams: 1})
+	peer := dialRawPeer(t, server.listener.Addr().String())
+	conn := <-conns
+	writeExpectPost(peer, 1, "/first")
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("ExpectHandler did not start")
+	}
+	if err := peer.framer.WriteRSTStream(1, xhttp2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	peer.request(3, "/second", true)
+	if err := peer.framer.WritePing(false, [8]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	peer.readHeaders(0, isPingAck)
+	close(finish)
+	select {
+	case <-closing:
+	case <-time.After(time.Second):
+		t.Fatal("closer did not start")
+	}
+	var jobs uint32
+	inspectOwner(t, conn, func(owner *serverConn) { jobs = owner.runningJobs })
+	if jobs != 1 {
+		t.Fatalf("after reset: runningJobs=%d (closer plus next handler), limit=1", jobs)
+	}
+}
+
+// A push leaves the count of pushes open on the wire when its response is
+// done. What still runs for it, here the closing of its user values, counts
+// toward the bound on pushes until it has returned: a handler can't push past
+// the bound by pushing faster than its pushes are released.
+func TestPushWorkCountsTowardPushLimit(t *testing.T) {
+	entered, unblock := make(chan struct{}, 1), make(chan struct{})
+	defer close(unblock)
+	result := make(chan error, 1)
+	server, conns := newOwnedTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		if string(ctx.Path()) != "/" {
+			ctx.SetUserValue("resource", blockingCloser{entered: entered, gate: unblock})
+			return
+		}
+		for index := 0; index <= maxPromisedStreams; index++ {
+			if err := ctx.Push(fmt.Sprintf("/item%d", index), nil); err != nil {
+				result <- err
+				return
+			}
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				result <- errors.New("cleanup did not start")
+				return
+			}
+		}
+		result <- nil
+		<-unblock
+	}}, ServerConfig{EnablePush: true, MaxConcurrentStreams: 1})
+	peer := dialRawPeer(t, server.listener.Addr().String())
+	conn := <-conns
+	peer.request(1, "/", true)
+	select {
+	case err := <-result:
+		if errors.Is(err, fasthttp.ErrPushLimit) {
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("parent did not finish pushing")
+	}
+	var jobs, pushes uint32
+	inspectOwner(t, conn, func(owner *serverConn) { jobs, pushes = owner.runningJobs, owner.activePushes })
+	t.Fatalf("%d pushed closers still running, activePushes=%d, runningJobs=%d; limits: pushes=%d, jobs=1", maxPromisedStreams+1, pushes, jobs, maxPromisedStreams)
+}
+
+type slowClosingBody struct {
+	net.Conn
+
+	started chan struct{}
+	release chan struct{}
+}
+
+func (body *slowClosingBody) Close() error {
+	close(body.started)
+	<-body.release
+	_ = body.Conn.Close()
+	return errors.New("dropped body close failed")
+}
+
+// The Close of a body stream that a response without a body drops runs off
+// the event loop, for a stream of any type, and is the stream's work while it
+// does: the request keeps its slot. The response waits for it, and the
+// stream fails with a Close that does, as the HTTP/1 response fails with it.
+func TestDroppedBodyStreamCloseIsTheStreamsWork(t *testing.T) {
+	reader, writer := net.Pipe()
+	defer writer.Close()
+	body := &slowClosingBody{Conn: reader, started: make(chan struct{}), release: make(chan struct{})}
+	server, conns := newOwnedTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetBodyStream(body, -1)
+	}}, ServerConfig{MaxConcurrentStreams: 1})
+	peer := dialRawPeer(t, server.listener.Addr().String())
+	conn := <-conns
+	fields := requestFields("/")
+	fields[0][1] = "HEAD"
+	peer.writeHeaders(1, true, fields...)
+	select {
+	case <-body.started:
+	case <-time.After(time.Second):
+		close(body.release)
+		t.Fatal("body Close did not start")
+	}
+	inspected := make(chan uint32, 1)
+	conn.commands <- serverCommand{kind: serverCommandInspect, result: make(chan error, 1), inspect: func(owner *serverConn) {
+		inspected <- owner.runningJobs
+	}}
+	select {
+	case jobs := <-inspected:
+		if jobs != 1 {
+			t.Errorf("response body Close is running but runningJobs=%d, want 1", jobs)
+		}
+	case <-time.After(250 * time.Millisecond):
+	}
+	close(body.release)
+	if status, reset := streamOutcome(peer, 1); reset == nil || *reset != xhttp2.ErrCodeInternal {
+		t.Fatalf("HEAD with failed body Close: status=%q reset=%v, want INTERNAL_ERROR", status, reset)
+	}
+}
+
+// The compressor that reads the application's stream for a compressed
+// response is a goroutine of the server's. A reset ends the pump at once,
+// which reads the compressor's output. When the application's stream can't
+// be closed under a Read, the compressor stays in that Read: the request
+// keeps its slot until it has returned.
+func TestCompressorOfResetStreamKeepsRequestCharged(t *testing.T) {
+	var blocked atomic.Int64
+	release := make(chan struct{})
+	released := false
+	t.Cleanup(func() {
+		if !released {
+			close(release)
+		}
+	})
+	server := &fasthttp.Server{Handler: fasthttp.CompressHandler(func(ctx *fasthttp.RequestCtx) {
+		ctx.SetContentType("text/plain")
+		ctx.SetBodyStream(&blockingBody{blocked: &blocked, release: release}, -1)
+	})}
+	host, conns := newOwnedTestServer(t, server, ServerConfig{MaxConcurrentStreams: 1})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	conn := <-conns
+	peer.writeHeaders(1, true, append(requestFields("/"), [2]string{"accept-encoding", "gzip"})...)
+	if fields := peer.responseFields(1); fields["content-encoding"] != "gzip" {
+		t.Fatalf("response = %v, want it compressed", fields)
+	}
+	if !eventually(2*time.Second, func() bool { return blocked.Load() == 1 }) {
+		t.Fatal("the compressor didn't read the body stream")
+	}
+	if err := peer.framer.WriteRSTStream(1, xhttp2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.framer.WritePing(false, [8]byte{4, 1}); err != nil {
+		t.Fatal(err)
+	}
+	peer.readHeaders(0, isPingAck)
+	// The pump is back by now or will be at once; the compressor isn't.
+	time.Sleep(50 * time.Millisecond)
+	var running uint32
+	inspectOwner(t, conn, func(c *serverConn) { running = c.runningJobs })
+	if running != 1 || blocked.Load() != 1 {
+		t.Fatalf("%d jobs count as running with %d compressors in the stream's Read", running, blocked.Load())
+	}
+	close(release)
+	released = true
+	if !eventually(2*time.Second, func() bool {
+		inspectOwner(t, conn, func(c *serverConn) { running = c.runningJobs })
+		return running == 0
+	}) {
+		t.Fatalf("%d jobs still count as running after the compressor returned", running)
+	}
+}
+
+// failingBody is a response body stream whose Close fails.
+type failingBody struct {
+	io.Reader
+
+	closes *atomic.Int32
+}
+
+func (b *failingBody) Close() error {
+	b.closes.Add(1)
+	return errors.New("close failed")
+}
+
+// A handler that hijacks its connection is answered 501: HTTP/2 has none to
+// give away. The response the handler left is dropped for it, with a body
+// stream if it set one: that is closed, and a Close that fails doesn't take
+// the 501's place.
+func TestRejectedHijackClosesDroppedBody(t *testing.T) {
+	var closes atomic.Int32
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetBodyStream(&failingBody{Reader: strings.NewReader("unsent"), closes: &closes}, -1)
+		ctx.Hijack(func(net.Conn) {})
+	}}
+	testServer := newTestServer(t, server, ServerConfig{})
+	peer := dialRawPeer(t, testServer.listener.Addr().String())
+	peer.request(1, "/", true)
+	if status, reset := streamOutcome(peer, 1); status != "501" || reset != nil {
+		t.Fatalf("status = %q, reset = %v, want the 501", status, reset)
+	}
+	if !eventually(2*time.Second, func() bool { return closes.Load() == 1 }) {
+		t.Fatalf("the dropped body stream was closed %d times, want once", closes.Load())
+	}
+}
+
+// A response with a body whose deadline is gone before the event loop gets
+// to it isn't started: the stream is reset without a header block.
+func TestResponsePastItsDeadlineIsNotStarted(t *testing.T) {
+	const writeTimeout, busy = 200 * time.Millisecond, 700 * time.Millisecond
+	loopBusy := make(chan struct{})
+	server := &fasthttp.Server{
+		WriteTimeout: writeTimeout,
+		HeaderReceived: func(header *fasthttp.RequestHeader) fasthttp.RequestConfig {
+			if string(header.RequestURI()) == "/busy" {
+				close(loopBusy)
+				time.Sleep(busy)
+			}
+			return fasthttp.RequestConfig{}
+		},
+		Handler: func(ctx *fasthttp.RequestCtx) {
+			if string(ctx.Path()) == "/first" {
+				<-loopBusy
+				ctx.SetBodyString("late")
+			}
+		},
+	}
+	testServer := newTestServer(t, server, ServerConfig{})
+	peer := dialRawPeer(t, testServer.listener.Addr().String())
+	peer.request(1, "/first", true)
+	peer.request(3, "/busy", true)
+	if status, reset := streamOutcome(peer, 1); status != "" || reset == nil || *reset != xhttp2.ErrCodeInternal {
+		t.Fatalf("status = %q, reset = %v; want RST_STREAM(INTERNAL_ERROR) and no response", status, reset)
+	}
+}

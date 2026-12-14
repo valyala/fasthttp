@@ -21,13 +21,12 @@ The other goroutines per connection are:
   stream and hands its chunks to the owner
 
 The application's code runs on the workers and the pumps, and on goroutines
-of its own where it has to outlive a stream: a `SetBodyStreamWriter` writer,
-and the closing of a request's user values once its stream is over. Two
-things run on the owner, which serves nothing else of the connection
-meanwhile, so they must not block: `Server.HeaderReceived`, which decides how
-a stream's body is read before any worker has the stream, and the `Close` of
-a body stream that a response without a body drops, a HEAD request's or a
-204's, whose failure fails the stream as it fails the HTTP/1 response.
+of its own where it isn't part of either: a `SetBodyStreamWriter` writer, the
+closing of a request's user values once its stream is over, and the `Close`
+of a response body stream the server doesn't read to its end. One thing runs
+on the owner, which serves nothing else of the connection meanwhile, so it
+must not block: `Server.HeaderReceived`, which decides how a stream's body is
+read before any worker has the stream.
 
 Response scheduling uses RFC 9218 urgency. Within the same urgency,
 non-incremental responses are sent one at a time in stream ID order and
@@ -201,13 +200,26 @@ updates, closed-stream tombstones. More than 1000 peer or peer-induced
 RST_STREAM/s, or a CONTINUATION run longer than 64 frames, closes the
 connection with `ENHANCE_YOUR_CALM`. `SETTINGS_MAX_CONCURRENT_STREAMS` counts
 streams open on the wire. A reset by the peer frees a stream's place there
-and ends nothing that runs for it, so the same number also bounds what runs
-for streams at once, with later handlers queued in order: a handler, then the
-pump of its response body, whose reader may stay blocked, then whatever still
-uses the request's context when the stream is over, a `SetBodyStreamWriter`
-writer that hasn't returned or the closing of its user values. Refusals for
-capacity don't count as rapid resets, and neither do the peer's resets of
-streams the server has reset already.
+and ends nothing that runs for it, so the same number is also a bound on
+jobs: on the requests that have started and aren't released, with later
+handlers queued in order. A request takes its slot with its first job and
+gives it back once, when its context has been released by whatever used it
+last: the handler, the pump of its response body, whose reader may stay
+blocked, a `SetBodyStreamWriter` writer that hasn't returned, the closing of
+its user values or of a body stream, a handler that timed out and goes on.
+It doesn't give the slot up in between and take it again, which would let
+another request in and the bound be exceeded when it came back. The bytes of
+a buffered body are charged the same way, and a push has a bound of its own
+for work that outlasts its stream. Refusals for capacity don't count as rapid
+resets, and neither do the peer's resets of streams the server has reset
+already.
+
+One consequence is intended: a handler that has returned keeps its slot
+while its response waits for the peer's flow-control credit. With one stream
+reset but still running and another waiting for credit, a third request on a
+connection limited to two waits for a slot, with a place free on the wire. A
+client that wants its answer gives the response it holds up the credit, or
+resets it.
 
 `MaxRequestBodySize` applies to buffered bodies: a request over it is
 answered through `ErrorHandler` with `ErrBodyTooLarge` before the handler, as
@@ -329,19 +341,35 @@ finished and the wire state is terminal; a stream whose job set a timeout
 response and may still be using its RequestCtx stays out of the pool.
 
 The finalizer gives the stream's RequestCtx back through
-`ProtocolServerContext.ReleaseRequestCtx`, and what becomes of it is decided
-there, by who may still use it:
+`ProtocolServerContext.ReleaseRequestCtx`, which says what became of it, by
+who may still use it:
 
-- nobody: it is reset and pooled. That includes a response body stream the
-  server dropped unread or stopped reading, once its pump has returned.
-- a handler that timed out and still runs: what the context holds, its user
+- pooled: nobody does, and it was reset. That includes a response body
+  stream the server dropped unread or stopped reading, once its pump and its
+  `Close` have returned.
+- releasing: something the server knows of still uses it and will be done. A
+  handler that timed out and still runs: what the context holds, its user
   values, multipart files and body streams, is released by whichever of the
   server and that handler is done with it last, as the server releases an
-  HTTP/1 request's. The finalizer doesn't look at its response, which the
-  handler may be setting.
-- a `SetBodyStreamWriter` writer that hasn't returned, or user values to
-  close: the context is released on that goroutine, and counts toward the
-  bound on jobs until it is.
+  HTTP/1 request's, after body writers that never started have run. The
+  finalizer doesn't look at its response, which the handler may be setting.
+  Or a `SetBodyStreamWriter` writer that hasn't returned, or user values to
+  close: the context is released on that goroutine. In each case the Server
+  reports the release once, and the request's charges, which went along
+  with the context, are returned then.
+- retained: the application keeps it, with `TimeoutErrorWithResponse`. It
+  has no end the server could hear of, so the charges are returned at once.
+  A handler that works on with such a context is outside the connection's
+  bounds, as it is over HTTP/1.
+
+A response body stream has one owner of its `Close`. The pump closes it at
+the body's end. The owner takes it from the response when it cuts the pump
+short and the stream allows a `Close` under a `Read`, as a `net.Conn`, an
+`io.PipeReader` and the stream the server compresses a body with do; when a
+response without a body drops it, whose header block waits for the `Close`
+and fails with it; and when the stream ends before its response started.
+Those run on goroutines of their own, and the stream isn't finalized before
+they have returned, the compressor of a compressed body included.
 
 An accepted `StreamConn` closes in order on the server: END_STREAM, then
 RST_STREAM(NO_ERROR) once the StreamHandler has returned, for a peer that

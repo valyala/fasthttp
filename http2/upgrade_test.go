@@ -682,12 +682,13 @@ func TestConnRequestNumThroughUpgradeAndTimeoutHandler(t *testing.T) {
 	}
 }
 
-type reviewUpgradeHandler struct {
+type recordingUpgradeHandler struct {
 	*serverHandler
+
 	original chan *fasthttp.Request
 }
 
-func (handler *reviewUpgradeHandler) UpgradeConn(owner *fasthttp.ProtocolServerContext, conn net.Conn, req *fasthttp.Request, settings fasthttp.RequestConfig) (bool, error) {
+func (handler *recordingUpgradeHandler) UpgradeConn(owner *fasthttp.ProtocolServerContext, conn net.Conn, req *fasthttp.Request, settings fasthttp.RequestConfig) (bool, error) {
 	handler.original <- req
 	return handler.serverHandler.UpgradeConn(owner, conn, req, settings)
 }
@@ -706,7 +707,7 @@ func TestUpgradedRequestLeavesOneBodyBuffer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := &reviewUpgradeHandler{serverHandler: &serverHandler{config: config}, original: original}
+	handler := &recordingUpgradeHandler{serverHandler: &serverHandler{config: config}, original: original}
 	if err := server.RegisterProtocol(fasthttp.ProtocolRegistration{Handler: handler, CleartextPreface: []byte(clientPreface), CleartextUpgradeToken: "h2c"}); err != nil {
 		t.Fatal(err)
 	}
@@ -715,7 +716,7 @@ func TestUpgradedRequestLeavesOneBodyBuffer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	go server.Serve(listener)
+	go server.Serve(listener) //nolint:errcheck
 	conn, err := net.Dial("tcp", listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)

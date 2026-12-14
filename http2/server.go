@@ -124,8 +124,11 @@ const (
 	serverCommandInterruptWrite
 	serverCommandJobDone
 	// serverCommandContextReleased reports that a RequestCtx which was still
-	// in use when its stream ended has been released.
+	// in use when the stream was done with it has been released.
 	serverCommandContextReleased
+	// serverCommandBodyClosed reports that the Close of a response body
+	// stream, run on a goroutine of its own, has returned.
+	serverCommandBodyClosed
 	// serverCommandInspect runs inspect on the owner; tests read owner state
 	// through it.
 	serverCommandInspect
@@ -172,6 +175,9 @@ type serverCommand struct {
 	target     string
 	pushOpts   *fasthttp.PushOptions
 	inspect    func(*serverConn)
+	// stream is the stream of a command that outlives its place in the
+	// stream table.
+	stream *serverStream
 }
 
 // fail reports err through whichever completion path the command carries.
@@ -252,9 +258,12 @@ type serverConn struct {
 	jobQueueHead int
 	// contextReleased is reportContextReleased, held as a value so that
 	// handing it out for a stream allocates nothing.
-	contextReleased func()
-	flushQueue      []uint32
-	flushBuckets    [maxUrgency + 1][]uint32
+	contextReleased func(fasthttp.ProtocolStream)
+	// tearingDown is set once the event loop is gone and the streams are
+	// ended on the serving goroutine.
+	tearingDown  bool
+	flushQueue   []uint32
+	flushBuckets [maxUrgency + 1][]uint32
 	// incrementalCursor is, per urgency, the stream whose incremental
 	// response sent a frame last.
 	incrementalCursor [maxUrgency + 1]uint32
@@ -294,9 +303,12 @@ type serverConn struct {
 	// until then it may still use the defaults (RFC 9113, Section 6.5.3).
 	settingsAcked bool
 
-	bufferedRequestBytes    int64
-	nextPushStreamID        uint32
-	activePushes            uint32
+	bufferedRequestBytes int64
+	nextPushStreamID     uint32
+	activePushes         uint32
+	// pushWork counts the pushes whose work isn't over, past the stream's
+	// end on the wire: what activePushes counts.
+	pushWork                uint32
 	priorityUpdates         map[uint32]priority
 	priorityPrunedThroughID uint32
 	// closedClientStreams records, per recently closed stream, whether this
@@ -2016,7 +2028,8 @@ func (c *serverConn) armResponseWriteTimeout(stream *serverStream) {
 	}
 	stream.writeDeadline = start.Add(stream.writeTimeout)
 	stream.writeTimeoutGen++
-	stream.writeTimer = stream.armTimer(c, max(time.Until(stream.writeDeadline), 0), serverCommandResponseWriteTimeout, stream.writeTimeoutGen)
+	stream.writeTimer = stream.armTimer(
+		c, max(time.Until(stream.writeDeadline), 0), serverCommandResponseWriteTimeout, stream.writeTimeoutGen)
 }
 
 func (c *serverConn) stopResponseWriteTimeout(stream *serverStream) {
@@ -2285,11 +2298,12 @@ func (c *serverConn) processCommand(command *serverCommand) error {
 		command.result <- nil
 		return nil
 	}
-	if command.kind == serverCommandContextReleased {
-		// Its stream is long gone; the slot it kept is free.
-		c.runningJobs--
-		c.dispatchQueuedJobs()
+	switch command.kind {
+	case serverCommandContextReleased:
+		c.returnDeferredCharges(command.stream)
 		return nil
+	case serverCommandBodyClosed:
+		return c.handleBodyClosed(command.stream, command.err)
 	}
 	stream := c.streams[command.streamID]
 	if stream == nil {
@@ -2299,17 +2313,9 @@ func (c *serverConn) processCommand(command *serverCommand) error {
 	switch command.kind {
 	case serverCommandHandlerDone:
 		c.releaseStreamWorker(stream)
-		c.releaseJobSlot(stream)
-		if err := c.handleHandlerDone(stream, command.requestCtx); err != nil {
-			return err
-		}
-		c.dispatchQueuedJobs()
-		return nil
+		return c.handleHandlerDone(stream, command.requestCtx)
 	case serverCommandJobDone:
 		c.releaseStreamWorker(stream)
-		c.releaseJobSlot(stream)
-		// Queued jobs go first: a continuation joins the queue's tail.
-		c.dispatchQueuedJobs()
 		return c.handleJobDone(stream, command.statusCode)
 	case serverCommandInformational:
 		if !stream.precedesFinalResponse() {
@@ -2383,17 +2389,10 @@ func (c *serverConn) processCommand(command *serverCommand) error {
 		return nil
 	case serverCommandResponsePumpDone:
 		stream.responsePumpDone = true
-		// The pump's slot goes with it, unless the stream ends here: then
-		// what still runs for it decides.
-		if !c.maybeFinalizeStream(stream) {
-			c.releaseJobSlot(stream)
-		}
-		c.dispatchQueuedJobs()
+		c.maybeFinalizeStream(stream)
 		return nil
 	case serverCommandStreamHandlerDone:
 		stream.handlerDone = true
-		c.releaseJobSlot(stream)
-		c.dispatchQueuedJobs()
 		if stream.localClosed {
 			return c.finishResponse(stream)
 		}
@@ -2537,7 +2536,12 @@ func (c *serverConn) handleHandlerDone(stream *serverStream, requestCtx *fasthtt
 		// The timed-out handler keeps the original; AcceptStream stops
 		// reading stream.request once runHandler marked the stream abandoned.
 		stream.request = replacement
-		c.protocolContext.ReleaseRequestCtx(requestCtx, nil)
+		// And it keeps what the request is charged for, its slot and its
+		// body, until it returns: the stream goes on without them, with a
+		// timeout response to send.
+		if c.protocolContext.ReleaseRequestCtx(requestCtx, c.contextReleased) == fasthttp.RequestCtxReleasing {
+			c.deferCharges(stream)
+		}
 		requestCtx = replacement
 	}
 	if stream.isReset {
@@ -2560,6 +2564,9 @@ func (c *serverConn) handleHandlerDone(stream *serverStream, requestCtx *fasthtt
 			}
 			return nil
 		}
+		// The handler's response is replaced. A body stream it set is closed
+		// like any the server drops; the Close's failure isn't the 501's.
+		c.closeBodyOffLoop(stream, requestCtx, false)
 		requestCtx.Response.Reset()
 		requestCtx.Response.SetStatusCode(fasthttp.StatusNotImplemented)
 		requestCtx.Response.SetBodyString("connection hijacking isn't supported for HTTP/2 requests")
@@ -2622,11 +2629,13 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 		}
 	}
 	if mustNotHaveBody && response.IsBodyStream() {
-		// Dropped as HTTP/1 drops it; its writer may still use the ctx. The
-		// response isn't encoded yet, so its Close's failure is the stream's.
-		if err := c.abandonUnpumpedBody(stream); err != nil {
-			return c.abortStream(stream.id, xhttp2.ErrCodeInternal, err)
-		}
+		// Dropped as HTTP/1 drops it. Its Close is the application's code
+		// and runs off the event loop, and the response waits for it:
+		// nothing of it is encoded yet, so the Close's failure is the
+		// stream's. handleBodyClosed comes back here.
+		stream.discarding = requestCtx
+		c.closeBodyOffLoop(stream, requestCtx, false)
+		return nil
 	}
 	var bufferedBody []byte
 	if !response.IsBodyStream() {
@@ -2641,6 +2650,13 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 	expectedResponse := int64(-1)
 	if hasContentLength {
 		expectedResponse = int64(response.Header.ContentLength())
+	}
+	// A response with a body is under the deadline that counts from its
+	// handler's return. One whose deadline is gone before it starts, with
+	// the event loop held up, isn't started.
+	if !mustNotHaveBody && (response.IsBodyStream() || len(bufferedBody) != 0 || len(response.Header.PeekTrailerKeys()) != 0) &&
+		stream.writeTimeout > 0 && !stream.handlerReturned.IsZero() && time.Since(stream.handlerReturned) >= stream.writeTimeout {
+		return c.abortStream(stream.id, xhttp2.ErrCodeInternal, errWriteTimeout)
 	}
 	// Every check that can abort the stream precedes the HPACK encoder: a
 	// block it produced must reach the peer.
@@ -2689,22 +2705,19 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 	return nil
 }
 
-// startResponsePump streams requestCtx's response body to the stream. The pump
-// holds its own references: the stream may be finalized under a pump the
-// connection canceled. The response's declared length was settled before its
-// header block was encoded, so the transfer reader applies HTTP/1's sized
-// rules; pumpReader stays the raw stream, the one a cancel can close
-// concurrently.
+// startResponsePump streams requestCtx's response body to the stream. The
+// response's declared length was settled before its header block was encoded,
+// so the transfer reader applies HTTP/1's sized rules. The stream the
+// response holds stays the raw one, which a cancel takes from it to close
+// under the pump's Read.
 func (c *serverConn) startResponsePump(stream *serverStream, requestCtx *fasthttp.RequestCtx) {
 	stream.responsePumpStarted = true
-	// The pump counts toward the job bound like the handler did. It reads a
+	// The pump runs in the request's slot, as the handler did. It reads a
 	// reader of the application's, which a reset of the stream doesn't
-	// always wake: a pump that stays blocked would otherwise be counted as
-	// nothing, and a peer could leave any number of them behind.
+	// always wake. A response that no job made has no slot yet.
 	if !stream.isPush {
 		c.reserveJobSlot(stream)
 	}
-	stream.pumpReader = requestCtx.Response.BodyStream()
 	reader := c.protocolContext.ResponseBodyReader(&requestCtx.Response)
 	c.workers.Add(1)
 	go c.pumpResponse(stream, requestCtx, reader)
@@ -2810,23 +2823,76 @@ func (c *serverConn) closeBodyStream(requestCtx *fasthttp.RequestCtx) (err error
 	return closeStream()
 }
 
-// closeBodyStreamAsync closes requestCtx's response body stream from its own
-// goroutine, as a blocked Read requires, with HTTP/1's recovery. The event
-// loop, which calls it, takes the stream from the response there: nothing
-// else closes it.
-func (c *serverConn) closeBodyStreamAsync(requestCtx *fasthttp.RequestCtx) {
-	closeStream := c.protocolContext.TakeResponseBodyStream(&requestCtx.Response)
-	if closeStream == nil {
-		return
+// closeBodyOffLoop closes requestCtx's response body stream on a goroutine of
+// its own and reports whether it started one: the stream is one the event
+// loop has no further use for, and Close is the application's code. With
+// interrupt, a Read of the stream may be in progress, in a pump the
+// connection cuts short: only a stream that allows a Close during a Read is
+// closed then, which ends that Read; any other is left to the pump.
+//
+// The Close is work of the stream. bodyClosing keeps the stream from being
+// finalized, and so its request's charges in place, until
+// serverCommandBodyClosed reports the Close back; for a compressed body that
+// is when fasthttp's compressor has let go of the application's stream too.
+// When the connection ends nothing takes commands: the goroutine is one of
+// the connection's workers, which the connection waits for.
+func (c *serverConn) closeBodyOffLoop(stream *serverStream, requestCtx *fasthttp.RequestCtx, interrupt bool) bool {
+	var closeStream func() error
+	var stopped <-chan struct{}
+	if interrupt {
+		var ok bool
+		if closeStream, stopped, ok = c.protocolContext.InterruptResponseBodyStream(&requestCtx.Response); !ok {
+			return false
+		}
+	} else if closeStream = c.protocolContext.TakeResponseBodyStream(&requestCtx.Response); closeStream == nil {
+		return false
 	}
-	go func() {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				_ = c.bodyStreamPanicError(recovered)
-			}
-		}()
-		_ = closeStream()
+	stream.bodyClosing++
+	c.workers.Go(func() {
+		err := c.recoverBodyClose(closeStream)
+		if stopped != nil {
+			<-stopped
+		}
+		select {
+		case c.commands <- serverCommand{kind: serverCommandBodyClosed, stream: stream, err: err}:
+		case <-c.ctx.Done():
+		}
+	})
+	return true
+}
+
+// recoverBodyClose runs a body stream's Close with HTTP/1's recovery.
+func (c *serverConn) recoverBodyClose(closeStream func() error) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = c.bodyStreamPanicError(recovered)
+		}
 	}()
+	return closeStream()
+}
+
+// handleBodyClosed takes the return of a Close that closeBodyOffLoop started.
+// A response that waited for it, to go out without the body it dropped, is
+// sent now, or fails with the Close.
+func (c *serverConn) handleBodyClosed(stream *serverStream, closeErr error) error {
+	stream.bodyClosing--
+	if c.streams[stream.id] != stream {
+		return nil
+	}
+	requestCtx := stream.discarding
+	if requestCtx == nil || stream.bodyClosing != 0 {
+		c.maybeFinalizeStream(stream)
+		return nil
+	}
+	stream.discarding = nil
+	if stream.isReset || stream.request != requestCtx {
+		c.maybeFinalizeStream(stream)
+		return nil
+	}
+	if closeErr != nil {
+		return c.abortStream(stream.id, xhttp2.ErrCodeInternal, closeErr)
+	}
+	return c.sendResponse(stream, requestCtx)
 }
 
 // bodyStreamPanicError turns a recovered body stream panic into the
@@ -2849,25 +2915,19 @@ func (c *serverConn) logf(format string, args ...any) {
 }
 
 // cancelResponsePump marks a started pump as cut short by the connection and,
-// when the reader's type allows a concurrent Close, closes it from a new
-// goroutine so a blocked Read returns.
+// when the body stream's type allows a Close during a Read, closes it from a
+// goroutine of its own so that a Read the pump is blocked in returns. The
+// Close is the pump's otherwise, and whoever takes it does so under pumpMu.
 func (c *serverConn) cancelResponsePump(stream *serverStream) {
 	if !stream.responsePumpStarted || stream.responsePumpDone || stream.pumpCanceled {
 		return
 	}
 	stream.pumpCanceled = true
-	if !canCloseDuringRead(stream.pumpReader) {
-		return
-	}
 	stream.pumpMu.Lock()
-	closed := stream.pumpClosedReader
-	if !closed {
+	if !stream.pumpClosedReader && c.closeBodyOffLoop(stream, stream.request, true) {
 		stream.pumpCloseOwned = true
 	}
 	stream.pumpMu.Unlock()
-	if !closed {
-		c.closeBodyStreamAsync(stream.request)
-	}
 }
 
 // canCloseDuringRead reports whether reader's Close may be called during a
@@ -3185,10 +3245,14 @@ func (c *serverConn) finishResponse(stream *serverStream) error {
 // the wire, which frees its SETTINGS_MAX_CONCURRENT_STREAMS slot whatever
 // still runs for it.
 func (c *serverConn) closeOnWire(stream *serverStream) {
-	if stream.wireClosed || stream.isPush {
+	if stream.wireClosed {
 		return
 	}
 	stream.wireClosed = true
+	if stream.isPush {
+		c.activePushes--
+		return
+	}
 	c.openStreams--
 }
 
@@ -3214,6 +3278,25 @@ func (c *serverConn) maybeFinalizeStream(stream *serverStream) bool {
 	if !stream.isReset && (!stream.localClosed || !stream.remoteClosed) {
 		return false
 	}
+	if stream.bodyClosing != 0 {
+		return false
+	}
+	// A handler that timed out may still be setting the response of the
+	// context it runs with, and no replacement took its place when the
+	// connection ends before that handler's wrapper is heard of. That
+	// response isn't looked at: the context is released by its last user.
+	timedOut := stream.request != nil && stream.request.LastTimeoutErrorResponse() != nil
+	if stream.request != nil && !timedOut && !stream.responsePumpStarted && stream.request.Response.IsBodyStream() {
+		// A body stream nothing read: the stream ended before its response
+		// started. It is closed first, off the event loop, and the stream
+		// ends when that is done. When the connection ends there is no
+		// event loop to come back to, and nothing else for it to serve.
+		if !c.tearingDown {
+			c.closeBodyOffLoop(stream, stream.request, false)
+			return false
+		}
+		_ = c.closeBodyStream(stream.request)
+	}
 	c.stopRequestReadTimeout(stream)
 	c.stopResponseWriteTimeout(stream)
 	if stream.pendingAck != nil {
@@ -3230,13 +3313,6 @@ func (c *serverConn) maybeFinalizeStream(stream *serverStream) bool {
 		stream.body.discardWithError(errStreamClosed)
 	}
 	c.restoreUnconsumedFlow(stream)
-	if stream.bufferedBytes != 0 {
-		c.bufferedRequestBytes -= stream.bufferedBytes
-		if c.bufferedRequestBytes < 0 {
-			panic("BUG: HTTP/2 buffered request body accounting underflow")
-		}
-		stream.bufferedBytes = 0
-	}
 	c.closeOnWire(stream)
 	delete(c.streams, stream.id)
 	if len(c.streams) == 0 {
@@ -3246,79 +3322,109 @@ func (c *serverConn) maybeFinalizeStream(stream *serverStream) bool {
 	if stream.id&1 == 1 {
 		c.trackClosedClientStream(stream.id, stream.resetSent)
 	}
-	if stream.isPush {
-		c.activePushes--
-	}
 	stream.cancel(errStreamClosed)
-	pooled, inUse := true, false
+	// What becomes of the context is for the Server to say, by who may
+	// still use it. A body stream the server cut short has no user left once
+	// its pump has returned, unless it is a SetBodyStreamWriter writer's.
+	release := fasthttp.RequestCtxPooled
 	if stream.request != nil {
-		// A handler that timed out may still be setting the response of the
-		// context it runs with, and no replacement took its place when the
-		// connection ends before that handler's wrapper is heard of. That
-		// response isn't looked at: the context is released by its last user.
-		timedOut := stream.request.LastTimeoutErrorResponse() != nil
-		if !timedOut && !stream.responsePumpStarted && stream.request.Response.IsBodyStream() && !stream.pumpCanceled {
-			// The stream is over: a Close failure has nothing to fail, and
-			// the Close needn't hold the event loop up.
-			stream.pumpCanceled = true
-			c.closeBodyStreamAsync(stream.request)
-		}
-		// Whether something still uses the context is for it to say: a body
-		// stream the server cut short has no user left once its pump has
-		// returned, unless it is a SetBodyStreamWriter writer's.
-		pooled = c.protocolContext.ReleaseRequestCtx(stream.request, c.contextReleased)
-		// Left out of the pool with no handler that timed out: a body writer
-		// still runs with it, or its user values are being closed, and
-		// c.contextReleased will hear of the end of that.
-		inUse = !pooled && !timedOut
+		release = c.protocolContext.ReleaseRequestCtx(stream.request, c.contextReleased)
 		stream.request = nil
 	}
-	if inUse {
-		// It keeps a slot of the job bound until then, the stream's or one
-		// more: this is the application's code on a goroutine of its own,
-		// and a reset of its stream doesn't end it any more than it ends a
-		// handler.
-		if stream.holdsJobSlot {
-			stream.holdsJobSlot = false
-		} else {
-			c.runningJobs++
-		}
+	if release == fasthttp.RequestCtxReleasing {
+		// A body writer still runs with it, or its user values are being
+		// closed, or a handler that timed out goes on. The request stays
+		// charged until c.contextReleased hears the end of that.
+		c.deferCharges(stream)
 	} else {
-		c.releaseJobSlot(stream)
+		c.returnCharges(stream)
 	}
 	// A RequestCtx left in use keeps referencing the stream.
-	if pooled && !stream.hasAbandonedRequest && !stream.hasStreamConn {
+	if release == fasthttp.RequestCtxPooled && !stream.hasAbandonedRequest && !stream.hasStreamConn && !stream.hasDeferred {
 		releaseServerStream(stream)
 	}
 	return true
 }
 
-// reportContextReleased tells the event loop that a RequestCtx which was in
-// use when its stream ended has been released. It runs on the goroutine that
-// released it.
-func (c *serverConn) reportContextReleased() {
-	select {
-	case c.commands <- serverCommand{kind: serverCommandContextReleased}:
-	case <-c.ctx.Done():
+// A request is charged against its connection's bounds for a slot of the job
+// bound, or for a push's work, and for the bytes of its buffered body. It
+// takes each once and gives them back once, when its RequestCtx has been
+// released by whatever used it last. That is the stream's end for most
+// requests, returnCharges. A context that outlives the stream's use of it,
+// one ReleaseRequestCtx reports as releasing, takes the charges along,
+// deferCharges, and returnDeferredCharges gives them back when the Server
+// reports its release. Nothing is given up in between and taken again: the
+// bound would be exceeded by whatever got in meanwhile.
+//
+// So a handler that returned keeps its slot while its response waits for the
+// peer's credit, and a request after it can wait for that slot with streams
+// to spare on the wire. That is the bound doing its work: what holds the
+// slot is still the connection's to finish.
+
+// returnCharges gives back what stream's request is charged for and starts
+// the jobs that waited for it.
+func (c *serverConn) returnCharges(stream *serverStream) {
+	c.releaseJobSlot(stream)
+	if stream.holdsPushWork {
+		stream.holdsPushWork = false
+		c.pushWork--
+	}
+	c.refundBufferedBytes(stream.bufferedBytes)
+	stream.bufferedBytes = 0
+	c.dispatchQueuedJobs()
+}
+
+// deferCharges leaves what stream's request is charged for with a RequestCtx
+// that is released later. The stream itself holds nothing from here on.
+func (c *serverConn) deferCharges(stream *serverStream) {
+	if stream.hasDeferred {
+		panic("BUG: HTTP/2 stream has two request contexts to be released")
+	}
+	stream.hasDeferred = true
+	stream.deferred = requestCharges{
+		job:           stream.holdsJobSlot,
+		pushWork:      stream.holdsPushWork,
+		bufferedBytes: stream.bufferedBytes,
+	}
+	stream.holdsJobSlot, stream.holdsPushWork, stream.bufferedBytes = false, false, 0
+}
+
+// returnDeferredCharges gives back what deferCharges left with a RequestCtx,
+// now that the Server reports it released.
+func (c *serverConn) returnDeferredCharges(stream *serverStream) {
+	if !stream.hasDeferred {
+		return
+	}
+	charges := stream.deferred
+	stream.deferred, stream.hasDeferred = requestCharges{}, false
+	if charges.job {
+		c.runningJobs--
+	}
+	if charges.pushWork {
+		c.pushWork--
+	}
+	c.refundBufferedBytes(charges.bufferedBytes)
+	c.dispatchQueuedJobs()
+}
+
+func (c *serverConn) refundBufferedBytes(amount int64) {
+	c.bufferedRequestBytes -= amount
+	if c.bufferedRequestBytes < 0 {
+		panic("BUG: HTTP/2 buffered request body accounting underflow")
 	}
 }
 
-// abandonUnpumpedBody treats a response body stream no pump ever read as a
-// canceled pump: the stream ended before the response started. A
-// reader that allows a concurrent Close is closed off the event loop; any
-// other is closed here, as nothing else owns it, and that Close's error, a
-// recovered panic's included, is returned. Handler completion and
-// finalization both reach here; the reader is closed once.
-func (c *serverConn) abandonUnpumpedBody(stream *serverStream) error {
-	if stream.pumpCanceled {
-		return nil
+// reportContextReleased tells the event loop that a RequestCtx which was in
+// use when stream was done with it has been released. It runs on the
+// goroutine that released it; the stream wasn't pooled, with a context that
+// refers to it.
+func (c *serverConn) reportContextReleased(stream fasthttp.ProtocolStream) {
+	// The stream this package bound the context to.
+	command := serverCommand{kind: serverCommandContextReleased, stream: stream.(*serverStream)} //nolint:forcetypeassert
+	select {
+	case c.commands <- command:
+	case <-c.ctx.Done():
 	}
-	stream.pumpCanceled = true
-	if canCloseDuringRead(stream.request.Response.BodyStream()) {
-		c.closeBodyStreamAsync(stream.request)
-		return nil
-	}
-	return c.closeBodyStream(stream.request)
 }
 
 // resetClosedStream answers a frame on a closed stream with STREAM_CLOSED.
@@ -3357,12 +3463,16 @@ func (c *serverConn) releaseAllStreams() {
 	clear(c.jobQueue)
 	c.jobQueue = nil
 	c.jobQueueHead = 0
+	// The workers are back, the Closes of body streams among them: what
+	// they would have reported is taken as said.
+	c.tearingDown = true
 	for _, stream := range c.streams {
 		stream.isReset = true
 		stream.localClosed = true
 		stream.remoteClosed = true
 		stream.handlerDone = true
 		stream.responsePumpDone = true
+		stream.bodyClosing = 0
 		stream.cancel(errStreamClosed)
 		c.maybeFinalizeStream(stream)
 	}
@@ -3465,8 +3575,11 @@ func (c *serverConn) handlePush(parent *serverStream, target string, opts *fasth
 	if !parent.precedesFinalResponse() {
 		return fasthttp.ErrPushNotAllowed
 	}
+	// Two counts: the pushes open on the wire, which the peer limits too,
+	// and the pushes whose work isn't over, a handler, a body or what
+	// outlives the stream. One that the peer reset leaves the first at once.
 	pushExhausted := parent.isPush || c.activePushes >= maxPromisedStreams ||
-		c.activePushes >= c.peerMaxConcurrentStreams
+		c.activePushes >= c.peerMaxConcurrentStreams || c.pushWork >= maxPromisedStreams
 	if pushExhausted {
 		return fasthttp.ErrPushLimit
 	}
@@ -3546,6 +3659,8 @@ func (c *serverConn) handlePush(parent *serverStream, target string, opts *fasth
 	}
 	c.nextPushStreamID += 2
 	c.activePushes++
+	c.pushWork++
+	stream.holdsPushWork = true
 	c.streams[streamID] = stream
 	c.startJob(stream, jobHandler)
 	return nil

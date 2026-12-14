@@ -11068,7 +11068,7 @@ func TestIncrementalResponsesTakeTurnsAcrossFlushes(t *testing.T) {
 		conn.queueFlush(stream)
 	}
 	reader := xhttp2.NewFramer(nil, &wire)
-	var order []uint32
+	order := make([]uint32, 0, 6)
 	for range 6 {
 		if err := conn.processWindowUpdate(&incomingFrame{increment: defaultMaxFrameSize}); err != nil {
 			t.Fatal(err)

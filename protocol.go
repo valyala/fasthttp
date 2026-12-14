@@ -340,6 +340,36 @@ func (ctx *ProtocolServerContext) TakeResponseBodyStream(resp *Response) func() 
 	return func() error { return closeBodyStreamReader(bodyStream, nil) }
 }
 
+// InterruptResponseBodyStream is for a protocol that stops sending resp's
+// body while another goroutine may be in a Read of its stream. It reports
+// false, and leaves resp as it is, for a stream whose type doesn't allow a
+// Close during a Read: that one is closed by whoever reads it, once the Read
+// returns. Otherwise it takes the stream from resp like
+// TakeResponseBodyStream and returns interrupt, which ends the Read and
+// closes the stream, to be called from a goroutine of its own.
+//
+// A net.Conn, as SetBodyStreamWriter's pipe is, and an io.PipeReader allow
+// it. So does the stream fasthttp compresses a body with: interrupt ends the
+// Read of the compressed bytes at once, and closes the application's stream
+// under the compressor only if that is of one of those two types. Otherwise
+// the compressor closes it when its own Read returns. stopped, when it isn't
+// nil, is closed once interrupt has been called and the compressor has
+// returned: until then a goroutine of the server's reads the application's
+// stream for this response.
+func (ctx *ProtocolServerContext) InterruptResponseBodyStream(
+	resp *Response,
+) (interrupt func() error, stopped <-chan struct{}, ok bool) {
+	switch bodyStream := resp.bodyStream.(type) {
+	case *compressedBodyStream:
+		resp.bodyStream = nil
+		return bodyStream.interrupt, bodyStream.done, true
+	case net.Conn, *io.PipeReader:
+		resp.bodyStream = nil
+		return func() error { return closeBodyStreamReader(bodyStream, nil) }, nil, true
+	}
+	return nil, nil, false
+}
+
 // ServerDate returns the Server's cached RFC 1123 Date header value. The
 // returned bytes are read-only and remain valid until the next cache refresh.
 func (ctx *ProtocolServerContext) ServerDate() []byte {
@@ -421,16 +451,36 @@ func (ctx *ProtocolServerContext) acquireStreamRequestCtx(c net.Conn, stream Pro
 	return requestCtx
 }
 
-// ReleaseRequestCtx returns a context acquired with AcquireRequestCtx to the
-// Server pool, once its handler has returned. It reports whether the context
-// was pooled: one that something may still use isn't, and it keeps
-// referring to its stream.
+// RequestCtxRelease is what became of a context given back with
+// ReleaseRequestCtx.
+type RequestCtxRelease uint8
+
+const (
+	// RequestCtxPooled: the context was reset and pooled. Nothing refers to
+	// it or to its stream any longer.
+	RequestCtxPooled RequestCtxRelease = iota
+	// RequestCtxReleasing: something the server knows of still uses the
+	// context and will be done with it: a handler TimeoutHandler gave up
+	// on, a SetBodyStreamWriter writer, the closing of its user values. The
+	// function ReleaseRequestCtx was given is called once, when that is
+	// over and what the context holds has been released.
+	RequestCtxReleasing
+	// RequestCtxRetained: the application keeps the context, as
+	// TimeoutErrorWithResponse lets it. The server never hears that it is
+	// done with it, and the function isn't called.
+	RequestCtxRetained
+)
+
+// ReleaseRequestCtx gives a context acquired with AcquireRequestCtx back to
+// the Server, once its handler has returned, and reports what became of it.
+// A context that isn't pooled keeps referring to its stream.
 //
 // A context whose handler timed out is released as the server releases an
 // HTTP/1 request's: what it holds, its user values, multipart files and body
-// streams, by whichever of the server and that handler is done with it last,
-// unless the handler kept it with TimeoutErrorWithResponse. The caller must
-// not read its response, which the handler may still be setting.
+// streams, by whichever of the server and that handler is done with it last.
+// The caller must not read its response, which the handler may still be
+// setting. One the handler kept with TimeoutErrorWithResponse is the
+// application's from then on.
 //
 // A SetBodyStreamWriter writer whose body was never read runs now, its writes
 // failing. One that is still running, which a reset of its stream doesn't
@@ -441,40 +491,55 @@ func (ctx *ProtocolServerContext) acquireStreamRequestCtx(c net.Conn, stream Pro
 // own. Close is the application's code: it may take its time, or wait for
 // something the caller's connection has yet to deliver.
 //
-// In those last two cases the context isn't pooled when ReleaseRequestCtx
-// returns, and released, if not nil, is called once it is released, on the
-// goroutine that did it. A caller that bounds what runs for its streams
-// counts the context until then. released isn't called in any other case.
-func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, released func()) bool {
+// released, if not nil, is called with the context's stream when a context
+// reported as RequestCtxReleasing has been released, on the goroutine that
+// did it, which may be before ReleaseRequestCtx returns. A caller that
+// bounds what runs for its streams counts the request until then.
+func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, released func(ProtocolStream)) RequestCtxRelease {
 	ctx.detachRequestCtx(requestCtx)
-	pooled := false
+	defer ctx.releaseActive()
 	switch {
 	case requestCtx.timeoutResponse != nil:
-		if requestCtx.dropTimeoutHandlerRef() {
-			// User value closers may be slow, and the caller serves a
-			// connection.
-			go requestCtx.releaseTimeoutResources()
+		// Published before the reference goes: the handler may find itself
+		// the last one at once.
+		requestCtx.protocolReleased = released
+		if requestCtx.timeoutHandlers.Add(-1) != -1 {
+			// The handler drops the last reference, and releases the
+			// context then.
+			return RequestCtxReleasing
 		}
-	case len(requestCtx.Response.streamWriters) != 0 && requestCtx.Response.releaseStreamWriters(func() {
-		// Released by the last writer, like a timed-out handler's context.
-		requestCtx.releaseTimeoutResources()
-		if released != nil {
-			released()
+		if requestCtx.timeoutRetained.Load() {
+			requestCtx.protocolReleased = nil
+			return RequestCtxRetained
 		}
-	}):
+		// User value closers may be slow, and the caller serves a
+		// connection.
+		go requestCtx.releaseTimeoutResources()
+		return RequestCtxReleasing
+	case len(requestCtx.Response.streamWriters) != 0:
+		// Released by the last writer, like a timed-out handler's context,
+		// unless none of them is still running.
+		requestCtx.protocolReleased = released
+		if requestCtx.Response.releaseStreamWriters(requestCtx.releaseResources) {
+			return RequestCtxReleasing
+		}
+		requestCtx.protocolReleased = nil
+		if !requestCtx.Request.userValues.hasCloser() {
+			break
+		}
+		fallthrough
 	case requestCtx.Request.userValues.hasCloser():
+		stream := requestCtx.protocolStream
 		go func() {
 			ctx.recycleRequestCtx(requestCtx)
 			if released != nil {
-				released()
+				released(stream)
 			}
 		}()
-	default:
-		ctx.recycleRequestCtx(requestCtx)
-		pooled = true
+		return RequestCtxReleasing
 	}
-	ctx.releaseActive()
-	return pooled
+	ctx.recycleRequestCtx(requestCtx)
+	return RequestCtxPooled
 }
 
 func (ctx *ProtocolServerContext) detachRequestCtx(requestCtx *RequestCtx) {

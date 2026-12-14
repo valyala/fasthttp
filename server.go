@@ -767,7 +767,10 @@ type RequestCtx struct {
 	handlerReadDeadlineSet  bool
 	handlerWriteDeadlineSet atomic.Bool
 	protocolStream          ProtocolStream
-	protocolOwner           *ProtocolServerContext
+	// protocolReleased is what ReleaseRequestCtx was given for a context
+	// that is released later.
+	protocolReleased func(ProtocolStream)
+	protocolOwner    *ProtocolServerContext
 
 	// Set by NewVHostPathRewriter when it ends the path with a slash that the
 	// client didn't send, so that FS redirects instead of serving the index.
@@ -2035,14 +2038,48 @@ func (ctx *RequestCtx) setTimeoutResponse(resp *Response) {
 // dropTimeoutHandlerRef reports whether the caller dropped the last reference
 // to a context that must now be released with releaseTimeoutResources.
 func (ctx *RequestCtx) dropTimeoutHandlerRef() bool {
-	return ctx.timeoutHandlers.Add(-1) == -1 && !ctx.timeoutRetained.Load()
+	if ctx.timeoutHandlers.Add(-1) != -1 {
+		return false
+	}
+	if ctx.timeoutRetained.Load() {
+		// The application keeps the context, maybe since after a protocol
+		// was told to expect its release: that one still hears that the
+		// handler is done with it.
+		ctx.reportProtocolRelease()
+		return false
+	}
+	return true
 }
 
+// releaseTimeoutResources releases what a context holds whose handler timed
+// out, once nothing uses it. A protocol stream's body writers that were never
+// started run first, their writes failing, and are waited for: they are the
+// application's code, which may use what is released.
 func (ctx *RequestCtx) releaseTimeoutResources() {
+	if len(ctx.Response.streamWriters) != 0 && ctx.Response.releaseStreamWriters(ctx.releaseResources) {
+		return
+	}
+	ctx.releaseResources()
+}
+
+// releaseResources releases what a context that isn't reset holds, and tells
+// the protocol that waits for it.
+func (ctx *RequestCtx) releaseResources() {
 	ctx.Request.ResetUserValues()
 	ctx.Request.RemoveMultipartFormFiles()
 	_ = ctx.Request.CloseBodyStream()
 	_ = ctx.Response.CloseBodyStream()
+	ctx.reportProtocolRelease()
+}
+
+// reportProtocolRelease calls the function a protocol gave ReleaseRequestCtx
+// for a context it was told to wait for, once. Its caller holds the last
+// reference to the context.
+func (ctx *RequestCtx) reportProtocolRelease() {
+	if released := ctx.protocolReleased; released != nil {
+		ctx.protocolReleased = nil
+		released(ctx.protocolStream)
+	}
 }
 
 // NextProto adds nph to be processed when key is negotiated when TLS

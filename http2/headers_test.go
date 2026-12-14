@@ -789,12 +789,13 @@ func TestTrailerNamesAreRecordedInLinearWork(t *testing.T) {
 func TestRepeatedPriorityFieldsAreJoinedInLinearWork(t *testing.T) {
 	protocol := testProtocolContext(t)
 	allocated := func(count int) uint64 {
-		fields := []hpack.HeaderField{
-			{Name: ":method", Value: "GET"},
-			{Name: ":scheme", Value: "https"},
-			{Name: ":authority", Value: "example.com"},
-			{Name: ":path", Value: "/"},
-		}
+		fields := make([]hpack.HeaderField, 0, 4+count)
+		fields = append(fields,
+			hpack.HeaderField{Name: ":method", Value: "GET"},
+			hpack.HeaderField{Name: ":scheme", Value: "https"},
+			hpack.HeaderField{Name: ":authority", Value: "example.com"},
+			hpack.HeaderField{Name: ":path", Value: "/"},
+		)
 		for range count {
 			fields = append(fields, hpack.HeaderField{Name: "priority", Value: "u=3"})
 		}

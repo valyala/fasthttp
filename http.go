@@ -2861,6 +2861,32 @@ func (s *compressedBodyStream) Close() error {
 	return err
 }
 
+// interrupt is Close for a protocol that stops sending the body while its
+// pump may be in Read: the compressed output ends at once, and the original
+// stream is closed under the compressor only if its type allows a Close
+// during a Read. Any other is closed by the compressor, when its Read of it
+// returns.
+func (s *compressedBodyStream) interrupt() error {
+	s.closeReadOnce.Do(func() {
+		started := true
+		s.startOnce.Do(func() { started = false })
+		if !started {
+			// No compressor will run: there is none to wait for.
+			s.closeReadErr = s.closeOriginal(nil)
+			close(s.done)
+			return
+		}
+		s.closeReadErr = s.r.Close()
+		switch s.bodyStream.(type) {
+		case net.Conn, *io.PipeReader:
+			if err := s.closeOriginalForDiscard(); s.closeReadErr == nil {
+				s.closeReadErr = err
+			}
+		}
+	})
+	return s.closeReadErr
+}
+
 func (s *compressedBodyStream) write(sw *bufio.Writer) {
 	s.compressErr = s.compress(sw, s.bodyStream, s.level)
 	s.closeErr = s.closeOriginal(s.compressErr)

@@ -53,13 +53,15 @@ const (
 )
 
 // startJob gives the stream's RequestCtx to a job: it runs at once while fewer
-// than maxConcurrentStreams jobs run, else it waits in FIFO order. Pushes have
-// their own limit and never wait.
+// than maxConcurrentStreams requests hold a slot, else it waits in FIFO
+// order. A stream that has its slot runs in it: the handler after an Expect
+// job, or an error handler, doesn't wait behind the queue for a slot its own
+// stream holds. Pushes have their own limit and never wait.
 func (c *serverConn) startJob(stream *serverStream, kind streamJob) {
 	stream.job = kind
 	stream.handlerStarted = true
 	stream.handlerDone = false
-	if stream.isPush || c.runningJobs < c.config.maxConcurrentStreams {
+	if stream.isPush || stream.holdsJobSlot || c.runningJobs < c.config.maxConcurrentStreams {
 		c.runJob(stream)
 		return
 	}
@@ -83,9 +85,16 @@ func (c *serverConn) runJob(stream *serverStream) {
 	worker.stream <- stream
 }
 
-// reserveJobSlot counts stream toward the running-job bound until
-// releaseJobSlot.
+// reserveJobSlot counts stream's request toward the job bound, once. The slot
+// is the request's from its first job on until its RequestCtx has been
+// released by whatever used it last, see returnCharges: it isn't given up
+// and taken again between a handler, the pump of its response and what
+// outlives the stream, or something else could take it in between and the
+// bound would be exceeded when the request came back for it.
 func (c *serverConn) reserveJobSlot(stream *serverStream) {
+	if stream.holdsJobSlot {
+		return
+	}
 	stream.holdsJobSlot = true
 	c.runningJobs++
 }

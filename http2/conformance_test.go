@@ -29,8 +29,11 @@ func TestAuthorityRules(t *testing.T) {
 			{Name: ":method", Value: "CONNECT"}, {Name: ":authority", Value: "example.com"},
 		}},
 		{"present but empty authority", []hpack.HeaderField{
-			{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "https"},
-			{Name: ":authority"}, {Name: ":path", Value: "/"}, {Name: "host", Value: "alias.example"},
+			{Name: ":method", Value: "GET"},
+			{Name: ":scheme", Value: "https"},
+			{Name: ":authority"},
+			{Name: ":path", Value: "/"},
+			{Name: "host", Value: "alias.example"},
 		}},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -79,7 +82,7 @@ func TestSettingsThatMayNotChange(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				return conn.processSettings(frame.(*xhttp2.SettingsFrame))
+				return conn.processSettings(frame.(*xhttp2.SettingsFrame)) //nolint:forcetypeassert
 			}
 			if err := apply(1); err != nil {
 				t.Fatal(err)
@@ -133,7 +136,7 @@ func TestClientWindowSettingSkipsStreamDoneSending(t *testing.T) {
 	if err := waitResultOf(t, done); err != nil {
 		t.Fatal(err)
 	}
-	defer resp.CloseBodyStream()
+	defer func() { _ = resp.CloseBodyStream() }()
 	peer.write(func(framer *xhttp2.Framer) error {
 		return framer.WriteSettings(xhttp2.Setting{ID: xhttp2.SettingInitialWindowSize, Val: math.MaxInt32})
 	})

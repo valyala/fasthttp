@@ -285,10 +285,13 @@ func isTypedNil(value any) bool {
 type ServerConfig struct {
 	// MaxConcurrentStreams advertises SETTINGS_MAX_CONCURRENT_STREAMS: the
 	// request streams one client connection may have in flight. It also
-	// bounds what runs for a connection's streams at once, since a stream
-	// the client resets stops counting on the wire while its handler, the
-	// reading of its response body stream or its SetBodyStreamWriter writer
-	// may go on: requests past the bound wait for one of those to return.
+	// bounds the requests of a connection that have started and aren't
+	// released, since a stream the client resets stops counting on the wire
+	// while its handler, the reading of its response body stream or its
+	// SetBodyStreamWriter writer may go on: a request past the bound waits
+	// for one of those to be over. A request counts from its handler's start
+	// until nothing uses its RequestCtx, also while its response waits for
+	// the client's flow-control credit.
 	// Zero means 250.
 	MaxConcurrentStreams uint32
 

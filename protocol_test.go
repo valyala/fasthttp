@@ -2336,6 +2336,63 @@ func TestServerShutdownClosesDetectedConnectionPastItsGrace(t *testing.T) {
 	}
 }
 
+// A handler that TimeoutHandler gave up on may keep its context after all,
+// with TimeoutErrorWithResponse. A protocol that was told to wait for the
+// context's release still hears that the handler is done with it, once; what
+// the context holds isn't released, since the application keeps it.
+func TestProtocolReleaseReportsLateRetention(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+	ctx := newTestProtocolServerContext(&Server{}, serverConn)
+	stream := &testProtocolStream{Context: context.Background()}
+	requestCtx := ctx.AcquireRequestCtx(serverConn, stream)
+	var closes atomic.Int32
+	requestCtx.SetUserValue("closer", countingCloser{closes: &closes})
+	proceed := make(chan struct{})
+	handler := TimeoutHandler(func(ctx *RequestCtx) {
+		<-proceed
+		ctx.TimeoutErrorWithResponse(&Response{})
+	}, 10*time.Millisecond, "timeout")
+	handler(requestCtx)
+	if requestCtx.LastTimeoutErrorResponse() == nil {
+		t.Fatal("the handler didn't time out")
+	}
+	reported := make(chan ProtocolStream, 2)
+	if got := ctx.ReleaseRequestCtx(requestCtx, func(stream ProtocolStream) { reported <- stream }); got != RequestCtxReleasing {
+		t.Fatalf("ReleaseRequestCtx() = %d under a handler that still runs, want RequestCtxReleasing", got)
+	}
+	close(proceed)
+	select {
+	case got := <-reported:
+		if got != ProtocolStream(stream) {
+			t.Fatal("the release was reported for another stream")
+		}
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("the handler's end wasn't reported once it kept the context")
+	}
+	select {
+	case <-reported:
+		t.Fatal("the handler's end was reported twice")
+	case <-time.After(20 * time.Millisecond):
+	}
+	if closes.Load() != 0 {
+		t.Fatal("a context the application keeps had its user values closed")
+	}
+
+	// One kept from the start has no end to report.
+	kept := ctx.AcquireRequestCtx(serverConn, stream)
+	kept.TimeoutError("timeout")
+	if got := ctx.ReleaseRequestCtx(kept, func(ProtocolStream) { reported <- nil }); got != RequestCtxRetained {
+		t.Fatalf("ReleaseRequestCtx() = %d for a context kept with TimeoutError, want RequestCtxRetained", got)
+	}
+	select {
+	case <-reported:
+		t.Fatal("a release was reported for a context the application keeps")
+	case <-time.After(20 * time.Millisecond):
+	}
+}
+
 // countingCloser is a user value the server closes with its request.
 type countingCloser struct{ closes *atomic.Int32 }
 
@@ -2372,7 +2429,7 @@ func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 		if err != nil || string(body) != "data" {
 			return fmt.Errorf("body = %q, %v", body, err)
 		}
-		if !ctx.ReleaseRequestCtx(requestCtx, nil) {
+		if ctx.ReleaseRequestCtx(requestCtx, nil) != RequestCtxPooled {
 			return errors.New("a finished writer kept its context out of the pool")
 		}
 
@@ -2394,8 +2451,9 @@ func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 			return errors.New("the replaced writer started during the handler")
 		case <-time.After(wait):
 		}
-		if ctx.ReleaseRequestCtx(requestCtx, nil) {
-			return errors.New("a context its writer may still use was pooled")
+		reported := make(chan ProtocolStream, 1)
+		if ctx.ReleaseRequestCtx(requestCtx, func(stream ProtocolStream) { reported <- stream }) != RequestCtxReleasing {
+			return errors.New("a context its writer may still use wasn't reported as being released")
 		}
 		select {
 		case err := <-flushed:
@@ -2413,11 +2471,22 @@ func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 		if closes.Load() != 0 {
 			return errors.New("the context's user value was closed under its writer")
 		}
+		select {
+		case <-reported:
+			return errors.New("the context was reported released under its writer")
+		default:
+		}
 		close(finish)
-		for deadline := time.Now().Add(testTimeout(time.Second)); closes.Load() != 1; time.Sleep(time.Millisecond) {
-			if time.Now().After(deadline) {
-				return fmt.Errorf("the context's user value was closed %d times after its writer returned, want once", closes.Load())
+		select {
+		case released := <-reported:
+			if released != ProtocolStream(stream) {
+				return errors.New("the release was reported for another stream")
 			}
+		case <-time.After(testTimeout(time.Second)):
+			return errors.New("the release wasn't reported after the writer returned")
+		}
+		if closes.Load() != 1 {
+			return fmt.Errorf("the context's user value was closed %d times when its release was reported, want once", closes.Load())
 		}
 		return nil
 	}))
