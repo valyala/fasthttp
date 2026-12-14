@@ -40,10 +40,6 @@ const (
 	pseudoProtocol
 )
 
-// trailerIndexThreshold bounds the scan-based trailer dedup: names are
-// peer-controlled and thousands fit under the header-list limit.
-const trailerIndexThreshold = 16
-
 // statusHeaderOptions carries what varies between a final response and an
 // informational one.
 type statusHeaderOptions struct {
@@ -526,15 +522,6 @@ func writeContinuationFrames(framer *xhttp2.Framer, streamID uint32, block []byt
 	return nil
 }
 
-func hasTrailerKey(keys [][]byte, name string) bool {
-	for _, key := range keys {
-		if len(key) == len(name) && bytes.EqualFold(key, []byte(name)) {
-			return true
-		}
-	}
-	return false
-}
-
 func isSensitiveHeader(name string) bool {
 	switch name {
 	case "authorization", "proxy-authorization", "cookie", "set-cookie":
@@ -544,52 +531,49 @@ func isSensitiveHeader(name string) bool {
 	}
 }
 
-// newTrailerIndex returns a name index once the block is large enough that a
-// scan per field would turn quadratic, and nil while scanning stays cheaper.
-func newTrailerIndex(keys [][]byte, incoming int) map[string]struct{} {
-	if len(keys)+incoming <= trailerIndexThreshold {
-		return nil
+// trailerNames returns the names of a trailer block as one Trailer field
+// value. A block's names are declared together: the parser indexes the names
+// a header has once per value it reads, and would look through all of them
+// again for each name declared on its own.
+func trailerNames(fields []hpack.HeaderField) []byte {
+	if len(fields) == 1 {
+		return s2b(fields[0].Name)
 	}
-	known := make(map[string]struct{}, len(keys)+incoming)
-	for _, key := range keys {
-		known[strings.ToLower(string(key))] = struct{}{}
+	size := 0
+	for _, field := range fields {
+		size += len(field.Name) + 1
 	}
-	return known
+	names := make([]byte, 0, size)
+	for _, field := range fields {
+		names = append(append(names, field.Name...), ',')
+	}
+	return names
 }
 
-// indexTrailerKey reports whether name is new to known and records it. HTTP/2
-// field names are lowercase, so the index needs no folding.
-func indexTrailerKey(known map[string]struct{}, name string) bool {
-	if _, exists := known[name]; exists {
-		return false
+// trailerDeclarations returns the values of a header block's Trailer fields
+// as one value, to declare their names together like a trailer block's.
+func trailerDeclarations(values []string) []byte {
+	if len(values) == 1 {
+		return s2b(values[0])
 	}
-	known[name] = struct{}{}
-	return true
+	return s2b(strings.Join(values, ","))
 }
 
 // applyRequestTrailers records a trailer block in header, as received: the
-// header getters don't return these fields. An undeclared name is declared
-// through the parser's trailer rules first.
+// header getters don't return these fields. The names are declared through
+// the parser's trailer rules first, which refuse a forbidden one.
 func applyRequestTrailers(
 	protocolContext *fasthttp.ProtocolServerContext,
 	header *fasthttp.RequestHeader,
 	fields []hpack.HeaderField,
 ) error {
-	// The scan path re-reads the registered list per field because the
-	// declaration appends to it; the index path must not pay for that read.
-	known := newTrailerIndex(header.PeekTrailerKeys(), len(fields))
+	if len(fields) == 0 {
+		return nil
+	}
+	if err := protocolContext.ParseTrailer(header, trailerNames(fields)); err != nil {
+		return err
+	}
 	for _, field := range fields {
-		var isNew bool
-		if known != nil {
-			isNew = indexTrailerKey(known, field.Name)
-		} else {
-			isNew = !hasTrailerKey(header.PeekTrailerKeys(), field.Name)
-		}
-		if isNew {
-			if err := protocolContext.ParseTrailer(header, s2b(field.Name)); err != nil {
-				return err
-			}
-		}
 		protocolContext.AddReceivedTrailer(header, s2b(field.Name), s2b(field.Value))
 	}
 	return nil
@@ -804,12 +788,10 @@ func populateRequest(
 		ctx.Request.URI().SetScheme(scheme)
 	}
 	result := parsedRequest{contentLength: contentLength, priority: priority}
-	// Declared last: no header-section field is routed by a declaration.
-	// The first error stands; valid names in later lines are still recorded.
-	for _, value := range trailers {
-		if err := protocolContext.ParseTrailer(&ctx.Request.Header, s2b(value)); err != nil && result.refusal == nil {
-			result.refusal = err
-		}
+	// Declared last: no header-section field is routed by a declaration. A
+	// forbidden name is an error; the valid ones are still recorded.
+	if len(trailers) != 0 {
+		result.refusal = protocolContext.ParseTrailer(&ctx.Request.Header, trailerDeclarations(trailers))
 	}
 	return result, nil
 }

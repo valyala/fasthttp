@@ -3,6 +3,7 @@ package http2
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -706,6 +707,78 @@ func TestPopulateRequestRejectsDuplicateContentLength(t *testing.T) {
 		}
 		if _, err := populateRequest(&fasthttp.RequestCtx{}, fields, protocolContext, false); !errors.Is(err, errInvalidRequestHeaders) {
 			t.Fatalf("content-length %v: error = %v, want %v", values, err, errInvalidRequestHeaders)
+		}
+	}
+}
+
+// The names a peer announces as trailers, in Trailer fields or as the fields
+// of a trailer block, are recorded in work that grows with their number. A
+// header list of the default size fits 1400 of them: recorded one by one,
+// each made the parser index all of the names before it again.
+func TestTrailerNamesAreRecordedInLinearWork(t *testing.T) {
+	protocolContext := testProtocolContext(t)
+	lease := &fasthttp.ProtocolClientConn{}
+	// allocated returns the bytes one run of fn allocates. TotalAlloc is the
+	// process's, so the test isn't parallel.
+	allocated := func(fn func()) uint64 {
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		fn()
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	declarations := func(n int, pseudo ...hpack.HeaderField) []hpack.HeaderField {
+		for i := range n {
+			pseudo = append(pseudo, hpack.HeaderField{Name: "trailer", Value: fmt.Sprintf("t%05x", i)})
+		}
+		return pseudo
+	}
+	block := func(n int) []hpack.HeaderField {
+		fields := make([]hpack.HeaderField, n)
+		for i := range fields {
+			fields[i] = hpack.HeaderField{Name: fmt.Sprintf("t%05x", i)}
+		}
+		return fields
+	}
+	for name, run := range map[string]func(n int) (names int, err error){
+		"request Trailer fields": func(n int) (int, error) {
+			ctx := &fasthttp.RequestCtx{}
+			parsed, err := populateRequest(ctx, declarations(n,
+				hpack.HeaderField{Name: ":method", Value: "POST"}, hpack.HeaderField{Name: ":scheme", Value: "https"},
+				hpack.HeaderField{Name: ":authority", Value: "example.com"}, hpack.HeaderField{Name: ":path", Value: "/"},
+			), protocolContext, false)
+			return len(ctx.Request.Header.PeekTrailerKeys()), errors.Join(err, parsed.refusal)
+		},
+		"request trailer block": func(n int) (int, error) {
+			var header fasthttp.RequestHeader
+			err := applyRequestTrailers(protocolContext, &header, block(n))
+			return len(header.PeekTrailerKeys()), err
+		},
+		"response Trailer fields": func(n int) (int, error) {
+			var resp fasthttp.Response
+			_, err := populateResponse(lease, &resp, declarations(n, hpack.HeaderField{Name: ":status", Value: "200"}), fasthttp.StatusOK, false)
+			return len(resp.Header.PeekTrailerKeys()), err
+		},
+		"response trailer block": func(n int) (int, error) {
+			var resp fasthttp.Response
+			err := populateResponseTrailers(lease, &resp, block(n))
+			return len(resp.Header.PeekTrailerKeys()), err
+		},
+	} {
+		var cost [2]uint64
+		for i, n := range []int{350, 1400} {
+			cost[i] = allocated(func() {
+				if names, err := run(n); err != nil || names != n {
+					t.Fatalf("%s: %d of %d names recorded, error %v", name, names, n, err)
+				}
+			})
+		}
+		// Four times the names: about four times the work, sixteen when each
+		// name costs a pass over the ones before it.
+		if cost[1] > 8*cost[0] {
+			t.Errorf("%s: 1400 names allocate %d bytes, 350 names %d: %.1f times as much",
+				name, cost[1], cost[0], float64(cost[1])/float64(cost[0]))
 		}
 	}
 }

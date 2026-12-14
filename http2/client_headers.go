@@ -56,13 +56,10 @@ func populateResponse(
 		}
 		resp.Header.Add(name, field.Value)
 	}
-	for _, trailer := range trailers {
-		if parseErr := lease.ParseTrailer(&resp.Header, s2b(trailer)); parseErr != nil && err == nil {
-			err = fmt.Errorf("%w: %w", errInvalidResponseHeaders, parseErr)
+	if len(trailers) != 0 {
+		if err := lease.ParseTrailer(&resp.Header, trailerDeclarations(trailers)); err != nil {
+			return -1, fmt.Errorf("%w: %w", errInvalidResponseHeaders, err)
 		}
-	}
-	if err != nil {
-		return -1, err
 	}
 	// Without a content-length the response reads as HTTP/1 reads a chunked
 	// one: -1 with a Transfer-Encoding entry; the setter also removes that
@@ -129,20 +126,16 @@ func populateResponseTrailers(lease *fasthttp.ProtocolClientConn, resp *fasthttp
 	if err := validateResponseTrailerFields(fields); err != nil {
 		return err
 	}
-	known := newTrailerIndex(resp.Header.PeekTrailerKeys(), len(fields))
+	if len(fields) == 0 {
+		return nil
+	}
+	// As for a request's trailers: the names declared together, the fields
+	// filed in the trailer section as the HTTP/1 parser files them.
+	if err := lease.ParseTrailer(&resp.Header, trailerNames(fields)); err != nil {
+		return err
+	}
 	for _, field := range fields {
-		var isNew bool
-		if known != nil {
-			isNew = indexTrailerKey(known, field.Name)
-		} else {
-			isNew = !hasTrailerKey(resp.Header.PeekTrailerKeys(), field.Name)
-		}
-		if isNew {
-			if err := lease.ParseTrailer(&resp.Header, s2b(field.Name)); err != nil {
-				return err
-			}
-		}
-		resp.Header.Add(field.Name, field.Value)
+		lease.AddReceivedTrailer(&resp.Header, s2b(field.Name), s2b(field.Value))
 	}
 	return nil
 }

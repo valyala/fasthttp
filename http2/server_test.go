@@ -506,6 +506,39 @@ func TestServerKeepsResponseValuesInTheirSection(t *testing.T) {
 	}
 }
 
+// A response that announces a trailer and sets no value for it has no trailer
+// section to send. Its stream ends with an empty DATA frame, not with a header
+// block without a field: that one has no room for the table size update the
+// encoder may owe the peer at the start of its next block.
+func TestResponseWithoutTrailerValuesEndsWithData(t *testing.T) {
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		if err := ctx.Response.Header.AddTrailer("X-Trail"); err != nil {
+			t.Errorf("AddTrailer() error: %v", err)
+		}
+		ctx.SetBodyString("body")
+	}}
+	testServer := newTestServer(t, server, ServerConfig{})
+	peer := dialRawPeer(t, testServer.listener.Addr().String())
+	peer.request(1, "/", true)
+	var frames []string
+	peer.readHeaders(1, func(frame xhttp2.Frame) bool {
+		switch frame := frame.(type) {
+		case *xhttp2.MetaHeadersFrame:
+			if frame.StreamID == 1 {
+				frames = append(frames, fmt.Sprintf("HEADERS end=%v", frame.StreamEnded()))
+			}
+		case *xhttp2.DataFrame:
+			if frame.StreamID == 1 {
+				frames = append(frames, fmt.Sprintf("DATA %q end=%v", frame.Data(), frame.StreamEnded()))
+			}
+		}
+		return isStreamEnd(1)(frame)
+	})
+	if want := []string{"HEADERS end=false", `DATA "body" end=false`, `DATA "" end=true`}; !slices.Equal(frames, want) {
+		t.Fatalf("frames = %q, want %q", frames, want)
+	}
+}
+
 // The Trailer field announces the trailers in the header block, as HTTP/1
 // writes it, so a client knows the keys before the body; the values still
 // travel in the trailing section alone, which a HEAD doesn't get.

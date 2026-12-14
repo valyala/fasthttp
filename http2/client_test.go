@@ -6058,7 +6058,8 @@ func TestClientSendsRequestTrailers(t *testing.T) {
 }
 
 // On the wire a declared trailer keeps END_STREAM off the last DATA; the
-// trailing HEADERS carries it, also when no trailer value was set.
+// trailing HEADERS carries it. With no trailer value set there is nothing for
+// a header block to hold, and an empty DATA frame carries it.
 func TestClientRequestTrailerFrames(t *testing.T) {
 	ln := listenPeer(t)
 	hc, _ := newPeerClient(t, ln, &ClientConfig{})
@@ -6092,7 +6093,12 @@ func TestClientRequestTrailerFrames(t *testing.T) {
 		if data.typ != xhttp2.FrameData || data.endStream || string(data.data) != "payload" {
 			t.Fatalf("x-sum %q: DATA = %+v, want the body without END_STREAM", value, data)
 		}
-		if trailers.typ != xhttp2.FrameHeaders || trailers.header("x-sum") != value {
+		switch {
+		case value == "":
+			if len(frames) != 2 || trailers.typ != xhttp2.FrameData || len(trailers.data) != 0 {
+				t.Fatalf("x-sum %q: frames after the body = %+v, want an empty DATA with END_STREAM", value, frames[1:])
+			}
+		case trailers.typ != xhttp2.FrameHeaders || trailers.header("x-sum") != value:
 			t.Fatalf("x-sum %q: trailing HEADERS = %+v, want it with END_STREAM", value, trailers)
 		}
 		peer.writeHeaders(headers.streamID, true, ":status", "200")
@@ -6178,6 +6184,84 @@ func TestClientStreamConnCloseBoundsSilentPeer(t *testing.T) {
 
 	hc.CloseIdleConnections()
 	waitUntil(t, "the connection is closed", func() bool { return hc.ConnsCount() == 0 })
+}
+
+// A response's trailer fields are filed as the HTTP/1 parser files them,
+// also when header names aren't normalized: the server announced X-Trace and
+// HTTP/2 names the field x-trace, which is another name then, and still a
+// trailer and no header.
+func TestClientResponseTrailersMatchHTTP1WithoutNormalizing(t *testing.T) {
+	const h1Wire = "HTTP/1.1 200 OK\r\nTrailer: X-Trace\r\nTransfer-Encoding: chunked\r\n\r\n" +
+		"2\r\nok\r\n0\r\nx-trace: tv\r\n\r\n"
+	type view struct {
+		headerSection, trailerSection, trailerKeys, peek string
+	}
+	read := func(resp *fasthttp.Response) view {
+		_ = resp.Body() // reads a streamed body to its trailers
+		keys := make([]string, 0, len(resp.Header.PeekTrailerKeys()))
+		for _, key := range resp.Header.PeekTrailerKeys() {
+			keys = append(keys, string(key))
+		}
+		var lines []string
+		for key, value := range resp.Header.All() {
+			switch strings.ToLower(string(key)) {
+			case "date", "connection", "transfer-encoding", "content-length", "content-type":
+			default:
+				lines = append(lines, string(key)+": "+string(value))
+			}
+		}
+		return view{
+			headerSection:  strings.Join(lines, " | "),
+			trailerSection: strings.TrimSpace(string(resp.Header.TrailerHeader())),
+			trailerKeys:    strings.Join(keys, ","),
+			peek:           string(resp.Header.Peek("x-trace")),
+		}
+	}
+	for _, disableNormalizing := range []bool{false, true} {
+		for _, streaming := range []bool{false, true} {
+			name := fmt.Sprintf("DisableHeaderNamesNormalizing=%v/streaming=%v", disableNormalizing, streaming)
+			t.Run(name, func(t *testing.T) {
+				var views [2]view
+				for i, h2 := range []bool{false, true} {
+					ln := listenPeer(t)
+					hc := &fasthttp.HostClient{
+						Addr:                          ln.Addr().String(),
+						StreamResponseBody:            streaming,
+						MaxIdemponentCallAttempts:     1,
+						DisableHeaderNamesNormalizing: disableNormalizing,
+					}
+					if h2 {
+						if err := ConfigureHostClient(hc, ClientConfig{Mode: PriorKnowledge}); err != nil {
+							t.Fatalf("ConfigureHostClient() error: %v", err)
+						}
+					}
+					t.Cleanup(hc.CloseIdleConnections)
+					resp := fasthttp.AcquireResponse()
+					t.Cleanup(func() { fasthttp.ReleaseResponse(resp) })
+					done := doAsync(hc, fasthttp.MethodGet, "/", nil, resp)
+					if h2 {
+						peer := acceptPeer(t, ln)
+						streamID := peer.nextHeaders().streamID
+						peer.writeHeaders(streamID, false, ":status", "200", "trailer", "X-Trace")
+						peer.writeData(streamID, false, []byte("ok"))
+						peer.writeHeaders(streamID, true, "x-trace", "tv")
+					} else {
+						serveHTTP1Attempts(t, ln, h1Wire)
+					}
+					if err := waitResultOf(t, done); err != nil {
+						t.Fatalf("HTTP/%d Do() error: %v", i+1, err)
+					}
+					views[i] = read(resp)
+				}
+				if !strings.Contains(strings.ToLower(views[0].trailerSection), "x-trace: tv") {
+					t.Fatalf("HTTP/1 control: the trailer section is %q", views[0].trailerSection)
+				}
+				if views[1] != views[0] {
+					t.Fatalf("HTTP/2 response reads as %+v, HTTP/1 as %+v", views[1], views[0])
+				}
+			})
+		}
+	}
 }
 
 // A response whose one header value is over MaxHeaderListSize fails its

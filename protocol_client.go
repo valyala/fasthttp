@@ -250,6 +250,16 @@ func (c *ProtocolClientConn) ParseTrailer(h *ResponseHeader, trailer []byte) err
 	return h.addParsedTrailers(trailer, &set)
 }
 
+// AddReceivedTrailer records a trailer field the peer sent as the HTTP/1
+// response parser does: in the trailer section, under its name as it is
+// spelled when names aren't normalized. A field that went in with
+// ResponseHeader.Add would be filed by the names announced so far, which the
+// header compares as they are spelled. ParseTrailer records the field's name,
+// and refuses a forbidden one. Like it, this reads no connection state.
+func (c *ProtocolClientConn) AddReceivedTrailer(h *ResponseHeader, key, value []byte) {
+	h.trailerH = appendArgNormalized(h.trailerH, key, value, h.disableNormalizing)
+}
+
 // NegotiatedProtocol returns the TLS ALPN result. It is empty for cleartext
 // connections.
 func (c *ProtocolClientConn) NegotiatedProtocol() string {

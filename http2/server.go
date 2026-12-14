@@ -2960,7 +2960,16 @@ func (c *serverConn) flushStream(stream *serverStream, drain bool) (bool, error)
 	if err != nil {
 		return false, c.failEncode(stream.id, err)
 	}
-	if err := c.writeHeaderBlock(stream.id, true, encoded); err != nil {
+	if len(encoded) == 0 {
+		// None of the announced trailers has a value. The stream ends with
+		// an empty DATA frame then: a header block without a field has no
+		// room for the table size update the encoder may owe the peer at
+		// the start of its next block.
+		err = c.framer.WriteData(stream.id, true, nil)
+	} else {
+		err = c.writeHeaderBlock(stream.id, true, encoded)
+	}
+	if err != nil {
 		return false, err
 	}
 	stream.localClosed = true

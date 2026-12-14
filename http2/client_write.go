@@ -48,7 +48,7 @@ func (c *clientConn) writeRequest(
 	}
 	hasBody := reader != nil || len(body) != 0
 	// Declared trailers keep the last DATA from ending the stream; the
-	// trailing HEADERS ends it, also when the section turns out empty.
+	// trailer section ends it, an empty DATA frame when it turns out empty.
 	hasTrailers := !keepOpen && len(req.Header.PeekTrailerKeys()) != 0
 	endStream := !keepOpen && !hasBody && !hasTrailers
 	if err := c.writeRequestHeaders(stream, endStream, req, wire, deadline); err != nil {
@@ -115,15 +115,22 @@ func (c *clientConn) writeRequestTrailers(stream *clientStream, req *fasthttp.Re
 	stream.localClosed = true
 	c.mu.Unlock()
 	streamID := stream.id
-	first := min(len(block), maxFrameSize)
-	err = c.framer.WriteHeaders(xhttp2.HeadersFrameParam{
-		StreamID:      streamID,
-		BlockFragment: block[:first],
-		EndStream:     true,
-		EndHeaders:    first == len(block),
-	})
-	if err == nil {
-		err = writeContinuationFrames(c.framer, streamID, block[first:], maxFrameSize)
+	if len(block) == 0 {
+		// None of the announced trailers has a value. A header block without
+		// a field has no room for the table size update the encoder may owe
+		// the peer at the start of its next block.
+		err = c.framer.WriteData(streamID, true, nil)
+	} else {
+		first := min(len(block), maxFrameSize)
+		err = c.framer.WriteHeaders(xhttp2.HeadersFrameParam{
+			StreamID:      streamID,
+			BlockFragment: block[:first],
+			EndStream:     true,
+			EndHeaders:    first == len(block),
+		})
+		if err == nil {
+			err = writeContinuationFrames(c.framer, streamID, block[first:], maxFrameSize)
+		}
 	}
 	if err == nil {
 		err = c.bufferedWriter.Flush()
