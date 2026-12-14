@@ -271,6 +271,15 @@ only freed when the connection closes, not by GC.
 the cache. x/net buffers bodies in fixed 16 KiB pools instead, which is why
 it allocates on every request.
 
+The HPACK decoder is `golang.org/x/net`'s. It takes a second table size
+update at the start of a block for one that follows a field, unless its table
+is empty, and so refuses the smallest size followed by the final one that RFC
+7541, Section 4.2 has a peer send after several changes. The codec follows a
+block's leading updates itself and closes the decoder after each, so each is
+taken as a block's first. The other side of that check is left as it is: an
+update after a field is accepted while the table is empty, where it should
+fail the connection.
+
 A request header block over `MaxHeaderListSize` is answered on its stream,
 through `ErrorHandler` with `*fasthttp.ErrSmallBuffer` (431 by default), and
 decoded to its end to keep the HPACK table in sync. That holds for one value

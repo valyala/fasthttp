@@ -104,6 +104,7 @@ type headerCodec struct {
 // across fragments: the integer of one may span HEADERS and CONTINUATION.
 type sizeUpdatePrefix struct {
 	done      bool
+	checked   bool
 	sawUpdate bool
 	first     uint32
 	inInteger bool
@@ -136,41 +137,60 @@ func (c *headerCodec) setMaxTableSize(size uint32) {
 	}
 }
 
-// scanSizeUpdates consumes a fragment's share of the leading size updates and
-// reports whether the block may go on.
-func (c *headerCodec) scanSizeUpdates(fragment []byte) bool {
+// write feeds fragment to the decoder. While the block is still in its
+// leading dynamic table size updates, across fragments if an integer spans
+// them, it follows them: for the size the peer declares, which the block's
+// first update has to meet after a reduction, and to close the decoder after
+// each. The decoder takes a second update at the start of a block for one
+// that follows a field unless its table is empty, and so refuses the
+// smallest size followed by the final one, which RFC 7541, Section 4.2 has a
+// peer send; closed in between, it starts on each as on a block's first. It
+// reports false for a block that is malformed, which fails the connection.
+func (c *headerCodec) write(fragment []byte) bool {
 	p := &c.prefix
-	for _, b := range fragment {
-		if p.inInteger {
+	start := 0
+	for i := 0; !p.done && i < len(fragment); i++ {
+		b := fragment[i]
+		switch {
+		case p.inInteger:
 			// As the decoder reads it (RFC 7541, Section 5.1): zero
 			// continuation groups are accepted; the decoder rejects an integer
 			// past 63 bits.
 			p.value += uint64(b&0x7f) << p.shift
-			if b&0x80 == 0 {
-				p.inInteger = false
-				c.recordSizeUpdate(p.value)
+			if b&0x80 != 0 {
+				p.shift += 7
+				if p.shift >= 63 {
+					p.done = true
+				}
 				continue
 			}
-			p.shift += 7
-			if p.shift >= 63 {
-				p.done = true
-				return c.checkSizeUpdate()
-			}
-			continue
-		}
-		if b&0xe0 != 0x20 {
+			p.inInteger = false
+		case b&0xe0 != 0x20:
 			p.done = true
-			return c.checkSizeUpdate()
-		}
-		p.value = uint64(b & 0x1f)
-		if p.value < 0x1f {
-			c.recordSizeUpdate(p.value)
 			continue
+		default:
+			p.value = uint64(b & 0x1f)
+			if p.value == 0x1f {
+				p.inInteger = true
+				p.shift = 0
+				continue
+			}
 		}
-		p.inInteger = true
-		p.shift = 0
+		// An update is complete with this byte.
+		c.recordSizeUpdate(p.value)
+		if _, err := c.decoder.Write(fragment[start : i+1]); err != nil || c.decoder.Close() != nil {
+			return false
+		}
+		start = i + 1
 	}
-	return true
+	if p.done && !p.checked {
+		p.checked = true
+		if !c.checkSizeUpdate() {
+			return false
+		}
+	}
+	_, err := c.decoder.Write(fragment[start:])
+	return err == nil
 }
 
 func (c *headerCodec) recordSizeUpdate(value uint64) {
@@ -219,10 +239,7 @@ func (c *headerCodec) decode(
 			return c.failBlock(xhttp2.ConnectionError(xhttp2.ErrCodeProtocol))
 		}
 		compressedBytes += fragmentSize
-		if !c.prefix.done && !c.scanSizeUpdates(fragment) {
-			return c.failBlock(xhttp2.ConnectionError(xhttp2.ErrCodeCompression))
-		}
-		if _, err := c.decoder.Write(fragment); err != nil {
+		if !c.write(fragment) {
 			return c.failBlock(xhttp2.ConnectionError(xhttp2.ErrCodeCompression))
 		}
 		if current.HeadersEnded() {

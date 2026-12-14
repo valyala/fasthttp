@@ -262,3 +262,45 @@ func TestHeaderCodecTracksLongSizeUpdateInteger(t *testing.T) {
 		t.Fatalf("block after a reduction above the declared capacity: %v", err)
 	}
 }
+
+// A peer that changed its table size more than once between two blocks
+// signals the smallest size and then the final one, as two updates at the
+// start of the next block (RFC 7541, Section 4.2). Both are taken, also with
+// entries in the table, which the first may evict and the second makes room
+// for again; and each is still held to the size the peer was allowed.
+func TestHeaderCodecTakesSmallestThenFinalSizeUpdate(t *testing.T) {
+	field := hpack.HeaderField{Name: "x-test", Value: "value"}
+	for _, sizes := range [][2]uint32{{256, 1024}, {0, 4096}} {
+		var encoded bytes.Buffer
+		encoder := hpack.NewEncoder(&encoded)
+		codec := newHeaderCodec(defaultHeaderTableSize, defaultMaxHeaderListSize)
+		roundTrip := func(when string) {
+			t.Helper()
+			encoded.Reset()
+			if err := encoder.WriteField(field); err != nil {
+				t.Fatal(err)
+			}
+			fields, truncated, invalid, err := codec.decodeComplete(encoded.Bytes(), nil)
+			if err != nil || truncated || invalid != nil || len(fields) != 1 || fields[0] != field {
+				t.Fatalf("sizes %v, %s: block %x decoded to %v, truncated=%v invalid=%v err=%v",
+					sizes, when, encoded.Bytes(), fields, truncated, invalid, err)
+			}
+		}
+		roundTrip("first block")
+		encoder.SetMaxDynamicTableSize(sizes[0])
+		encoder.SetMaxDynamicTableSize(sizes[1])
+		roundTrip("block with the two updates")
+		// The tables are still in step: the field is an index now.
+		roundTrip("block after it")
+		if encoded.Len() != 1 {
+			t.Fatalf("sizes %v: the field was encoded as %x after the updates, want an index", sizes, encoded.Bytes())
+		}
+	}
+
+	// 0x3f 0xe1 0x7f is an update to 16384, over the 4096 the codec allows;
+	// a legal one after it doesn't make the block one.
+	codec := newHeaderCodec(defaultHeaderTableSize, defaultMaxHeaderListSize)
+	if _, _, _, err := codec.decodeComplete([]byte{0x3f, 0xe1, 0x7f, 0x20, 0x82}, nil); !isCompressionError(err) {
+		t.Fatalf("an update over the allowed size, then a legal one: err = %v, want COMPRESSION_ERROR", err)
+	}
+}
