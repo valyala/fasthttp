@@ -7765,6 +7765,66 @@ func TestResponseWriteTimeoutOutlivesProgress(t *testing.T) {
 	}
 }
 
+// A response deadline that passes while the writer holds a flush up ends the
+// response in that flush. The deadline's command doesn't reach an event loop
+// that waits for room in the write queue, as with a peer that reads slowly,
+// and the flush goes on for as long as it has data to frame.
+func TestResponseWriteTimeoutEndsAFlushTheWriterHoldsUp(t *testing.T) {
+	transport, peer := net.Pipe()
+	go func() { _, _ = io.Copy(io.Discard, peer) }()
+	stalled := newStallConn(transport)
+	stalled.stall()
+	// Batches of 64 bytes and room for one in the queue: a response of
+	// several frames has its producer wait.
+	writer := newAsyncFrameWriter(stalled, 64, 1, time.Minute)
+	t.Cleanup(func() {
+		writer.abort(net.ErrClosed)
+		_ = peer.Close()
+	})
+	ctx, cancel := context.WithCancelCause(context.Background())
+	t.Cleanup(func() { cancel(context.Canceled) })
+	conn := &serverConn{
+		config:        serverConfig{maxConcurrentStreams: 1, maxRapidResetsPerSecond: 100},
+		ctx:           ctx,
+		commands:      make(chan serverCommand, 1),
+		writer:        writer,
+		framer:        xhttp2.NewFramer(writer, nil),
+		streams:       make(map[uint32]*serverStream),
+		connFlowState: connFlowState{peerMaxFrameSize: 64},
+	}
+	conn.send.window = 1 << 20
+	stream := newServerStream(conn, 1)
+	stream.handlerStarted = true
+	stream.send.window = 1 << 20
+	stream.writeTimeout = 20 * time.Millisecond
+	stream.pendingData = bytes.Repeat([]byte("b"), 4<<10)
+	stream.responseEOF = true
+	conn.streams[stream.id] = stream
+	conn.armResponseWriteTimeout(stream)
+	conn.queueFlush(stream)
+
+	flushed := make(chan error, 1)
+	go func() { flushed <- conn.flushResponses() }()
+	// The deadline passes with the flush waiting for the writer.
+	select {
+	case <-conn.commands:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the response deadline didn't fire")
+	}
+	stalled.resume()
+	select {
+	case err := <-flushed:
+		if err != nil {
+			t.Fatalf("flushResponses() error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the flush didn't return")
+	}
+	if !stream.isReset {
+		t.Fatal("the response went on past its deadline")
+	}
+}
+
 func TestAcceptedStreamWriteFailsWhenOwnerStops(t *testing.T) {
 	conn := &serverConn{
 		commands:  make(chan serverCommand, 4),

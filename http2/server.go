@@ -2909,6 +2909,12 @@ func (c *serverConn) flushStream(stream *serverStream, drain bool) (bool, error)
 		if stream.pendingWrite != nil && stream.pendingWrite.isCut() {
 			c.cutPendingWrite(stream)
 		}
+		// The response deadline arrives as a command, which a flush doesn't
+		// take: with a peer that reads slowly, the writer can hold one up
+		// for as long as there is data to frame.
+		if stream.writeTimer != nil && stream.writeTimer.fired.Load() {
+			return false, c.abortStream(stream.id, xhttp2.ErrCodeInternal, errWriteTimeout)
+		}
 		canSendData := len(stream.pendingData) != 0 && !stream.isReset && !stream.localClosed
 		if !canSendData {
 			break

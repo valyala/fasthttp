@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/valyala/fasthttp"
@@ -681,9 +682,13 @@ type streamTimer struct {
 	kind       serverCommandKind
 	streamID   uint32
 	generation uint32
+	// fired tells the event loop of the expiry while it can't take the
+	// command: in a flush the writer holds up.
+	fired atomic.Bool
 }
 
 func (t *streamTimer) expire() {
+	t.fired.Store(true)
 	command := serverCommand{kind: t.kind, streamID: t.streamID, generation: t.generation, err: errWriteTimeout}
 	if t.kind == serverCommandRequestReadTimeout {
 		command.err = fasthttp.ErrTimeout
