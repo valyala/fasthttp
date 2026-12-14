@@ -505,13 +505,15 @@ const (
 //
 // A SetBodyStreamWriter writer whose body was never read runs now, its writes
 // failing. One that is still running, which a reset of its stream doesn't
-// end, may go on using the context: what the context holds is released when
-// the writer returns.
+// end, may go on using the context: the context is released when the writer
+// returns, on its goroutine.
 //
-// A context with a user value to close, or with a response that has a
-// completion callback, is released on a goroutine of its own. Both are the
-// application's code, which may take its time, or wait for something the
-// caller's connection has yet to deliver.
+// A context with a user value to close, with a response that has a
+// completion callback, or with a request body stream left to close is
+// released on a goroutine of its own. Those are the application's code, which may take its
+// time, or wait for something the caller's connection has yet to deliver.
+// The caller takes the request body stream of its own off the request
+// first, with Request.CloseBodyStream: one that is left is the handler's.
 //
 // released, if not nil, is called with the context's stream when a context
 // reported as RequestCtxReleasing has been released, on the goroutine that
@@ -539,36 +541,46 @@ func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, rele
 		go requestCtx.releaseTimeoutResources()
 		return RequestCtxReleasing
 	case len(requestCtx.Response.streamWriters) != 0:
-		// Released by the last writer, like a timed-out handler's context,
-		// unless none of them is still running.
-		requestCtx.protocolReleased = released
-		if requestCtx.Response.releaseStreamWriters(requestCtx.releaseResources) {
+		// Released by the last writer, on its goroutine, unless none of
+		// them is still running. The context is nobody's then, and is reset
+		// like any other: that is what runs the completion callback of its
+		// response.
+		stream := requestCtx.protocolStream
+		if requestCtx.Response.releaseStreamWriters(func() { ctx.recycleAndReport(requestCtx, stream, released) }) {
 			return RequestCtxReleasing
 		}
-		requestCtx.protocolReleased = nil
 		if !requestCtx.resetRunsApplicationCode() {
 			break
 		}
 		fallthrough
 	case requestCtx.resetRunsApplicationCode():
-		stream := requestCtx.protocolStream
-		go func() {
-			ctx.recycleRequestCtx(requestCtx)
-			if released != nil {
-				released(stream)
-			}
-		}()
+		go ctx.recycleAndReport(requestCtx, requestCtx.protocolStream, released)
 		return RequestCtxReleasing
 	}
 	ctx.recycleRequestCtx(requestCtx)
 	return RequestCtxPooled
 }
 
+// recycleAndReport resets requestCtx, which stream no longer uses, on the
+// goroutine of whoever used it last, and reports its release.
+func (ctx *ProtocolServerContext) recycleAndReport(requestCtx *RequestCtx, stream ProtocolStream, released func(ProtocolStream)) {
+	ctx.recycleRequestCtx(requestCtx)
+	if released != nil {
+		released(stream)
+	}
+}
+
 // resetRunsApplicationCode reports whether resetting ctx calls into the
-// application: the Close of a user value, or the completion callback of the
-// response.
+// application: the Close of a user value, the completion callback of the
+// response, or the Close of a body stream the request still has. A protocol
+// takes the request body stream of its own off the request before it
+// releases the context: one that is left is the handler's.
 func (ctx *RequestCtx) resetRunsApplicationCode() bool {
-	return ctx.Request.userValues.hasCloser() || ctx.Response.completionCallback != nil
+	if ctx.Request.userValues.hasCloser() || ctx.Response.completionCallback != nil {
+		return true
+	}
+	_, closes := ctx.Request.bodyStream.(io.Closer)
+	return closes
 }
 
 func (ctx *ProtocolServerContext) detachRequestCtx(requestCtx *RequestCtx) {

@@ -3226,21 +3226,25 @@ func TestResetDuringBodyStreamWriterKeepsRequestCtxOutOfPool(t *testing.T) {
 	if second == first {
 		t.Fatalf("stream 3 got the RequestCtx (%p) stream 1's body writer still uses", first)
 	}
+	// Both are in the pool now: stream 3's, whose response completed, and
+	// stream 1's, which its writer released when it returned.
 	peer.request(5, "/next", true)
 	peer.readHeaders(5, isStreamEnd(5))
-	if third := nextCtx(); third != second {
-		t.Fatalf("completed response's RequestCtx wasn't pooled: %p, then %p", second, third)
+	if third := nextCtx(); third != second && third != first {
+		t.Fatalf("no RequestCtx was pooled: %p and %p, then %p", first, second, third)
 	}
 }
 
 // A stream reset before its pump starts still runs its body writer once the
 // handler has returned, with failing writes, so what the writer releases is
-// released. Its RequestCtx isn't pooled.
+// released. Its RequestCtx isn't pooled while the writer runs.
 func TestResetBeforePumpStartsRunsTheWriterAfterTheHandler(t *testing.T) {
 	ctxs := make(chan *fasthttp.RequestCtx, 2)
 	releaseHandler := make(chan struct{})
 	writerStarted := make(chan struct{})
 	flushed := make(chan error, 1)
+	finishWriter := make(chan struct{})
+	defer close(finishWriter)
 	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
 		ctxs <- ctx
 		if string(ctx.Path()) != "/first" {
@@ -3250,6 +3254,7 @@ func TestResetBeforePumpStartsRunsTheWriterAfterTheHandler(t *testing.T) {
 			close(writerStarted)
 			_, _ = w.WriteString("data")
 			flushed <- w.Flush()
+			<-finishWriter
 			ctx.Response.Header.Set("X-Writer", "ran")
 		})
 		<-releaseHandler
@@ -3293,14 +3298,15 @@ func TestResetBeforePumpStartsRunsTheWriterAfterTheHandler(t *testing.T) {
 	peer.request(3, "/second", true)
 	peer.readHeaders(3, isStreamEnd(3))
 	if second := nextCtx(); second == first {
-		t.Fatalf("stream 3 got the RequestCtx (%p) stream 1's body writer uses", first)
+		t.Fatalf("stream 3 got the RequestCtx (%p) stream 1's body writer still uses", first)
 	}
 }
 
 // A body writer whose body is dropped (a HEAD, 204 or 304 response, also
 // behind compression, or a response the handler replaced) runs once the
 // stream is over, with failing writes. A header it sets neither races the
-// header block nor reaches it, and its RequestCtx isn't pooled.
+// header block nor reaches it, and its RequestCtx isn't pooled while it
+// runs.
 func TestDroppedBodyWriterRunsAfterTheResponse(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -3318,6 +3324,8 @@ func TestDroppedBodyWriterRunsAfterTheResponse(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctxs := make(chan *fasthttp.RequestCtx, 2)
 			flushed := make(chan error, 1)
+			finishWriter := make(chan struct{})
+			defer close(finishWriter)
 			handler := func(ctx *fasthttp.RequestCtx) {
 				ctxs <- ctx
 				if string(ctx.Path()) != "/dropped" {
@@ -3331,6 +3339,7 @@ func TestDroppedBodyWriterRunsAfterTheResponse(t *testing.T) {
 					err := w.Flush()
 					ctx.Response.Header.Set("X-Late", "1")
 					flushed <- err
+					<-finishWriter
 				})
 				if tc.replace {
 					ctx.Error("replaced", fasthttp.StatusInternalServerError)
@@ -3367,7 +3376,7 @@ func TestDroppedBodyWriterRunsAfterTheResponse(t *testing.T) {
 			peer.request(3, "/next", true)
 			peer.readHeaders(3, isStreamEnd(3))
 			if second := <-ctxs; second == first {
-				t.Fatalf("stream 3 got the RequestCtx (%p) the dropped body's writer uses", first)
+				t.Fatalf("stream 3 got the RequestCtx (%p) the dropped body's writer still uses", first)
 			}
 		})
 	}

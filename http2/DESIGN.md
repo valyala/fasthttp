@@ -21,10 +21,11 @@ The other goroutines per connection are:
   stream and hands its chunks to the owner
 
 The application's code runs on the workers and the pumps, and on goroutines
-of its own where it isn't part of either: a `SetBodyStreamWriter` writer, the
-closing of a request's user values and the completion callback of its
-response once its stream is over, and the `Close` of a response body stream
-the server doesn't read to its end. One thing runs
+of its own where it isn't part of either: a `SetBodyStreamWriter` writer;
+what lets go of a request once its stream is over, the closing of its user
+values, the completion callback of its response, the `Close` of a body
+stream the handler put on the request; and the `Close` of a response body
+stream the server doesn't read to its end. One thing runs
 on the owner, which serves nothing else of the connection meanwhile, so it
 must not block: `Server.HeaderReceived`, which decides how a stream's body is
 read before any worker has the stream.
@@ -191,8 +192,11 @@ client validates what it is about to send as this package's server validates
 what it receives, the bytes of a host, which leave out userinfo and anything
 not ASCII, and its structure by the URI parser, and sends none it would
 refuse itself, where HTTP/1 writes the field as it is. The zone of an IPv6
-address, which a URI's host keeps, has a meaning at the sender only and
-isn't sent. A CONNECT's authority has a port besides. A response's `StatusMessage()` is
+address has a meaning at the sender only and isn't sent: a URI's host keeps
+it unescaped, to the last bracket, and a `Host` its caller wrote has to
+spell one as a URI does. What validates remembers the authority a
+connection keeps sending and nothing longer than a real one. A CONNECT's
+authority has a port besides. A response's `StatusMessage()` is
 the standard text for its code (HTTP/1's "Unknown Status Code" fallback
 included). A second `content-length` field in a response or promised request
 block is malformed. Response `Trailer` declarations follow the HTTP/1 parser
@@ -382,10 +386,12 @@ who may still use it:
   server and that handler is done with it last, as the server releases an
   HTTP/1 request's, after body writers that never started have run. The
   finalizer doesn't look at its response, which the handler may be setting.
-  Or a `SetBodyStreamWriter` writer that hasn't returned, or user values to
-  close: the context is released on that goroutine. In each case the Server
-  reports the release once, and the request's charges, which went along
-  with the context, are returned then.
+  Or a `SetBodyStreamWriter` writer that hasn't returned, which releases the
+  context when it does and like any other, by resetting it. Or something of
+  the application's to call for that reset, see above: it runs on a
+  goroutine of its own. In each case the Server reports the release once,
+  and the request's charges, which went along with the context, are returned
+  then.
 - retained: the application keeps it, with `TimeoutErrorWithResponse`. It
   has no end the server could hear of, so the charges are returned at once.
   A handler that works on with such a context is outside the connection's
@@ -427,9 +433,12 @@ started, which run all the same; they and a compressor that was started are
 waited for; then the user values, the multipart files and the body streams
 go, and the release is reported. A panic of the stream's `Close` is recovered
 and logged there too. The 501 of a rejected hijack takes the place of the
-handler's response, which the connection resets, telling the application by
-its completion callback that it is done with, only when the body stream it
-had is closed.
+handler's response, which the connection drops first: its body stream is
+closed, and only then is it reset, which tells the application by its
+completion callback that it is done with. Both are the application's code
+and run off the owner, as one piece of the stream's work. A context that a
+body writer still runs with is released by that writer when it returns, and
+like any other: it is reset then, callback included.
 
 A connection that ends waits for what still runs for its streams, as it
 always did, but stream by stream: each is finalized when its own job, pump

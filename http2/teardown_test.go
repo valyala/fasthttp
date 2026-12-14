@@ -155,3 +155,66 @@ func TestTeardownPoolsStreamWhileWorkerPostsCompletion(t *testing.T) {
 		t.Fatal("worker didn't post its completion")
 	}
 }
+
+// The Close of a body stream the handler put on its request is the
+// application's code too, and may wait for what another stream's end releases:
+// here for the completion callback of stream 3's response. When the connection
+// ends, stream 1's context is released off the goroutine that ends the
+// streams, and stream 3 gets its turn.
+func TestTeardownRequestBodyCloseDoesNotHoldOtherStream(t *testing.T) {
+	ready := make(chan struct{}, 2)
+	first, second := make(chan struct{}), make(chan struct{})
+	finishFirst := sync.OnceFunc(func() { close(first) })
+	finishSecond := sync.OnceFunc(func() { close(second) })
+	defer finishFirst()
+	defer finishSecond()
+	entered, gate := make(chan struct{}, 1), make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		if string(ctx.Path()) == "/first" {
+			body := struct {
+				io.Reader
+				io.Closer
+			}{strings.NewReader("replacement"), blockingCloser{entered: entered, gate: gate}}
+			ctx.Request.SetBodyStream(body, -1)
+			ready <- struct{}{}
+			<-first
+			return
+		}
+		ctx.Response.SetCompletionCallback(release)
+		ready <- struct{}{}
+		<-second
+	}}
+	host, conns := newOwnedTestServer(t, server, ServerConfig{MaxConcurrentStreams: 2})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	conn := <-conns
+	peer.writeHeaders(1, true, [2]string{":method", "POST"}, [2]string{":scheme", "http"},
+		[2]string{":authority", "example.com"}, [2]string{":path", "/first"})
+	peer.request(3, "/second", true)
+	for range 2 {
+		select {
+		case <-ready:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handlers did not start")
+		}
+	}
+	_ = peer.conn.Close()
+	select {
+	case <-conn.ownerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("owner loop did not stop")
+	}
+	finishFirst()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("replacement request body's Close did not start")
+	}
+	finishSecond()
+	select {
+	case <-gate:
+	case <-time.After(time.Second):
+		t.Fatal("stream 1's request Close prevented stream 3's completion callback from unblocking it")
+	}
+}

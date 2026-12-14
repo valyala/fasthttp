@@ -3339,11 +3339,87 @@ func TestProtocolReleaseEndsCompressorBeforeUserValues(t *testing.T) {
 	}
 }
 
-// The completion callback of a response is the application's code, like the
-// Close of a user value: a context that has one is released on a goroutine
-// of its own, and the protocol hears of the release when the callback has
-// returned.
-func TestProtocolReleaseRunsCompletionCallbackOffTheCaller(t *testing.T) {
+// gatedCloser is a Close that says it was entered and waits.
+type gatedCloser struct {
+	entered chan struct{}
+	gate    chan struct{}
+}
+
+func (c gatedCloser) Close() error {
+	close(c.entered)
+	<-c.gate
+	return nil
+}
+
+// What resetting a context calls into is the application's code: the Close
+// of a user value, the completion callback of the response, the Close of a
+// body stream the handler put on the request. A context that has one of
+// them is released on a goroutine of its own, and the protocol hears of the
+// release when that code has returned.
+func TestProtocolReleaseRunsApplicationCodeOffTheCaller(t *testing.T) {
+	t.Parallel()
+	for name, set := range map[string]func(ctx *RequestCtx, cleanup gatedCloser){
+		"user value": func(ctx *RequestCtx, cleanup gatedCloser) { ctx.SetUserValue("resource", cleanup) },
+		"completion callback": func(ctx *RequestCtx, cleanup gatedCloser) {
+			ctx.Response.SetCompletionCallback(func() { _ = cleanup.Close() })
+		},
+		"request body stream": func(ctx *RequestCtx, cleanup gatedCloser) {
+			ctx.Request.SetBodyStream(struct {
+				io.Reader
+				io.Closer
+			}{strings.NewReader("body"), cleanup}, -1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			serverConn, clientConn := net.Pipe()
+			defer serverConn.Close()
+			defer clientConn.Close()
+			protocol := newTestProtocolServerContext(&Server{}, serverConn)
+			stream := &testProtocolStream{Context: context.Background()}
+			requestCtx := protocol.AcquireRequestCtx(serverConn, stream)
+			cleanup := gatedCloser{entered: make(chan struct{}), gate: make(chan struct{})}
+			set(requestCtx, cleanup)
+			reported := make(chan ProtocolStream, 1)
+			if got := protocol.ReleaseRequestCtx(requestCtx, func(stream ProtocolStream) { reported <- stream }); got != RequestCtxReleasing {
+				t.Fatalf("ReleaseRequestCtx() = %d, want RequestCtxReleasing", got)
+			}
+			select {
+			case <-cleanup.entered:
+			case <-time.After(testTimeout(time.Second)):
+				t.Fatal("the application's code didn't run")
+			}
+			select {
+			case <-reported:
+				t.Fatal("the release was reported with the application's code still running")
+			case <-time.After(20 * time.Millisecond):
+			}
+			close(cleanup.gate)
+			select {
+			case got := <-reported:
+				if got != ProtocolStream(stream) {
+					t.Fatal("the release was reported for another stream")
+				}
+			case <-time.After(testTimeout(time.Second)):
+				t.Fatal("the release wasn't reported once the application's code returned")
+			}
+		})
+	}
+	// A body stream that has no Close is nothing to wait for.
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	protocol := newTestProtocolServerContext(&Server{}, serverConn)
+	requestCtx := protocol.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
+	requestCtx.Request.SetBodyStream(strings.NewReader("body"), -1)
+	if got := protocol.ReleaseRequestCtx(requestCtx, nil); got != RequestCtxPooled {
+		t.Fatalf("ReleaseRequestCtx() = %d for a request body stream without a Close, want RequestCtxPooled", got)
+	}
+}
+
+// A context a body writer still runs with is released by that writer, when
+// it returns, and like any other: it is reset, which runs the completion
+// callback of its response, and the release is reported then.
+func TestProtocolReleaseAfterBodyWriterRunsCompletionCallback(t *testing.T) {
 	t.Parallel()
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
@@ -3351,24 +3427,27 @@ func TestProtocolReleaseRunsCompletionCallbackOffTheCaller(t *testing.T) {
 	protocol := newTestProtocolServerContext(&Server{}, serverConn)
 	stream := &testProtocolStream{Context: context.Background()}
 	requestCtx := protocol.AcquireRequestCtx(serverConn, stream)
-	entered, gate := make(chan struct{}), make(chan struct{})
-	requestCtx.Response.SetCompletionCallback(func() {
-		close(entered)
+	started, gate := make(chan struct{}), make(chan struct{})
+	requestCtx.SetBodyStreamWriter(func(*bufio.Writer) {
+		close(started)
 		<-gate
 	})
+	// The writer's body is replaced: it runs when the context is released,
+	// its writes failing.
+	requestCtx.Response.SetBodyRaw([]byte("ok"))
+	var callbacks atomic.Int32
+	requestCtx.Response.SetCompletionCallback(func() { callbacks.Add(1) })
 	reported := make(chan ProtocolStream, 1)
 	if got := protocol.ReleaseRequestCtx(requestCtx, func(stream ProtocolStream) { reported <- stream }); got != RequestCtxReleasing {
-		t.Fatalf("ReleaseRequestCtx() = %d for a response with a completion callback, want RequestCtxReleasing", got)
+		t.Fatalf("ReleaseRequestCtx() = %d with a body writer to run, want RequestCtxReleasing", got)
 	}
 	select {
-	case <-entered:
+	case <-started:
 	case <-time.After(testTimeout(time.Second)):
-		t.Fatal("the completion callback didn't run")
+		t.Fatal("the body writer didn't run")
 	}
-	select {
-	case <-reported:
-		t.Fatal("the release was reported with the callback still running")
-	case <-time.After(20 * time.Millisecond):
+	if callbacks.Load() != 0 {
+		t.Fatal("the completion callback ran with the body writer still running")
 	}
 	close(gate)
 	select {
@@ -3377,7 +3456,10 @@ func TestProtocolReleaseRunsCompletionCallbackOffTheCaller(t *testing.T) {
 			t.Fatal("the release was reported for another stream")
 		}
 	case <-time.After(testTimeout(time.Second)):
-		t.Fatal("the release wasn't reported once the callback returned")
+		t.Fatal("the release wasn't reported once the body writer returned")
+	}
+	if got := callbacks.Load(); got != 1 {
+		t.Fatalf("the completion callback ran %d times, want once", got)
 	}
 }
 

@@ -404,10 +404,15 @@ func (c blockingCloser) Close() error {
 	return nil
 }
 
-// A user value's Close is the application's code, and so is the completion
-// callback of a response. Both run when their stream is over, and not on the
-// connection's event loop: while one is busy, or waits for something another
-// stream of the connection has yet to receive, the other streams are served.
+// What lets go of a request's resources is the application's code: the Close
+// of a user value, the completion callback of a response, the Close of a
+// body stream the handler put on its request. It runs when its stream is
+// over, and not on the connection's event loop: while it is busy, or waits
+// for something another stream of the connection has yet to receive, the
+// other streams are served. That holds for the response of a rejected
+// hijack too, which the connection drops for a 501. Here an upload that
+// already runs gets its DATA with the cleanup of another request still in
+// progress.
 func TestRequestCleanupLeavesConnectionServing(t *testing.T) {
 	for name, set := range map[string]func(ctx *fasthttp.RequestCtx, cleanup blockingCloser){
 		"user value": func(ctx *fasthttp.RequestCtx, cleanup blockingCloser) {
@@ -416,43 +421,60 @@ func TestRequestCleanupLeavesConnectionServing(t *testing.T) {
 		"completion callback": func(ctx *fasthttp.RequestCtx, cleanup blockingCloser) {
 			ctx.Response.SetCompletionCallback(func() { _ = cleanup.Close() })
 		},
+		"request body stream": func(ctx *fasthttp.RequestCtx, cleanup blockingCloser) {
+			ctx.Request.SetBodyStream(struct {
+				io.Reader
+				io.Closer
+			}{strings.NewReader("replacement"), cleanup}, -1)
+		},
+		"rejected hijack, buffered response": func(ctx *fasthttp.RequestCtx, cleanup blockingCloser) {
+			ctx.Response.SetCompletionCallback(func() { _ = cleanup.Close() })
+			ctx.Hijack(func(net.Conn) {})
+		},
+		"rejected hijack, body stream": func(ctx *fasthttp.RequestCtx, cleanup blockingCloser) {
+			ctx.SetBodyStream(strings.NewReader("unsent"), -1)
+			ctx.Response.SetCompletionCallback(func() { _ = cleanup.Close() })
+			ctx.Hijack(func(net.Conn) {})
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			entered := make(chan struct{}, 1)
-			gate := make(chan struct{})
+			reading := make(chan struct{})
 			uploaded := make(chan string, 1)
+			entered, gate := make(chan struct{}, 1), make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			defer release()
 			server := &fasthttp.Server{
 				StreamRequestBody: true,
 				Handler: func(ctx *fasthttp.RequestCtx) {
-					switch string(ctx.Path()) {
-					case "/cleanup":
-						set(ctx, blockingCloser{entered: entered, gate: gate})
-					case "/upload":
+					if string(ctx.Path()) == "/upload" {
+						close(reading)
 						body, _ := io.ReadAll(ctx.RequestBodyStream())
 						uploaded <- string(body)
+						return
 					}
 					ctx.SetBodyString("ok")
+					set(ctx, blockingCloser{entered: entered, gate: gate})
 				},
 			}
-			testServer := newTestServer(t, server, ServerConfig{})
+			testServer := newTestServer(t, server, ServerConfig{MaxConcurrentStreams: 2})
 			peer := dialRawPeer(t, testServer.listener.Addr().String())
-			defer close(gate)
-
-			peer.request(1, "/cleanup", true)
+			post := func(streamID uint32, path string, endStream bool) {
+				peer.writeHeaders(streamID, endStream, [2]string{":method", fasthttp.MethodPost}, [2]string{":scheme", "http"},
+					[2]string{":authority", "example.com"}, [2]string{":path", path})
+			}
+			post(1, "/upload", false)
+			select {
+			case <-reading:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the upload's handler didn't start")
+			}
+			post(3, "/cleanup", true)
 			select {
 			case <-entered:
 			case <-time.After(5 * time.Second):
 				t.Fatal("the request's cleanup didn't run")
 			}
-			// With the cleanup still running: a request is answered, and an
-			// upload's DATA reaches its handler.
-			peer.request(3, "/fast", true)
-			if !peer.waitForStreamHeaders(3, 5*time.Second) {
-				t.Fatal("the connection ended")
-			}
-			peer.writeHeaders(5, false, [2]string{":method", fasthttp.MethodPost}, [2]string{":scheme", "http"},
-				[2]string{":authority", "example.com"}, [2]string{":path", "/upload"})
-			if err := peer.framer.WriteData(5, true, []byte("payload")); err != nil {
+			if err := peer.framer.WriteData(1, true, []byte("payload")); err != nil {
 				t.Fatal(err)
 			}
 			select {
@@ -460,8 +482,14 @@ func TestRequestCleanupLeavesConnectionServing(t *testing.T) {
 				if body != "payload" {
 					t.Fatalf("the upload's handler read %q", body)
 				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("an upload's DATA wasn't delivered while another stream's cleanup was running")
+			case <-time.After(2 * time.Second):
+				release()
+				select {
+				case body := <-uploaded:
+					t.Fatalf("the upload's handler read %q only when another stream's cleanup had returned", body)
+				case <-time.After(5 * time.Second):
+					t.Fatal("the upload never completed")
+				}
 			}
 		})
 	}
@@ -1661,5 +1689,55 @@ func TestRejectedHijackResetsResponseAfterItsBodyIsClosed(t *testing.T) {
 	case <-completed:
 	case <-time.After(time.Second):
 		t.Fatal("the replaced response's completion callback didn't run")
+	}
+}
+
+func completionAfterDeferredWriter(t *testing.T, wantStatus string) {
+	t.Helper()
+	started, gate := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+	var calls atomic.Int32
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetBodyStreamWriter(func(*bufio.Writer) {
+			close(started)
+			<-gate
+		})
+		if wantStatus == "204" {
+			ctx.SetStatusCode(fasthttp.StatusNoContent)
+		} else {
+			ctx.Response.SetBodyRaw([]byte("ok"))
+		}
+		ctx.Response.SetCompletionCallback(func() { calls.Add(1) })
+	}}
+	host, conns := newOwnedTestServer(t, server, ServerConfig{MaxConcurrentStreams: 1})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	conn := <-conns
+	peer.request(1, "/", true)
+	if status, reset := streamOutcome(peer, 1); status != wantStatus || reset != nil {
+		t.Fatalf("status=%q, reset=%v", status, reset)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dropped writer did not start")
+	}
+	if jobs := runningJobsOf(t, conn); jobs != 1 {
+		t.Fatalf("jobs while writer active = %d, want 1", jobs)
+	}
+	release()
+	waitUntil(t, "the last writer returned its job slot", func() bool { return runningJobsOf(t, conn) == 0 })
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("%s response released after last writer: completion callback ran %d times, want 1", wantStatus, got)
+	}
+}
+
+// A body writer whose body isn't sent runs when its stream is over, and
+// its context is released when it returns, like any other: the completion
+// callback of the response runs then, once, and the request's slot comes
+// back. The body may have been replaced, or dropped for a status without one.
+func TestCompletionCallbackRunsAfterDeferredBodyWriter(t *testing.T) {
+	for _, status := range []string{"200", "204"} {
+		t.Run(status, func(t *testing.T) { completionAfterDeferredWriter(t, status) })
 	}
 }
