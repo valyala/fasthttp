@@ -3125,7 +3125,12 @@ func (c *serverConn) maybeFinalizeStream(stream *serverStream) {
 	stream.cancel(errStreamClosed)
 	pooled := true
 	if stream.request != nil {
-		if !stream.responsePumpStarted && stream.request.Response.IsBodyStream() {
+		// A handler that timed out may still be setting the response of the
+		// context it runs with, and no replacement took its place when the
+		// connection ends before that handler's wrapper is heard of. That
+		// response isn't looked at: the context is released by its last user.
+		timedOut := stream.request.LastTimeoutErrorResponse() != nil
+		if !timedOut && !stream.responsePumpStarted && stream.request.Response.IsBodyStream() {
 			// The stream is over: a Close failure has nothing to fail.
 			_ = c.abandonUnpumpedBody(stream)
 		}

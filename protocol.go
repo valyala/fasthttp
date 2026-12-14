@@ -407,14 +407,27 @@ func (ctx *ProtocolServerContext) acquireStreamRequestCtx(c net.Conn, stream Pro
 // was pooled: one that a timed-out handler or a response body writer may
 // still use is left to the garbage collector.
 //
+// A context whose handler timed out is released as the server releases an
+// HTTP/1 request's: what it holds, its user values, multipart files and body
+// streams, by whichever of the server and that handler is done with it last,
+// unless the handler kept it with TimeoutErrorWithResponse. The caller must
+// not read its response, which the handler may still be setting.
+//
 // A SetBodyStreamWriter writer whose body was never read runs now, its writes
 // failing.
 func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx) bool {
 	ctx.detachRequestCtx(requestCtx)
-	// A timed-out handler may still be setting its response.
-	pooled := requestCtx.timeoutResponse == nil && !requestCtx.Response.releaseStreamWriters()
-	if pooled {
+	pooled := false
+	switch {
+	case requestCtx.timeoutResponse != nil:
+		if requestCtx.dropTimeoutHandlerRef() {
+			// User value closers may be slow, and the caller serves a
+			// connection.
+			go requestCtx.releaseTimeoutResources()
+		}
+	case !requestCtx.Response.releaseStreamWriters():
 		ctx.recycleRequestCtx(requestCtx)
+		pooled = true
 	}
 	ctx.releaseActive()
 	return pooled
