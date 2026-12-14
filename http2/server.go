@@ -2007,15 +2007,17 @@ func (c *serverConn) armResponseWriteTimeout(stream *serverStream) {
 	if stream.writeTimeout <= 0 || stream.writeTimer != nil {
 		return
 	}
-	timeout := stream.writeTimeout
-	if !stream.handlerReturned.IsZero() {
-		timeout = max(timeout-time.Since(stream.handlerReturned), 0)
+	start := stream.handlerReturned
+	if start.IsZero() {
+		start = time.Now()
 	}
+	stream.writeDeadline = start.Add(stream.writeTimeout)
 	stream.writeTimeoutGen++
-	stream.writeTimer = stream.armTimer(c, timeout, serverCommandResponseWriteTimeout, stream.writeTimeoutGen)
+	stream.writeTimer = stream.armTimer(c, max(time.Until(stream.writeDeadline), 0), serverCommandResponseWriteTimeout, stream.writeTimeoutGen)
 }
 
 func (c *serverConn) stopResponseWriteTimeout(stream *serverStream) {
+	stream.writeDeadline = time.Time{}
 	if stream.writeTimer != nil {
 		stream.stopTimer(stream.writeTimer)
 		stream.writeTimer = nil
@@ -2981,8 +2983,9 @@ func (c *serverConn) flushStream(stream *serverStream, drain bool) (bool, error)
 		}
 		// The response deadline arrives as a command, which a flush doesn't
 		// take: with a peer that reads slowly, the writer can hold one up
-		// for as long as there is data to frame.
-		if stream.writeTimer != nil && stream.writeTimer.fired.Load() {
+		// for as long as there is data to frame. And a deadline that had
+		// passed when the response came up has a command still to come.
+		if !stream.writeDeadline.IsZero() && !time.Now().Before(stream.writeDeadline) {
 			return false, c.abortStream(stream.id, xhttp2.ErrCodeInternal, errWriteTimeout)
 		}
 		canSendData := len(stream.pendingData) != 0 && !stream.isReset && !stream.localClosed

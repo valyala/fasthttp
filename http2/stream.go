@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/valyala/fasthttp"
@@ -584,7 +583,11 @@ type serverStream struct {
 	writeTimeout time.Duration
 	// handlerReturned is when the handler returned, for a response with a
 	// deadline. The handler's goroutine sets it before it reports back.
+	// writeDeadline is the deadline itself while the response is under it:
+	// its timer reports the expiry to the event loop, which a flush that
+	// waits for the writer, or one that starts late, checks for itself.
 	handlerReturned time.Time
+	writeDeadline   time.Time
 	// bodyFramed records that DATA arrived: the request had body framing.
 	bodyFramed bool
 	// hijackRejected is written by the handler goroutine and read by the
@@ -685,13 +688,9 @@ type streamTimer struct {
 	kind       serverCommandKind
 	streamID   uint32
 	generation uint32
-	// fired tells the event loop of the expiry while it can't take the
-	// command: in a flush the writer holds up.
-	fired atomic.Bool
 }
 
 func (t *streamTimer) expire() {
-	t.fired.Store(true)
 	command := serverCommand{kind: t.kind, streamID: t.streamID, generation: t.generation, err: errWriteTimeout}
 	if t.kind == serverCommandRequestReadTimeout {
 		command.err = fasthttp.ErrTimeout

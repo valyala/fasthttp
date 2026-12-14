@@ -11007,3 +11007,41 @@ func TestHeaderReceivedRewriteReachesHandler(t *testing.T) {
 		t.Fatalf("handler sees HTTP/1 %q, HTTP/2 %q", first.body, second.body)
 	}
 }
+
+// A response can come up with its deadline already gone: the handler returned
+// in time and the event loop got to it late. Its timer has a command still to
+// come, and the peer has credit for all of the body. The flush goes by the
+// deadline and resets the stream.
+func TestResponsePastItsDeadlineIsNotSent(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	var wire bytes.Buffer
+	conn := &serverConn{
+		ctx:                 t.Context(),
+		config:              serverConfig{maxConcurrentStreams: 1},
+		commands:            make(chan serverCommand, 1),
+		framer:              xhttp2.NewFramer(&wire, nil),
+		streams:             make(map[uint32]*serverStream),
+		openStreams:         1,
+		closedClientStreams: make(map[uint32]bool),
+		connFlowState:       newConnFlowState(defaultInitialWindowSize),
+	}
+	stream := newServerStream(conn, 1)
+	conn.streams[1] = stream
+	stream.handlerStarted, stream.handlerDone, stream.remoteClosed = true, true, true
+	stream.writeTimeout = time.Second
+	stream.handlerReturned = time.Now().Add(-time.Minute)
+	conn.armResponseWriteTimeout(stream)
+	stream.pendingData = []byte("already late")
+	stream.responseEOF = true
+	conn.queueFlush(stream)
+	if err := conn.flushResponses(); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := xhttp2.NewFramer(nil, &wire).ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reset, ok := frame.(*xhttp2.RSTStreamFrame); !ok || reset.ErrCode != xhttp2.ErrCodeInternal {
+		t.Fatalf("59s past response deadline with available flow credit: got %v, want RST_STREAM(INTERNAL_ERROR)", frame)
+	}
+}
