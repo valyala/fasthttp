@@ -694,6 +694,8 @@ func TestRequestHeaderAllRawSpecialHeadersOnce(t *testing.T) {
 	h.Set(HeaderContentType, "text/plain")
 	h.Set(HeaderContentLength, "5")
 	h.Set("X-Custom", "1")
+	// The length SetContentLength stores isn't a field, and isn't written.
+	h.SetContentLength(5)
 	seen := map[string]int{}
 	for key := range h.All() {
 		seen[strings.ToLower(string(key))]++
