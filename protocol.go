@@ -554,7 +554,36 @@ func requestCtxRetainedBytes(requestCtx *RequestCtx) int {
 	}
 	retained += requestHeaderRetainedBytes(&requestCtx.Request.Header)
 	retained += responseHeaderRetainedBytes(&requestCtx.Response.Header)
+	// What a handler parsed stays with the context too: Reset truncates the
+	// arguments of a form or a query string and keeps their storage.
+	retained += argsRetainedBytes(&requestCtx.Request.postArgs)
+	retained += uriRetainedBytes(&requestCtx.Request.uri)
 	return retained
+}
+
+// retainedTooLarge stands for the size of storage that is too large to look
+// through, and so too large to cache. The parts of a context that can each
+// report it still add up without overflowing.
+const retainedTooLarge = math.MaxInt / 8
+
+func argsRetainedBytes(args *Args) int {
+	// As for a header's fields: a large array isn't one to keep.
+	if cap(args.args) > 256 {
+		return retainedTooLarge
+	}
+	retained := cap(args.args)*int(unsafe.Sizeof(argsKV{})) + cap(args.buf)
+	fields := args.args[:cap(args.args)]
+	for i := range fields {
+		retained += cap(fields[i].key) + cap(fields[i].value)
+	}
+	return retained
+}
+
+func uriRetainedBytes(uri *URI) int {
+	return argsRetainedBytes(&uri.queryArgs) +
+		cap(uri.pathOriginal) + cap(uri.scheme) + cap(uri.path) + cap(uri.queryString) + cap(uri.hash) +
+		cap(uri.host) + cap(uri.fullURI) + cap(uri.requestURI) + cap(uri.username) + cap(uri.password) +
+		cap(uri.hostRaw) + cap(uri.hostParsed)
 }
 
 func requestHeaderRetainedBytes(header *RequestHeader) int {
@@ -574,7 +603,7 @@ func headerRetainedBytes(header *header) int {
 	// should not retain; return a saturating estimate after O(1) checks.
 	if cap(header.h) > 256 || cap(header.cookies) > 256 || cap(header.trailerH) > 256 ||
 		cap(header.mulHeader) > 256 || cap(header.trailer) > 256 {
-		return math.MaxInt / 4
+		return retainedTooLarge
 	}
 	retained := cap(header.h)*int(unsafe.Sizeof(argsKV{})) +
 		cap(header.cookies)*int(unsafe.Sizeof(argsKV{})) +

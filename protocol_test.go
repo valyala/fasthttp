@@ -776,12 +776,30 @@ func TestMaxProtocolRequestCtxCacheBytes(t *testing.T) {
 		retain  int
 		trailer bool
 		wantHit bool
+		// parse is what a handler reads from the request, if anything.
+		parse func(requestCtx *RequestCtx) int
 	}{
-		{"default keeps a 1MB body", 0, 1 << 20, false, true},
-		{"custom limit keeps below it", 4 << 20, 1 << 20, false, true},
-		{"custom limit drops above it", 4 << 20, 8 << 20, false, false},
-		{"trailer values count toward it", 4 << 20, 8 << 20, true, false},
-		{"negative disables the cache", -1, 1024, false, false},
+		{"default keeps a 1MB body", 0, 1 << 20, false, true, nil},
+		{"custom limit keeps below it", 4 << 20, 1 << 20, false, true, nil},
+		{"custom limit drops above it", 4 << 20, 8 << 20, false, false, nil},
+		{"trailer values count toward it", 4 << 20, 8 << 20, true, false, nil},
+		{"negative disables the cache", -1, 1024, false, false, nil},
+		// A form of 64 KiB can hold 32768 arguments, whose storage once
+		// parsed is a multiple of the limit.
+		{"parsed form arguments count toward it", 1 << 20, 64 << 10, false, false, func(requestCtx *RequestCtx) int {
+			requestCtx.Request.Header.SetMethod(MethodPost)
+			requestCtx.Request.Header.SetContentType("application/x-www-form-urlencoded")
+			requestCtx.Request.SetBody(bytes.Repeat([]byte("a&"), 32<<10))
+			return requestCtx.PostArgs().Len()
+		}},
+		{"parsed query arguments count toward it", 1 << 20, 0, false, false, func(requestCtx *RequestCtx) int {
+			requestCtx.Request.Header.SetRequestURIBytes(append([]byte("/?"), bytes.Repeat([]byte("a&"), 30<<10)...))
+			return requestCtx.QueryArgs().Len()
+		}},
+		{"a few arguments are kept", 1 << 20, 0, false, true, func(requestCtx *RequestCtx) int {
+			requestCtx.Request.Header.SetRequestURI("/?a=1&b=2&c=3")
+			return requestCtx.QueryArgs().Len()
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := &Server{
@@ -797,6 +815,9 @@ func TestMaxProtocolRequestCtxCacheBytes(t *testing.T) {
 				idleConnTime: &atomic.Int64{},
 			}
 			requestCtx := ctx.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
+			if tc.parse != nil && tc.parse(requestCtx) == 0 {
+				t.Fatal("the request has no arguments to parse")
+			}
 			if tc.trailer {
 				// In sixteen values: any one alone is under the limit.
 				if err := requestCtx.Request.Header.AddTrailer("X-Trailer"); err != nil {
