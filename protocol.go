@@ -508,9 +508,10 @@ const (
 // end, may go on using the context: what the context holds is released when
 // the writer returns.
 //
-// A context with a user value to close is released on a goroutine of its
-// own. Close is the application's code: it may take its time, or wait for
-// something the caller's connection has yet to deliver.
+// A context with a user value to close, or with a response that has a
+// completion callback, is released on a goroutine of its own. Both are the
+// application's code, which may take its time, or wait for something the
+// caller's connection has yet to deliver.
 //
 // released, if not nil, is called with the context's stream when a context
 // reported as RequestCtxReleasing has been released, on the goroutine that
@@ -545,11 +546,11 @@ func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, rele
 			return RequestCtxReleasing
 		}
 		requestCtx.protocolReleased = nil
-		if !requestCtx.Request.userValues.hasCloser() {
+		if !requestCtx.resetRunsApplicationCode() {
 			break
 		}
 		fallthrough
-	case requestCtx.Request.userValues.hasCloser():
+	case requestCtx.resetRunsApplicationCode():
 		stream := requestCtx.protocolStream
 		go func() {
 			ctx.recycleRequestCtx(requestCtx)
@@ -561,6 +562,13 @@ func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, rele
 	}
 	ctx.recycleRequestCtx(requestCtx)
 	return RequestCtxPooled
+}
+
+// resetRunsApplicationCode reports whether resetting ctx calls into the
+// application: the Close of a user value, or the completion callback of the
+// response.
+func (ctx *RequestCtx) resetRunsApplicationCode() bool {
+	return ctx.Request.userValues.hasCloser() || ctx.Response.completionCallback != nil
 }
 
 func (ctx *ProtocolServerContext) detachRequestCtx(requestCtx *RequestCtx) {

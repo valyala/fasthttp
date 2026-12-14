@@ -22,8 +22,9 @@ The other goroutines per connection are:
 
 The application's code runs on the workers and the pumps, and on goroutines
 of its own where it isn't part of either: a `SetBodyStreamWriter` writer, the
-closing of a request's user values once its stream is over, and the `Close`
-of a response body stream the server doesn't read to its end. One thing runs
+closing of a request's user values and the completion callback of its
+response once its stream is over, and the `Close` of a response body stream
+the server doesn't read to its end. One thing runs
 on the owner, which serves nothing else of the connection meanwhile, so it
 must not block: `Server.HeaderReceived`, which decides how a stream's body is
 read before any worker has the stream.

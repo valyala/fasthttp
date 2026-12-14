@@ -404,55 +404,66 @@ func (c blockingCloser) Close() error {
 	return nil
 }
 
-// A user value's Close is the application's code, and a request's values are
-// closed when its stream is over. It doesn't run on the connection's event
-// loop: while one is busy, or waits for something another stream of the
-// connection has yet to receive, the other streams are served.
-func TestUserValueCloserLeavesConnectionServing(t *testing.T) {
-	entered := make(chan struct{}, 1)
-	gate := make(chan struct{})
-	uploaded := make(chan string, 1)
-	server := &fasthttp.Server{
-		StreamRequestBody: true,
-		Handler: func(ctx *fasthttp.RequestCtx) {
-			switch string(ctx.Path()) {
-			case "/closer":
-				ctx.SetUserValue("resource", blockingCloser{entered: entered, gate: gate})
-			case "/upload":
-				body, _ := io.ReadAll(ctx.RequestBodyStream())
-				uploaded <- string(body)
-			}
-			ctx.SetBodyString("ok")
+// A user value's Close is the application's code, and so is the completion
+// callback of a response. Both run when their stream is over, and not on the
+// connection's event loop: while one is busy, or waits for something another
+// stream of the connection has yet to receive, the other streams are served.
+func TestRequestCleanupLeavesConnectionServing(t *testing.T) {
+	for name, set := range map[string]func(ctx *fasthttp.RequestCtx, cleanup blockingCloser){
+		"user value": func(ctx *fasthttp.RequestCtx, cleanup blockingCloser) {
+			ctx.SetUserValue("resource", cleanup)
 		},
-	}
-	testServer := newTestServer(t, server, ServerConfig{})
-	peer := dialRawPeer(t, testServer.listener.Addr().String())
-	defer close(gate)
+		"completion callback": func(ctx *fasthttp.RequestCtx, cleanup blockingCloser) {
+			ctx.Response.SetCompletionCallback(func() { _ = cleanup.Close() })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			entered := make(chan struct{}, 1)
+			gate := make(chan struct{})
+			uploaded := make(chan string, 1)
+			server := &fasthttp.Server{
+				StreamRequestBody: true,
+				Handler: func(ctx *fasthttp.RequestCtx) {
+					switch string(ctx.Path()) {
+					case "/cleanup":
+						set(ctx, blockingCloser{entered: entered, gate: gate})
+					case "/upload":
+						body, _ := io.ReadAll(ctx.RequestBodyStream())
+						uploaded <- string(body)
+					}
+					ctx.SetBodyString("ok")
+				},
+			}
+			testServer := newTestServer(t, server, ServerConfig{})
+			peer := dialRawPeer(t, testServer.listener.Addr().String())
+			defer close(gate)
 
-	peer.request(1, "/closer", true)
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the user value wasn't closed")
-	}
-	// With the Close still running: a request is answered, and an upload's
-	// DATA reaches its handler.
-	peer.request(3, "/fast", true)
-	if !peer.waitForStreamHeaders(3, 5*time.Second) {
-		t.Fatal("the connection ended")
-	}
-	peer.writeHeaders(5, false, [2]string{":method", fasthttp.MethodPost}, [2]string{":scheme", "http"},
-		[2]string{":authority", "example.com"}, [2]string{":path", "/upload"})
-	if err := peer.framer.WriteData(5, true, []byte("payload")); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case body := <-uploaded:
-		if body != "payload" {
-			t.Fatalf("the upload's handler read %q", body)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("an upload's DATA wasn't delivered while another stream's user value was being closed")
+			peer.request(1, "/cleanup", true)
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the request's cleanup didn't run")
+			}
+			// With the cleanup still running: a request is answered, and an
+			// upload's DATA reaches its handler.
+			peer.request(3, "/fast", true)
+			if !peer.waitForStreamHeaders(3, 5*time.Second) {
+				t.Fatal("the connection ended")
+			}
+			peer.writeHeaders(5, false, [2]string{":method", fasthttp.MethodPost}, [2]string{":scheme", "http"},
+				[2]string{":authority", "example.com"}, [2]string{":path", "/upload"})
+			if err := peer.framer.WriteData(5, true, []byte("payload")); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case body := <-uploaded:
+				if body != "payload" {
+					t.Fatalf("the upload's handler read %q", body)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("an upload's DATA wasn't delivered while another stream's cleanup was running")
+			}
+		})
 	}
 }
 

@@ -3339,6 +3339,48 @@ func TestProtocolReleaseEndsCompressorBeforeUserValues(t *testing.T) {
 	}
 }
 
+// The completion callback of a response is the application's code, like the
+// Close of a user value: a context that has one is released on a goroutine
+// of its own, and the protocol hears of the release when the callback has
+// returned.
+func TestProtocolReleaseRunsCompletionCallbackOffTheCaller(t *testing.T) {
+	t.Parallel()
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	protocol := newTestProtocolServerContext(&Server{}, serverConn)
+	stream := &testProtocolStream{Context: context.Background()}
+	requestCtx := protocol.AcquireRequestCtx(serverConn, stream)
+	entered, gate := make(chan struct{}), make(chan struct{})
+	requestCtx.Response.SetCompletionCallback(func() {
+		close(entered)
+		<-gate
+	})
+	reported := make(chan ProtocolStream, 1)
+	if got := protocol.ReleaseRequestCtx(requestCtx, func(stream ProtocolStream) { reported <- stream }); got != RequestCtxReleasing {
+		t.Fatalf("ReleaseRequestCtx() = %d for a response with a completion callback, want RequestCtxReleasing", got)
+	}
+	select {
+	case <-entered:
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("the completion callback didn't run")
+	}
+	select {
+	case <-reported:
+		t.Fatal("the release was reported with the callback still running")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(gate)
+	select {
+	case got := <-reported:
+		if got != ProtocolStream(stream) {
+			t.Fatal("the release was reported for another stream")
+		}
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("the release wasn't reported once the callback returned")
+	}
+}
+
 // RequestBodyClosesDuringRead says the same of a request's body stream.
 func TestProtocolRequestBodyClosesDuringRead(t *testing.T) {
 	t.Parallel()
