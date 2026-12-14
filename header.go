@@ -2326,7 +2326,9 @@ func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 		}
 	case 'd':
 		if caseInsensitiveCompare(strDate, key) {
-			// Date is managed automatically.
+			// Kept as a field, as a parsed response holds it; on the wire the
+			// default Date replaces it unless NoDefaultDate.
+			h.h = setArgBytes(h.h, key, value, argsHasValue)
 			return true
 		}
 	}
@@ -3659,7 +3661,7 @@ func (h *ResponseHeader) AppendBytes(dst []byte) []byte {
 		if h.mustSkipContentLengthOnWire() && caseInsensitiveCompare(kv.key, strTransferEncoding) {
 			continue
 		}
-		if h.noDefaultDate || !bytes.Equal(kv.key, strDate) {
+		if h.noDefaultDate || !caseInsensitiveCompare(kv.key, strDate) {
 			dst = appendHeaderLine(dst, kv.key, kv.value)
 		}
 	}

@@ -7009,3 +7009,68 @@ func TestSecureHeaderFieldErrorsDoNotQuoteBytes(t *testing.T) {
 		}
 	}
 }
+
+// A Date set on a response header is a field of it, as the Date of a response
+// that was read is. On the wire the default Date replaces either, and with
+// NoDefaultDate either is written.
+func TestResponseHeaderSetDateIsKept(t *testing.T) {
+	t.Parallel()
+
+	var h ResponseHeader
+	h.Set(HeaderDate, "Sun, 01 Nov 2026 10:00:00 GMT")
+	if got := string(h.Peek(HeaderDate)); got != "Sun, 01 Nov 2026 10:00:00 GMT" {
+		t.Fatalf("Peek(Date) = %q", got)
+	}
+	// On the wire the default Date still replaces it.
+	if s := h.String(); strings.Count(s, "Date:") != 1 || strings.Contains(s, "10:00:00") {
+		t.Fatalf("header with a set Date = %q", s)
+	}
+	h.noDefaultDate = true
+	if s := h.String(); !strings.Contains(s, "Date: Sun, 01 Nov 2026 10:00:00 GMT") {
+		t.Fatalf("header with NoDefaultDate = %q", s)
+	}
+}
+
+// The default Date replaces a Date field under any spelling of its name.
+func TestResponseHeaderDateKeyUnderDisableNormalizing(t *testing.T) {
+	t.Parallel()
+
+	const date = "Sun, 01 Nov 2026 10:00:00 GMT"
+	var h ResponseHeader
+	h.DisableNormalizing()
+	h.Set("date", date)
+	if got := string(h.Peek("date")); got != date {
+		t.Fatalf("Peek(date) = %q", got)
+	}
+	if s := h.String(); strings.Count(s, "ate:") != 1 || strings.Contains(s, date) {
+		t.Fatalf("header with a set date = %q, want one default Date", s)
+	}
+	h.noDefaultDate = true
+	if s := h.String(); !strings.Contains(s, "date: "+date) || strings.Count(s, "ate:") != 1 {
+		t.Fatalf("header with NoDefaultDate = %q", s)
+	}
+	h.Add("date", date)
+	if s := h.String(); strings.Count(s, "ate:") != 1 {
+		t.Fatalf("header after Add(date) = %q", s)
+	}
+}
+
+// A response read with a lowercase date, normalizing disabled, is written
+// with one Date line: the default one, or with NoDefaultDate the one it has.
+func TestResponseHeaderReadDateIsWrittenOnce(t *testing.T) {
+	t.Parallel()
+
+	const date = "Sun, 01 Nov 2026 10:00:00 GMT"
+	var h ResponseHeader
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\ndate: " + date + "\r\nContent-Length: 0\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if s := h.String(); strings.Count(strings.ToLower(s), "\r\ndate:") != 1 || strings.Contains(s, date) {
+		t.Fatalf("header = %q, want the default Date alone", s)
+	}
+	h.noDefaultDate = true
+	if s := h.String(); strings.Count(strings.ToLower(s), "\r\ndate:") != 1 || !strings.Contains(s, "date: "+date) {
+		t.Fatalf("header with NoDefaultDate = %q, want the date it was read with", s)
+	}
+}
