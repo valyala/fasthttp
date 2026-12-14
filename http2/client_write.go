@@ -26,7 +26,8 @@ func (e *requestBodyCloseError) Unwrap() error { return e.err }
 // open, for OpenStream. The body stream is closed once the send ends.
 func (c *clientConn) writeRequest(
 	stream *clientStream,
-	body, defaultContentType []byte,
+	body []byte,
+	wire wireOnlyFields,
 	reader io.Reader,
 	keepOpen bool,
 	deadline time.Time,
@@ -50,7 +51,7 @@ func (c *clientConn) writeRequest(
 	// trailing HEADERS ends it, also when the section turns out empty.
 	hasTrailers := !keepOpen && len(req.Header.PeekTrailerKeys()) != 0
 	endStream := !keepOpen && !hasBody && !hasTrailers
-	if err := c.writeRequestHeaders(stream, endStream, req, defaultContentType, deadline); err != nil {
+	if err := c.writeRequestHeaders(stream, endStream, req, wire, deadline); err != nil {
 		return err
 	}
 	if endStream {
@@ -166,7 +167,7 @@ func (c *clientConn) writeRequestHeaders(
 	stream *clientStream,
 	endStream bool,
 	req *fasthttp.Request,
-	defaultContentType []byte,
+	wire wireOnlyFields,
 	deadline time.Time,
 ) error {
 	if err := c.lockWrite(deadline, nil); err != nil {
@@ -184,7 +185,7 @@ func (c *clientConn) writeRequestHeaders(
 	// Encoding fails only before it changes the encoder's state.
 	block, err := c.encodeRequestHeaders(
 		req,
-		defaultContentType,
+		wire,
 		maxHeaderListSize,
 		c.config.enableExtendedConnect,
 	)

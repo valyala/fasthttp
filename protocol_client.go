@@ -1,6 +1,7 @@
 package fasthttp
 
 import (
+	"bytes"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -145,9 +146,9 @@ func (ctx *ProtocolClientContext) MaxConns() int {
 }
 
 // PrepareRequest applies to req what Request.Write settles before a request
-// goes out: the Host header, request URI and Authorization derived from the
-// URI, the buffered body (a multipart form or POST arguments) and its
-// Content-Length. It returns the buffered body to send (nil for a body
+// goes out: the Host header and request URI derived from the URI, the
+// buffered body (a multipart form or POST arguments) and its Content-Length.
+// The Authorization derived from the URI is RequestAuthorization's. It returns the buffered body to send (nil for a body
 // stream, which is left in place) and the default Content-Type the wire must
 // carry when the header has none, as RequestHeader.AppendBytes writes it
 // without storing it (nil when none applies).
@@ -179,6 +180,27 @@ func (ctx *ProtocolClientContext) PrepareRequest(req *Request) (body, defaultCon
 		return nil, defaultContentType, nil
 	}
 	return body, defaultContentType, nil
+}
+
+// RequestAuthorization appends to dst the Authorization value Request.Write
+// makes of the credentials in req's URL, and reports whether it applies. The
+// value goes on the wire without being stored in the header. It applies when
+// the URL has credentials and the header's first Authorization field, if it
+// has one, is empty; it is then the request's only Authorization field. Call
+// it after PrepareRequest.
+func (ctx *ProtocolClientContext) RequestAuthorization(req *Request, dst []byte) ([]byte, bool) {
+	if !req.parsedURI || len(req.uri.username) == 0 {
+		return dst, false
+	}
+	for i := range req.Header.h {
+		if bytes.Equal(req.Header.h[i].key, strAuthorization) {
+			if len(req.Header.h[i].value) != 0 {
+				return dst, false
+			}
+			break
+		}
+	}
+	return req.basicAuth(dst), true
 }
 
 // prepareBodyStreamLength applies bodyStreamLength's header changes for a

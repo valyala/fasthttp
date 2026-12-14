@@ -556,6 +556,8 @@ func (c *clientConn) sendRequest(
 	if err != nil {
 		return err
 	}
+	wire := wireOnlyFields{contentType: defaultContentType}
+	wire.authorization, _ = ctx.RequestAuthorization(stream.req, nil)
 	// Before the write, as HTTP/1 does: RetryIfErrUpstream names the peer
 	// for a failure that precedes the response.
 	stream.resp.ParseNetConn(c.lease.Conn())
@@ -568,7 +570,7 @@ func (c *clientConn) sendRequest(
 		// stream itself is closed by writeRequest.
 		reader = ctx.RequestBodyReader(stream.req)
 	}
-	return c.writeRequest(stream, body, defaultContentType, reader, false, deadline)
+	return c.writeRequest(stream, body, wire, reader, false, deadline)
 }
 
 // attachParentRequest copies the request for PUSH_PROMISE handling, which
@@ -628,7 +630,7 @@ func (c *clientConn) openStream(
 	}
 	// Not prepared as a Request.Write: that adds Content-Length: 0, which a
 	// CONNECT must not carry.
-	if err := c.writeRequest(stream, nil, nil, nil, true, writeDeadline); err != nil {
+	if err := c.writeRequest(stream, nil, wireOnlyFields{}, nil, true, writeDeadline); err != nil {
 		c.cancelStream(stream, err, failureLocal)
 	}
 	readDeadline, _ := phaseDeadline(deadline, ctx.ReadTimeout())

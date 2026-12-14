@@ -74,11 +74,22 @@ func (h *headerEncoder) initHeaderEncoder(maxTableSize uint32) {
 	h.encoder.SetMaxDynamicTableSizeLimit(maxTableSize)
 }
 
-// encodeRequestHeaders encodes req's header block; defaultContentType, when
-// set, is the wire-only Content-Type PrepareRequest reported.
+// wireOnlyFields are the request fields HTTP/1 writes without storing them in
+// the header, as the client context reports them.
+type wireOnlyFields struct {
+	// contentType is PrepareRequest's default Content-Type for a body the
+	// header gives no type for.
+	contentType []byte
+	// authorization is RequestAuthorization's value, made of the URL's
+	// credentials. It stands for every Authorization field of the header.
+	authorization []byte
+}
+
+// encodeRequestHeaders encodes req's header block, with the fields of wire
+// that are set.
 func (h *headerEncoder) encodeRequestHeaders(
 	req *fasthttp.Request,
-	defaultContentType []byte,
+	wire wireOnlyFields,
 	maxHeaderListSize uint64,
 	enableExtendedConnect bool,
 ) ([]byte, error) {
@@ -147,6 +158,10 @@ regularFields:
 		switch name {
 		case "host", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade":
 			continue
+		case "authorization":
+			if len(wire.authorization) != 0 {
+				continue
+			}
 		case "te":
 			if !strings.EqualFold(strings.TrimSpace(string(value)), "trailers") {
 				validateErr = errors.New("http2: invalid te request header")
@@ -166,12 +181,24 @@ regularFields:
 		headerSize += fieldSize
 		fields = append(fields, field)
 	}
-	if validateErr == nil && len(defaultContentType) != 0 {
-		field := hpack.HeaderField{Name: "content-type", Value: stringsCache.value(defaultContentType, false)}
+	if validateErr == nil && len(wire.contentType) != 0 {
+		field := hpack.HeaderField{Name: "content-type", Value: stringsCache.value(wire.contentType, false)}
 		fieldSize := uint64(len(field.Name) + len(field.Value) + 32)
 		if headerSize+fieldSize > maxHeaderListSize {
 			validateErr = errors.New("http2: request header list exceeds peer limit")
 		} else {
+			headerSize += fieldSize
+			fields = append(fields, field)
+		}
+	}
+	if validateErr == nil && len(wire.authorization) != 0 {
+		field, err := newWireField(stringsCache, "authorization", wire.authorization)
+		switch {
+		case err != nil:
+			validateErr = err
+		case headerSize+uint64(len(field.Name)+len(field.Value)+32) > maxHeaderListSize:
+			validateErr = errors.New("http2: request header list exceeds peer limit")
+		default:
 			fields = append(fields, field)
 		}
 	}
@@ -540,9 +567,9 @@ func indexTrailerKey(known map[string]struct{}, name string) bool {
 	return true
 }
 
-// applyRequestTrailers records a trailer block in header. An undeclared name
-// is declared through the parser's trailer rules first, so Add files its
-// value in the trailer section.
+// applyRequestTrailers records a trailer block in header, as received: the
+// header getters don't return these fields. An undeclared name is declared
+// through the parser's trailer rules first.
 func applyRequestTrailers(
 	protocolContext *fasthttp.ProtocolServerContext,
 	header *fasthttp.RequestHeader,
@@ -563,7 +590,7 @@ func applyRequestTrailers(
 				return err
 			}
 		}
-		header.Add(field.Name, field.Value)
+		protocolContext.AddReceivedTrailer(header, s2b(field.Name), s2b(field.Value))
 	}
 	return nil
 }

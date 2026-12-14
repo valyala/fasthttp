@@ -91,7 +91,10 @@ whitespace, malformed or duplicate content lengths, invalid trailers,
 malformed CONNECT, bodies that don't match their content length. A `Trailer`
 declaration is recorded with the HTTP/1 parser's rules (names accumulate,
 header-section fields stay put); one naming a forbidden field answers 400
-through `ErrorHandler` with `ErrBadTrailer`, as HTTP/1 does. An undeclared
+through `ErrorHandler` with `ErrBadTrailer`, as HTTP/1 does. The trailer
+fields a request arrives with are filed as HTTP/1's parser files them: the
+header getters don't return them, so a trailer can't stand in for a header
+the request lacks; `PeekTrailer` and `PeekAllTrailer` return them. An undeclared
 buffered body that completes empty reports `ContentLength()` 0 without a
 `Transfer-Encoding` entry, as HTTP/1's empty chunked body does.
 Header names go on the wire lowercase. Sensitive fields are never-indexed.
@@ -133,7 +136,8 @@ completes the upload only on the bare `io.EOF`: bytes returned with a wrapped
 EOF go out without END_STREAM and the reader's error fails the request
 locally (not normalized as a connection error, not retried). The default
 `Content-Type` of a bodied request goes on the wire without being stored in
-the caller's header, as HTTP/1 writes it. A response's `StatusMessage()` is
+the caller's header, as HTTP/1 writes it, and so does the `Authorization`
+made of a URL's credentials, under HTTP/1's rule for when it applies. A response's `StatusMessage()` is
 the standard text for its code (HTTP/1's "Unknown Status Code" fallback
 included). A second `content-length` field in a response or promised request
 block is malformed. Response `Trailer` declarations follow the HTTP/1 parser

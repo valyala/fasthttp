@@ -2311,7 +2311,7 @@ func TestStreamCanceledBeforeWriteSlotConsumesNoStreamID(t *testing.T) {
 	conn.writeSem <- struct{}{}
 	canceledDone := make(chan error, 1)
 	go func() {
-		canceledDone <- conn.writeRequestHeaders(canceled, true, canceledRequest, nil, time.Now().Add(100*time.Millisecond))
+		canceledDone <- conn.writeRequestHeaders(canceled, true, canceledRequest, wireOnlyFields{}, time.Now().Add(100*time.Millisecond))
 	}()
 	if err := <-canceledDone; !errors.Is(err, fasthttp.ErrTimeout) {
 		t.Fatalf("canceled stream write error = %v, want timeout", err)
@@ -2326,7 +2326,7 @@ func TestStreamCanceledBeforeWriteSlotConsumesNoStreamID(t *testing.T) {
 	conn.mu.Unlock()
 
 	<-conn.writeSem
-	if err := conn.writeRequestHeaders(survivor, true, survivorRequest, nil, time.Now().Add(time.Second)); err != nil {
+	if err := conn.writeRequestHeaders(survivor, true, survivorRequest, wireOnlyFields{}, time.Now().Add(time.Second)); err != nil {
 		t.Fatalf("survivor write error: %v", err)
 	}
 
@@ -3535,7 +3535,7 @@ func TestClientCancelAfterHeadersCommitResets(t *testing.T) {
 	// on a connection without a lease.
 	conn.activeStreams = 2
 	written := make(chan error, 1)
-	go func() { written <- conn.writeRequestHeaders(stream, true, req, nil, time.Time{}) }()
+	go func() { written <- conn.writeRequestHeaders(stream, true, req, wireOnlyFields{}, time.Time{}) }()
 	waitUntil(t, "the stream was registered", func() bool {
 		conn.mu.Lock()
 		defer conn.mu.Unlock()
@@ -3604,7 +3604,7 @@ func TestClientCommitAfterCancelWritesHeadersThenReset(t *testing.T) {
 			// One more than the test's stream, so finalizing it arms no idle
 			// timer on a connection without a lease.
 			conn.activeStreams = 2
-			block, err := conn.encodeRequestHeaders(req, nil, math.MaxUint32, false)
+			block, err := conn.encodeRequestHeaders(req, wireOnlyFields{}, math.MaxUint32, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -4004,7 +4004,7 @@ func TestClientRefusesReservedStreamPastLoweredStreamLimit(t *testing.T) {
 		return framer.WriteSettings(xhttp2.Setting{ID: xhttp2.SettingMaxConcurrentStreams, Val: 0})
 	})
 	peer.sync() // the client applied the limit
-	if err := conn.writeRequestHeaders(stream, true, req, nil, time.Time{}); !errors.Is(err, ErrRefusedStream) {
+	if err := conn.writeRequestHeaders(stream, true, req, wireOnlyFields{}, time.Time{}); !errors.Is(err, ErrRefusedStream) {
 		t.Fatalf("writeRequestHeaders() error = %v, want %v", err, ErrRefusedStream)
 	}
 }
@@ -5687,7 +5687,7 @@ func TestExpiredDeadlineTakesNoFreeWriteSlot(t *testing.T) {
 	req := &fasthttp.Request{}
 	req.SetRequestURI("https://example.com/")
 	stream := &clientStream{conn: conn, req: req, result: make(chan clientResult, 1)}
-	err := conn.writeRequestHeaders(stream, true, req, nil, time.Now().Add(-time.Second))
+	err := conn.writeRequestHeaders(stream, true, req, wireOnlyFields{}, time.Now().Add(-time.Second))
 	if !errors.Is(err, fasthttp.ErrTimeout) {
 		t.Fatalf("writeRequestHeaders() past the deadline = %v, want timeout", err)
 	}
@@ -5847,7 +5847,7 @@ func echoRequestServer(t *testing.T) *testServer {
 				string(header.Host()),
 				string(header.Peek(fasthttp.HeaderAuthorization)),
 				string(header.Peek(fasthttp.HeaderContentLength)),
-				string(header.Peek("X-Sum")),
+				string(header.PeekTrailer("X-Sum")),
 				string(ctx.Request.Body()),
 			}, "|"))
 		},
@@ -5884,6 +5884,14 @@ func TestClientRequestEncodingMatchesHTTP1(t *testing.T) {
 		{"userinfo", func(req *fasthttp.Request) {
 			req.SetRequestURI("http://user:pass@" + addr + "/secret")
 		}, addr + "|Basic dXNlcjpwYXNz|||"},
+		{"userinfo and an Authorization", func(req *fasthttp.Request) {
+			req.SetRequestURI("http://user:pass@" + addr + "/secret")
+			req.Header.Set(fasthttp.HeaderAuthorization, "Bearer token")
+		}, addr + "|Bearer token|||"},
+		{"userinfo and an empty Authorization", func(req *fasthttp.Request) {
+			req.SetRequestURI("http://user:pass@" + addr + "/secret")
+			req.Header.Set(fasthttp.HeaderAuthorization, "")
+		}, addr + "|Basic dXNlcjpwYXNz|||"},
 		{"stale content-length", func(req *fasthttp.Request) {
 			req.SetRequestURI("http://" + addr + "/put")
 			req.Header.SetMethod(fasthttp.MethodPut)
@@ -5901,10 +5909,15 @@ func TestClientRequestEncodingMatchesHTTP1(t *testing.T) {
 				req := fasthttp.AcquireRequest()
 				resp := fasthttp.AcquireResponse()
 				tc.make(req)
+				authorization := string(req.Header.Peek(fasthttp.HeaderAuthorization))
 				if err := hc.Do(req, resp); err != nil {
 					t.Fatalf("Do() error: %v", err)
 				}
 				got[i] = string(resp.Body())
+				// The URL's credentials go on the wire, not into the header.
+				if after := string(req.Header.Peek(fasthttp.HeaderAuthorization)); after != authorization {
+					t.Fatalf("the request's Authorization is %q after Do, was %q", after, authorization)
+				}
 				fasthttp.ReleaseRequest(req)
 				fasthttp.ReleaseResponse(resp)
 			}

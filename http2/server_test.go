@@ -2436,13 +2436,13 @@ func TestProcessTrailersPublishesAtRequestBodyEOF(t *testing.T) {
 	if err := conn.processTrailers(stream, &event); err != nil {
 		t.Fatalf("processTrailers() error: %v", err)
 	}
-	if value := stream.request.Request.Header.Peek("X-Checksum"); len(value) != 0 {
+	if value := stream.request.Request.Header.PeekTrailer("X-Checksum"); len(value) != 0 {
 		t.Fatalf("trailer before body EOF = %q, want empty", value)
 	}
 	if _, err := stream.body.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 		t.Fatalf("request body Read() error = %v, want EOF", err)
 	}
-	if value := string(stream.request.Request.Header.Peek("X-Checksum")); value != "ok" {
+	if value := string(stream.request.Request.Header.PeekTrailer("X-Checksum")); value != "ok" {
 		t.Fatalf("trailer after body EOF = %q, want ok", value)
 	}
 }
@@ -5990,7 +5990,7 @@ func TestUploadDuringExpectWaitReachesHandler(t *testing.T) {
 					} else {
 						body = ctx.Request.Body()
 					}
-					got <- string(body) + "|" + string(ctx.Request.Header.Peek("x-trailer"))
+					got <- string(body) + "|" + string(ctx.Request.Header.PeekTrailer("x-trailer"))
 				},
 			}
 			testServer := newTestServer(t, server, ServerConfig{})
@@ -9363,7 +9363,7 @@ func TestExpectThenTrailersOnlyEnd(t *testing.T) {
 					return fasthttp.StatusContinue
 				},
 				Handler: func(ctx *fasthttp.RequestCtx) {
-					got <- string(ctx.Request.Body()) + "|" + string(ctx.Request.Header.Peek("x-trailer"))
+					got <- string(ctx.Request.Body()) + "|" + string(ctx.Request.Header.PeekTrailer("x-trailer"))
 					ctx.SetBodyString("ok")
 				},
 			}
@@ -9920,6 +9920,47 @@ func TestEmptyUndeclaredBodyReportsZeroLength(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A trailer the client sends doesn't stand in for a header its request
+// lacks: the header getters skip received trailers, over HTTP/2 as over
+// HTTP/1, and PeekTrailer returns them. A proxy that removes a header such as
+// Remote-User from what clients send doesn't remove it from their trailers.
+func TestReceivedTrailersStayOutOfHeaderGetters(t *testing.T) {
+	seen := make(chan string, 2)
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		header := &ctx.Request.Header
+		seen <- fmt.Sprintf("peek=%q all=%d trailer=%q",
+			header.Peek("Remote-User"), len(header.PeekAll("Remote-User")), header.PeekTrailer("Remote-User"))
+	}}
+	testServer := newTestServer(t, server, ServerConfig{})
+	addr := testServer.listener.Addr().String()
+	const want = `peek="" all=0 trailer="admin"`
+	handlerSaw := func(protocol string) {
+		t.Helper()
+		select {
+		case got := <-seen:
+			if got != want {
+				t.Fatalf("%s handler saw %s, want %s", protocol, got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s handler didn't run", protocol)
+		}
+	}
+
+	_ = http1Exchange(t, addr, "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n"+
+		"Connection: close\r\n\r\n1\r\nx\r\n0\r\nRemote-User: admin\r\n\r\n")
+	handlerSaw("HTTP/1")
+
+	peer := dialRawPeer(t, addr)
+	peer.writeHeaders(1, false,
+		[2]string{":method", "POST"}, [2]string{":scheme", "http"},
+		[2]string{":authority", "example.com"}, [2]string{":path", "/"})
+	if err := peer.framer.WriteData(1, false, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	peer.writeHeaders(1, true, [2]string{"remote-user", "admin"})
+	handlerSaw("HTTP/2")
 }
 
 // A Trailer declaration naming a forbidden field answers 400 through

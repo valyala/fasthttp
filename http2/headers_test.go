@@ -21,14 +21,14 @@ func TestRejectedRequestHeadersKeepHPACKEncoderInSync(t *testing.T) {
 	defer fasthttp.ReleaseRequest(bad)
 	bad.SetRequestURI("http://example.com/bad")
 	bad.Header.Set("TE", "gzip")
-	if _, err := enc.encodeRequestHeaders(bad, nil, 1<<20, false); err == nil {
+	if _, err := enc.encodeRequestHeaders(bad, wireOnlyFields{}, 1<<20, false); err == nil {
 		t.Fatal("invalid TE header was accepted")
 	}
 
 	probe := fasthttp.AcquireRequest()
 	defer fasthttp.ReleaseRequest(probe)
 	probe.SetRequestURI("http://example.com/probe")
-	block, err := enc.encodeRequestHeaders(probe, nil, 1<<20, false)
+	block, err := enc.encodeRequestHeaders(probe, wireOnlyFields{}, 1<<20, false)
 	if err != nil {
 		t.Fatalf("encoding probe request: %v", err)
 	}
@@ -169,12 +169,16 @@ func TestRequestTrailersKeepRepeatedFields(t *testing.T) {
 	if err := applyRequestTrailers(testProtocolContext(t), &header, fields); err != nil {
 		t.Fatalf("applyRequestTrailers() error: %v", err)
 	}
-	values := header.PeekAll("X-Checksum")
+	values := header.PeekAllTrailer("X-Checksum")
 	if len(values) != 2 || string(values[0]) != "one" || string(values[1]) != "two" {
 		t.Fatalf("trailer values = %q, want [one two]", values)
 	}
-	if values := header.PeekAllTrailer("X-Checksum"); len(values) != 2 || string(header.PeekTrailer("X-Checksum")) != "one" {
-		t.Fatalf("trailer section values = %q, want [one two]", values)
+	if got := string(header.PeekTrailer("X-Checksum")); got != "one" {
+		t.Fatalf("PeekTrailer() = %q, want one", got)
+	}
+	// Received trailers stay out of the header getters, as HTTP/1's do.
+	if values := header.PeekAll("X-Checksum"); len(values) != 0 || len(header.Peek("X-Checksum")) != 0 {
+		t.Fatalf("the header getters return received trailers: %q", values)
 	}
 	if keys := header.PeekTrailerKeys(); len(keys) != 1 {
 		t.Fatalf("trailer keys = %q, want one entry", keys)
@@ -423,7 +427,7 @@ func TestOutboundFieldValuesAreTrimmed(t *testing.T) {
 	var request fasthttp.Request
 	request.SetRequestURI("http://example.com/")
 	request.Header.Set("X-Note", "\tvalue")
-	block, err = enc.encodeRequestHeaders(&request, nil, 1<<20, false)
+	block, err = enc.encodeRequestHeaders(&request, wireOnlyFields{}, 1<<20, false)
 	if err != nil {
 		t.Fatalf("encodeRequestHeaders() error: %v", err)
 	}
@@ -439,9 +443,9 @@ func TestOutboundInvalidFieldsFailTheMessage(t *testing.T) {
 	enc.initHeaderEncoder(defaultHeaderTableSize)
 	decoder := hpack.NewDecoder(defaultHeaderTableSize, func(hpack.HeaderField) {})
 	server := &fasthttp.Server{NoDefaultDate: true, NoDefaultServerHeader: true}
+	// A colon in a name doesn't get this far: Header.Set replaces it.
 	invalid := []struct{ name, value string }{
 		{"X Bad", "v"},
-		{"X-Bad:", "v"},
 		{"X-Nul", "a\x00b"},
 		{"X-Ctl", "a\x01b"},
 		{"X-Del", "a\x7fb"},
@@ -463,14 +467,14 @@ func TestOutboundInvalidFieldsFailTheMessage(t *testing.T) {
 		var request fasthttp.Request
 		request.SetRequestURI("http://example.com/")
 		request.Header.Set(field.name, field.value)
-		if _, err := enc.encodeRequestHeaders(&request, nil, 1<<20, false); err == nil {
+		if _, err := enc.encodeRequestHeaders(&request, wireOnlyFields{}, 1<<20, false); err == nil {
 			t.Errorf("request field %q: %q was encoded", field.name, field.value)
 		}
 	}
 	var request fasthttp.Request
 	request.SetRequestURI("http://example.com/")
 	request.Header.SetMethod("GET ")
-	if _, err := enc.encodeRequestHeaders(&request, nil, 1<<20, false); err == nil {
+	if _, err := enc.encodeRequestHeaders(&request, wireOnlyFields{}, 1<<20, false); err == nil {
 		t.Error("request method with trailing whitespace was encoded")
 	}
 
@@ -502,7 +506,7 @@ func TestOutboundHeaderNamesLowerASCIIOnly(t *testing.T) {
 	request.SetRequestURI("http://example.com/")
 	request.Header.DisableNormalizing()
 	request.Header.Set(name, "secret")
-	if _, err := enc.encodeRequestHeaders(&request, nil, 1<<20, false); err == nil {
+	if _, err := enc.encodeRequestHeaders(&request, wireOnlyFields{}, 1<<20, false); err == nil {
 		t.Errorf("request name %q was encoded", name)
 	}
 }
@@ -584,7 +588,7 @@ func TestExtendedConnectProtocolMustBeAToken(t *testing.T) {
 			req.SetRequestURI("https://example.com/chat")
 			req.Header.SetMethod(fasthttp.MethodConnect)
 			req.Header.SetConnectProtocol(tc.protocol)
-			block, err := encoder.encodeRequestHeaders(&req, nil, 1<<20, true)
+			block, err := encoder.encodeRequestHeaders(&req, wireOnlyFields{}, 1<<20, true)
 			if tc.valid != (err == nil) {
 				t.Fatalf("encodeRequestHeaders(:protocol %q) = (%d bytes, %v), want valid=%v", tc.protocol, len(block), err, tc.valid)
 			}

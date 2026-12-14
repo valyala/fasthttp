@@ -3365,7 +3365,7 @@ func (c *serverConn) handlePush(parent *serverStream, target string, opts *fasth
 	requestCtx.Request.Header.SetProtocol(protocolName)
 	requestCtx.Request.Header.SetConnectProtocol("")
 
-	block, err := c.encodeRequestHeaders(&requestCtx.Request, nil, c.peerMaxHeaderListSize, false)
+	block, err := c.encodeRequestHeaders(&requestCtx.Request, wireOnlyFields{}, c.peerMaxHeaderListSize, false)
 	encoded := err == nil
 	if encoded {
 		err = c.writePushPromise(parent.id, streamID, block)

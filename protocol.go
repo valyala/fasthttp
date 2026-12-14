@@ -300,6 +300,17 @@ func (ctx *ProtocolServerContext) ParseTrailer(h *RequestHeader, trailer []byte)
 	return h.addParsedTrailers(trailer, &set)
 }
 
+// AddReceivedTrailer records a trailer field the peer sent as the HTTP/1
+// request parser does: in the trailer section, where the header getters skip
+// it and PeekTrailer and PeekAllTrailer return it. A field that went in with
+// RequestHeader.Add would read as one the application set, and so stand in
+// for a header the request doesn't have. ParseTrailer records the field's
+// name, and refuses a forbidden one.
+func (ctx *ProtocolServerContext) AddReceivedTrailer(h *RequestHeader, key, value []byte) {
+	h.trailerH = appendArgNormalized(h.trailerH, key, value, h.disableNormalizing)
+	h.trailerH[len(h.trailerH)-1].receivedTrailer = true
+}
+
 // ResponseBodyReader returns resp's body stream bounded to its declared
 // Content-Length with Response.Write's rules: a shorter stream fails, bytes
 // left over fail (a bare *os.File may have grown and stops at the length),
