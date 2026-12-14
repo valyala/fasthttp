@@ -234,6 +234,12 @@ only freed when the connection closes, not by GC.
 the cache. x/net buffers bodies in fixed 16 KiB pools instead, which is why
 it allocates on every request.
 
+A request header block over `MaxHeaderListSize` is answered on its stream,
+through `ErrorHandler` with `*fasthttp.ErrSmallBuffer` (431 by default), and
+decoded to its end to keep the HPACK table in sync. That holds for one value
+that alone exceeds the size as for many fields that add up to more. A block of
+more than twice the size, compressed, isn't decoded: it closes the connection.
+
 `SETTINGS_MAX_HEADER_LIST_SIZE` uses RFC 9113's name + value + 32 accounting;
 the Go objects materialized for those fields have additional slice and struct
 overhead. Capacity planning therefore must not treat the advertised header

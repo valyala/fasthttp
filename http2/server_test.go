@@ -669,6 +669,21 @@ func TestOversizedRequestHeaderAnswers431(t *testing.T) {
 			}
 		})
 	}
+	// One value over the list size fails its stream like many fields that
+	// add up to more, as long as the block stays within twice the size.
+	t.Run("single-value", func(t *testing.T) {
+		server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetBodyString("ok") }}
+		testServer := newTestServer(t, server, ServerConfig{MaxHeaderListSize: 8 << 10})
+		peer := dialRawPeer(t, testServer.listener.Addr().String())
+		peer.writeHeaders(1, true, append(requestFields("/big"), [2]string{"x-big", strings.Repeat("v", 12<<10)})...)
+		if status, reset := streamOutcome(peer, 1); status != "431" || reset != nil {
+			t.Fatalf("status = %q, reset = %v, want 431", status, reset)
+		}
+		peer.request(3, "/ok", true)
+		if statuses := peer.readHeaders(3, isStreamEnd(3)); !slices.Equal(statuses, []string{"200"}) {
+			t.Fatalf("next request statuses = %q, want [200]", statuses)
+		}
+	})
 	t.Run("upload-open", func(t *testing.T) {
 		testServer := newTestServer(t, &fasthttp.Server{Handler: func(*fasthttp.RequestCtx) {}}, ServerConfig{MaxHeaderListSize: 8 << 10})
 		peer := dialRawPeer(t, testServer.listener.Addr().String())

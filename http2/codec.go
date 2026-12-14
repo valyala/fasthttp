@@ -115,7 +115,11 @@ func newHeaderCodec(maxTableSize, maxListSize uint32) *headerCodec {
 	codec := &headerCodec{maxListSize: uint64(maxListSize), declaredCapacity: defaultHeaderTableSize}
 	codec.decoder = hpack.NewDecoder(maxTableSize, codec.emit)
 	codec.decoder.SetAllowedMaxDynamicTableSize(maxTableSize)
-	codec.decoder.SetMaxStringLength(int(codec.maxListSize)) // #nosec G115
+	// A string longer than this ends the connection with the decoder, so the
+	// bound is the block's, twice the list size, and not the list size: a
+	// value that alone exceeds the list is then skipped like any field past
+	// it, and only its stream fails.
+	codec.decoder.SetMaxStringLength(int(min(2*codec.maxListSize, math.MaxInt32))) // #nosec G115
 	return codec
 }
 
