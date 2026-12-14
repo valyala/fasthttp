@@ -2261,6 +2261,31 @@ func (h *RequestHeader) del(key []byte) {
 	h.trailerH = delAllArgs(h.trailerH, b2s(key))
 }
 
+// setDateField keeps one Date field, named as key spells it. A header has
+// one Date whatever the case of its name, which only tells fields apart when
+// names aren't normalized.
+func (h *ResponseHeader) setDateField(key, value []byte) {
+	n, found := 0, false
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strDate) {
+			if found {
+				continue
+			}
+			found = true
+			kv := &h.h[i]
+			kv.key = append(kv.key[:0], key...)
+			kv.value = append(kv.value[:0], value...)
+			kv.noValue = false
+		}
+		h.h[n], h.h[i] = h.h[i], h.h[n]
+		n++
+	}
+	h.h = h.h[:n]
+	if !found {
+		h.h = appendArgBytes(h.h, key, value, argsHasValue)
+	}
+}
+
 // setSpecialHeader handles special headers and return true when a header is processed.
 // setSpecialHeader handles special headers and returns true when the header
 // is processed. add selects extend-vs-replace for set-typed headers (Trailer).
@@ -2328,7 +2353,7 @@ func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 		if caseInsensitiveCompare(strDate, key) {
 			// Kept as a field, as a parsed response holds it; on the wire the
 			// default Date replaces it unless NoDefaultDate.
-			h.h = setArgBytes(h.h, key, value, argsHasValue)
+			h.setDateField(key, value)
 			return true
 		}
 	}

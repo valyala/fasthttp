@@ -7017,16 +7017,17 @@ func TestResponseHeaderSetDateIsKept(t *testing.T) {
 	t.Parallel()
 
 	var h ResponseHeader
-	h.Set(HeaderDate, "Sun, 01 Nov 2026 10:00:00 GMT")
-	if got := string(h.Peek(HeaderDate)); got != "Sun, 01 Nov 2026 10:00:00 GMT" {
+	const date = "Sun, 01 Nov 2026 10:00:00 GMT"
+	h.Set(HeaderDate, date)
+	if got := string(h.Peek(HeaderDate)); got != date {
 		t.Fatalf("Peek(Date) = %q", got)
 	}
 	// On the wire the default Date still replaces it.
-	if s := h.String(); strings.Count(s, "Date:") != 1 || strings.Contains(s, "10:00:00") {
+	if s := h.String(); strings.Count(s, "Date:") != 1 || strings.Contains(s, date) {
 		t.Fatalf("header with a set Date = %q", s)
 	}
 	h.noDefaultDate = true
-	if s := h.String(); !strings.Contains(s, "Date: Sun, 01 Nov 2026 10:00:00 GMT") {
+	if s := h.String(); !strings.Contains(s, "Date: "+date) {
 		t.Fatalf("header with NoDefaultDate = %q", s)
 	}
 }
@@ -7052,6 +7053,16 @@ func TestResponseHeaderDateKeyUnderDisableNormalizing(t *testing.T) {
 	h.Add("date", date)
 	if s := h.String(); strings.Count(s, "ate:") != 1 {
 		t.Fatalf("header after Add(date) = %q", s)
+	}
+	// It is the same header under another spelling of its name, which the
+	// field takes over with the value.
+	const later = "Mon, 02 Nov 2026 11:00:00 GMT"
+	h.Add("Date", later)
+	if s := h.String(); strings.Count(s, "ate:") != 1 || !strings.Contains(s, "\r\nDate: "+later+"\r\n") {
+		t.Fatalf("header after Add(Date) = %q, want the one Date it was given last", s)
+	}
+	if got := h.PeekAll("Date"); len(got) != 1 || string(got[0]) != later {
+		t.Fatalf("PeekAll(Date) = %q", got)
 	}
 }
 
