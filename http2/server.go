@@ -1134,15 +1134,15 @@ func (c *serverConn) processSettings(event *incomingFrame) error {
 
 func (c *serverConn) applySettings(settings []xhttp2.Setting) error {
 	type finalSettings struct {
-		headerTableSize, enablePush, maxConcurrentStreams  uint32
-		initialWindowSize, maxFrameSize, maxHeaderListSize uint32
-		minHeaderTableSize                                 uint32
-		hasHeaderTableSize, hasEnablePush                  bool
-		hasMaxConcurrentStreams, hasInitialWindowSize      bool
-		hasMaxFrameSize, hasMaxHeaderListSize              bool
+		headerTableSize, enablePush, maxConcurrentStreams uint32
+		maxFrameSize, maxHeaderListSize                   uint32
+		minHeaderTableSize                                uint32
+		hasHeaderTableSize, hasEnablePush                 bool
+		hasMaxConcurrentStreams                           bool
+		hasMaxFrameSize, hasMaxHeaderListSize             bool
 	}
 	var final finalSettings
-	maxInitialWindowDelta := int64(math.MinInt64)
+	var window initialWindowChange
 	for _, setting := range settings {
 		if err := validateSettingValue(setting); err != nil {
 			return err
@@ -1161,12 +1161,7 @@ func (c *serverConn) applySettings(settings []xhttp2.Setting) error {
 			final.maxConcurrentStreams = setting.Val
 			final.hasMaxConcurrentStreams = true
 		case xhttp2.SettingInitialWindowSize:
-			delta := int64(setting.Val) - c.peerInitialStreamWindow
-			if delta > maxInitialWindowDelta {
-				maxInitialWindowDelta = delta
-			}
-			final.initialWindowSize = setting.Val
-			final.hasInitialWindowSize = true
+			window.add(c.peerInitialStreamWindow, setting.Val)
 		case xhttp2.SettingMaxFrameSize:
 			final.maxFrameSize = setting.Val
 			final.hasMaxFrameSize = true
@@ -1176,19 +1171,17 @@ func (c *serverConn) applySettings(settings []xhttp2.Setting) error {
 		}
 	}
 
-	// Repeated INITIAL_WINDOW_SIZE deltas telescope from the value at frame
-	// start, so checking the largest one preserves overflow detection.
-	if final.hasInitialWindowSize {
+	if window.set {
 		for _, stream := range c.streams {
-			if stream.send.window+maxInitialWindowDelta > math.MaxInt32 {
+			if stream.send.window+window.maxDelta > math.MaxInt32 {
 				return &serverError{code: xhttp2.ErrCodeFlowControl, err: errors.New("http2: stream send window overflow")}
 			}
 		}
-		finalDelta := int64(final.initialWindowSize) - c.peerInitialStreamWindow
+		finalDelta := int64(window.value) - c.peerInitialStreamWindow
 		for _, stream := range c.streams {
 			stream.send.window += finalDelta
 		}
-		c.peerInitialStreamWindow = int64(final.initialWindowSize)
+		c.peerInitialStreamWindow = int64(window.value)
 	}
 	if final.hasHeaderTableSize {
 		// The encoder signals the smallest size as well as the last one

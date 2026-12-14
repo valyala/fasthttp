@@ -101,3 +101,23 @@ type streamFlowState struct {
 	recv recvWindow
 	send sendWindow
 }
+
+// initialWindowChange is what the SETTINGS_INITIAL_WINDOW_SIZE entries of one
+// frame come to for the streams' send windows. Each entry moves every window
+// by its difference from the entry before it, so the differences telescope
+// from the value at the start of the frame: the largest one finds an
+// overflow, and only the last one stays. A frame can repeat the setting
+// thousands of times; the streams are visited twice whatever it holds.
+type initialWindowChange struct {
+	value    uint32
+	maxDelta int64
+	set      bool
+}
+
+// add records an entry; initial is the value at the start of the frame.
+func (w *initialWindowChange) add(initial int64, value uint32) {
+	if delta := int64(value) - initial; !w.set || delta > w.maxDelta {
+		w.maxDelta = delta
+	}
+	w.value, w.set = value, true
+}

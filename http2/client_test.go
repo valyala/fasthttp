@@ -6129,6 +6129,100 @@ func TestClientStreamConnCloseBoundsSilentPeer(t *testing.T) {
 	waitUntil(t, "the connection is closed", func() bool { return hc.ConnsCount() == 0 })
 }
 
+// windowSettingsFrame returns one SETTINGS frame of INITIAL_WINDOW_SIZE
+// entries as a client reads it.
+func windowSettingsFrame(t *testing.T, values ...uint32) *xhttp2.SettingsFrame {
+	t.Helper()
+	settings := make([]xhttp2.Setting, len(values))
+	for i, value := range values {
+		settings[i] = xhttp2.Setting{ID: xhttp2.SettingInitialWindowSize, Val: value}
+	}
+	var wire bytes.Buffer
+	if err := xhttp2.NewFramer(&wire, nil).WriteSettings(settings...); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := xhttp2.NewFramer(nil, &wire).ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return frame.(*xhttp2.SettingsFrame) //nolint:forcetypeassert
+}
+
+// settingsTestConn returns a client connection with streams registered, to
+// process SETTINGS frames on.
+func settingsTestConn(t *testing.T, streams int) *clientConn {
+	t.Helper()
+	output := bufio.NewWriter(io.Discard)
+	conn := &clientConn{
+		writeSem:       make(chan struct{}, 1),
+		config:         clientConfig{maxEncoderTableSize: defaultHeaderTableSize},
+		framer:         xhttp2.NewFramer(output, nil),
+		bufferedWriter: output,
+		streams:        make(map[uint32]*clientStream),
+	}
+	conn.peerInitialStreamWindow = defaultInitialWindowSize
+	for i := range streams {
+		id := uint32(2*i + 1)
+		conn.streams[id] = &clientStream{id: id}
+		conn.streams[id].send.window = defaultInitialWindowSize
+	}
+	installTestWriter(t, conn)
+	return conn
+}
+
+// The INITIAL_WINDOW_SIZE entries of one SETTINGS frame move the streams'
+// send windows by what they come to, and an entry in between that would
+// overflow one still fails the connection.
+func TestClientRepeatedInitialWindowSettingsApplyOneFinalDelta(t *testing.T) {
+	conn := settingsTestConn(t, 250)
+	if err := conn.processSettings(windowSettingsFrame(t, 1<<20, 100, 32768)); err != nil {
+		t.Fatalf("processSettings() error: %v", err)
+	}
+	for id, stream := range conn.streams {
+		if stream.send.window != 32768 {
+			t.Fatalf("stream %d send window = %d, want 32768", id, stream.send.window)
+		}
+	}
+	if conn.peerInitialStreamWindow != 32768 {
+		t.Fatalf("peer initial window = %d, want 32768", conn.peerInitialStreamWindow)
+	}
+
+	// A stream the peer has given credit to is past the largest value.
+	conn.streams[1].send.window += 1 << 20
+	err := conn.processSettings(windowSettingsFrame(t, 1<<31-1, 32768))
+	if code, ok := goAwayCode(err); !ok || code != xhttp2.ErrCodeFlowControl {
+		t.Fatalf("processSettings() error = %v, want a FLOW_CONTROL_ERROR", err)
+	}
+}
+
+// A SETTINGS frame can repeat INITIAL_WINDOW_SIZE thousands of times. What
+// it costs the client doesn't grow with its entries times the open streams.
+func TestClientRepeatedInitialWindowSettingsCost(t *testing.T) {
+	// What one 16 KiB frame holds, none of them changing a window.
+	values := make([]uint32, defaultMaxFrameSize/6)
+	for i := range values {
+		values[i] = defaultInitialWindowSize
+	}
+	frame := windowSettingsFrame(t, values...)
+	cost := func(streams int) time.Duration {
+		conn := settingsTestConn(t, streams)
+		best := time.Duration(math.MaxInt64)
+		for range 20 {
+			start := time.Now()
+			if err := conn.processSettings(frame); err != nil {
+				t.Fatalf("processSettings() error: %v", err)
+			}
+			best = min(best, time.Since(start))
+			drainSender(t, conn)
+		}
+		return best
+	}
+	one, many := cost(1), cost(1000)
+	if many > 20*one+time.Millisecond {
+		t.Fatalf("a SETTINGS frame of %d entries took %v with 1000 streams and %v with one", len(values), many, one)
+	}
+}
+
 type blockingPushHandler struct {
 	release chan struct{}
 	running atomic.Int64

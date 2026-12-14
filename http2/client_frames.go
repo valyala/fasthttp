@@ -238,6 +238,7 @@ func (c *clientConn) processSettings(frame *xhttp2.SettingsFrame) error {
 	}
 	var encoderTableSize, minEncoderTableSize uint32
 	var updateEncoderTable, streamLimitChanged bool
+	var window initialWindowChange
 	c.mu.Lock()
 	for i := range frame.NumSettings() {
 		setting := frame.Setting(i)
@@ -256,15 +257,7 @@ func (c *clientConn) processSettings(frame *xhttp2.SettingsFrame) error {
 			c.peerMaxConcurrentStreams = setting.Val
 			streamLimitChanged = true
 		case xhttp2.SettingInitialWindowSize:
-			delta := int64(setting.Val) - c.peerInitialStreamWindow
-			for _, stream := range c.streams {
-				stream.send.window += delta
-				if stream.send.window > math.MaxInt32 {
-					c.mu.Unlock()
-					return peerError(xhttp2.ErrCodeFlowControl, "http2: stream send window overflow")
-				}
-			}
-			c.peerInitialStreamWindow = int64(setting.Val)
+			window.add(c.peerInitialStreamWindow, setting.Val)
 		case xhttp2.SettingMaxFrameSize:
 			c.peerMaxFrameSize = int(setting.Val)
 		case xhttp2.SettingMaxHeaderListSize:
@@ -282,6 +275,19 @@ func (c *clientConn) processSettings(frame *xhttp2.SettingsFrame) error {
 				return peerError(xhttp2.ErrCodeProtocol, "http2: invalid SETTINGS_NO_RFC7540_PRIORITIES")
 			}
 		}
+	}
+	if window.set {
+		for _, stream := range c.streams {
+			if stream.send.window+window.maxDelta > math.MaxInt32 {
+				c.mu.Unlock()
+				return peerError(xhttp2.ErrCodeFlowControl, "http2: stream send window overflow")
+			}
+		}
+		delta := int64(window.value) - c.peerInitialStreamWindow
+		for _, stream := range c.streams {
+			stream.send.window += delta
+		}
+		c.peerInitialStreamWindow = int64(window.value)
 	}
 	c.receivedSettings = true
 	c.signalLocked()
