@@ -277,9 +277,12 @@ type clientConn struct {
 	pushCallbacks uint32
 
 	peerExtendedConnect bool
-	goAway              bool
-	goAwayLastStreamID  uint32
-	expired             bool // takes no new streams; closes once idle
+	// peerNoRFC7540Priorities is the server's SETTINGS_NO_RFC7540_PRIORITIES,
+	// which its first SETTINGS frame settles.
+	peerNoRFC7540Priorities uint32
+	goAway                  bool
+	goAwayLastStreamID      uint32
+	expired                 bool // takes no new streams; closes once idle
 	// drainOnRetire has the retirement send GOAWAY(NO_ERROR) first: the
 	// connection expired by Connection: close intent or MaxConnDuration.
 	drainOnRetire bool

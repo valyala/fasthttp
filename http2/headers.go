@@ -123,6 +123,10 @@ func (h *headerEncoder) encodeRequestHeaders(
 		addPseudo(":authority", authority)
 		addPseudo(":path", stringsCache.value(uri.RequestURI(), false))
 	case method == fasthttp.MethodConnect:
+		// RFC 9113, Section 8.5: the host and port to connect to.
+		if !authorityHasPort(authority) {
+			return nil, errors.New("http2: CONNECT request authority has no port")
+		}
 		addPseudo(":authority", authority)
 	default:
 		scheme := stringsCache.value(uri.Scheme(), false)
@@ -442,6 +446,22 @@ func (h *headerEncoder) encodeTrailerSection(
 	return buffer.Bytes(), nil
 }
 
+// authorityHasPort reports whether authority ends in a port: a colon and
+// digits after the host, the brackets of an IP literal being part of the
+// host.
+func authorityHasPort(authority string) bool {
+	colon := strings.LastIndexByte(authority, ':')
+	if colon <= 0 || colon == len(authority)-1 || strings.IndexByte(authority[colon:], ']') >= 0 {
+		return false
+	}
+	for _, c := range authority[colon+1:] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // newWireField prepares a regular field for the wire. Surrounding SP and HTAB,
 // which RFC 9113, Section 8.2.1 forbids and an HTTP/1 recipient drops, are
 // trimmed; anything else invalid fails the message.
@@ -591,10 +611,11 @@ type parsedRequest struct {
 	contentLength int64
 	// priority is the Priority field value, its lines combined.
 	priority string
+	// scheme is the request's :scheme, for parseRequestURI.
+	scheme string
 	// refusal is ErrBadTrailer for a Trailer declaration naming a forbidden
-	// field, or the error of a URI that doesn't parse: the request is
-	// well-formed HTTP/2 and answered through ErrorHandler, as HTTP/1
-	// answers it.
+	// field: the request is well-formed HTTP/2 and answered through
+	// ErrorHandler, as HTTP/1 answers it.
 	refusal error
 }
 
@@ -617,6 +638,7 @@ func populateRequest(
 		hasHost         bool
 		priority        string
 		hasPriority     bool
+		priorities      []string
 		contentLength   int64 = -1
 		contentType     string
 		hasContentType  bool
@@ -701,9 +723,10 @@ func populateRequest(
 			continue
 		case "priority":
 			// Repeated field lines form one list (RFC 8941, Section 4.2); an
-			// empty line keeps its place in it.
+			// empty line keeps its place in it. They are joined once, below:
+			// a block can hold a thousand of them.
 			if hasPriority {
-				priority += "," + value
+				priorities = append(priorities, value)
 			} else {
 				priority, hasPriority = value, true
 			}
@@ -711,6 +734,9 @@ func populateRequest(
 		ctx.Request.Header.Add(name, value)
 	}
 
+	if len(priorities) != 0 {
+		priority += "," + strings.Join(priorities, ",")
+	}
 	if method == "" {
 		return parsedRequest{}, fmt.Errorf("%w: missing :method", errInvalidRequestHeaders)
 	}
@@ -734,7 +760,9 @@ func populateRequest(
 			return parsedRequest{}, fmt.Errorf("%w: invalid :protocol", errInvalidRequestHeaders)
 		}
 	case isConnect:
-		if authority == "" || seenPseudo&(pseudoScheme|pseudoPath) != 0 {
+		// RFC 9113, Section 8.5: the authority is the host and port to
+		// connect to.
+		if !authorityHasPort(authority) || seenPseudo&(pseudoScheme|pseudoPath) != 0 {
 			return parsedRequest{}, fmt.Errorf("%w: malformed connect", errInvalidRequestHeaders)
 		}
 	default:
@@ -743,6 +771,11 @@ func populateRequest(
 		}
 	}
 	if authority == "" {
+		// RFC 9113, Section 8.3.1: an :authority that is present isn't
+		// empty. Host stands in for one that is absent, not for that.
+		if seenPseudo&pseudoAuthority != 0 {
+			return parsedRequest{}, fmt.Errorf("%w: empty :authority", errInvalidRequestHeaders)
+		}
 		authority = host
 	}
 	if authority == "" {
@@ -783,25 +816,31 @@ func populateRequest(
 		ctx.Request.Header.SetContentLength(-2)
 		ctx.Request.Header.Del(fasthttp.HeaderTransferEncoding)
 	}
-	result := parsedRequest{contentLength: contentLength, priority: priority}
-	// An authority can hold only the bytes a host may and still not be one,
-	// "[::1" or "example.com:port". The server parses an HTTP/1 request's URI
-	// before the handler and answers such a request itself.
-	result.refusal = protocolContext.ParseRequestURI(&ctx.Request)
-	// The URI parse yields the transport's scheme; :scheme overrides it
-	// only when it differs, as HTTP/1's absolute-form does.
+	result := parsedRequest{contentLength: contentLength, priority: priority, scheme: scheme}
+	// Declared last: no header-section field is routed by a declaration. A
+	// forbidden name is an error; the valid ones are still recorded.
+	if len(trailers) != 0 {
+		result.refusal = protocolContext.ParseTrailer(&ctx.Request.Header, trailerDeclarations(trailers))
+	}
+	return result, nil
+}
+
+// parseRequestURI parses the request's URI from its header, once
+// Server.HeaderReceived has seen the header and may have rewritten its host
+// or its target: the server parses an HTTP/1 request's URI at that point too,
+// and answers one that doesn't parse through ErrorHandler. An authority can
+// hold only the bytes a host may and still not be one, "[::1" or
+// "example.com:port". The parse yields the transport's scheme, which scheme,
+// the request's :scheme, overrides only when it differs, as HTTP/1's
+// absolute-form does.
+func parseRequestURI(ctx *fasthttp.RequestCtx, protocolContext *fasthttp.ProtocolServerContext, scheme string) error {
+	if err := protocolContext.ParseRequestURI(&ctx.Request); err != nil {
+		return err
+	}
 	if scheme != "" && scheme != transportScheme(ctx.IsTLS()) {
 		ctx.Request.URI().SetScheme(scheme)
 	}
-	// Declared last: no header-section field is routed by a declaration. A
-	// forbidden name is an error, the one HTTP/1's header parser stops at
-	// before the URI; the valid ones are still recorded.
-	if len(trailers) != 0 {
-		if err := protocolContext.ParseTrailer(&ctx.Request.Header, trailerDeclarations(trailers)); err != nil {
-			result.refusal = err
-		}
-	}
-	return result, nil
+	return nil
 }
 
 // populateTruncatedRequest fills ctx.Request with the pseudo-headers a block

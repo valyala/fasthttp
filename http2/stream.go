@@ -762,6 +762,12 @@ func (s *serverStream) closePumpReader(request *fasthttp.RequestCtx) error {
 	return s.conn.closeBodyStream(request)
 }
 
+// sendClosed reports whether the server is done sending on the stream: it
+// has no send window left to speak of.
+func (s *serverStream) sendClosed() bool {
+	return s.isReset || s.localClosed
+}
+
 // precedesFinalResponse reports whether the handler may still send frames
 // that must come before the final response.
 func (s *serverStream) precedesFinalResponse() bool {

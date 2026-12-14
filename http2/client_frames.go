@@ -240,6 +240,7 @@ func (c *clientConn) processSettings(frame *xhttp2.SettingsFrame) error {
 	var updateEncoderTable, streamLimitChanged bool
 	var window initialWindowChange
 	c.mu.Lock()
+	noRFC7540Priorities := c.peerNoRFC7540Priorities
 	for i := range frame.NumSettings() {
 		setting := frame.Setting(i)
 		if err := setting.Valid(); err != nil {
@@ -263,6 +264,11 @@ func (c *clientConn) processSettings(frame *xhttp2.SettingsFrame) error {
 		case xhttp2.SettingMaxHeaderListSize:
 			c.peerMaxHeaderListSize = uint64(setting.Val)
 		case xhttp2.SettingEnableConnectProtocol:
+			// RFC 8441, Section 3: not withdrawn once it was sent.
+			if c.peerExtendedConnect && setting.Val == 0 {
+				c.mu.Unlock()
+				return peerError(xhttp2.ErrCodeProtocol, "http2: server withdrew SETTINGS_ENABLE_CONNECT_PROTOCOL")
+			}
 			c.peerExtendedConnect = setting.Val == 1
 		case xhttp2.SettingEnablePush:
 			if setting.Val != 0 {
@@ -274,18 +280,31 @@ func (c *clientConn) processSettings(frame *xhttp2.SettingsFrame) error {
 				c.mu.Unlock()
 				return peerError(xhttp2.ErrCodeProtocol, "http2: invalid SETTINGS_NO_RFC7540_PRIORITIES")
 			}
+			noRFC7540Priorities = setting.Val
 		}
 	}
+	// RFC 9218, Section 2.1: the value of the first SETTINGS frame, zero
+	// when it has none, is the server's for the connection.
+	if c.receivedSettings && noRFC7540Priorities != c.peerNoRFC7540Priorities {
+		c.mu.Unlock()
+		return peerError(xhttp2.ErrCodeProtocol, "http2: SETTINGS_NO_RFC7540_PRIORITIES changed")
+	}
+	c.peerNoRFC7540Priorities = noRFC7540Priorities
 	if window.set {
+		// RFC 9113, Section 6.9.2: the windows of the streams a request is
+		// still sent on. One that is done sending stays registered while
+		// its response is read, with a window nothing will be sent in.
 		for _, stream := range c.streams {
-			if stream.send.window+window.maxDelta > math.MaxInt32 {
+			if !stream.localClosed && stream.send.window+window.maxDelta > math.MaxInt32 {
 				c.mu.Unlock()
 				return peerError(xhttp2.ErrCodeFlowControl, "http2: stream send window overflow")
 			}
 		}
 		delta := int64(window.value) - c.peerInitialStreamWindow
 		for _, stream := range c.streams {
-			stream.send.window += delta
+			if !stream.localClosed {
+				stream.send.window += delta
+			}
 		}
 		c.peerInitialStreamWindow = int64(window.value)
 	}

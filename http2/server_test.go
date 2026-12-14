@@ -10341,7 +10341,7 @@ func TestPlainConnectIsATunnel(t *testing.T) {
 			ReadTimeout:       readTimeout,
 			Handler: func(ctx *fasthttp.RequestCtx) {
 				observed <- seen{string(ctx.Method()), string(ctx.Host()), string(ctx.RequestURI())}
-				if string(ctx.Host()) == "echo" {
+				if string(ctx.Host()) == "echo:443" {
 					if err := ctx.AcceptStream(func(conn fasthttp.StreamConn) {
 						_, _ = io.Copy(conn, conn)
 					}); err != nil {
@@ -10396,7 +10396,7 @@ func TestPlainConnectIsATunnel(t *testing.T) {
 	t.Run("accept-stream", func(t *testing.T) {
 		testServer := newTestServer(t, newServer(false, 0), ServerConfig{})
 		peer := dialRawPeer(t, testServer.listener.Addr().String())
-		connect(peer, 1, "echo")
+		connect(peer, 1, "echo:443")
 		if fields := peer.responseFields(1); fields[":status"] != "200" {
 			t.Fatalf("response = %v, want 200", fields)
 		}
@@ -10984,5 +10984,26 @@ func TestHijackNoResponseOrderOverHTTP2(t *testing.T) {
 	case <-hijacked:
 		t.Fatal("an HTTP/2 request invoked a connection hijack handler")
 	default:
+	}
+}
+
+// Server.HeaderReceived may rewrite a request's host or target. The handler
+// sees the request it left, as over HTTP/1: the URI is parsed after it.
+func TestHeaderReceivedRewriteReachesHandler(t *testing.T) {
+	server := newTestServer(t, &fasthttp.Server{
+		HeaderReceived: func(header *fasthttp.RequestHeader) fasthttp.RequestConfig {
+			header.SetHost("alias.example")
+			header.SetRequestURI("/new")
+			return fasthttp.RequestConfig{}
+		},
+		Handler: func(ctx *fasthttp.RequestCtx) {
+			ctx.SetBodyString(string(ctx.Host()) + string(ctx.Path()))
+		},
+	}, ServerConfig{})
+	url := server.URL("/old")
+	first := doProtocolRequest(t, http1Client(t), "GET", url, nil)
+	second := doProtocolRequest(t, server.client, "GET", url, nil)
+	if first.body != "alias.example/new" || first.body != second.body {
+		t.Fatalf("handler sees HTTP/1 %q, HTTP/2 %q", first.body, second.body)
 	}
 }

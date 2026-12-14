@@ -782,3 +782,34 @@ func TestTrailerNamesAreRecordedInLinearWork(t *testing.T) {
 		}
 	}
 }
+
+// Repeated Priority field lines form one list. A header list of the default
+// size fits 1400 of them: joined one by one, each copied all of the list before
+// it.
+func TestRepeatedPriorityFieldsAreJoinedInLinearWork(t *testing.T) {
+	protocol := testProtocolContext(t)
+	allocated := func(count int) uint64 {
+		fields := []hpack.HeaderField{
+			{Name: ":method", Value: "GET"},
+			{Name: ":scheme", Value: "https"},
+			{Name: ":authority", Value: "example.com"},
+			{Name: ":path", Value: "/"},
+		}
+		for range count {
+			fields = append(fields, hpack.HeaderField{Name: "priority", Value: "u=3"})
+		}
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		parsed, err := populateRequest(&fasthttp.RequestCtx{}, fields, protocol, false)
+		runtime.ReadMemStats(&after)
+		if err != nil || parsed.refusal != nil || len(parsed.priority) != 4*count-1 {
+			t.Fatalf("combined length=%d refusal=%v err=%v", len(parsed.priority), parsed.refusal, err)
+		}
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	small, large := allocated(350), allocated(1400)
+	if large > 8*small {
+		t.Fatalf("350 priority fields: %d bytes, 1400: %d bytes, %.1fx allocation for 4x fields", small, large, float64(large)/float64(small))
+	}
+}

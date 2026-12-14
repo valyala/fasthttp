@@ -989,7 +989,7 @@ func TestConnectSuccessRejectsContentLength(t *testing.T) {
 	peer := dialRawPeer(t, testServer.listener.Addr().String())
 	peer.writeHeaders(1, true,
 		[2]string{":method", fasthttp.MethodConnect},
-		[2]string{":authority", "example.com"},
+		[2]string{":authority", "example.com:443"},
 	)
 	counts, kind := peer.waitForAny(2*time.Second, "rst_INTERNAL_ERROR", "headers")
 	if kind != "rst_INTERNAL_ERROR" {

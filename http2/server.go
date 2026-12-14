@@ -283,6 +283,10 @@ type serverConn struct {
 	shutdownTimer *time.Timer
 
 	peerAllowsPush bool
+	// peerNoRFC7540Priorities is the peer's SETTINGS_NO_RFC7540_PRIORITIES,
+	// which its first SETTINGS frame settles.
+	peerNoRFC7540Priorities uint32
+	peerPrioritySettled     bool
 	// settingsAcked is set once the peer acknowledged this server's SETTINGS;
 	// until then it may still use the defaults (RFC 9113, Section 6.5.3).
 	settingsAcked bool
@@ -479,6 +483,8 @@ func (c *serverConn) startUpgraded(upgrade *serverUpgrade) error {
 	if err := c.applySettings(upgrade.settings); err != nil {
 		return fmt.Errorf("http2: applying upgrade settings: %w", err)
 	}
+	// The SETTINGS frame of the preface is the connection's first.
+	c.peerPrioritySettled = false
 	if err := c.writeInitialSettings(); err != nil {
 		return fmt.Errorf("http2: writing initial settings: %w", err)
 	}
@@ -1159,6 +1165,7 @@ func (c *serverConn) applySettings(settings []xhttp2.Setting) error {
 	}
 	var final finalSettings
 	var window initialWindowChange
+	noRFC7540Priorities := c.peerNoRFC7540Priorities
 	for _, setting := range settings {
 		if err := validateSettingValue(setting); err != nil {
 			return err
@@ -1184,18 +1191,31 @@ func (c *serverConn) applySettings(settings []xhttp2.Setting) error {
 		case xhttp2.SettingMaxHeaderListSize:
 			final.maxHeaderListSize = setting.Val
 			final.hasMaxHeaderListSize = true
+		case xhttp2.SettingNoRFC7540Priorities:
+			noRFC7540Priorities = setting.Val
 		}
 	}
+	// RFC 9218, Section 2.1: the value of the first SETTINGS frame, zero
+	// when it has none, is the peer's for the connection.
+	if c.peerPrioritySettled && noRFC7540Priorities != c.peerNoRFC7540Priorities {
+		return &serverError{code: xhttp2.ErrCodeProtocol, err: errors.New("http2: SETTINGS_NO_RFC7540_PRIORITIES changed")}
+	}
+	c.peerPrioritySettled, c.peerNoRFC7540Priorities = true, noRFC7540Priorities
 
 	if window.set {
+		// RFC 9113, Section 6.9.2: the windows of the streams the server
+		// may still send on. One it reset or ended is kept while something
+		// runs for it, with a window nothing will be sent in.
 		for _, stream := range c.streams {
-			if stream.send.window+window.maxDelta > math.MaxInt32 {
+			if !stream.sendClosed() && stream.send.window+window.maxDelta > math.MaxInt32 {
 				return &serverError{code: xhttp2.ErrCodeFlowControl, err: errors.New("http2: stream send window overflow")}
 			}
 		}
 		finalDelta := int64(window.value) - c.peerInitialStreamWindow
 		for _, stream := range c.streams {
-			stream.send.window += finalDelta
+			if !stream.sendClosed() {
+				stream.send.window += finalDelta
+			}
 		}
 		c.peerInitialStreamWindow = int64(window.value)
 	}
@@ -1339,6 +1359,11 @@ func (c *serverConn) processHeaders(event *incomingFrame) error {
 	var requestConfig fasthttp.RequestConfig
 	if c.server.HeaderReceived != nil {
 		requestConfig = c.server.HeaderReceived(&requestCtx.Request.Header)
+	}
+	// After HeaderReceived, as for HTTP/1; a Trailer declaration's error,
+	// which HTTP/1's header parser stops at, comes first.
+	if err := parseRequestURI(requestCtx, c.protocolContext, parsed.scheme); err != nil && parsed.refusal == nil {
+		parsed.refusal = err
 	}
 	isTunnel := stream.isTunnelRequest()
 	stream.expectedBody = expectedBody
