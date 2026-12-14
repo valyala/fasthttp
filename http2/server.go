@@ -123,9 +123,9 @@ const (
 	serverCommandResponseWriteTimeout
 	serverCommandInterruptWrite
 	serverCommandJobDone
-	// serverCommandBodyWriterDone reports that a response body writer that
-	// outlived its stream has returned.
-	serverCommandBodyWriterDone
+	// serverCommandContextReleased reports that a RequestCtx which was still
+	// in use when its stream ended has been released.
+	serverCommandContextReleased
 	// serverCommandInspect runs inspect on the owner; tests read owner state
 	// through it.
 	serverCommandInspect
@@ -243,17 +243,18 @@ type serverConn struct {
 	// openStreams counts client streams open on the wire, the quantity
 	// SETTINGS_MAX_CONCURRENT_STREAMS bounds; runningJobs and jobQueue bound
 	// what runs for streams, as a stream the peer reset keeps its job: a
-	// handler, then the pump of its response body, then a body writer that
-	// is still running when the stream is over.
+	// handler, then the pump of its response body, then what still uses its
+	// RequestCtx when the stream is over, a body writer or the closing of
+	// its user values.
 	openStreams  uint32
 	runningJobs  uint32
 	jobQueue     []*serverStream
 	jobQueueHead int
-	// bodyWriterDone is reportBodyWriterDone, held as a value so that
+	// contextReleased is reportContextReleased, held as a value so that
 	// handing it out for a stream allocates nothing.
-	bodyWriterDone func()
-	flushQueue     []uint32
-	flushBuckets   [maxUrgency + 1][]uint32
+	contextReleased func()
+	flushQueue      []uint32
+	flushBuckets    [maxUrgency + 1][]uint32
 	// pendingHandlers counts the handlers a flush waits for: those started
 	// since the last write-off that haven't reported back. handlerGen tells
 	// them from the written-off ones, whose completions set flushSoon: output
@@ -325,7 +326,7 @@ func newServerConn(protocolContext *fasthttp.ProtocolServerContext, c net.Conn, 
 		closedClientStreams: make(map[uint32]bool),
 	}
 	conn.initHeaderEncoder(config.maxEncoderTableSize)
-	conn.bodyWriterDone = conn.reportBodyWriterDone
+	conn.contextReleased = conn.reportContextReleased
 	return conn
 }
 
@@ -2243,7 +2244,7 @@ func (c *serverConn) processCommand(command *serverCommand) error {
 		command.result <- nil
 		return nil
 	}
-	if command.kind == serverCommandBodyWriterDone {
+	if command.kind == serverCommandContextReleased {
 		// Its stream is long gone; the slot it kept is free.
 		c.runningJobs--
 		c.dispatchQueuedJobs()
@@ -3158,30 +3159,34 @@ func (c *serverConn) maybeFinalizeStream(stream *serverStream) bool {
 		c.activePushes--
 	}
 	stream.cancel(errStreamClosed)
-	pooled, writerRuns := true, false
+	pooled, inUse := true, false
 	if stream.request != nil {
 		// A handler that timed out may still be setting the response of the
 		// context it runs with, and no replacement took its place when the
 		// connection ends before that handler's wrapper is heard of. That
 		// response isn't looked at: the context is released by its last user.
 		timedOut := stream.request.LastTimeoutErrorResponse() != nil
-		if !timedOut && !stream.responsePumpStarted && stream.request.Response.IsBodyStream() {
-			// The stream is over: a Close failure has nothing to fail.
-			_ = c.abandonUnpumpedBody(stream)
+		if !timedOut && !stream.responsePumpStarted && stream.request.Response.IsBodyStream() && !stream.pumpCanceled {
+			// The stream is over: a Close failure has nothing to fail, and
+			// the Close needn't hold the event loop up.
+			stream.pumpCanceled = true
+			c.closeBodyStreamAsync(stream.request)
 		}
 		// Whether something still uses the context is for it to say: a body
 		// stream the server cut short has no user left once its pump has
 		// returned, unless it is a SetBodyStreamWriter writer's.
-		pooled = c.protocolContext.ReleaseRequestCtx(stream.request, c.bodyWriterDone)
+		pooled = c.protocolContext.ReleaseRequestCtx(stream.request, c.contextReleased)
 		// Left out of the pool with no handler that timed out: a body writer
-		// still runs with it, and c.bodyWriterDone will hear of its return.
-		writerRuns = !pooled && !timedOut
+		// still runs with it, or its user values are being closed, and
+		// c.contextReleased will hear of the end of that.
+		inUse = !pooled && !timedOut
 		stream.request = nil
 	}
-	if writerRuns {
-		// The writer keeps a slot of the job bound until then, the stream's
-		// or one more: it is the application's goroutine, and a reset of
-		// its stream doesn't end it any more than it ends a handler.
+	if inUse {
+		// It keeps a slot of the job bound until then, the stream's or one
+		// more: this is the application's code on a goroutine of its own,
+		// and a reset of its stream doesn't end it any more than it ends a
+		// handler.
 		if stream.holdsJobSlot {
 			stream.holdsJobSlot = false
 		} else {
@@ -3197,11 +3202,12 @@ func (c *serverConn) maybeFinalizeStream(stream *serverStream) bool {
 	return true
 }
 
-// reportBodyWriterDone tells the event loop that a body writer which
-// outlived its stream has returned. It runs on the writer's goroutine.
-func (c *serverConn) reportBodyWriterDone() {
+// reportContextReleased tells the event loop that a RequestCtx which was in
+// use when its stream ended has been released. It runs on the goroutine that
+// released it.
+func (c *serverConn) reportContextReleased() {
 	select {
-	case c.commands <- serverCommand{kind: serverCommandBodyWriterDone}:
+	case c.commands <- serverCommand{kind: serverCommandContextReleased}:
 	case <-c.ctx.Done():
 	}
 }

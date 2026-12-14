@@ -127,6 +127,18 @@ func (d *userData) Reset() {
 	d.resets++
 }
 
+// hasCloser reports whether Reset would close a value.
+func (d *userData) hasCloser() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for i := range d.entries {
+		if _, ok := d.entries[i].value.(io.Closer); ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *userData) Remove(key any) {
 	d.mu.Lock()
 	defer d.mu.Unlock()

@@ -420,8 +420,8 @@ func (ctx *ProtocolServerContext) acquireStreamRequestCtx(c net.Conn, stream Pro
 
 // ReleaseRequestCtx returns a context acquired with AcquireRequestCtx to the
 // Server pool, once its handler has returned. It reports whether the context
-// was pooled: one that a timed-out handler or a response body writer may
-// still use is left to the garbage collector.
+// was pooled: one that something may still use isn't, and it keeps
+// referring to its stream.
 //
 // A context whose handler timed out is released as the server releases an
 // HTTP/1 request's: what it holds, its user values, multipart files and body
@@ -432,11 +432,17 @@ func (ctx *ProtocolServerContext) acquireStreamRequestCtx(c net.Conn, stream Pro
 // A SetBodyStreamWriter writer whose body was never read runs now, its writes
 // failing. One that is still running, which a reset of its stream doesn't
 // end, may go on using the context: what the context holds is released when
-// the writer returns. writerDone, if not nil, is called after that, on the
-// writer's goroutine, and in no other case; a caller that bounds what runs
-// for its streams counts the writer until then. Such a context isn't pooled,
-// and it is the only one besides a timed-out handler's that isn't.
-func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, writerDone func()) bool {
+// the writer returns.
+//
+// A context with a user value to close is released on a goroutine of its
+// own. Close is the application's code: it may take its time, or wait for
+// something the caller's connection has yet to deliver.
+//
+// In those last two cases the context isn't pooled when ReleaseRequestCtx
+// returns, and released, if not nil, is called once it is released, on the
+// goroutine that did it. A caller that bounds what runs for its streams
+// counts the context until then. released isn't called in any other case.
+func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, released func()) bool {
 	ctx.detachRequestCtx(requestCtx)
 	pooled := false
 	switch {
@@ -449,10 +455,17 @@ func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, writ
 	case len(requestCtx.Response.streamWriters) != 0 && requestCtx.Response.releaseStreamWriters(func() {
 		// Released by the last writer, like a timed-out handler's context.
 		requestCtx.releaseTimeoutResources()
-		if writerDone != nil {
-			writerDone()
+		if released != nil {
+			released()
 		}
 	}):
+	case requestCtx.Request.userValues.hasCloser():
+		go func() {
+			ctx.recycleRequestCtx(requestCtx)
+			if released != nil {
+				released()
+			}
+		}()
 	default:
 		ctx.recycleRequestCtx(requestCtx)
 		pooled = true
