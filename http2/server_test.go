@@ -11045,3 +11045,44 @@ func TestResponsePastItsDeadlineIsNotSent(t *testing.T) {
 		t.Fatalf("59s past response deadline with available flow credit: got %v, want RST_STREAM(INTERNAL_ERROR)", frame)
 	}
 }
+
+// Incremental responses of one urgency share the connection in turns (RFC
+// 9218, Section 10), also when the peer gives credit for a frame at a time and
+// each frame is a flush of its own: the turn goes on from the stream that sent
+// last.
+func TestIncrementalResponsesTakeTurnsAcrossFlushes(t *testing.T) {
+	var wire bytes.Buffer
+	conn := &serverConn{
+		framer:        xhttp2.NewFramer(&wire, nil),
+		streams:       map[uint32]*serverStream{},
+		connFlowState: connFlowState{peerMaxFrameSize: defaultMaxFrameSize},
+	}
+	for _, streamID := range []uint32{1, 3} {
+		stream := &serverStream{
+			id:              streamID,
+			priority:        priority{urgency: 3, incremental: true},
+			streamFlowState: streamFlowState{send: sendWindow{window: defaultInitialWindowSize}},
+			pendingData:     make([]byte, 3*defaultMaxFrameSize),
+		}
+		conn.streams[streamID] = stream
+		conn.queueFlush(stream)
+	}
+	reader := xhttp2.NewFramer(nil, &wire)
+	var order []uint32
+	for range 6 {
+		if err := conn.processWindowUpdate(&incomingFrame{increment: defaultMaxFrameSize}); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.flushResponses(); err != nil {
+			t.Fatal(err)
+		}
+		frame, err := reader.ReadFrame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		order = append(order, frame.Header().StreamID)
+	}
+	if !slices.Equal(order, []uint32{1, 3, 1, 3, 1, 3}) {
+		t.Fatalf("one frame per WINDOW_UPDATE: got %v, want incremental interleaving", order)
+	}
+}

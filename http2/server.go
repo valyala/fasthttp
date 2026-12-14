@@ -255,6 +255,9 @@ type serverConn struct {
 	contextReleased func()
 	flushQueue      []uint32
 	flushBuckets    [maxUrgency + 1][]uint32
+	// incrementalCursor is, per urgency, the stream whose incremental
+	// response sent a frame last.
+	incrementalCursor [maxUrgency + 1]uint32
 	// pendingHandlers counts the handlers a flush waits for: those started
 	// since the last write-off that haven't reported back. handlerGen tells
 	// them from the written-off ones, whose completions set flushSoon: output
@@ -2946,22 +2949,53 @@ func (c *serverConn) flushResponses() error {
 	// stream order while incremental ones share their urgency round-robin
 	// (RFC 9218, Section 10). A level is done before the next one starts.
 	for urgency := range c.flushBuckets {
-		for another := true; another; {
+		// The round-robin goes on where the flush before left it: with
+		// credit for one frame at a time, starting over each time would
+		// give every frame to the lowest stream.
+		cursor := &c.incrementalCursor[urgency]
+		if !c.hasIncrementalAfter(c.flushBuckets[urgency], *cursor) {
+			*cursor = 0
+		}
+		first := true
+		for another := true; another; first = false {
 			another = false
 			for _, streamID := range c.flushBuckets[urgency] {
 				stream := c.streams[streamID]
 				if stream == nil {
 					continue
 				}
-				more, err := c.flushStream(stream, !stream.priority.incremental)
+				incremental := stream.priority.incremental
+				if incremental && first && streamID <= *cursor {
+					// Its turn comes after the streams behind it.
+					another = true
+					continue
+				}
+				pending := len(stream.pendingData)
+				more, err := c.flushStream(stream, !incremental)
 				if err != nil {
 					return err
+				}
+				if incremental && c.streams[streamID] == stream && len(stream.pendingData) != pending {
+					*cursor = streamID
 				}
 				another = another || more
 			}
 		}
 	}
 	return nil
+}
+
+// hasIncrementalAfter reports whether an incremental response of bucket is
+// on a stream past cursor, the one that sent last.
+func (c *serverConn) hasIncrementalAfter(bucket []uint32, cursor uint32) bool {
+	for _, streamID := range bucket {
+		if streamID > cursor {
+			if stream := c.streams[streamID]; stream != nil && stream.priority.incremental {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // cutPendingWrite ends the pending StreamConn write at the bytes already
