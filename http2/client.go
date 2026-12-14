@@ -204,6 +204,11 @@ type clientStream struct {
 	informationalResponses uint8
 	bodyDone               bool
 	isOpenStream           bool
+	// bodyCloser is the request's body stream while it is read, when its
+	// Close may be called during a Read; bodyInterrupted records that the
+	// end of the exchange closed it.
+	bodyCloser      io.Closer
+	bodyInterrupted bool
 	// callerClosed marks an OpenStream stream its caller closed: data the
 	// peer still sends resets it.
 	callerClosed bool
@@ -573,6 +578,11 @@ func (c *clientConn) sendRequest(
 		// Bounded to the declared length with Request.Write's rules; the
 		// stream itself is closed by writeRequest.
 		reader = ctx.RequestBodyReader(stream.req)
+		if raw := stream.req.BodyStream(); canCloseDuringRead(raw) {
+			c.mu.Lock()
+			stream.bodyCloser, _ = raw.(io.Closer)
+			c.mu.Unlock()
+		}
 	}
 	return c.writeRequest(stream, body, wire, reader, false, deadline)
 }
@@ -783,10 +793,30 @@ func (c *clientConn) failStreamLocked(stream *clientStream, cause error, kind fa
 	stream.localClosed = true
 	stream.remoteClosed = true
 	stream.bodyDone = true
+	c.interruptRequestBodyLocked(stream)
 	if !stream.isPush {
 		c.sendResultLocked(stream, clientResult{retry: stream.retryable(kind, cause), err: cause})
 	}
 	c.maybeFinalizeStreamLocked(stream)
+}
+
+// interruptRequestBodyLocked ends a Read of the request's body stream once
+// the exchange is over: the upload has nobody left to send to, and the Read
+// may be waiting for a producer that is in no hurry. It closes the stream
+// from a goroutine of its own, which a net.Conn and an io.PipeReader allow
+// during a Read. Any other reader is left to return by itself, as on HTTP/1.
+func (c *clientConn) interruptRequestBodyLocked(stream *clientStream) {
+	closer := stream.bodyCloser
+	if closer == nil {
+		return
+	}
+	stream.bodyCloser = nil
+	stream.bodyInterrupted = true
+	go func() {
+		// The sender closes the stream too, and reports what ended it.
+		defer func() { _ = recover() }()
+		_ = closer.Close()
+	}()
 }
 
 func (c *clientConn) sendResultLocked(stream *clientStream, result clientResult) {

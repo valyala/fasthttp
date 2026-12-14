@@ -828,8 +828,10 @@ func (c *clientConn) endResponseLocked(stream *clientStream, responseErr error) 
 		responseErr = errResponseBodyTooShort
 	}
 	stream.remoteClosed = true
-	// A request body still waiting for flow control stops here.
+	// A request body still waiting for flow control stops here, and one
+	// waiting for its reader where that can be ended.
 	c.signalLocked()
+	c.interruptRequestBodyLocked(stream)
 	if stream.responseBody != nil {
 		if responseErr != nil {
 			stream.responseBody.fail(responseErr)

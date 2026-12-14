@@ -74,9 +74,14 @@ func (c *clientConn) writeRequest(
 		err = c.writeRequestTrailers(stream, req, deadline)
 	}
 	if reader != nil {
+		c.mu.Lock()
+		interrupted := stream.bodyInterrupted
+		stream.bodyCloser = nil
+		c.mu.Unlock()
 		// Closed once, after the trailers, as Request.writeBodyStream closes
-		// it; a send error wins over the Close error.
-		if closeErr := req.CloseBodyStream(); err == nil && closeErr != nil {
+		// it; a send error wins over the Close error. So does the end of the
+		// exchange, which closed the stream first when it interrupted a Read.
+		if closeErr := req.CloseBodyStream(); err == nil && closeErr != nil && !interrupted {
 			err = &requestBodyCloseError{err: closeErr}
 		}
 	}
@@ -366,6 +371,16 @@ func (c *clientConn) sendRequestStream(
 		}
 		if readErr != nil {
 			if readErr != io.EOF {
+				// A Read the end of the exchange interrupted failed for that.
+				c.mu.Lock()
+				streamErr, responseComplete = stream.err, stream.remoteClosed
+				c.mu.Unlock()
+				switch {
+				case streamErr != nil:
+					return streamErr
+				case responseComplete:
+					return errResponseComplete
+				}
 				return readErr
 			}
 			if !endStream {

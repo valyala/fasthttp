@@ -6264,6 +6264,87 @@ func TestClientResponseTrailersMatchHTTP1WithoutNormalizing(t *testing.T) {
 	}
 }
 
+// A request body read from a pipe waits for its producer. Once the exchange
+// is over, at the request's deadline, a reset by the peer or a response that
+// came first, Do returns: the upload has nobody left to send to, and a pipe's
+// reader can be closed under the Read that waits.
+func TestClientEndOfExchangeInterruptsBodyReader(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		// end is what the peer does once the first chunk arrived.
+		end   func(peer *clientPeer, streamID uint32)
+		check func(err error) bool
+	}{
+		{
+			name:    "request deadline",
+			timeout: 300 * time.Millisecond,
+			end:     func(*clientPeer, uint32) {},
+			check:   func(err error) bool { return errors.Is(err, fasthttp.ErrTimeout) },
+		},
+		{
+			name: "peer reset",
+			end: func(peer *clientPeer, streamID uint32) {
+				peer.write(func(framer *xhttp2.Framer) error {
+					return framer.WriteRSTStream(streamID, xhttp2.ErrCodeCancel)
+				})
+			},
+			check: func(err error) bool { return err != nil && !errors.Is(err, io.ErrClosedPipe) },
+		},
+		{
+			name: "early response",
+			end: func(peer *clientPeer, streamID uint32) {
+				// RFC 9113, Section 8.1: a complete response, then a
+				// request to stop the upload.
+				peer.writeHeaders(streamID, true, ":status", "200")
+				peer.write(func(framer *xhttp2.Framer) error {
+					return framer.WriteRSTStream(streamID, xhttp2.ErrCodeNo)
+				})
+			},
+			check: func(err error) bool { return err == nil },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln := listenPeer(t)
+			hc, _ := newPeerClient(t, ln, &ClientConfig{})
+			body, producer := io.Pipe()
+			// The producer of a test that fails stops here.
+			t.Cleanup(func() { _ = producer.Close() })
+			done := make(chan error, 1)
+			go func() {
+				req := fasthttp.AcquireRequest()
+				resp := fasthttp.AcquireResponse()
+				defer fasthttp.ReleaseRequest(req)
+				defer fasthttp.ReleaseResponse(resp)
+				req.Header.SetMethod(fasthttp.MethodPost)
+				req.SetRequestURI("http://" + hc.Addr + "/upload")
+				req.SetBodyStream(body, -1)
+				if tc.timeout > 0 {
+					done <- hc.DoTimeout(req, resp, tc.timeout)
+					return
+				}
+				done <- hc.Do(req, resp)
+			}()
+			// One chunk, and then nothing: the next Read waits.
+			go func() { _, _ = producer.Write([]byte("first chunk")) }()
+			peer := acceptPeer(t, ln)
+			request := peer.nextHeaders()
+			peer.until(func(frame peerFrame) bool {
+				return frame.typ == xhttp2.FrameData && frame.streamID == request.streamID
+			})
+			tc.end(peer, request.streamID)
+			select {
+			case err := <-done:
+				if !tc.check(err) {
+					t.Fatalf("Do() error = %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("Do() stayed in the body reader's Read after the exchange was over")
+			}
+		})
+	}
+}
+
 // A response whose one header value is over MaxHeaderListSize fails its
 // request and no other on the connection, also when the value is one Huffman
 // coding packs best: its block is within the bound on blocks, twice the list
