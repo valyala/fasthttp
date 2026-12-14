@@ -1590,6 +1590,14 @@ func hostnameFromURLString(url string) []byte {
 	if n := bytes.LastIndexByte(host, '@'); n >= 0 {
 		host = host[n+1:]
 	}
+	// Unescape the host as Parse does, so that the zone of an IPv6 literal,
+	// written as "%25en0", matches the "%en0" in the redirect URI's Host().
+	// parseHost unescapes in place, so it gets a copy of the url's bytes.
+	if bytes.IndexByte(host, '%') >= 0 {
+		if h, err := parseHost(append([]byte(nil), host...)); err == nil {
+			host = h
+		}
+	}
 	return hostnameFromHostPortBytes(host)
 }
 

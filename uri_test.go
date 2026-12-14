@@ -150,6 +150,7 @@ func TestURIIPv6ZoneRoundTrip(t *testing.T) {
 		{"http://[fe80::1%25en0]/foo", "[fe80::1%en0]", "http://[fe80::1%25en0]/foo"},
 		{"http://[fe80::1%25en0]:8080/foo?bar#baz", "[fe80::1%en0]:8080", "http://[fe80::1%25en0]:8080/foo?bar#baz"},
 		{"http://[::ffff:192.0.2.1%25en0]/", "[::ffff:192.0.2.1%en0]", "http://[::ffff:192.0.2.1%25en0]/"},
+		{"http://[fe80::1%25ethernet%202]/", "[fe80::1%ethernet 2]", "http://[fe80::1%25ethernet%202]/"},
 		{"http://[2001:db8::1]:8080/", "[2001:db8::1]:8080", "http://[2001:db8::1]:8080/"},
 	} {
 		var u URI
