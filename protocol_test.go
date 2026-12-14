@@ -343,7 +343,7 @@ func TestServerCleartextProtocolDispatch(t *testing.T) {
 			requestCtx := ctx.AcquireRequestCtx(c, stream)
 			requestCtx.Request.Header.SetProtocol("EXAMPLE/1")
 			ctx.Server().Handler(requestCtx)
-			ctx.ReleaseRequestCtx(requestCtx)
+			ctx.ReleaseRequestCtx(requestCtx, nil)
 			return nil
 		}),
 	})
@@ -415,7 +415,7 @@ func TestProtocolReleaseAbandonsTimedOutRequestCtx(t *testing.T) {
 	requestCtx := protocolContext.AcquireRequestCtx(serverConn, stream)
 	requestCtx.TimeoutError("timeout")
 
-	protocolContext.ReleaseRequestCtx(requestCtx)
+	protocolContext.ReleaseRequestCtx(requestCtx, nil)
 	if protocolContext.active != 0 {
 		t.Fatalf("active requests = %d, want 0", protocolContext.active)
 	}
@@ -439,7 +439,7 @@ func TestProtocolRequestCtxCacheRetainsBodyCapacity(t *testing.T) {
 	first := protocolContext.AcquireRequestCtx(serverConn, stream)
 	first.Request.SetBody(make([]byte, 1<<20))
 	ctxCap := cap(first.Request.Body())
-	protocolContext.ReleaseRequestCtx(first)
+	protocolContext.ReleaseRequestCtx(first, nil)
 	if protocolContext.requestBytes != ctxCap {
 		t.Fatalf("cached request bytes = %d, want %d", protocolContext.requestBytes, ctxCap)
 	}
@@ -454,7 +454,7 @@ func TestProtocolRequestCtxCacheRetainsBodyCapacity(t *testing.T) {
 	if protocolContext.requestBytes != 0 {
 		t.Fatalf("cached request bytes after acquire = %d, want 0", protocolContext.requestBytes)
 	}
-	protocolContext.ReleaseRequestCtx(second)
+	protocolContext.ReleaseRequestCtx(second, nil)
 	protocolContext.releaseCachedRequestCtxs()
 	if protocolContext.requestBytes != 0 || len(protocolContext.requestCache) != 0 {
 		t.Fatal("connection-local request cache was not drained")
@@ -478,7 +478,7 @@ func TestProtocolRequestCtxCacheAccountsForHeaderArenas(t *testing.T) {
 	stream := &testProtocolStream{Context: context.Background()}
 	requestCtx := protocolContext.AcquireRequestCtx(serverConn, stream)
 	requestCtx.Request.Header.Set("X-Large", string(make([]byte, 4<<10)))
-	protocolContext.ReleaseRequestCtx(requestCtx)
+	protocolContext.ReleaseRequestCtx(requestCtx, nil)
 	if len(protocolContext.requestCache) != 0 || protocolContext.requestBytes != 0 {
 		t.Fatalf("oversize header arena was cached: contexts=%d bytes=%d",
 			len(protocolContext.requestCache), protocolContext.requestBytes)
@@ -829,7 +829,7 @@ func TestMaxProtocolRequestCtxCacheBytes(t *testing.T) {
 			} else {
 				requestCtx.Request.SetBody(make([]byte, tc.retain))
 			}
-			ctx.ReleaseRequestCtx(requestCtx)
+			ctx.ReleaseRequestCtx(requestCtx, nil)
 
 			ctx.requestMu.Lock()
 			cached := len(ctx.requestCache)
@@ -860,7 +860,7 @@ func TestProtocolAcquireRequestCtxAppliesServerDefaults(t *testing.T) {
 	}
 	stream := &testProtocolStream{Context: context.Background()}
 	requestCtx := protocolContext.AcquireRequestCtx(serverConn, stream)
-	defer protocolContext.ReleaseRequestCtx(requestCtx)
+	defer protocolContext.ReleaseRequestCtx(requestCtx, nil)
 
 	if !requestCtx.Request.isTLS {
 		t.Error("Request.isTLS = false, want true")
@@ -904,16 +904,16 @@ func TestProtocolReleaseTwicePanicsAfterTimeout(t *testing.T) {
 	defer clientConn.Close()
 	protocolContext := newTestProtocolServerContext(&Server{}, serverConn)
 	other := protocolContext.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
-	defer protocolContext.ReleaseRequestCtx(other)
+	defer protocolContext.ReleaseRequestCtx(other, nil)
 	requestCtx := protocolContext.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
 	requestCtx.TimeoutError("timeout")
-	protocolContext.ReleaseRequestCtx(requestCtx)
+	protocolContext.ReleaseRequestCtx(requestCtx, nil)
 	defer func() {
 		if recover() == nil {
 			t.Fatal("a second release of a timed-out context went unnoticed")
 		}
 	}()
-	protocolContext.ReleaseRequestCtx(requestCtx)
+	protocolContext.ReleaseRequestCtx(requestCtx, nil)
 }
 
 func TestProtocolRequestCtxDeadlinesDontReachSharedConn(t *testing.T) {
@@ -923,7 +923,7 @@ func TestProtocolRequestCtxDeadlinesDontReachSharedConn(t *testing.T) {
 	conn := &protocolDeadlineConn{Conn: serverConn}
 	protocolContext := newTestProtocolServerContext(&Server{}, conn)
 	requestCtx := protocolContext.AcquireRequestCtx(conn, &testProtocolStream{Context: context.Background()})
-	defer protocolContext.ReleaseRequestCtx(requestCtx)
+	defer protocolContext.ReleaseRequestCtx(requestCtx, nil)
 	deadline := time.Now().Add(time.Second)
 	if err := requestCtx.SetReadDeadline(deadline); !errors.Is(err, ErrProtocolNotSupported) {
 		t.Fatalf("SetReadDeadline() = %v, want %v", err, ErrProtocolNotSupported)
@@ -950,7 +950,7 @@ func TestProtocolIdleAccountingWithConcurrentStreams(t *testing.T) {
 				if protocolContext.idleConnTime.Load() != 0 {
 					idleWhileActive.Add(1)
 				}
-				protocolContext.ReleaseRequestCtx(requestCtx)
+				protocolContext.ReleaseRequestCtx(requestCtx, nil)
 			}
 		})
 	}
@@ -1094,7 +1094,7 @@ type acceptingUpgrader struct{}
 func (acceptingUpgrader) ServeConn(*ProtocolServerContext, net.Conn) error { return nil }
 
 func (acceptingUpgrader) UpgradeConn(ctx *ProtocolServerContext, c net.Conn, _ *Request, _ RequestConfig) (bool, error) {
-	ctx.ReleaseRequestCtx(ctx.AcquireRequestCtx(c, &testProtocolStream{Context: context.Background()}))
+	ctx.ReleaseRequestCtx(ctx.AcquireRequestCtx(c, &testProtocolStream{Context: context.Background()}), nil)
 	return true, nil
 }
 
@@ -1456,7 +1456,7 @@ func TestProtocolLateReleaseAfterServeConnReturned(t *testing.T) {
 		t.Fatalf("ServeProtocolConn() error: %v", err)
 	}
 	// ServeConn returned: the connection is closed and its idle time pooled.
-	protoCtx.ReleaseRequestCtx(requestCtx)
+	protoCtx.ReleaseRequestCtx(requestCtx, nil)
 	mu.Lock()
 	got := slices.Clone(states)
 	mu.Unlock()
@@ -1547,7 +1547,7 @@ func TestProtocolRequestLogsLikeHTTP1(t *testing.T) {
 	requestCtx := ctx.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
 	requestCtx.Request.SetBodyStream(strings.NewReader("abc"), 3)
 	_ = requestCtx.Request.Body()
-	ctx.ReleaseRequestCtx(requestCtx)
+	ctx.ReleaseRequestCtx(requestCtx, nil)
 	logger.lock.Lock()
 	out := logger.out
 	logger.lock.Unlock()
@@ -1568,7 +1568,7 @@ func (u numberingUpgrader) UpgradeConn(ctx *ProtocolServerContext, c net.Conn, _
 	u.mu.Lock()
 	*u.nums = append(*u.nums, requestCtx.ConnRequestNum())
 	u.mu.Unlock()
-	ctx.ReleaseRequestCtx(requestCtx)
+	ctx.ReleaseRequestCtx(requestCtx, nil)
 	return true, nil
 }
 
@@ -1675,7 +1675,7 @@ func TestProtocolAcquireRequestCtxLazyRequestTime(t *testing.T) {
 		if got := requestCtx.Time(); got.Before(before) && lazy {
 			t.Fatalf("LazyRequestTime: Time() = %v, read before %v", got, before)
 		}
-		ctx.ReleaseRequestCtx(requestCtx)
+		ctx.ReleaseRequestCtx(requestCtx, nil)
 	}
 }
 
@@ -1815,19 +1815,19 @@ func TestProtocolAcquireReplacementRequestCtx(t *testing.T) {
 	if replacement.ConnID() != first.ConnID() || replacement.Conn() != first.Conn() {
 		t.Fatal("the replacement doesn't share the replaced context's connection")
 	}
-	ctx.ReleaseRequestCtx(replacement)
+	ctx.ReleaseRequestCtx(replacement, nil)
 	next := ctx.AcquireRequestCtx(serverConn, stream)
 	if got := next.ConnRequestNum(); got != first.ConnRequestNum()+1 {
 		t.Fatalf("the request after a replacement is number %d, want %d", got, first.ConnRequestNum()+1)
 	}
-	ctx.ReleaseRequestCtx(next)
+	ctx.ReleaseRequestCtx(next, nil)
 	mu.Lock()
 	got := slices.Clone(states)
 	mu.Unlock()
 	if want := []ConnState{StateActive}; !slices.Equal(got, want) {
 		t.Fatalf("ConnState sequence %v, want %v (the replaced context is still active)", got, want)
 	}
-	ctx.ReleaseRequestCtx(first)
+	ctx.ReleaseRequestCtx(first, nil)
 	mu.Lock()
 	got = slices.Clone(states)
 	mu.Unlock()
@@ -2371,7 +2371,7 @@ func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 		if err != nil || string(body) != "data" {
 			return fmt.Errorf("body = %q, %v", body, err)
 		}
-		if !ctx.ReleaseRequestCtx(requestCtx) {
+		if !ctx.ReleaseRequestCtx(requestCtx, nil) {
 			return errors.New("a finished writer kept its context out of the pool")
 		}
 
@@ -2393,7 +2393,7 @@ func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 			return errors.New("the replaced writer started during the handler")
 		case <-time.After(wait):
 		}
-		if ctx.ReleaseRequestCtx(requestCtx) {
+		if ctx.ReleaseRequestCtx(requestCtx, nil) {
 			return errors.New("a context its writer may still use was pooled")
 		}
 		select {
@@ -2405,7 +2405,7 @@ func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 			return errors.New("the replaced writer never ran")
 		}
 		next := ctx.AcquireRequestCtx(c, stream)
-		defer ctx.ReleaseRequestCtx(next)
+		defer ctx.ReleaseRequestCtx(next, nil)
 		if next == requestCtx {
 			return errors.New("the replaced writer's context was reused")
 		}
@@ -2514,10 +2514,10 @@ func TestProtocolCachedRequestCtxLazyRequestTime(t *testing.T) {
 	if first.time.IsZero() {
 		t.Fatal("eager acquisition left the time unset")
 	}
-	ctx.ReleaseRequestCtx(first)
+	ctx.ReleaseRequestCtx(first, nil)
 	server.LazyRequestTime = true
 	second := ctx.AcquireRequestCtx(serverConn, stream)
-	defer ctx.ReleaseRequestCtx(second)
+	defer ctx.ReleaseRequestCtx(second, nil)
 	if !second.time.IsZero() {
 		t.Fatalf("a cached context kept its old time %v under LazyRequestTime", second.time)
 	}

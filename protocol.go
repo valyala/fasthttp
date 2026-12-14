@@ -432,8 +432,11 @@ func (ctx *ProtocolServerContext) acquireStreamRequestCtx(c net.Conn, stream Pro
 // A SetBodyStreamWriter writer whose body was never read runs now, its writes
 // failing. One that is still running, which a reset of its stream doesn't
 // end, may go on using the context: what the context holds is released when
-// the writer returns.
-func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx) bool {
+// the writer returns. writerDone, if not nil, is called after that, on the
+// writer's goroutine, and in no other case; a caller that bounds what runs
+// for its streams counts the writer until then. Such a context isn't pooled,
+// and it is the only one besides a timed-out handler's that isn't.
+func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, writerDone func()) bool {
 	ctx.detachRequestCtx(requestCtx)
 	pooled := false
 	switch {
@@ -443,9 +446,13 @@ func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx) bool
 			// connection.
 			go requestCtx.releaseTimeoutResources()
 		}
-	case len(requestCtx.Response.streamWriters) != 0 &&
-		requestCtx.Response.releaseStreamWriters(requestCtx.releaseTimeoutResources):
+	case len(requestCtx.Response.streamWriters) != 0 && requestCtx.Response.releaseStreamWriters(func() {
 		// Released by the last writer, like a timed-out handler's context.
+		requestCtx.releaseTimeoutResources()
+		if writerDone != nil {
+			writerDone()
+		}
+	}):
 	default:
 		ctx.recycleRequestCtx(requestCtx)
 		pooled = true

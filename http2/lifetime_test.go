@@ -1,6 +1,7 @@
 package http2
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	xhttp2 "golang.org/x/net/http2"
 )
 
 // These tests are about who may use a RequestCtx, and what it holds, once
@@ -275,6 +277,111 @@ func TestUnsentBodyStreamLeavesContextToReset(t *testing.T) {
 			if !eventually(3*time.Second, func() bool { return valueCloses.Load() == 1 && bodyCloses.Load() == 1 }) {
 				t.Fatalf("after the download was canceled: user value closed %d times, body stream %d times, want once each",
 					valueCloses.Load(), bodyCloses.Load())
+			}
+		})
+	}
+}
+
+// blockingBody is a response body stream whose Read waits for release, as a
+// reader on a slow upstream does. The server can't close it under a Read.
+type blockingBody struct {
+	blocked *atomic.Int64
+	release <-chan struct{}
+}
+
+func (b *blockingBody) Read([]byte) (int, error) {
+	b.blocked.Add(1)
+	defer b.blocked.Add(-1)
+	<-b.release
+	return 0, io.EOF
+}
+
+// What runs for a stream after its handler counts toward the bound on jobs
+// as the handler did: the pump of a response body whose reader stays blocked
+// when the stream is reset, and a SetBodyStreamWriter writer that waits for
+// its next event and hasn't noticed. A peer that opens and resets streams
+// can leave MaxConcurrentStreams of them behind and no more; the requests
+// after that wait for a slot.
+func TestResetStreamsLeaveBoundedWork(t *testing.T) {
+	const maxStreams, cycles = 2, 20
+	for name, respond := range map[string]func(ctx *fasthttp.RequestCtx, blocked *atomic.Int64, release <-chan struct{}){
+		"response pump": func(ctx *fasthttp.RequestCtx, blocked *atomic.Int64, release <-chan struct{}) {
+			ctx.SetBodyStream(&blockingBody{blocked: blocked, release: release}, -1)
+		},
+		"body writer": func(ctx *fasthttp.RequestCtx, blocked *atomic.Int64, release <-chan struct{}) {
+			ctx.SetBodyStreamWriter(func(w *bufio.Writer) {
+				_, _ = w.WriteString("event\n")
+				if w.Flush() != nil {
+					return
+				}
+				blocked.Add(1)
+				defer blocked.Add(-1)
+				<-release
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var blocked atomic.Int64
+			release := make(chan struct{})
+			server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+				if string(ctx.Path()) == "/ok" {
+					ctx.SetBodyString("ok")
+					return
+				}
+				respond(ctx, &blocked, release)
+			}}
+			testServer, conns := newTunedTestServer(t, server, ServerConfig{MaxConcurrentStreams: maxStreams}, nil)
+			released := false
+			t.Cleanup(func() {
+				if !released {
+					close(release)
+				}
+			})
+			peer := dialRawPeer(t, testServer.listener.Addr().String())
+			conn := <-conns
+			for i := range cycles {
+				streamID := uint32(2*i + 1)
+				peer.request(streamID, "/", true)
+				// The first ones are answered: their work has started. The
+				// rest wait behind it and are reset where they wait.
+				if i < maxStreams && !peer.waitForStreamHeaders(streamID, 5*time.Second) {
+					t.Fatalf("stream %d got no response", streamID)
+				}
+				if err := peer.framer.WriteRSTStream(streamID, xhttp2.ErrCodeCancel); err != nil {
+					t.Fatalf("resetting stream %d: %v", streamID, err)
+				}
+			}
+			// A PING's ACK: the event loop has seen every reset.
+			if err := peer.framer.WritePing(false, [8]byte{3, 1}); err != nil {
+				t.Fatal(err)
+			}
+			peer.readHeaders(0, isPingAck)
+			if !eventually(2*time.Second, func() bool { return blocked.Load() == maxStreams }) {
+				t.Fatalf("%d are blocked after %d streams were reset, want the %d the bound allows", blocked.Load(), cycles, maxStreams)
+			}
+			var running uint32
+			inspectOwner(t, conn, func(c *serverConn) { running = c.runningJobs })
+			if running != maxStreams {
+				t.Fatalf("%d jobs count as running with %d blocked", running, blocked.Load())
+			}
+
+			// A request after that waits for a slot, and gets one when the
+			// work that holds them returns.
+			next := uint32(2*cycles + 1)
+			peer.request(next, "/ok", true)
+			if counts := peer.collect(100 * time.Millisecond); counts["headers"] != 0 {
+				t.Fatalf("a request was served past the bound on jobs: %v", counts)
+			}
+			close(release)
+			released = true
+			if !peer.waitForStreamHeaders(next, 5*time.Second) {
+				t.Fatal("the request wasn't served after the blocked work returned")
+			}
+			if !eventually(2*time.Second, func() bool {
+				inspectOwner(t, conn, func(c *serverConn) { running = c.runningJobs })
+				return running == 0
+			}) {
+				t.Fatalf("%d jobs still count as running after all of them returned", running)
 			}
 		})
 	}

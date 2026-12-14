@@ -6566,7 +6566,7 @@ func TestPushPromiseWriteFailureFailsConnection(t *testing.T) {
 	parent.request = protocolContext.AcquireRequestCtx(serverSide, parent)
 	parent.request.Request.SetRequestURI("http://example.com/")
 	conn.streams[1] = parent
-	t.Cleanup(func() { protocolContext.ReleaseRequestCtx(parent.request) })
+	t.Cleanup(func() { protocolContext.ReleaseRequestCtx(parent.request, nil) })
 
 	err = conn.handlePush(parent, "/pushed", &fasthttp.PushOptions{Method: fasthttp.MethodPut})
 	if _, fatal := errors.AsType[*serverError](err); err == nil || fatal {
