@@ -25,7 +25,9 @@ of its own where it isn't part of either: a `SetBodyStreamWriter` writer;
 what lets go of a request once its stream is over, the closing of its user
 values, the completion callback of its response, the `Close` of a body
 stream the handler put on the request; and the `Close` of a response body
-stream the server doesn't read to its end. One thing runs
+stream the server doesn't read to its end. A body stream that an Expect
+callback put on the request is closed with the callback's job, before the
+upload it accepted takes its place. One thing runs
 on the owner, which serves nothing else of the connection meanwhile, so it
 must not block: `Server.HeaderReceived`, which decides how a stream's body is
 read before any worker has the stream.
@@ -192,10 +194,12 @@ client validates what it is about to send as this package's server validates
 what it receives, the bytes of a host, which leave out userinfo and anything
 not ASCII, and its structure by the URI parser, and sends none it would
 refuse itself, where HTTP/1 writes the field as it is. The zone of an IPv6
-address has a meaning at the sender only and isn't sent: a URI's host keeps
-it unescaped, to the last bracket, and a `Host` its caller wrote has to
-spell one as a URI does. What validates remembers the authority a
-connection keeps sending and nothing longer than a real one. A CONNECT's
+address has a meaning at the sender only and isn't sent, nor counted toward
+the peer's header list limit, but it has to be one: a URI's host keeps it
+unescaped, to the last bracket, a `Host` its caller wrote spells it as a
+URI does, and the URI parser sees either in that spelling. What validates
+remembers the authority a connection keeps sending and nothing longer than
+a real one. A CONNECT's
 authority has a port besides. A response's `StatusMessage()` is
 the standard text for its code (HTTP/1's "Unknown Status Code" fallback
 included). A second `content-length` field in a response or promised request
@@ -432,13 +436,23 @@ their writes failing, those that already run as much as those that never
 started, which run all the same; they and a compressor that was started are
 waited for; then the user values, the multipart files and the body streams
 go, and the release is reported. A panic of the stream's `Close` is recovered
-and logged there too. The 501 of a rejected hijack takes the place of the
-handler's response, which the connection drops first: its body stream is
-closed, and only then is it reset, which tells the application by its
-completion callback that it is done with. Both are the application's code
-and run off the owner, as one piece of the stream's work. A context that a
-body writer still runs with is released by that writer when it returns, and
-like any other: it is reset then, callback included.
+and logged there too. A context that a body writer still runs with is
+released by that writer when it returns, and like any other: it is reset
+then, callback included.
+
+Closing the reader of a body writer tells the writer to stop, and doesn't
+say that it has: one that already runs, because the handler read from its
+own response, finds its writes failing and may still set a trailer for
+that. Whoever closes the body of a response that goes on, a 204 the
+handler's status made of it, waits for such a writer as for a compressor,
+and has the response to itself afterwards. One that never started isn't
+started there; it runs when its context is released.
+
+The 501 of a rejected hijack has a context of its own, as a timeout's
+response has. The handler's response isn't sent, and its context is released
+as a whole, by the Server and off the owner: its body writers end or run,
+its body stream is closed with what reads it waited for, its completion
+callback runs after that. None of it is the 501's to wait for.
 
 A connection that ends waits for what still runs for its streams, as it
 always did, but stream by stream: each is finalized when its own job, pump

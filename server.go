@@ -2083,10 +2083,11 @@ func (ctx *RequestCtx) releaseResources() {
 }
 
 // discardResponseBodyStream closes the body stream of a response that is
-// never written, its handler having timed out. The stream a body is
-// compressed with is waited for, as discardBodyStream has it. A panic of the
-// application's stream is the stream's failure here too, logged as the
-// *ErrBodyStreamWritePanic the write of a response reports.
+// never written: its handler timed out, or a protocol put another response
+// in its place. What reads the stream is waited for, as discardBodyStream
+// has it. A panic of the application's stream is the stream's failure here
+// too, logged as the *ErrBodyStreamWritePanic the write of a response
+// reports.
 func (ctx *RequestCtx) discardResponseBodyStream() {
 	bodyStream := ctx.Response.bodyStream
 	if bodyStream == nil {
@@ -2103,7 +2104,7 @@ func (ctx *RequestCtx) discardResponseBodyStream() {
 		return discardBodyStream(bodyStream)
 	}()
 	if _, ok := errors.AsType[*ErrBodyStreamWritePanic](err); ok {
-		ctx.s.logger().Printf("error when releasing the response of a timed out handler: %v", err)
+		ctx.s.logger().Printf("error when releasing a response that wasn't sent: %v", err)
 	}
 }
 

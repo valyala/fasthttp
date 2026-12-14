@@ -532,18 +532,6 @@ func releaseRequestBodyChunk(chunk *requestBodyChunk) {
 	}
 }
 
-// responseReplacement is the state of a response that the connection puts in
-// the place of the handler's.
-type responseReplacement uint8
-
-const (
-	replaceNone responseReplacement = iota
-	// replacePending: the handler's response is still to be dropped.
-	replacePending
-	// replaceDropping: it is being dropped, off the event loop, or was.
-	replaceDropping
-)
-
 type serverStream struct {
 	streamFlowState
 
@@ -602,10 +590,6 @@ type serverStream struct {
 	// waits for one of them, a body that a response without one dropped.
 	bodyClosing int
 	discarding  *fasthttp.RequestCtx
-	// replacing says where the response to send stands when it is the 501
-	// of a rejected hijack, which takes the handler's place once that one
-	// was dropped.
-	replacing responseReplacement
 	// stagedBuffered marks a body staging a buffered request's upload for an
 	// Expect job; its bytes count toward the buffered budget.
 	stagedBuffered bool

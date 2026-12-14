@@ -1741,3 +1741,163 @@ func TestCompletionCallbackRunsAfterDeferredBodyWriter(t *testing.T) {
 		t.Run(status, func(t *testing.T) { completionAfterDeferredWriter(t, status) })
 	}
 }
+
+// The response a rejected hijack's 501 replaces is released with its
+// context, as a whole: a body writer of it that never started runs first, its
+// writes failing, and the completion callback after it has returned. A
+// callback that waits for the writer finds it done.
+func TestRejectedHijackRunsBodyWriterBeforeCompletionCallback(t *testing.T) {
+	writerDone := make(chan struct{})
+	entered, rescue := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(rescue) })
+	defer release()
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.SetBodyStreamWriter(func(*bufio.Writer) { close(writerDone) })
+		ctx.Response.SetCompletionCallback(func() {
+			close(entered)
+			select {
+			case <-writerDone:
+			case <-rescue:
+			}
+		})
+		ctx.Hijack(func(net.Conn) {})
+	}}
+	host := newTestServer(t, server, ServerConfig{})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	peer.request(1, "/", true)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("completion callback did not run")
+	}
+	select {
+	case <-writerDone:
+	case <-time.After(time.Second):
+		release()
+		select {
+		case <-writerDone:
+			t.Error("the dropped writer ran only after rescuing its completion callback")
+		case <-time.After(2 * time.Second):
+			t.Fatal("the dropped writer never ran")
+		}
+	}
+	if status, reset := streamOutcome(peer, 1); status != "501" || reset != nil {
+		t.Fatalf("status=%q reset=%v, want 501", status, reset)
+	}
+}
+
+func startedWriterOfDroppedResponse(t *testing.T, wantStatus string) {
+	t.Helper()
+	finished := make(chan struct{})
+	primed := make(chan error, 1)
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		header := &ctx.Response.Header
+		if err := header.AddTrailer("Grpc-Status"); err != nil {
+			primed <- err
+			return
+		}
+		header.Set("Grpc-Status", "0")
+		ctx.Response.SetBodyStreamWriter(func(writer *bufio.Writer) {
+			defer close(finished)
+			for {
+				if _, err := writer.WriteString("message"); err != nil || writer.Flush() != nil {
+					header.Set("Grpc-Status", "13")
+					return
+				}
+			}
+		})
+		_, err := ctx.Response.BodyStream().Read(make([]byte, 1))
+		primed <- err
+		if wantStatus == "501" {
+			ctx.Hijack(func(net.Conn) {})
+		} else {
+			ctx.SetStatusCode(fasthttp.StatusNoContent)
+		}
+	}}
+	host := newTestServer(t, server, ServerConfig{})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	peer.request(1, "/", true)
+	select {
+	case err := <-primed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer did not start")
+	}
+	if status, reset := streamOutcome(peer, 1); status != wantStatus || reset != nil {
+		t.Fatalf("status=%q reset=%v, want %s", status, reset, wantStatus)
+	}
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dropped writer did not finish")
+	}
+}
+
+// Closing the reader of a body writer tells the writer to stop. It doesn't
+// say that it has: a writer that already runs, because the handler read from
+// its own response, finds its writes failing and may set a trailer for that,
+// which is what the design has it do. Nothing else reads or resets that
+// response until the writer has returned: the 204 goes out after it, and the
+// 501 of a rejected hijack with a response of its own. The race detector
+// checks this.
+func TestStartedBodyWriterHasDroppedResponseToItself(t *testing.T) {
+	for _, status := range []string{"501", "204"} {
+		t.Run(status, func(t *testing.T) { startedWriterOfDroppedResponse(t, status) })
+	}
+}
+
+// A body stream that an Expect callback put on the request gives way to
+// the upload it accepted. Its Close is the application's code and runs with
+// the callback's job, not on the event loop: another stream is served while it
+// takes its time.
+func TestAcceptedExpectBodyCloseLeavesConnectionServing(t *testing.T) {
+	for _, mode := range []string{"streamed", "buffered"} {
+		t.Run(mode, func(t *testing.T) {
+			entered, gate := make(chan struct{}, 1), make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			defer release()
+			other := make(chan struct{})
+			server := &fasthttp.Server{
+				StreamRequestBody: mode == "streamed",
+				ExpectHandler: func(ctx *fasthttp.RequestCtx) int {
+					body := struct {
+						io.Reader
+						io.Closer
+					}{strings.NewReader("local"), blockingCloser{entered: entered, gate: gate}}
+					ctx.Request.SetBodyStream(body, -1)
+					return fasthttp.StatusContinue
+				},
+				Handler: func(ctx *fasthttp.RequestCtx) {
+					if string(ctx.Path()) == "/other" {
+						close(other)
+					}
+				},
+			}
+			host := newTestServer(t, server, ServerConfig{MaxConcurrentStreams: 2})
+			peer := dialRawPeer(t, host.listener.Addr().String())
+			writeExpectPost(peer, 1, "/expect")
+			if err := peer.framer.WriteData(1, true, []byte("actual")); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("ExpectHandler's request body was not closed")
+			}
+			peer.request(3, "/other", true)
+			select {
+			case <-other:
+			case <-time.After(time.Second):
+				release()
+				select {
+				case <-other:
+					t.Fatal("stream 3 ran only after the accepted Expect's request closer returned")
+				case <-time.After(2 * time.Second):
+					t.Fatal("stream 3 did not run")
+				}
+			}
+		})
+	}
+}

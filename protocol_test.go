@@ -3184,6 +3184,77 @@ func TestProtocolTakeResponseBodyStream(t *testing.T) {
 			t.Fatalf("close returned %v after %d Closes, want one", err, body.closes.Load())
 		}
 	})
+	// Closing the reader of a body writer tells the writer to stop: one that
+	// runs is waited for, so that the caller has the response to itself
+	// afterwards. One that hasn't started isn't started.
+	for _, compress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("body writer, compressed: %v", compress), func(t *testing.T) {
+			serverConn, clientConn := net.Pipe()
+			defer serverConn.Close()
+			defer clientConn.Close()
+			protocol := newTestProtocolServerContext(&Server{}, serverConn)
+			setWriter := func(failed, finish chan struct{}) *RequestCtx {
+				requestCtx := protocol.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
+				requestCtx.SetContentType("text/plain")
+				requestCtx.SetBodyStreamWriter(func(w *bufio.Writer) {
+					chunk := make([]byte, 32<<10)
+					for {
+						if _, err := w.Write(chunk); err != nil || w.Flush() != nil {
+							break
+						}
+					}
+					close(failed)
+					<-finish
+				})
+				if compress {
+					requestCtx.Response.gzipBody(CompressDefaultCompression)
+				}
+				return requestCtx
+			}
+
+			failed, finish := make(chan struct{}), make(chan struct{})
+			started := setWriter(failed, finish)
+			if _, err := started.Response.BodyStream().Read(make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+			returned := closing(protocol.TakeResponseBodyStream(&started.Response))
+			select {
+			case <-failed:
+			case <-time.After(testTimeout(time.Second)):
+				t.Fatal("the writer's writes didn't fail")
+			}
+			select {
+			case err := <-returned:
+				t.Fatalf("the close returned %v with the body writer still running", err)
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(finish)
+			if err := awaitClose(t, returned); err != nil {
+				t.Fatal(err)
+			}
+			protocol.ReleaseRequestCtx(started, nil)
+
+			failed, finish = make(chan struct{}), make(chan struct{})
+			unread := setWriter(failed, finish)
+			if err := awaitClose(t, closing(protocol.TakeResponseBodyStream(&unread.Response))); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-failed:
+				t.Fatal("closing the body started a writer nothing had read from")
+			case <-time.After(20 * time.Millisecond):
+			}
+			// It runs when its context is released, its writes failing.
+			close(finish)
+			reported := make(chan ProtocolStream, 1)
+			protocol.ReleaseRequestCtx(unread, func(stream ProtocolStream) { reported <- stream })
+			select {
+			case <-failed:
+			case <-time.After(testTimeout(time.Second)):
+				t.Fatal("the writer didn't run when its context was released")
+			}
+		})
+	}
 }
 
 // The response of a handler that timed out is never written. Its body
@@ -3353,9 +3424,10 @@ func (c gatedCloser) Close() error {
 
 // What resetting a context calls into is the application's code: the Close
 // of a user value, the completion callback of the response, the Close of a
-// body stream the handler put on the request. A context that has one of
-// them is released on a goroutine of its own, and the protocol hears of the
-// release when that code has returned.
+// body stream the handler put on the request, or of one that the response
+// still has. A context that has one of them is released on a goroutine of
+// its own, and the protocol hears of the release when that code has
+// returned.
 func TestProtocolReleaseRunsApplicationCodeOffTheCaller(t *testing.T) {
 	t.Parallel()
 	for name, set := range map[string]func(ctx *RequestCtx, cleanup gatedCloser){
@@ -3365,6 +3437,13 @@ func TestProtocolReleaseRunsApplicationCodeOffTheCaller(t *testing.T) {
 		},
 		"request body stream": func(ctx *RequestCtx, cleanup gatedCloser) {
 			ctx.Request.SetBodyStream(struct {
+				io.Reader
+				io.Closer
+			}{strings.NewReader("body"), cleanup}, -1)
+		},
+		// One the protocol didn't take: it replaced the response.
+		"response body stream": func(ctx *RequestCtx, cleanup gatedCloser) {
+			ctx.Response.SetBodyStream(struct {
 				io.Reader
 				io.Closer
 			}{strings.NewReader("body"), cleanup}, -1)

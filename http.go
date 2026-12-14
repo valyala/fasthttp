@@ -2942,18 +2942,32 @@ func (s *compressedBodyStream) interrupt() error {
 }
 
 // discardBodyStream closes a body stream for a caller that isn't in a Read
-// of it and reads no more of it, at its end or before. The stream a body is
-// compressed with may have its compressor in the application's stream all
-// the same, whoever read from it first: that one is interrupted and waited
-// for.
+// of it and reads no more of it, at its end or before. Closing it doesn't
+// say that what fasthttp runs behind it is done: the stream a body is
+// compressed with may have its compressor in the application's stream,
+// whoever read from it first, and a protocol stream's body writer that was
+// started runs until its writes fail. Both are waited for, so that the
+// caller has the response to itself afterwards.
 func discardBodyStream(bodyStream io.Reader) error {
 	switch bodyStream := bodyStream.(type) {
 	case *compressedBodyStream:
-		return bodyStream.interrupt()
+		return bodyStream.discard()
 	case *boundedCompressedBodyStream:
-		return bodyStream.interrupt()
+		return bodyStream.discard()
+	case *lazyStreamReader:
+		return bodyStream.stop()
 	}
 	return closeBodyStreamReader(bodyStream, nil)
+}
+
+// discard is interrupt for a caller that goes on with the response: a body
+// writer the compressor read from has returned as well when it returns.
+func (s *compressedBodyStream) discard() error {
+	err := s.interrupt()
+	if writer, ok := s.bodyStream.(*lazyStreamReader); ok {
+		writer.running.Wait()
+	}
+	return err
 }
 
 // compressorStarted reports whether bodyStream is one a body is compressed

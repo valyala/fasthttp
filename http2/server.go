@@ -1604,6 +1604,11 @@ func (c *serverConn) runExpectJob(stream *serverStream) {
 		// The callback's answer is the response. An accepted expectation
 		// leaves it to the handler, and its deadline to the handler's return.
 		stream.markJobReturned()
+	} else if request := stream.request; request.LastTimeoutErrorResponse() == nil && request.Request.IsBodyStream() {
+		// A body stream the callback put on the request gives way to the
+		// upload it accepted. Its Close is the application's code, and
+		// runs here, not where the event loop puts the upload in its place.
+		_ = request.Request.CloseBodyStream()
 	}
 	c.markAbandonedIfTimedOut(stream)
 	c.postJobDone(stream, statusCode)
@@ -2572,8 +2577,7 @@ func (c *serverConn) handleHandlerDone(stream *serverStream, requestCtx *fasthtt
 			}
 			return nil
 		}
-		// The handler's response is replaced, where it is sent.
-		stream.replacing = replacePending
+		requestCtx = c.replaceRejectedHijack(stream, requestCtx)
 	}
 	if err := c.sendResponse(stream, requestCtx); err != nil {
 		return err
@@ -2584,24 +2588,30 @@ func (c *serverConn) handleHandlerDone(stream *serverStream, requestCtx *fasthtt
 	return nil
 }
 
+// replaceRejectedHijack answers a handler that hijacked its connection with
+// a 501, which HTTP/2 has no way to do, and returns the context that carries
+// it. That is a context of its own, as a timeout's response has one: the
+// handler's response isn't sent, and its context is released as a whole,
+// with what the application's code is still to do for it: a body writer that
+// runs or was never started, the Close of its body stream, its completion
+// callback. None of that is the 501's to wait for, or to fail with. The
+// request's charges stay with the handler's context until it is released.
+func (c *serverConn) replaceRejectedHijack(stream *serverStream, requestCtx *fasthttp.RequestCtx) *fasthttp.RequestCtx {
+	replacement := c.protocolContext.AcquireReplacementRequestCtx(stream, requestCtx)
+	replacement.Response.SetStatusCode(fasthttp.StatusNotImplemented)
+	replacement.Response.SetBodyString("connection hijacking isn't supported for HTTP/2 requests")
+	stream.request = replacement
+	stream.closeOwnRequestBodyOf(requestCtx)
+	if c.protocolContext.ReleaseRequestCtx(requestCtx, c.contextReleased) == fasthttp.RequestCtxReleasing {
+		c.deferCharges(stream)
+	}
+	return replacement
+}
+
 // sendResponse frames requestCtx's response for stream: the header block
 // now, the body through the flush queue or the pump.
 func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.RequestCtx) error {
 	response := &requestCtx.Response
-	switch stream.replacing {
-	case replacePending:
-		// A rejected hijack: the 501 takes the place of the handler's
-		// response, which is dropped first, off the event loop.
-		// handleBodyClosed comes back here.
-		stream.replacing = replaceDropping
-		stream.discarding = requestCtx
-		c.dropResponseOffLoop(stream, requestCtx)
-		return nil
-	case replaceDropping:
-		stream.replacing = replaceNone
-		response.SetStatusCode(fasthttp.StatusNotImplemented)
-		response.SetBodyString("connection hijacking isn't supported for HTTP/2 requests")
-	}
 	statusCode := response.StatusCode()
 	if statusCode >= 100 && statusCode < 200 {
 		return c.abortStream(stream.id, xhttp2.ErrCodeInternal, errors.New("http2: final response cannot be informational"))
@@ -2896,8 +2906,7 @@ func (c *serverConn) recoverBodyClose(closeStream func() error) (err error) {
 
 // handleBodyClosed takes the return of a Close that closeBodyOffLoop started.
 // A response that waited for it, to go out without the body it dropped, is
-// sent now, or fails with the Close. One that is replaced is sent whatever
-// the Close of the body it had returned.
+// sent now, or fails with the Close.
 func (c *serverConn) handleBodyClosed(stream *serverStream, closeErr error) error {
 	stream.bodyClosing--
 	if c.streams[stream.id] != stream {
@@ -2913,31 +2922,10 @@ func (c *serverConn) handleBodyClosed(stream *serverStream, closeErr error) erro
 		c.maybeFinalizeStream(stream)
 		return nil
 	}
-	if closeErr != nil && stream.replacing == replaceNone {
+	if closeErr != nil {
 		return c.abortStream(stream.id, xhttp2.ErrCodeInternal, closeErr)
 	}
 	return c.sendResponse(stream, requestCtx)
-}
-
-// dropResponseOffLoop drops the response of requestCtx, which another one
-// takes the place of: a body stream it has is closed like any the server
-// drops, and the response is reset when that is done. Reset tells the
-// application, by its completion callback, that the response and what it
-// holds are done with: that is the application's code as much as the Close
-// is, and both run on a goroutine of the stream's, as closeBodyOffLoop has
-// it. The Close's failure is the dropped response's, not its successor's.
-func (c *serverConn) dropResponseOffLoop(stream *serverStream, requestCtx *fasthttp.RequestCtx) {
-	closeStream := c.protocolContext.TakeResponseBodyStream(&requestCtx.Response)
-	stream.bodyClosing++
-	stream.work.Add(1)
-	c.workers.Go(func() {
-		var err error
-		if closeStream != nil {
-			err = c.recoverBodyClose(closeStream)
-		}
-		requestCtx.Response.Reset()
-		c.finishStreamWork(stream, &serverCommand{kind: serverCommandBodyClosed, stream: stream, err: err})
-	})
 }
 
 // bodyStreamPanicError turns a recovered body stream panic into the
@@ -3303,11 +3291,14 @@ func (c *serverConn) restoreUnconsumedFlow(stream *serverStream) {
 // loop. A handler that timed out may still be setting its request, which
 // isn't looked at.
 func (s *serverStream) closeOwnRequestBody() {
-	if s.request.LastTimeoutErrorResponse() != nil {
-		return
+	if s.request.LastTimeoutErrorResponse() == nil {
+		s.closeOwnRequestBodyOf(s.request)
 	}
-	if _, own := s.request.Request.BodyStream().(*requestBody); own {
-		_ = s.request.Request.CloseBodyStream()
+}
+
+func (s *serverStream) closeOwnRequestBodyOf(requestCtx *fasthttp.RequestCtx) {
+	if _, own := requestCtx.Request.BodyStream().(*requestBody); own {
+		_ = requestCtx.Request.CloseBodyStream()
 	}
 }
 

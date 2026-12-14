@@ -509,8 +509,10 @@ const (
 // returns, on its goroutine.
 //
 // A context with a user value to close, with a response that has a
-// completion callback, or with a request body stream left to close is
-// released on a goroutine of its own. Those are the application's code, which may take its
+// completion callback, or with a body stream left to close is released on a
+// goroutine of its own. A response the caller replaces without sending it,
+// and so without taking its body stream, is disposed of there: the stream is
+// closed with whatever reads it waited for. Those are the application's code, which may take its
 // time, or wait for something the caller's connection has yet to deliver.
 // The caller takes the request body stream of its own off the request
 // first, with Request.CloseBodyStream: one that is left is the handler's.
@@ -562,8 +564,11 @@ func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, rele
 }
 
 // recycleAndReport resets requestCtx, which stream no longer uses, on the
-// goroutine of whoever used it last, and reports its release.
+// goroutine of whoever used it last, and reports its release. A body stream
+// its response still has was never sent to its end: it is disposed of
+// first, with whatever reads it waited for.
 func (ctx *ProtocolServerContext) recycleAndReport(requestCtx *RequestCtx, stream ProtocolStream, released func(ProtocolStream)) {
+	requestCtx.discardResponseBodyStream()
 	ctx.recycleRequestCtx(requestCtx)
 	if released != nil {
 		released(stream)
@@ -572,12 +577,18 @@ func (ctx *ProtocolServerContext) recycleAndReport(requestCtx *RequestCtx, strea
 
 // resetRunsApplicationCode reports whether resetting ctx calls into the
 // application: the Close of a user value, the completion callback of the
-// response, or the Close of a body stream the request still has. A protocol
-// takes the request body stream of its own off the request before it
-// releases the context: one that is left is the handler's.
+// response, or the Close of a body stream that a message still has. A
+// protocol takes the request body stream of its own off the request before
+// it releases the context: one that is left is the handler's. The reader of
+// a body writer is fasthttp's own, and its Close is the closing of a pipe.
 func (ctx *RequestCtx) resetRunsApplicationCode() bool {
 	if ctx.Request.userValues.hasCloser() || ctx.Response.completionCallback != nil {
 		return true
+	}
+	if bodyStream := ctx.Response.bodyStream; bodyStream != nil {
+		if _, own := bodyStream.(*lazyStreamReader); !own {
+			return true
+		}
 	}
 	_, closes := ctx.Request.bodyStream.(io.Closer)
 	return closes
@@ -1541,6 +1552,9 @@ type lazyStreamReader struct {
 	pw   net.Conn
 	sw   StreamWriter
 	once sync.Once
+	// running is sw while it runs: closing the reader tells it to stop,
+	// and whoever goes on with the response it writes for waits for this.
+	running sync.WaitGroup
 
 	// mu guards done and onDone: sw's return and the release of its context
 	// come in either order.
@@ -1560,6 +1574,7 @@ func (r *lazyStreamReader) Read(p []byte) (int, error) {
 }
 
 func (r *lazyStreamReader) start() {
+	r.running.Add(1)
 	go func() {
 		var bw *bufio.Writer
 		v := streamWriterBufPool.Get()
@@ -1571,6 +1586,7 @@ func (r *lazyStreamReader) start() {
 		}
 
 		r.sw(bw)
+		r.running.Done()
 		bw.Flush()
 		// Before the close that ends the reader's stream.
 		r.mu.Lock()
@@ -1585,6 +1601,16 @@ func (r *lazyStreamReader) start() {
 			onDone()
 		}
 	}()
+}
+
+// stop closes the reader and waits for sw to return if it runs: it finds
+// its writes failing, and may still use the response until it has returned,
+// to set a trailer for one. A writer that hasn't started isn't started; it
+// runs when its context is released.
+func (r *lazyStreamReader) stop() error {
+	err := r.Close()
+	r.running.Wait()
+	return err
 }
 
 // release is for a response nobody reads any more. It closes the reader, so
