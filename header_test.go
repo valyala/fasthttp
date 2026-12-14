@@ -683,6 +683,28 @@ func TestRequestRawHeaders(t *testing.T) {
 	})
 }
 
+// With special headers disabled, Host, Content-Type and Content-Length are
+// ordinary fields: All yields each once, as AppendBytes writes it.
+func TestRequestHeaderAllRawSpecialHeadersOnce(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	h.DisableSpecialHeader()
+	h.Set(HeaderHost, "example.com")
+	h.Set(HeaderContentType, "text/plain")
+	h.Set(HeaderContentLength, "5")
+	h.Set("X-Custom", "1")
+	seen := map[string]int{}
+	for key := range h.All() {
+		seen[strings.ToLower(string(key))]++
+	}
+	for _, name := range []string{"host", "content-type", "content-length", "x-custom"} {
+		if seen[name] != 1 {
+			t.Fatalf("All() yielded %s %d times with special headers disabled: %v", name, seen[name], seen)
+		}
+	}
+}
+
 func TestRequestDisableSpecialHeaders(t *testing.T) {
 	t.Parallel()
 

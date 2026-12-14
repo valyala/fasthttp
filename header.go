@@ -2085,14 +2085,16 @@ func (h *RequestHeader) VisitAllCookie(f func(key, value []byte)) {
 // behavior and can cause panics.
 func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 	return func(yield func([]byte, []byte) bool) {
-		if host := h.Host(); len(host) > 0 && !yield(strHost, host) {
+		// With special headers disabled these live in h.h, as AppendBytes
+		// writes them.
+		if host := h.Host(); !h.disableSpecialHeader && len(host) > 0 && !yield(strHost, host) {
 			return
 		}
-		if len(h.contentLengthBytes) > 0 && !yield(strContentLength, h.contentLengthBytes) {
+		if !h.disableSpecialHeader && len(h.contentLengthBytes) > 0 && !yield(strContentLength, h.contentLengthBytes) {
 			return
 		}
 
-		if contentType := h.ContentType(); len(contentType) > 0 && !yield(strContentType, contentType) {
+		if contentType := h.ContentType(); !h.disableSpecialHeader && len(contentType) > 0 && !yield(strContentType, contentType) {
 			return
 		}
 
