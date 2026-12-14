@@ -2723,6 +2723,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolSe
 	var idleConnTime *atomic.Int64
 	firstByteReported := false
 	var cleartextPrefix []byte
+	var prefixReader *protocolPrefaceReader
 	drainReplay := false
 	var cleartextReadDeadline time.Time
 	if len(s.protocols) != 0 && proto == "" {
@@ -2798,7 +2799,8 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolSe
 	)
 	if len(cleartextPrefix) != 0 {
 		br = acquireReader(ctx)
-		br.Reset(&protocolPrefaceReader{conn: c, prefix: cleartextPrefix})
+		prefixReader = &protocolPrefaceReader{conn: c, prefix: cleartextPrefix}
+		br.Reset(prefixReader)
 	}
 	for {
 		connRequestNum++
@@ -3024,9 +3026,11 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolSe
 
 			if err != nil {
 				bw = s.writeErrorResponse(bw, ctx, serverName, err, writeTimeout, previousWriteTimeout)
-				// The parser stopped inside the replayed cleartext prefix:
-				// the rest of what the peer sent is still unread.
-				if len(cleartextPrefix) != 0 && connRequestNum == 1 {
+				// The parser stopped on the replayed cleartext prefix alone:
+				// what the peer sent with it is still unread, where a server
+				// without protocols has read it. Once the parser has read on,
+				// a failure leaves unread what it does without protocols.
+				if prefixReader != nil && !prefixReader.readPast {
 					var netErr net.Error
 					drainReplay = !errors.As(err, &netErr) || !netErr.Timeout()
 				}

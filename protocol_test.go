@@ -1949,17 +1949,60 @@ func TestServerRegisterProtocolOrdersALPNAlike(t *testing.T) {
 	}
 }
 
-// A request that fails to parse inside a replayed cleartext prefix is
-// answered and the rest of its input drained before the close.
-func TestServerDetectionParseErrorDrainsInput(t *testing.T) {
+// halfCloseRecorder is a connection that records the half-close a drain of
+// replayed input begins with.
+type halfCloseRecorder struct {
+	net.Conn
+
+	halfClosed *atomic.Bool
+}
+
+func (c halfCloseRecorder) CloseWrite() error {
+	c.halfClosed.Store(true)
+	if closer, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return closer.CloseWrite()
+	}
+	return nil
+}
+
+type halfCloseRecorderListener struct {
+	net.Listener
+
+	halfClosed *atomic.Bool
+}
+
+func (ln halfCloseRecorderListener) Accept() (net.Conn, error) {
+	c, err := ln.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return halfCloseRecorder{Conn: c, halfClosed: ln.halfClosed}, nil
+}
+
+// failedFirstRequest sends request to a server that detects preface, if it is
+// not empty, and returns the status of the answer, the error the close that
+// follows it ends the client's reads with, and whether the server drained
+// input before it closed.
+func failedFirstRequest(t *testing.T, preface, request string) (status int, closeErr error, drained bool) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("Listen() error: %v", err)
 	}
+	var halfClosed atomic.Bool
 	server := &Server{Handler: func(*RequestCtx) {}, Logger: &testLogger{}}
-	registerTestCleartextProtocol(t, server)
+	if preface != "" {
+		if err := server.RegisterProtocol(ProtocolRegistration{
+			CleartextPreface: []byte(preface),
+			Handler:          protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil }),
+		}); err != nil {
+			t.Fatalf("RegisterProtocol() error: %v", err)
+		}
+	}
 	serveDone := make(chan error, 1)
-	go func() { serveDone <- server.Serve(listener) }()
+	go func() {
+		serveDone <- server.Serve(halfCloseRecorderListener{Listener: listener, halfClosed: &halfClosed})
+	}()
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -1971,9 +2014,8 @@ func TestServerDetectionParseErrorDrainsInput(t *testing.T) {
 		t.Fatalf("Dial() error: %v", err)
 	}
 	defer client.Close()
-	// A strict prefix of the protocol preface, then a request line HTTP/1
-	// rejects, then more than the parser consumes.
-	if _, err := io.WriteString(client, "PROTOCOL-PRE * HTTP/9.9\r\n\r\n"+strings.Repeat("x", 4096)); err != nil {
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(client, request); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	reader := bufio.NewReader(client)
@@ -1981,11 +2023,56 @@ func TestServerDetectionParseErrorDrainsInput(t *testing.T) {
 	if err := resp.Read(reader); err != nil {
 		t.Fatalf("reading the error response: %v", err)
 	}
-	if resp.StatusCode() != StatusBadRequest {
-		t.Fatalf("status %d, want 400", resp.StatusCode())
+	_, closeErr = io.Copy(io.Discard, reader)
+	return resp.StatusCode(), closeErr, halfClosed.Load()
+}
+
+// A request that fails to parse on a replayed cleartext prefix alone is
+// answered, and the rest of what came with it is drained before the close: a
+// server without protocols has read all of it by then, and closes as cleanly.
+func TestServerDetectionParseErrorDrainsInput(t *testing.T) {
+	// The request line HTTP/1 rejects is complete within the preface's
+	// length. What follows it fits one read of a server without protocols.
+	const preface = "X * HTTP/9.9\r\n\r\nPREFACE"
+	request := "X * HTTP/9.9\r\n\r\nPREFACX" + strings.Repeat("x", 1000)
+	for _, tc := range []struct {
+		name    string
+		preface string
+	}{
+		{name: "without protocols"},
+		{name: "with a protocol", preface: preface},
+	} {
+		status, closeErr, drained := failedFirstRequest(t, tc.preface, request)
+		if status != StatusBadRequest {
+			t.Fatalf("%s: status %d, want 400", tc.name, status)
+		}
+		if closeErr != nil {
+			t.Fatalf("%s: the close carried unread input: %v", tc.name, closeErr)
+		}
+		if drained != (tc.preface != "") {
+			t.Fatalf("%s: drained = %v", tc.name, drained)
+		}
 	}
-	if _, err := io.Copy(io.Discard, reader); err != nil {
-		t.Fatalf("the close carried unread input: %v", err)
+}
+
+// Once the parser has read past the replayed prefix, a request that fails is
+// closed as it is without protocols: at once, with no drain to wait for.
+func TestServerDetectionErrorPastPrefixClosesAtOnce(t *testing.T) {
+	const preface = "PROTOCOL-PREFACE"
+	for _, tc := range []struct {
+		name    string
+		request string
+	}{
+		{name: "request line", request: "PROTOCOL-PRE * HTTP/9.9\r\n\r\n"},
+		{name: "oversized body", request: "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 999999999\r\n\r\n"},
+	} {
+		status, _, drained := failedFirstRequest(t, preface, tc.request)
+		if status < 400 {
+			t.Fatalf("%s: status %d, want an error", tc.name, status)
+		}
+		if drained {
+			t.Fatalf("%s: the server drained input before the close", tc.name)
+		}
 	}
 }
 

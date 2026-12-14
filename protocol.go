@@ -1110,6 +1110,9 @@ func isTLSConn(c net.Conn) bool {
 type protocolPrefaceReader struct {
 	conn   net.Conn
 	prefix []byte
+	// readPast records a read that went to conn: the parser has had more
+	// than the prefix from then on.
+	readPast bool
 }
 
 func (r *protocolPrefaceReader) Read(p []byte) (int, error) {
@@ -1118,6 +1121,7 @@ func (r *protocolPrefaceReader) Read(p []byte) (int, error) {
 		r.prefix = r.prefix[n:]
 		return n, nil
 	}
+	r.readPast = true
 	return r.conn.Read(p)
 }
 
@@ -1127,9 +1131,9 @@ const (
 )
 
 // drainReplayedInput reads, bounded, what followed a replayed cleartext
-// prefix whose request didn't parse, so the close doesn't discard unread
+// prefix that didn't parse as a request, so the close doesn't discard unread
 // input (a reset instead of a clean close). Without a registered protocol
-// the reader buffers the whole segment before parsing.
+// the reader has the whole segment before it parses.
 func drainReplayedInput(c net.Conn) {
 	if closer, ok := c.(interface{ CloseWrite() error }); ok {
 		_ = closer.CloseWrite()

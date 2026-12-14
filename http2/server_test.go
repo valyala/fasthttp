@@ -630,7 +630,11 @@ func TestOversizedRequestHeaderAnswers431(t *testing.T) {
 			// The owned server speaks HTTP/2 alone; HTTP/1 is a server of its own.
 			controlServer := &fasthttp.Server{Handler: server.Handler, ErrorHandler: server.ErrorHandler}
 			control := newTestServer(t, controlServer, ServerConfig{})
-			bigHeader := "GET /big HTTP/1.1\r\nHost: example.com\r\nX-Big: " + strings.Repeat("v", 16<<10) + "\r\nConnection: close\r\n\r\n"
+			// A header that fills the server's read buffer without ending. No
+			// more is sent, so the close that follows the answer leaves
+			// nothing unread.
+			bigHeader := "GET /big HTTP/1.1\r\nHost: example.com\r\nX-Big: "
+			bigHeader += strings.Repeat("v", 4096-len(bigHeader))
 			if wire := http1Exchange(t, control.listener.Addr().String(), bigHeader); !strings.HasPrefix(wire, "HTTP/1.1 "+want+" ") {
 				t.Fatalf("HTTP/1 control = %q, want %s", wire, want)
 			}
