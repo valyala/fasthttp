@@ -3528,6 +3528,8 @@ func (s *Server) acquireCtx(c net.Conn) (ctx *RequestCtx) {
 // conn is used only for determining local and remote addresses.
 //
 // This function is intended for custom Server implementations.
+// Call NextRequest before reading each request from the connection,
+// including the first one.
 // See https://github.com/valyala/httpteleport for details.
 func (ctx *RequestCtx) Init2(conn net.Conn, logger Logger, reduceMemoryUsage bool) {
 	ctx.c = conn
@@ -3545,6 +3547,20 @@ func (ctx *RequestCtx) Init2(conn net.Conn, logger Logger, reduceMemoryUsage boo
 	ctx.Response.keepBodyBuffer = keepBodyBuffer
 	ctx.Request.KeepBodyBuffer = false
 	ctx.Response.KeepBodyBuffer = false
+}
+
+// NextRequest prepares ctx for the next request on the connection it was set
+// up for with Init2. It does what Server does for each request read from a
+// kept-alive connection: the connection ID and connection time stay, the
+// request number is incremented, the request time is read again, and the
+// remote address set by the previous handler is cleared.
+//
+// The caller is responsible for resetting the request, the response and the
+// user values between requests.
+func (ctx *RequestCtx) NextRequest() {
+	ctx.connRequestNum++
+	ctx.time = time.Now()
+	ctx.remoteAddr = nil
 }
 
 // Init prepares ctx for passing to RequestHandler.

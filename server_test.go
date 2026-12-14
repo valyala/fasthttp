@@ -5677,6 +5677,48 @@ func TestRequestCtxInit(t *testing.T) {
 	}
 }
 
+func TestRequestCtxNextRequest(t *testing.T) {
+	t.Parallel()
+
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() {
+		serverConn.Close()
+		clientConn.Close()
+	})
+
+	var ctx RequestCtx
+	var logger testLogger
+	ctx.Init2(serverConn, &logger, false)
+
+	connID := ctx.ConnID()
+	connTime := ctx.ConnTime()
+	ctx.SetRemoteAddr(&net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234})
+
+	time.Sleep(2 * time.Millisecond)
+	ctx.NextRequest()
+
+	if got := ctx.ConnRequestNum(); got != 1 {
+		t.Fatalf("unexpected request number: %d. Expecting 1", got)
+	}
+	if got := ctx.ConnID(); got != connID {
+		t.Fatalf("connection ID changed: %d. Expecting %d", got, connID)
+	}
+	if got := ctx.ConnTime(); !got.Equal(connTime) {
+		t.Fatalf("connection time changed: %v. Expecting %v", got, connTime)
+	}
+	if got := ctx.Time(); !got.After(connTime) {
+		t.Fatalf("request time was not refreshed: %v. Expecting after %v", got, connTime)
+	}
+	if got, want := ctx.RemoteAddr().String(), serverConn.RemoteAddr().String(); got != want {
+		t.Fatalf("remote address was not reset: %q. Expecting %q", got, want)
+	}
+
+	ctx.NextRequest()
+	if got := ctx.ConnRequestNum(); got != 2 {
+		t.Fatalf("unexpected request number: %d. Expecting 2", got)
+	}
+}
+
 func TestServerTimeoutHandlerCleanup(t *testing.T) {
 	t.Parallel()
 
