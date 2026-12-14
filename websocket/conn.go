@@ -185,14 +185,12 @@ func unwrapHijacked(nc net.Conn) net.Conn {
 // vectorWriter returns the TCP or Unix socket under nc, whose writev sends a
 // header and payload at once, or nil.
 func vectorWriter(nc net.Conn) net.Conn {
-	raw := unwrapHijacked(nc)
-	// The server's wrapper for MaxConnsPerIP only overrides Close, so the
-	// socket under it is written to as well. Only fasthttp's hijacked conn is
-	// asked for it: a connection of the caller's is never unwrapped.
-	if u, ok := nc.(interface{ UnwrappedConn() net.Conn }); ok {
-		if under := u.UnwrappedConn(); under != nil {
-			raw = under
-		}
+	raw := nc
+	// fasthttp's hijacked conn shows its connection without the server's
+	// wrapper for MaxConnsPerIP, which only overrides Close. Nothing else is
+	// unwrapped: a connection of the caller's keeps its Write.
+	if u, ok := nc.(interface{ UnsafeRawConn() net.Conn }); ok {
+		raw = u.UnsafeRawConn()
 	}
 	switch raw.(type) {
 	case *net.TCPConn, *net.UnixConn:

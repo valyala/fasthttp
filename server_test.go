@@ -5560,28 +5560,39 @@ func TestRequestCtxNoHijackNoResponse(t *testing.T) {
 	}
 }
 
-// A hijacked connection shows the connection under the server's wrapper for
-// MaxConnsPerIP, and nothing under any other connection.
-func TestHijackConnUnwrappedConn(t *testing.T) {
+// UnsafeConn returns a hijacked connection's connection as the server holds
+// it, and UnsafeRawConn the same without the server's wrapper for
+// MaxConnsPerIP, which is the only one it skips.
+func TestHijackConnUnsafeConn(t *testing.T) {
 	t.Parallel()
 
 	inner, peer := net.Pipe()
 	defer inner.Close()
 	defer peer.Close()
 	tlsInner := tls.Server(inner, &tls.Config{})
+	callers := &fakeIPConn{Conn: inner}
 	s := &Server{}
-	for i, tt := range []struct {
+	wrap := func(c net.Conn) net.Conn {
+		return newPerIPConn(c, perIPKey{}, &s.perIPConnCounter)
+	}
+	for _, tt := range []struct {
+		name string
 		c    net.Conn
-		want net.Conn
+		raw  net.Conn
 	}{
-		{c: inner},
-		{c: tlsInner},
-		{c: newPerIPConn(inner, perIPKey{}, &s.perIPConnCounter), want: inner},
-		{c: newPerIPConn(tlsInner, perIPKey{}, &s.perIPConnCounter), want: tlsInner},
+		{name: "plain", c: inner, raw: inner},
+		{name: "TLS", c: tlsInner, raw: tlsInner},
+		{name: "caller's wrapper", c: callers, raw: callers},
+		{name: "counted", c: wrap(inner), raw: inner},
+		{name: "counted TLS", c: wrap(tlsInner), raw: tlsInner},
+		{name: "counted caller's wrapper", c: wrap(callers), raw: callers},
 	} {
 		hjc := &hijackConn{Conn: tt.c, s: s}
-		if got := hjc.UnwrappedConn(); got != tt.want {
-			t.Errorf("%d: %T under %T, want %T", i, got, tt.c, tt.want)
+		if got := hjc.UnsafeConn(); got != tt.c {
+			t.Errorf("%s: UnsafeConn returned %T, want %T", tt.name, got, tt.c)
+		}
+		if got := hjc.UnsafeRawConn(); got != tt.raw {
+			t.Errorf("%s: UnsafeRawConn returned %T, want %T", tt.name, got, tt.raw)
 		}
 	}
 }
