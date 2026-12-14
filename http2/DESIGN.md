@@ -430,6 +430,14 @@ handler's response, which the connection resets, telling the application by
 its completion callback that it is done with, only when the body stream it
 had is closed.
 
+A connection that ends waits for what still runs for its streams, as it
+always did, but stream by stream: each is finalized when its own job, pump
+and `Close` are back, in the order that happens in, and the connection's
+goroutine collects the rest only then. What runs for one stream may wait for
+something that the end of another releases, a user value closed with its
+request, and a wait for all of them before any is released would never end.
+A handler that doesn't return still holds its connection's end up.
+
 The connection answers for the bodies it is handed and for what it replaces
 itself. A response the application replaces, with `ctx.Error`, `SetBody` or
 `Response.Reset` inside its handler, is the `Response`'s to close, as it is

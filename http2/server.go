@@ -259,11 +259,8 @@ type serverConn struct {
 	// contextReleased is reportContextReleased, held as a value so that
 	// handing it out for a stream allocates nothing.
 	contextReleased func(fasthttp.ProtocolStream)
-	// tearingDown is set once the event loop is gone and the streams are
-	// ended on the serving goroutine.
-	tearingDown  bool
-	flushQueue   []uint32
-	flushBuckets [maxUrgency + 1][]uint32
+	flushQueue      []uint32
+	flushBuckets    [maxUrgency + 1][]uint32
 	// incrementalCursor is, per urgency, the stream whose incremental
 	// response sent a frame last.
 	incrementalCursor [maxUrgency + 1]uint32
@@ -364,8 +361,8 @@ func (c *serverConn) serve(upgrade *serverUpgrade) (retErr error) {
 		c.cancel(retErr)
 		c.failPendingStreams(retErr)
 		c.stopStreamWorkers()
-		c.workers.Wait()
 		c.releaseAllStreams()
+		c.workers.Wait()
 		c.dropQueuedCredit()
 		graceful := c.goAwaySent && !c.readFailed
 		if c.writer != nil {
@@ -1660,15 +1657,12 @@ func (c *serverConn) writeErrorResponse(requestCtx *fasthttp.RequestCtx, err err
 }
 
 func (c *serverConn) postJobDone(stream *serverStream, statusCode int) {
-	select {
-	case c.commands <- serverCommand{
+	c.finishStreamWork(stream, &serverCommand{
 		kind:       serverCommandJobDone,
 		streamID:   stream.id,
 		generation: stream.handlerGen,
 		statusCode: statusCode,
-	}:
-	case <-c.ctx.Done():
-	}
+	})
 }
 
 // handleJobDone continues a stream whose Expect or error job returned. The
@@ -2516,15 +2510,12 @@ func (c *serverConn) runHandler(stream *serverStream) {
 	}
 	stream.markJobReturned()
 	c.markAbandonedIfTimedOut(stream)
-	select {
-	case c.commands <- serverCommand{
+	c.finishStreamWork(stream, &serverCommand{
 		kind:       serverCommandHandlerDone,
 		streamID:   stream.id,
 		generation: stream.handlerGen,
 		requestCtx: requestCtx,
-	}:
-	case <-c.ctx.Done():
-	}
+	})
 }
 
 // preParseMultipartForm parses the form before the handler under HTTP/1's
@@ -2748,6 +2739,7 @@ func (c *serverConn) startResponsePump(stream *serverStream, requestCtx *fasthtt
 		c.reserveJobSlot(stream)
 	}
 	reader := c.protocolContext.ResponseBodyReader(&requestCtx.Response)
+	stream.work.Add(1)
 	c.workers.Add(1)
 	go c.pumpResponse(stream, requestCtx, reader)
 }
@@ -2759,13 +2751,8 @@ func (c *serverConn) startResponsePump(stream *serverStream, requestCtx *fasthtt
 // reported through the owner as the stream's failure. A stream that failed
 // in Read is closed after that report, whatever its Close returns.
 func (c *serverConn) pumpResponse(stream *serverStream, requestCtx *fasthttp.RequestCtx, reader io.Reader) {
-	defer func() {
-		select {
-		case c.commands <- serverCommand{kind: serverCommandResponsePumpDone, streamID: stream.id}:
-		case <-c.ctx.Done():
-		}
-		c.workers.Done()
-	}()
+	defer c.workers.Done()
+	defer c.finishStreamWork(stream, &serverCommand{kind: serverCommandResponsePumpDone, streamID: stream.id})
 	buffer := acquireResponsePumpBuffer()
 	defer releaseResponsePumpBuffer(buffer)
 	// One acknowledgement is outstanding at a time, so one channel serves
@@ -2869,8 +2856,8 @@ func (c *serverConn) closeBodyStream(requestCtx *fasthttp.RequestCtx) error {
 // finalized, and so its request's charges in place, until
 // serverCommandBodyClosed reports the Close back; for a compressed body that
 // is when fasthttp's compressor has let go of the application's stream too.
-// When the connection ends nothing takes commands: the goroutine is one of
-// the connection's workers, which the connection waits for.
+// When the connection ends nothing takes commands: the stream's end waits
+// for its work instead, see releaseAllStreams.
 func (c *serverConn) closeBodyOffLoop(stream *serverStream, requestCtx *fasthttp.RequestCtx, interrupt bool) bool {
 	var closeStream func() error
 	if interrupt {
@@ -2882,12 +2869,10 @@ func (c *serverConn) closeBodyOffLoop(stream *serverStream, requestCtx *fasthttp
 		return false
 	}
 	stream.bodyClosing++
+	stream.work.Add(1)
 	c.workers.Go(func() {
 		err := c.recoverBodyClose(closeStream)
-		select {
-		case c.commands <- serverCommand{kind: serverCommandBodyClosed, stream: stream, err: err}:
-		case <-c.ctx.Done():
-		}
+		c.finishStreamWork(stream, &serverCommand{kind: serverCommandBodyClosed, stream: stream, err: err})
 	})
 	return true
 }
@@ -2996,16 +2981,12 @@ func (c *serverConn) startStreamHandler(stream *serverStream, handler fasthttp.S
 	stream.hasStreamConn = true
 	// The stream handler counts toward the job bound like the handler did.
 	c.reserveJobSlot(stream)
+	stream.work.Add(1)
 	c.workers.Go(func() {
 		streamConn := newStreamConn(c, stream)
 		handler(streamConn)
 		_ = streamConn.Close()
-		select {
-		case c.commands <- serverCommand{kind: serverCommandStreamHandlerDone, streamID: stream.id}:
-		// Watches the connection, not the stream: a reset closes stream.Done,
-		// and losing that race would pin the stream slot forever.
-		case <-c.ctx.Done():
-		}
+		c.finishStreamWork(stream, &serverCommand{kind: serverCommandStreamHandlerDone, streamID: stream.id})
 	})
 }
 
@@ -3296,6 +3277,17 @@ func (c *serverConn) restoreUnconsumedFlow(stream *serverStream) {
 	stream.unconsumedFlow = 0
 }
 
+// hasUnpumpedBody reports whether the stream's response has a body stream
+// nothing read: the stream ended before its response started. A handler that
+// timed out may still be setting the response of the context it runs with,
+// and no replacement took its place when the connection ends before that
+// handler's wrapper is heard of. That response isn't looked at: the context
+// is released by its last user.
+func (s *serverStream) hasUnpumpedBody() bool {
+	return !s.responsePumpStarted && s.request != nil && s.request.LastTimeoutErrorResponse() == nil &&
+		s.request.Response.IsBodyStream()
+}
+
 // maybeFinalizeStream ends a stream that is closed or reset once nothing of
 // the connection's runs for it, and reports whether it did.
 func (c *serverConn) maybeFinalizeStream(stream *serverStream) bool {
@@ -3315,21 +3307,11 @@ func (c *serverConn) maybeFinalizeStream(stream *serverStream) bool {
 	if stream.bodyClosing != 0 {
 		return false
 	}
-	// A handler that timed out may still be setting the response of the
-	// context it runs with, and no replacement took its place when the
-	// connection ends before that handler's wrapper is heard of. That
-	// response isn't looked at: the context is released by its last user.
-	timedOut := stream.request != nil && stream.request.LastTimeoutErrorResponse() != nil
-	if stream.request != nil && !timedOut && !stream.responsePumpStarted && stream.request.Response.IsBodyStream() {
-		// A body stream nothing read: the stream ended before its response
-		// started. It is closed first, off the event loop, and the stream
-		// ends when that is done. When the connection ends there is no
-		// event loop to come back to, and nothing else for it to serve.
-		if !c.tearingDown {
-			c.closeBodyOffLoop(stream, stream.request, false)
-			return false
-		}
-		_ = c.closeBodyStream(stream.request)
+	if stream.hasUnpumpedBody() {
+		// Closed first, off the event loop, and the stream ends when that
+		// is done. A connection that is over has closed it already.
+		c.closeBodyOffLoop(stream, stream.request, false)
+		return false
 	}
 	c.stopRequestReadTimeout(stream)
 	c.stopResponseWriteTimeout(stream)
@@ -3493,14 +3475,33 @@ func (c *serverConn) trackClosedClientStream(streamID uint32, resetSent bool) {
 	}
 }
 
+// releaseAllStreams ends the streams of a connection that is over, each
+// when its own work is back and in the order that happens in: what runs for
+// one stream, a compressor in a Read of the application's, may wait for
+// something that another stream's end releases, a user value that is closed
+// with its request. No work starts after failPendingStreams. A waiter per
+// stream closes the body a handler left unsent, which may wait for a
+// compressor too, and hands the stream to this goroutine, which alone has
+// the stream table and the requests' charges.
 func (c *serverConn) releaseAllStreams() {
 	clear(c.jobQueue)
 	c.jobQueue = nil
 	c.jobQueueHead = 0
-	// The workers are back, the Closes of body streams among them: what
-	// they would have reported is taken as said.
-	c.tearingDown = true
+	if len(c.streams) == 0 {
+		return
+	}
+	ready := make(chan *serverStream, len(c.streams))
 	for _, stream := range c.streams {
+		go func() {
+			stream.work.Wait()
+			if stream.hasUnpumpedBody() {
+				_ = c.closeBodyStream(stream.request)
+			}
+			ready <- stream
+		}()
+	}
+	for range len(c.streams) {
+		stream := <-ready
 		stream.isReset = true
 		stream.localClosed = true
 		stream.remoteClosed = true

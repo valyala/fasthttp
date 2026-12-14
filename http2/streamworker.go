@@ -82,7 +82,22 @@ func (c *serverConn) runJob(stream *serverStream) {
 	c.pendingHandlers++
 	worker := c.acquireStreamWorker()
 	stream.worker = worker
+	stream.work.Add(1)
 	worker.stream <- stream
+}
+
+// finishStreamWork ends a job, a StreamHandler, a pump or a Close of the
+// stream's and reports it to the event loop. The command is made before the
+// call and nothing reads the stream after it: once its work is back, a
+// connection that ended may finalize the stream and give it to the pool,
+// while this goroutine still posts. Only the connection's end drops the
+// command. A reset doesn't: the stream's slot waits for the completion.
+func (c *serverConn) finishStreamWork(stream *serverStream, command *serverCommand) {
+	stream.work.Done()
+	select {
+	case c.commands <- *command:
+	case <-c.ctx.Done():
+	}
 }
 
 // reserveJobSlot counts stream's request toward the job bound, once. The slot
