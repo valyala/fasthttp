@@ -1985,36 +1985,8 @@ func (ln halfCloseRecorderListener) Accept() (net.Conn, error) {
 // input before it closed.
 func failedFirstRequest(t *testing.T, preface, request string) (status int, closeErr error, drained bool) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen() error: %v", err)
-	}
-	var halfClosed atomic.Bool
 	server := &Server{Handler: func(*RequestCtx) {}, Logger: &testLogger{}}
-	if preface != "" {
-		if err := server.RegisterProtocol(ProtocolRegistration{
-			CleartextPreface: []byte(preface),
-			Handler:          protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil }),
-		}); err != nil {
-			t.Fatalf("RegisterProtocol() error: %v", err)
-		}
-	}
-	serveDone := make(chan error, 1)
-	go func() {
-		serveDone <- server.Serve(halfCloseRecorderListener{Listener: listener, halfClosed: &halfClosed})
-	}()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_ = server.ShutdownWithContext(ctx)
-		<-serveDone
-	})
-	client, err := net.Dial("tcp", listener.Addr().String())
-	if err != nil {
-		t.Fatalf("Dial() error: %v", err)
-	}
-	defer client.Close()
-	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	client, halfClosed := dialDetectionServer(t, server, preface)
 	if _, err := io.WriteString(client, request); err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -2025,6 +1997,43 @@ func failedFirstRequest(t *testing.T, preface, request string) (status int, clos
 	}
 	_, closeErr = io.Copy(io.Discard, reader)
 	return resp.StatusCode(), closeErr, halfClosed.Load()
+}
+
+// dialDetectionServer serves server, which detects preface if it is not
+// empty, and returns a connection to it with whether the server has
+// half-closed one, as it does to drain input before a close.
+func dialDetectionServer(t *testing.T, server *Server, preface string) (client net.Conn, halfClosed *atomic.Bool) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen() error: %v", err)
+	}
+	halfClosed = new(atomic.Bool)
+	if preface != "" {
+		if err := server.RegisterProtocol(ProtocolRegistration{
+			CleartextPreface: []byte(preface),
+			Handler:          protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil }),
+		}); err != nil {
+			t.Fatalf("RegisterProtocol() error: %v", err)
+		}
+	}
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(halfCloseRecorderListener{Listener: listener, halfClosed: halfClosed})
+	}()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = server.ShutdownWithContext(ctx)
+		<-serveDone
+	})
+	client, err = net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("Dial() error: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	return client, halfClosed
 }
 
 // A request that fails to parse on a replayed cleartext prefix alone is
@@ -2071,6 +2080,51 @@ func TestServerDetectionErrorPastPrefixClosesAtOnce(t *testing.T) {
 			t.Fatalf("%s: status %d, want an error", tc.name, status)
 		}
 		if drained {
+			t.Fatalf("%s: the server drained input before the close", tc.name)
+		}
+	}
+}
+
+// With ReduceMemoryUsage the reader that replays the prefix is released once
+// a request ends within it, and the next request is read from the connection.
+// One that fails there is closed as it is without protocols: there is nothing
+// behind a prefix to drain.
+func TestServerDetectionErrorOnLaterRequestClosesAtOnce(t *testing.T) {
+	// A preface longer than the first request: detection reads no further
+	// than the preface, so the request is replayed whole.
+	const first = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+	for _, tc := range []struct {
+		name    string
+		preface string
+	}{
+		{name: "without protocols"},
+		{name: "with a protocol", preface: strings.Repeat("P", 2*len(first))},
+	} {
+		server := &Server{
+			ReduceMemoryUsage: true,
+			Handler:           func(ctx *RequestCtx) { ctx.SetBodyString("ok") },
+			Logger:            &testLogger{},
+		}
+		client, halfClosed := dialDetectionServer(t, server, tc.preface)
+		reader := bufio.NewReader(client)
+		var resp Response
+		for i, request := range []string{first, "X * HTTP/9.9\r\n\r\n"} {
+			if _, err := io.WriteString(client, request); err != nil {
+				t.Fatalf("%s: writing request %d: %v", tc.name, i+1, err)
+			}
+			if err := resp.Read(reader); err != nil {
+				t.Fatalf("%s: reading response %d: %v", tc.name, i+1, err)
+			}
+		}
+		if resp.StatusCode() != StatusBadRequest {
+			t.Fatalf("%s: status %d for the second request, want 400", tc.name, resp.StatusCode())
+		}
+		// The server closes; the client's side stays open, which a drain
+		// would wait on.
+		if _, err := io.Copy(io.Discard, reader); err != nil {
+			t.Fatalf("%s: reading to the close: %v", tc.name, err)
+		}
+		if halfClosed.Load() {
 			t.Fatalf("%s: the server drained input before the close", tc.name)
 		}
 	}

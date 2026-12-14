@@ -2844,6 +2844,10 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolSe
 			// On keep-alive connections acquireByteReader will read the first byte
 			// while the idle timeout is active.
 			br, err = acquireByteReader(&ctx)
+			// The reader that replayed the prefix was released with all of
+			// it read. This one reads the connection: a request that fails
+			// on it has nothing left behind a prefix.
+			prefixReader = nil
 		}
 
 		ctx.Request.isTLS = isTLS
