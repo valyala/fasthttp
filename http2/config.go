@@ -356,6 +356,15 @@ type ServerConfig struct {
 	// EnableExtendedConnect advertises RFC 8441 extended CONNECT so clients
 	// can open bidirectional streams accepted through RequestCtx.AcceptStream.
 	EnableExtendedConnect bool
+
+	// EnableUpgrade accepts the HTTP/1.1 "Upgrade: h2c" handshake on
+	// cleartext connections, which RFC 9113 has dropped. When false, a
+	// request that asks for the upgrade is served as HTTP/1.1, and cleartext
+	// HTTP/2 starts with the client preface only.
+	//
+	// Leave it false behind a proxy that forwards the Upgrade header: the
+	// requests on an upgraded connection pass the proxy unseen.
+	EnableUpgrade bool
 }
 
 type serverConfig struct {
@@ -448,10 +457,10 @@ type serverHandler struct {
 	config serverConfig
 }
 
-// ConfigureServer enables HTTP/2 on s through TLS ALPN, cleartext prior
-// knowledge, and the HTTP/1.1 h2c Upgrade handshake. Existing TLS settings
-// are preserved. The Server fields cfg falls back to are read now: set them
-// before the call.
+// ConfigureServer enables HTTP/2 on s through TLS ALPN and cleartext prior
+// knowledge, and with cfg.EnableUpgrade through the HTTP/1.1 h2c Upgrade
+// handshake as well. Existing TLS settings are preserved. The Server fields
+// cfg falls back to are read now: set them before the call.
 func ConfigureServer(s *fasthttp.Server, cfg ServerConfig) error {
 	if s == nil {
 		return errors.New("http2: server is nil")
@@ -460,14 +469,17 @@ func ConfigureServer(s *fasthttp.Server, cfg ServerConfig) error {
 	if err != nil {
 		return err
 	}
-	return s.RegisterProtocol(fasthttp.ProtocolRegistration{
-		ALPN:                  []string{"h2"},
-		FallbackALPN:          []string{"http/1.1"},
-		CleartextPreface:      []byte(clientPreface),
-		CleartextUpgradeToken: "h2c",
-		MinTLSVersion:         tls.VersionTLS12,
-		Handler:               &serverHandler{config: normalized},
-	})
+	registration := fasthttp.ProtocolRegistration{
+		ALPN:             []string{"h2"},
+		FallbackALPN:     []string{"http/1.1"},
+		CleartextPreface: []byte(clientPreface),
+		MinTLSVersion:    tls.VersionTLS12,
+		Handler:          &serverHandler{config: normalized},
+	}
+	if cfg.EnableUpgrade {
+		registration.CleartextUpgradeToken = "h2c"
+	}
+	return s.RegisterProtocol(registration)
 }
 
 // ServeConn serves one HTTP/2 prior-knowledge connection. It doesn't accept

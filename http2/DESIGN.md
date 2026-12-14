@@ -75,9 +75,12 @@ DATA frames.
   HTTP/1.1 the connection is handed to the HTTP/1 client without redialing.
   `RequireHTTP2` returns `ErrHTTP2Required` instead.
 - Cleartext server: prior knowledge (preface detection on the same listener
-  as HTTP/1) and the `Upgrade: h2c` handshake. The upgraded request becomes
-  stream 1. The upgrade is declined for TLS connections, streamed request
-  bodies and pipelined requests; those requests are served as HTTP/1.
+  as HTTP/1). The `Upgrade: h2c` handshake is off unless
+  `ServerConfig.EnableUpgrade` is set: RFC 9113 dropped it, and behind a
+  proxy that forwards the `Upgrade` header it lets requests pass the proxy
+  unseen. When on, the upgraded request becomes stream 1; the upgrade is
+  declined for TLS connections, streamed request bodies and pipelined
+  requests. A declined or disabled upgrade is served as HTTP/1.
 - Cleartext client: `PriorKnowledge` only.
 
 ## Request/response semantics

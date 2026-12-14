@@ -61,9 +61,10 @@ if err := http2.ConfigureHostClient(client, http2.ClientConfig{}); err != nil {
 }
 ```
 
-The server accepts TLS ALPN `h2`, cleartext prior knowledge and the `h2c`
-Upgrade on the same listener. TLS clients prefer HTTP/2 and fall back to
-HTTP/1.1 on the same connection; cleartext HTTP/2 needs `PriorKnowledge`.
+The server accepts TLS ALPN `h2` and cleartext prior knowledge on the same
+listener, and the `h2c` Upgrade with `ServerConfig.EnableUpgrade`. TLS clients
+prefer HTTP/2 and fall back to HTTP/1.1 on the same connection; cleartext
+HTTP/2 needs `PriorKnowledge`.
 [`http2/DESIGN.md`](http2/DESIGN.md) has the details.
 
 ## HTTP server performance comparison with [net/http](https://pkg.go.dev/net/http)

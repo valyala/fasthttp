@@ -19,7 +19,7 @@ import (
 )
 
 func upgradeTestServer(t *testing.T) net.Listener {
-	return upgradeTestServerConfig(t, &ServerConfig{})
+	return upgradeTestServerConfig(t, &ServerConfig{EnableUpgrade: true})
 }
 
 func upgradeTestServerConfig(t *testing.T, config *ServerConfig) net.Listener {
@@ -43,7 +43,7 @@ func upgradeTestServerConfig(t *testing.T, config *ServerConfig) net.Listener {
 }
 
 func TestUpgradeH2CPrefaceUsesIdleTimeout(t *testing.T) {
-	listener := upgradeTestServerConfig(t, &ServerConfig{IdleTimeout: 50 * time.Millisecond})
+	listener := upgradeTestServerConfig(t, &ServerConfig{EnableUpgrade: true, IdleTimeout: 50 * time.Millisecond})
 	conn, err := net.Dial("tcp", listener.Addr().String())
 	if err != nil {
 		t.Fatalf("dialing: %v", err)
@@ -73,7 +73,7 @@ func TestUpgradeH2CPrefaceUsesIdleTimeout(t *testing.T) {
 // the preface timeout only.
 func TestUpgradeH2CShutdownIsBoundedByThePrefaceTimeout(t *testing.T) {
 	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {}}
-	if err := ConfigureServer(server, ServerConfig{IdleTimeout: 50 * time.Millisecond}); err != nil {
+	if err := ConfigureServer(server, ServerConfig{EnableUpgrade: true, IdleTimeout: 50 * time.Millisecond}); err != nil {
 		t.Fatalf("ConfigureServer() error: %v", err)
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -138,7 +138,7 @@ func TestUpgradeDuringShutdownServesTheUpgradedRequest(t *testing.T) {
 					ctx.SetBodyString("served")
 				},
 			}
-			if err := ConfigureServer(server, ServerConfig{}); err != nil {
+			if err := ConfigureServer(server, ServerConfig{EnableUpgrade: true}); err != nil {
 				t.Fatalf("ConfigureServer() error: %v", err)
 			}
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -354,6 +354,34 @@ func TestUpgradeH2CInvalidSettingValueServesHTTP1(t *testing.T) {
 	}
 }
 
+// Without ServerConfig.EnableUpgrade the handshake isn't offered: the request
+// that asks for it is served as HTTP/1.1, on a connection that stays HTTP/1.1.
+func TestUpgradeH2CIsOffByDefault(t *testing.T) {
+	listener := upgradeTestServerConfig(t, &ServerConfig{})
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dialing: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	reader := bufio.NewReader(conn)
+	for _, path := range []string{"/first", "/second"} {
+		fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: example.com\r\n"+
+			"Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: %s\r\n\r\n", path, h2SettingsHeader)
+		var response fasthttp.Response
+		if err := response.Read(reader); err != nil {
+			t.Fatalf("%s: reading the response: %v", path, err)
+		}
+		if response.StatusCode() != fasthttp.StatusOK {
+			t.Fatalf("%s: status %d, want 200", path, response.StatusCode())
+		}
+		if got, want := string(response.Body()), "GET "+path+" HTTP/1.1 body="; got != want {
+			t.Fatalf("%s: body = %q, want %q", path, got, want)
+		}
+	}
+}
+
 func TestUpgradeH2CIgnoredForHTTP10(t *testing.T) {
 	listener := upgradeTestServer(t)
 	conn, err := net.Dial("tcp", listener.Addr().String())
@@ -416,7 +444,7 @@ func TestUpgradedStreamKeepsHeaderReceivedWriteTimeout(t *testing.T) {
 		},
 		Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetBodyString("stalled by the peer's window") },
 	}
-	if err := ConfigureServer(server, ServerConfig{}); err != nil {
+	if err := ConfigureServer(server, ServerConfig{EnableUpgrade: true}); err != nil {
 		t.Fatalf("ConfigureServer() error: %v", err)
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -474,7 +502,7 @@ func TestConnRequestNumThroughUpgradeAndTimeoutHandler(t *testing.T) {
 		ctx.SetBodyString("ok")
 	}
 	server := &fasthttp.Server{Handler: fasthttp.TimeoutHandler(handler, 50*time.Millisecond, "timeout")}
-	if err := ConfigureServer(server, ServerConfig{}); err != nil {
+	if err := ConfigureServer(server, ServerConfig{EnableUpgrade: true}); err != nil {
 		t.Fatalf("ConfigureServer() error: %v", err)
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
