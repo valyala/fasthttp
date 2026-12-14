@@ -670,6 +670,12 @@ func (c *serverConn) eventLoop() error {
 			c.flushSoon = false
 			c.writeOffPendingHandlers()
 		}
+		if c.pendingHandlers == 0 {
+			// The batch is over, written off or with all of its handlers
+			// back. The next handlers are another one: what the streams of
+			// this one go on to produce doesn't wait for them.
+			c.handlerGen++
+		}
 		if err := c.flushResponses(); err != nil {
 			return err
 		}

@@ -180,6 +180,44 @@ func TestFlushWaitIsNotExtendedByTraffic(t *testing.T) {
 	}
 }
 
+// A batch of handlers ends when all of them are back, as it does when the
+// flush gives up on the rest. What a stream of that batch goes on to produce,
+// a chunk of its body, belongs to no later batch and doesn't wait for one.
+func TestStreamedOutputAfterItsBatchFlushesSoon(t *testing.T) {
+	hold := make(chan struct{})
+	defer close(hold)
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetBodyStreamWriter(func(*bufio.Writer) { <-hold })
+	}}
+	testServer, conns := newOwnedTestServer(t, server, ServerConfig{})
+	peer := dialRawPeer(t, testServer.listener.Addr().String())
+	owner := <-conns
+	peer.request(1, "/stream", true)
+	// The response's header block: the stream's handler is back, and no
+	// other was started with it.
+	_ = peer.readHeaders(1, isResponseHeaders(1))
+
+	found, pending, flushSoon := false, 0, false
+	inspectOwner(t, owner, func(c *serverConn) {
+		stream := c.streams[1]
+		if stream == nil {
+			return
+		}
+		found, pending = true, c.pendingHandlers
+		// What a chunk of the stream does to the next flush.
+		saved := c.flushSoon
+		c.flushSoon = false
+		c.streamedOutput(stream)
+		flushSoon, c.flushSoon = c.flushSoon, saved
+	})
+	if !found || pending != 0 {
+		t.Fatalf("stream found = %v with %d handlers pending, want the stream alone and idle", found, pending)
+	}
+	if !flushSoon {
+		t.Fatal("a chunk of a stream whose batch is over would wait for the handlers started next")
+	}
+}
+
 // A chunk of a streamed response goes out when its writer flushes it. The
 // flush doesn't wait for handlers that started after the stream's own batch
 // ended.
