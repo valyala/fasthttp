@@ -3152,9 +3152,10 @@ func TestServerStreamFinalizerWaitsForAllOwners(t *testing.T) {
 }
 
 // A body writer cut short by a reset may still use its RequestCtx after the
-// pump exits (DESIGN.md lets it set trailers), so that ctx is abandoned
-// rather than pooled; a response the peer lets finish still pools its ctx.
-func TestResetDuringBodyStreamWriterAbandonsRequestCtx(t *testing.T) {
+// pump exits (DESIGN.md lets it set trailers), so that ctx stays out of the
+// pool while the writer runs; a response the peer lets finish still pools
+// its ctx.
+func TestResetDuringBodyStreamWriterKeepsRequestCtxOutOfPool(t *testing.T) {
 	ctxs := make(chan *fasthttp.RequestCtx, 4)
 	writerFailed := make(chan struct{})
 	touch := make(chan struct{})
