@@ -5902,54 +5902,66 @@ func TestServerTimeoutHandlerCleanupRecoversClosePanic(t *testing.T) {
 	}
 }
 
-// stalledBody is a body stream whose second Read waits to be released and
-// then ends, or panics with what panics says. It counts its Closes.
-type stalledBody struct {
-	reading chan struct{}
-	release chan struct{}
-	panics  string
-	closes  atomic.Int32
-	read    bool
+// stalledConn is a body stream that allows a Close under its Read, as a
+// net.Conn does: its second Read waits for the Close, which ends it.
+type stalledConn struct {
+	net.Conn
+
+	reading  chan struct{}
+	closed   chan struct{}
+	closes   atomic.Int32
+	returned atomic.Bool
+	read     bool
 }
 
-func newStalledBody(panics string) *stalledBody {
-	return &stalledBody{reading: make(chan struct{}), release: make(chan struct{}), panics: panics}
-}
-
-func (b *stalledBody) Read(p []byte) (int, error) {
-	if !b.read {
-		b.read = true
+func (c *stalledConn) Read(p []byte) (int, error) {
+	if !c.read {
+		c.read = true
 		return copy(p, "a chunk for the compressor"), nil
 	}
-	close(b.reading)
-	<-b.release
-	if b.panics != "" {
-		panic(b.panics)
-	}
-	return 0, io.EOF
+	close(c.reading)
+	<-c.closed
+	c.returned.Store(true)
+	return 0, io.ErrClosedPipe
 }
 
-func (b *stalledBody) Close() error {
-	b.closes.Add(1)
+func (c *stalledConn) Close() error {
+	if c.closes.Add(1) == 1 {
+		close(c.closed)
+	}
 	return nil
 }
 
-// What a timed-out handler's context holds is released when nothing reads
-// its response any more. A handler that read from its compressed response
-// started the compressor, which reads the handler's body stream on a
-// goroutine of its own, and that stream may use what the request's user
-// values hold: they are closed after the compressor has returned.
-func TestServerTimeoutHandlerCleanupWaitsForCompressor(t *testing.T) {
+// closerFunc is a user value whose Close is the function.
+type closerFunc func()
+
+func (f closerFunc) Close() error {
+	f()
+	return nil
+}
+
+// A handler that read from its compressed response started the compressor,
+// which reads the handler's body stream on a goroutine of its own: the
+// stream may use what the request's user values hold. Where the stream ends
+// a Read with its Close, the compressor has returned from it before the user
+// values are closed.
+func TestServerTimeoutHandlerCleanupEndsCompressorBeforeUserValues(t *testing.T) {
 	t.Parallel()
 
-	body := newStalledBody("")
-	finishBody := sync.OnceFunc(func() { close(body.release) })
-	defer finishBody()
+	body := &stalledConn{reading: make(chan struct{}), closed: make(chan struct{})}
+	defer body.Close()
+	// 1: the user value was closed; 2: and the compressor's Read had returned.
+	var closedAfterRead atomic.Int32
 	release := make(chan struct{})
-	var closes atomic.Int32
 	s := Server{Concurrency: 2}
 	s.Handler = TimeoutHandler(func(ctx *RequestCtx) {
-		ctx.SetUserValue("resource", countingCloser{closes: &closes})
+		ctx.SetUserValue("resource", closerFunc(func() {
+			if body.returned.Load() {
+				closedAfterRead.Store(2)
+			} else {
+				closedAfterRead.Store(1)
+			}
+		}))
 		ctx.SetContentType("text/plain")
 		ctx.SetBodyStream(body, -1)
 		ctx.Response.gzipBody(CompressDefaultCompression)
@@ -5969,15 +5981,73 @@ func TestServerTimeoutHandlerCleanupWaitsForCompressor(t *testing.T) {
 		t.Fatal("the compressor isn't reading the body stream")
 	}
 	close(release)
-	// The handler is back: the cleanup runs, up to the compressor.
-	time.Sleep(50 * time.Millisecond)
-	if closes.Load() != 0 {
+	for deadline := time.Now().Add(testTimeout(5 * time.Second)); closedAfterRead.Load() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the user value wasn't closed")
+		}
+	}
+	if closedAfterRead.Load() != 2 {
 		t.Fatal("a user value was closed with the compressor in a Read of the body stream")
 	}
-	finishBody()
-	for deadline := time.Now().Add(testTimeout(5 * time.Second)); closes.Load() != 1; time.Sleep(time.Millisecond) {
+}
+
+// readSignal says when its reader is first read.
+type readSignal struct {
+	io.Reader
+
+	reading chan struct{}
+}
+
+func (r readSignal) Read(p []byte) (int, error) {
+	select {
+	case <-r.reading:
+	default:
+		close(r.reading)
+	}
+	return r.Reader.Read(p)
+}
+
+// The Read a compressor waits in may be one that only a user value ends: the
+// writer of a pipe that the body stream, with something in front of it,
+// reads. The cleanup doesn't wait for that compressor before it closes the
+// user values, where it would wait for itself, and the handler's place under
+// TimeoutHandler comes back.
+func TestServerTimeoutHandlerCleanupClosesTheUserValueACompressorWaitsFor(t *testing.T) {
+	t.Parallel()
+
+	pipeReader, pipeWriter := io.Pipe()
+	reading, release := make(chan struct{}), make(chan struct{})
+	s := Server{Concurrency: 1}
+	s.Handler = TimeoutHandler(func(ctx *RequestCtx) {
+		ctx.SetUserValue("writer", pipeWriter)
+		ctx.SetContentType("text/plain")
+		// Not a Closer, and not a pipe to whoever looks at its type.
+		ctx.SetBodyStream(io.MultiReader(strings.NewReader("a chunk for the compressor"), readSignal{pipeReader, reading}), -1)
+		ctx.Response.gzipBody(CompressDefaultCompression)
+		_, _ = ctx.Response.BodyStream().Read(make([]byte, 1))
+		<-reading
+		<-release
+	}, 10*time.Millisecond, "timeout")
+	rw := &readWriter{}
+	rw.r.WriteString("GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n")
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatal(err)
+	}
+	verifyResponse(t, bufio.NewReader(&rw.w), StatusRequestTimeout, string(defaultContentType), "timeout")
+	close(release)
+	slots := s.getConcurrencyCh()
+	free := func() bool {
+		select {
+		case slots <- struct{}{}:
+			<-slots
+			return true
+		default:
+			return false
+		}
+	}
+	for deadline := time.Now().Add(testTimeout(5 * time.Second)); !free(); time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatalf("%d user values were closed after the compressor returned, want 1", closes.Load())
+			t.Fatal("the cleanup waits for a compressor that waits for a user value: the handler's place didn't come back")
 		}
 	}
 }
