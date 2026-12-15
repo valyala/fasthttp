@@ -3552,15 +3552,23 @@ func (ctx *RequestCtx) Init2(conn net.Conn, logger Logger, reduceMemoryUsage boo
 // NextRequest prepares ctx for the next request on the connection it was set
 // up for with Init2. It does what Server does for each request read from a
 // kept-alive connection: the connection ID and connection time stay, the
-// request number is incremented, the request time is read again, and the
-// remote address set by the previous handler is cleared.
+// request number is incremented, the request time is refreshed, and the
+// previous handler's remote address override and hijack no-response setting
+// are cleared. It also restores the request logger after Request.Reset.
+//
+// Call NextRequest after reading the request, immediately before calling
+// the handler, so the request time does not include time spent waiting for
+// the next request.
 //
 // The caller is responsible for resetting the request, the response and the
-// user values between requests.
+// user values between requests. Do not reuse ctx after calling TimeoutError
+// or a variant: the previous handler may still be using it.
 func (ctx *RequestCtx) NextRequest() {
 	ctx.connRequestNum++
 	ctx.time = time.Now()
 	ctx.remoteAddr = nil
+	ctx.Request.logger = ctx.logger.logger
+	ctx.hijackNoResponse = false
 }
 
 // Init prepares ctx for passing to RequestHandler.

@@ -5713,9 +5713,47 @@ func TestRequestCtxNextRequest(t *testing.T) {
 		t.Fatalf("remote address was not reset: %q. Expecting %q", got, want)
 	}
 
+	ctx.HijackSetNoResponse(true)
 	ctx.NextRequest()
 	if got := ctx.ConnRequestNum(); got != 2 {
 		t.Fatalf("unexpected request number: %d. Expecting 2", got)
+	}
+	if ctx.HijackNoResponse() {
+		t.Fatal("hijack no-response setting was carried over from the previous request")
+	}
+}
+
+func TestRequestCtxNextRequestStreamWarning(t *testing.T) {
+	t.Parallel()
+
+	var ctx RequestCtx
+	var logger testLogger
+	ctx.Init2(&readWriter{}, &logger, false)
+	t.Cleanup(ctx.Request.Reset)
+
+	const requests = "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello" +
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nworld"
+	reader := bufio.NewReader(strings.NewReader(requests))
+	for i, want := range []string{"hello", "world"} {
+		if i > 0 {
+			ctx.Request.Reset()
+		}
+		if err := ctx.Request.Header.Read(reader); err != nil {
+			t.Fatalf("request %d: reading header: %v", i+1, err)
+		}
+		if err := ctx.Request.ContinueReadBodyStream(reader, 0); err != nil {
+			t.Fatalf("request %d: reading streamed body: %v", i+1, err)
+		}
+		ctx.NextRequest()
+		if got := string(ctx.Request.Body()); got != want {
+			t.Fatalf("request %d: body = %q, want %q", i+1, got, want)
+		}
+	}
+
+	const warning = "Request.Body() reads the entire stream into memory. " +
+		"Use Request.BodyStream() or Request.BodyWriteTo() instead to avoid out-of-memory errors.\n"
+	if got, want := logger.out, warning+warning; got != want {
+		t.Fatalf("unexpected warnings: got %q, want %q", got, want)
 	}
 }
 
