@@ -3,8 +3,11 @@ package http2
 import (
 	"bufio"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net"
+	stdhttp "net/http"
 	"strings"
 	"testing"
 	"time"
@@ -118,5 +121,70 @@ func TestProxyHTTP2RequestToHTTP1Upstream(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("upstream saw no request")
+	}
+}
+
+// A form the server parsed before the handler keeps the size it was received
+// with: MultipartFormWithLimit applies its limit to it, over HTTP/2 as over
+// HTTP/1.
+func TestPreParsedMultipartFormKeepsItsLimit(t *testing.T) {
+	contentType, payload := multipartFormBody(t)
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("StreamRequestBody=%v", streaming), func(t *testing.T) {
+			testServer := newTestServer(t, &fasthttp.Server{
+				StreamRequestBody: streaming,
+				Handler: func(ctx *fasthttp.RequestCtx) {
+					limit := len(payload)
+					if string(ctx.Path()) == "/short" {
+						limit--
+					}
+					switch _, err := ctx.Request.MultipartFormWithLimit(limit); {
+					case errors.Is(err, fasthttp.ErrBodyTooLarge):
+						ctx.SetStatusCode(fasthttp.StatusRequestEntityTooLarge)
+					case err != nil:
+						ctx.Error(err.Error(), fasthttp.StatusInternalServerError)
+					}
+				},
+			}, ServerConfig{})
+			for name, client := range map[string]*stdhttp.Client{"HTTP/1": http1Client(t), "HTTP/2": testServer.client} {
+				short := postMultipart(t, client, testServer.URL("/short"), contentType, payload)
+				exact := postMultipart(t, client, testServer.URL("/exact"), contentType, payload)
+				if short.status != fasthttp.StatusRequestEntityTooLarge || exact.status != fasthttp.StatusOK {
+					t.Errorf("%s: a %d-byte form got %d with a limit one byte short and %d with the limit itself, want 413 and 200",
+						name, len(payload), short.status, exact.status)
+				}
+			}
+		})
+	}
+}
+
+// A form with a boundary that mime/multipart reads and can't write again
+// isn't parsed before the handler: the request would be written from the
+// form, which fails with that boundary, and its body would read as the
+// error's text. It reaches the handler as it came, over HTTP/2 as over HTTP/1.
+func TestMultipartFormWithUnwritableBoundaryReachesTheHandlerAsItCame(t *testing.T) {
+	const (
+		contentType = `multipart/form-data; boundary="foo;bar"`
+		body        = "--foo;bar\r\nContent-Disposition: form-data; name=k\r\n\r\nv\r\n--foo;bar--\r\n"
+	)
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("StreamRequestBody=%v", streaming), func(t *testing.T) {
+			testServer := newTestServer(t, &fasthttp.Server{
+				StreamRequestBody: streaming,
+				Handler: func(ctx *fasthttp.RequestCtx) {
+					if stream := ctx.RequestBodyStream(); stream != nil {
+						data, _ := io.ReadAll(stream)
+						ctx.SetBody(data)
+						return
+					}
+					ctx.SetBody(ctx.PostBody())
+				},
+			}, ServerConfig{})
+			for name, client := range map[string]*stdhttp.Client{"HTTP/1": http1Client(t), "HTTP/2": testServer.client} {
+				if got := postMultipart(t, client, testServer.URL("/"), contentType, []byte(body)); got.status != 200 || got.body != body {
+					t.Errorf("%s: the handler read %q with status %d, want the form as it was sent", name, got.body, got.status)
+				}
+			}
+		})
 	}
 }

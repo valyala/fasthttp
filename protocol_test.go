@@ -3748,3 +3748,89 @@ func TestProtocolRequestBodyClosesDuringRead(t *testing.T) {
 		}
 	}
 }
+
+// PreParseMultipartForm parses a received form where the HTTP/1 body read
+// parses one, and records its size, so that MultipartFormWithLimit applies
+// its limit to it. A body the HTTP/1 read keeps as it came stays in the
+// request or on its stream.
+func TestProtocolPreParseMultipartForm(t *testing.T) {
+	t.Parallel()
+	const (
+		form = "--front\r\nContent-Disposition: form-data; name=role\r\n\r\nuser\r\n--front--\r\n"
+		// mime/multipart reads this boundary and can't write it again.
+		oddType = `multipart/form-data; boundary="foo;bar"`
+	)
+	oddForm := strings.ReplaceAll(form, "front", "foo;bar")
+	newRequest := func(contentType, body string, streamed bool) *RequestCtx {
+		ctx := &RequestCtx{}
+		ctx.Request.Header.SetMethod(MethodPost)
+		ctx.Request.Header.SetContentType(contentType)
+		if streamed {
+			ctx.Request.SetBodyStream(strings.NewReader(body), len(body))
+		} else {
+			ctx.Request.SetBodyString(body)
+			ctx.Request.Header.SetContentLength(len(body))
+		}
+		return ctx
+	}
+	for _, streamed := range []bool{false, true} {
+		name := "buffered"
+		if streamed {
+			name = "streamed"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Run("parsed with its size", func(t *testing.T) {
+				protocol := &ProtocolServerContext{server: &Server{}}
+				ctx := newRequest("multipart/form-data; boundary=front", form, streamed)
+				defer ctx.Request.RemoveMultipartFormFiles()
+				if err := protocol.PreParseMultipartForm(ctx); err != nil {
+					t.Fatal(err)
+				}
+				_, limited := ctx.Request.MultipartFormWithLimit(len(form) - 1)
+				parsed, err := ctx.Request.MultipartFormWithLimit(len(form))
+				if !errors.Is(limited, ErrBodyTooLarge) || err != nil || !slices.Equal(parsed.Value["role"], []string{"user"}) {
+					t.Fatalf("a %d-byte form: a limit one byte short returns %v, the limit itself %v with %v; want ErrBodyTooLarge, then the form",
+						len(form), limited, err, parsed)
+				}
+			})
+			for _, tc := range []struct {
+				name        string
+				contentType string
+				body        string
+				configure   func(*Server, *RequestCtx)
+			}{
+				{"a boundary that can't be written again", oddType, oddForm, func(*Server, *RequestCtx) {}},
+				{"a Content-Encoding in lower case", "multipart/form-data; boundary=front", form, func(_ *Server, ctx *RequestCtx) {
+					ctx.Request.Header.DisableNormalizing()
+					ctx.Request.Header.Set("content-encoding", "identity")
+				}},
+				{"DisablePreParseMultipartForm", "multipart/form-data; boundary=front", form, func(s *Server, _ *RequestCtx) {
+					s.DisablePreParseMultipartForm = true
+				}},
+			} {
+				t.Run("left as it came with "+tc.name, func(t *testing.T) {
+					protocol := &ProtocolServerContext{server: &Server{}}
+					ctx := newRequest(tc.contentType, tc.body, streamed)
+					tc.configure(protocol.server, ctx)
+					err := protocol.PreParseMultipartForm(ctx)
+					parsed := ctx.Request.multipartForm != nil
+					if body := string(ctx.Request.Body()); err != nil || parsed || body != tc.body {
+						t.Fatalf("PreParseMultipartForm() = %v, form parsed: %v, body %q; want the body untouched", err, parsed, body)
+					}
+				})
+			}
+		})
+	}
+	t.Run("left as it came without a declared length", func(t *testing.T) {
+		protocol := &ProtocolServerContext{server: &Server{}}
+		ctx := &RequestCtx{}
+		ctx.Request.Header.SetMethod(MethodPost)
+		ctx.Request.Header.SetContentType("multipart/form-data; boundary=front")
+		ctx.Request.SetBodyStream(strings.NewReader(form), -1)
+		err := protocol.PreParseMultipartForm(ctx)
+		if err != nil || ctx.Request.multipartForm != nil || !ctx.Request.IsBodyStream() {
+			t.Fatalf("PreParseMultipartForm() = %v, form parsed: %v, body stream kept: %v; want the body on its stream",
+				err, ctx.Request.multipartForm != nil, ctx.Request.IsBodyStream())
+		}
+	})
+}

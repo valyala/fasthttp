@@ -2565,18 +2565,14 @@ func (c *serverConn) runHandler(stream *serverStream) {
 	})
 }
 
-// preParseMultipartForm parses the form before the handler under HTTP/1's
-// condition: not disabled, a known positive length within the body limit, a
-// multipart boundary and no Content-Encoding.
+// preParseMultipartForm parses the form before the handler where HTTP/1
+// does, which the root package decides: a body within the request's limit is
+// all that is this package's to say.
 func (c *serverConn) preParseMultipartForm(stream *serverStream) error {
-	requestCtx := stream.request
-	header := &requestCtx.Request.Header
-	if c.server.DisablePreParseMultipartForm || header.ContentLength() <= 0 || stream.declaredOverLimit ||
-		len(header.MultipartFormBoundary()) == 0 || len(header.Peek("content-encoding")) != 0 {
+	if stream.declaredOverLimit {
 		return nil
 	}
-	_, err := requestCtx.Request.MultipartForm()
-	return err
+	return c.protocolContext.PreParseMultipartForm(stream.request)
 }
 
 func (c *serverConn) handleHandlerDone(stream *serverStream, requestCtx *fasthttp.RequestCtx) error {

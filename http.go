@@ -55,7 +55,7 @@ type Request struct {
 
 	multipartForm         *multipart.Form
 	multipartFormBoundary string
-	preParsedFormSize     int // Original body size when preReadMultipartForm parsed the form.
+	preParsedFormSize     int // Original body size when the form was parsed before the handler asked for it.
 
 	postArgs   Args
 	userValues userData
@@ -1607,19 +1607,10 @@ func multipartFormBoundaryWritable(boundary string) bool {
 // for large file uploads, since their contents is streamed into temporary files
 // if file size exceeds defaultMaxInMemoryFileSize.
 //
-// The body is left unread, to be kept as it is, when the request has no
-// boundary, has a Content-Encoding, or has a boundary that mime/multipart can't
-// write again, since the form is marshaled again with it when the request is
-// written.
-//
-// The boundary is copied, since Write replaces the Content-Type it is read from.
+// The body is left unread, to be kept as it is, when preParsableMultipartForm
+// says so.
 func (req *Request) preReadMultipartForm(r *bufio.Reader, contentLength int) (read bool, err error) {
-	req.multipartFormBoundary = string(req.Header.MultipartFormBoundary())
-
-	// The cheap conditions come first: asking SetBoundary about the empty
-	// boundary of a body that isn't multipart allocates an error each time.
-	if req.multipartFormBoundary == "" || len(req.Header.peek(strContentEncoding)) != 0 ||
-		!multipartFormBoundaryWritable(req.multipartFormBoundary) {
+	if !req.preParsableMultipartForm() {
 		return false, nil
 	}
 
@@ -1630,6 +1621,47 @@ func (req *Request) preReadMultipartForm(r *bufio.Reader, contentLength int) (re
 		req.preParsedFormSize = contentLength
 	}
 	return true, err
+}
+
+// preParsableMultipartForm stores the boundary of the request's Content-Type
+// and reports whether a body of known length is parsed as a form before the
+// handler asks for it. It isn't when the request has no boundary, has a
+// Content-Encoding, or has a boundary that mime/multipart can't write again,
+// since the form is marshaled again with it when the request is written.
+//
+// The boundary is copied, since Write replaces the Content-Type it is read from.
+func (req *Request) preParsableMultipartForm() bool {
+	req.multipartFormBoundary = string(req.Header.MultipartFormBoundary())
+
+	// The cheap conditions come first: asking SetBoundary about the empty
+	// boundary of a body that isn't multipart allocates an error each time.
+	return req.multipartFormBoundary != "" && len(req.Header.peek(strContentEncoding)) == 0 &&
+		multipartFormBoundaryWritable(req.multipartFormBoundary)
+}
+
+// preParseReceivedMultipartForm is preReadMultipartForm for a request that a
+// protocol received by itself, whose body is in the request or on its body
+// stream instead of on the connection: under the same conditions the form is
+// parsed from there, and its declared size recorded for
+// MultipartFormWithLimit. A body that doesn't meet them stays where it is.
+func (req *Request) preParseReceivedMultipartForm() error {
+	contentLength := req.Header.ContentLength()
+	if contentLength <= 0 || !req.preParsableMultipartForm() {
+		return nil
+	}
+	// A protocol that writes field names in one case stores them in it for
+	// a server that doesn't normalize them: the Content-Encoding counts
+	// however its name is spelled.
+	for i := range req.Header.h {
+		if kv := &req.Header.h[i]; len(kv.value) != 0 && caseInsensitiveCompare(kv.key, strContentEncoding) {
+			return nil
+		}
+	}
+	if _, err := req.MultipartFormWithLimit(0); err != nil {
+		return err
+	}
+	req.preParsedFormSize = contentLength
+	return nil
 }
 
 // WriteMultipartForm writes the given multipart form f with the given

@@ -410,6 +410,25 @@ func closesDuringRead(bodyStream io.Reader) bool {
 	return false
 }
 
+// PreParseMultipartForm parses the multipart form of requestCtx's request
+// before its handler runs, as the server's HTTP/1 body read does: unless
+// Server.DisablePreParseMultipartForm is set, for a body of known positive
+// length with a boundary mime/multipart can write again and without a
+// Content-Encoding. Any other body is left as it is, and the handler parses
+// it when it asks for the form. The form's size is recorded, so that
+// MultipartFormWithLimit applies its limit to a form that was parsed here.
+//
+// The protocol calls it with the request's header in place and its body in
+// the request or on its body stream, and not for a body larger than the
+// request's limit, which HTTP/1 doesn't parse ahead either. On an error the
+// request is to be reset and answered as a failed body read is.
+func (ctx *ProtocolServerContext) PreParseMultipartForm(requestCtx *RequestCtx) error {
+	if ctx.server.DisablePreParseMultipartForm {
+		return nil
+	}
+	return requestCtx.Request.preParseReceivedMultipartForm()
+}
+
 // ServerDate returns the Server's cached RFC 1123 Date header value. The
 // returned bytes are read-only and remain valid until the next cache refresh.
 func (ctx *ProtocolServerContext) ServerDate() []byte {
