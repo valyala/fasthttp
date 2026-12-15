@@ -3905,6 +3905,86 @@ func TestServerEarlyHintsSkipsTrailerLinks(t *testing.T) {
 	}
 }
 
+// A Link of the header section is a hint whatever the trailers are: when a
+// trailer of its name is announced as well, which a response read from the
+// wire can have, and when its name is spelled in another case, which names
+// that aren't normalized can be.
+func TestServerEarlyHintsSendsHeaderLinks(t *testing.T) {
+	t.Parallel()
+
+	const early, late = "</early.css>; rel=preload", "</late.css>; rel=preload"
+	read := func(trailers string) func(t *testing.T, ctx *RequestCtx) {
+		return func(t *testing.T, ctx *RequestCtx) {
+			wire := "HTTP/1.1 200 OK\r\nLink: " + early + "\r\nTransfer-Encoding: chunked\r\nTrailer: Link\r\n\r\n" +
+				"4\r\nbody\r\n0\r\n" + trailers + "\r\n"
+			if err := ctx.Response.Read(bufio.NewReader(strings.NewReader(wire))); err != nil {
+				t.Errorf("unexpected error from Response.Read: %v", err)
+			}
+		}
+	}
+	unnormalized := func(withTrailer bool) func(t *testing.T, ctx *RequestCtx) {
+		return func(t *testing.T, ctx *RequestCtx) {
+			h := &ctx.Response.Header
+			h.DisableNormalizing()
+			h.Add("link", early)
+			if withTrailer {
+				if err := h.AddTrailer("Link"); err != nil {
+					t.Errorf("unexpected error from AddTrailer: %v", err)
+				}
+				h.Add("Link", late)
+			}
+			ctx.WriteString("body") //nolint:errcheck
+		}
+	}
+	for _, tt := range []struct {
+		name       string
+		response   func(t *testing.T, ctx *RequestCtx)
+		headerLink string
+		end        string
+	}{
+		{name: "read with the trailer announced", response: read(""), headerLink: "Link: " + early, end: "\r\n0\r\n\r\n"},
+		{
+			name: "read with the trailer sent", response: read("Link: " + late + "\r\n"),
+			headerLink: "Link: " + early, end: "\r\n0\r\nLink: " + late + "\r\n\r\n",
+		},
+		{name: "spelled in another case", response: unnormalized(false), headerLink: "link: " + early, end: "body"},
+		{
+			name: "spelled in another case than its trailer", response: unnormalized(true),
+			headerLink: "link: " + early, end: "\r\n0\r\nLink: " + late + "\r\n\r\n",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Server{
+				Handler: func(ctx *RequestCtx) {
+					tt.response(t, ctx)
+					if err := ctx.EarlyHints(); err != nil {
+						t.Errorf("unexpected error from EarlyHints: %v", err)
+					}
+				},
+			}
+			rw := &readWriter{}
+			rw.r.WriteString("GET /foo HTTP/1.1\r\nHost: example.com\r\n\r\n")
+			if err := s.ServeConn(rw); err != nil {
+				t.Fatalf("Unexpected error from serveConn: %v", err)
+			}
+
+			out := rw.w.String()
+			hints, response, _ := strings.Cut(out, "\r\n\r\n")
+			if hints != "HTTP/1.1 103 Early Hints\r\nLink: "+early {
+				t.Fatalf("the 103 isn't the Link of the header section alone: %q", out)
+			}
+			// The response itself has the fields where they were.
+			header, _, _ := strings.Cut(response, "\r\n\r\n")
+			if !strings.HasPrefix(header, "HTTP/1.1 200 OK\r\n") || !strings.Contains(header+"\r\n", "\r\n"+tt.headerLink+"\r\n") {
+				t.Fatalf("unexpected response header: %q", header)
+			}
+			if !strings.HasSuffix(out, tt.end) {
+				t.Fatalf("unexpected end of the response: %q", out)
+			}
+		})
+	}
+}
+
 func TestServerEarlyHintsHTTP10(t *testing.T) {
 	t.Parallel()
 

@@ -3057,6 +3057,22 @@ func (h *ResponseHeader) peekAll(key []byte) [][]byte {
 	return h.mulHeader
 }
 
+// headerLinks returns the values of the Link fields of the header section,
+// in whichever case their names are spelled when names aren't normalized.
+// PeekAll returns those of the trailer section with them: a response read
+// from the wire can have a Link in both.
+//
+// The returned values are valid until the next call of a Peek method.
+func (h *ResponseHeader) headerLinks() [][]byte {
+	h.mulHeader = h.mulHeader[:0]
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strLink) {
+			h.mulHeader = append(h.mulHeader, h.h[i].value)
+		}
+	}
+	return h.mulHeader
+}
+
 // PeekKeys return all header keys.
 //
 // The returned value is valid until the request is released,
