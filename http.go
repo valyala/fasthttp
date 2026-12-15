@@ -3351,6 +3351,14 @@ func (req *Request) writeBodyStream(w *bufio.Writer) error {
 		_ = req.closeBodyStream()
 		return err
 	}
+	bodyStream := req.bodyStream
+	if contentLength >= 0 && !req.Header.disableSpecialHeader && req.Header.chunksStreamForTrailers() {
+		// Chunked for the trailers, and still the declared length: a
+		// stream that ends short of it or goes on past it fails the write
+		// as it does the one with a Content-Length.
+		bodyStream = sizedBodyStream(bodyStream, contentLength)
+		contentLength = -1
+	}
 	if contentLength < 0 && !req.Header.disableSpecialHeader {
 		req.Header.SetContentLength(-1)
 	}
@@ -3358,7 +3366,7 @@ func (req *Request) writeBodyStream(w *bufio.Writer) error {
 	if err = req.writeHeader(w); err == nil {
 		if contentLength >= 0 {
 			err = writeBodyFixedSize(w, req.bodyStream, int64(contentLength), &req.bodyStreamWriter)
-		} else if err = writeBodyChunked(w, req.bodyStream); err == nil {
+		} else if err = writeBodyChunked(w, bodyStream); err == nil {
 			err = req.Header.writeTrailer(w)
 		}
 	}
@@ -3403,6 +3411,14 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 			}
 		}
 	}
+	bodyStream := resp.bodyStream
+	if contentLength >= 0 && sendBody && resp.Header.chunksStreamForTrailers() {
+		// Chunked for the trailers, and still the declared length: a
+		// stream that ends short of it or goes on past it fails the write
+		// as it does the one with a Content-Length.
+		bodyStream = sizedBodyStream(bodyStream, contentLength)
+		contentLength = -1
+	}
 	if contentLength >= 0 {
 		if err = resp.Header.Write(w); err == nil {
 			if resp.ImmediateHeaderFlush {
@@ -3420,7 +3436,7 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 			}
 			// Trailers frame the body, so a response without one has none.
 			if err == nil && sendBody {
-				if err = writeBodyChunked(w, resp.bodyStream); err == nil {
+				if err = writeBodyChunked(w, bodyStream); err == nil {
 					err = resp.Header.writeTrailer(w)
 				}
 			}

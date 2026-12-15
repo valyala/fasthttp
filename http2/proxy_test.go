@@ -188,3 +188,42 @@ func TestMultipartFormWithUnwritableBoundaryReachesTheHandlerAsItCame(t *testing
 		})
 	}
 }
+
+// A message received over HTTP/2 can have a declared length and trailers
+// both. Written as HTTP/1, as a proxy writes a request upstream or a response
+// back to its client, it keeps the trailers, also when its body is streamed:
+// chunked, since HTTP/1 has a trailer section after a chunked body only.
+func TestMessageReceivedWithTrailersIsWrittenWithThemAsHTTP1(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streamed=%v", streaming), func(t *testing.T) {
+			requests := make(chan string, 1)
+			testServer := newTestServer(t, &fasthttp.Server{
+				StreamRequestBody: streaming,
+				Handler: func(ctx *fasthttp.RequestCtx) {
+					requests <- ctx.Request.String()
+					_ = ctx.Response.Header.AddTrailer("X-Output")
+					ctx.Response.Header.Set("X-Output", "after")
+					ctx.SetBodyString("ok")
+				},
+			}, ServerConfig{})
+			client := newPriorKnowledgeHostClient(t, testServer.listener.Addr().String())
+			client.StreamResponseBody = streaming
+			var req fasthttp.Request
+			req.SetRequestURI(testServer.URL("/"))
+			req.Header.SetMethod(fasthttp.MethodPost)
+			req.SetBodyString("hi")
+			_ = req.Header.AddTrailer("X-Input")
+			req.Header.Set("X-Input", "before")
+			var resp fasthttp.Response
+			if err := client.DoTimeout(&req, &resp, 3*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			if got := <-requests; !strings.HasSuffix(got, "\r\n\r\n2\r\nhi\r\n0\r\nX-Input: before\r\n\r\n") {
+				t.Errorf("the request is written as %q, want its trailer after a chunked body", got)
+			}
+			if got := resp.String(); !strings.HasSuffix(got, "\r\n\r\n2\r\nok\r\n0\r\nX-Output: after\r\n\r\n") {
+				t.Errorf("the response is written as %q, want its trailer after a chunked body", got)
+			}
+		})
+	}
+}

@@ -3834,3 +3834,131 @@ func TestProtocolPreParseMultipartForm(t *testing.T) {
 		}
 	})
 }
+
+// A message of a multiplexed protocol can have a declared length and trailers
+// both. Its HTTP/1 serialization chunks a body stream for them, and the
+// length still holds for what the stream yields. A message that HTTP/1 read
+// or the application made is written with its length, as it always was.
+func TestStreamedMessageOfMultiplexedProtocolIsWrittenWithItsTrailers(t *testing.T) {
+	t.Parallel()
+	writeRequest := func(protocol, body string, size int) (string, error) {
+		var req Request
+		req.Header.SetMethod(MethodPost)
+		req.SetRequestURI("http://example.com/")
+		if protocol != "" {
+			req.Header.SetProtocol(protocol)
+		}
+		req.SetBodyStream(strings.NewReader(body), size)
+		_ = req.Header.AddTrailer("X-Sum")
+		req.Header.Set("X-Sum", "abc")
+		var wire bytes.Buffer
+		w := bufio.NewWriter(&wire)
+		err := req.Write(w)
+		_ = w.Flush()
+		return wire.String(), err
+	}
+	writeResponse := func(protocol, body string, size int) (string, error) {
+		var resp Response
+		if protocol != "" {
+			resp.Header.SetProtocol([]byte(protocol))
+		}
+		resp.SetBodyStream(strings.NewReader(body), size)
+		_ = resp.Header.AddTrailer("X-Sum")
+		resp.Header.Set("X-Sum", "abc")
+		var wire bytes.Buffer
+		w := bufio.NewWriter(&wire)
+		err := resp.Write(w)
+		_ = w.Flush()
+		return wire.String(), err
+	}
+	for name, write := range map[string]func(protocol, body string, size int) (string, error){
+		"request": writeRequest, "response": writeResponse,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			const chunked = "\r\n\r\n2\r\nhi\r\n0\r\nX-Sum: abc\r\n\r\n"
+			for _, protocol := range []string{"HTTP/2", "HTTP/3"} {
+				t.Run(protocol, func(t *testing.T) {
+					wire, err := write(protocol, "hi", 2)
+					if err != nil || !strings.HasSuffix(wire, chunked) || !strings.Contains(wire, "Transfer-Encoding: chunked\r\n") ||
+						strings.Contains(wire, "Content-Length") || !strings.Contains(wire, " HTTP/1.1\r\n") && !strings.HasPrefix(wire, "HTTP/1.1 ") {
+						t.Fatalf("a message with a 2-byte stream and a trailer is written as %q (%v), want it chunked as HTTP/1.1 with the trailer after it",
+							wire, err)
+					}
+					for _, body := range []string{"h", "hi!"} {
+						if wire, err := write(protocol, body, 2); err == nil {
+							t.Fatalf("a message that declares 2 bytes and has %d is written as %q without an error", len(body), wire)
+						}
+					}
+				})
+			}
+			for name, protocol := range map[string]string{"made by the application": "", "HTTP/1.1": "HTTP/1.1"} {
+				t.Run(name, func(t *testing.T) {
+					wire, err := write(protocol, "hi", 2)
+					if err != nil || !strings.HasSuffix(wire, "\r\n\r\nhi") || !strings.Contains(wire, "Content-Length: 2\r\n") ||
+						strings.Contains(wire, "Transfer-Encoding") {
+						t.Fatalf("a message with a 2-byte stream and a trailer is written as %q (%v), want it with its length as before", wire, err)
+					}
+				})
+			}
+		})
+	}
+	t.Run("response without a body", func(t *testing.T) {
+		t.Parallel()
+		var resp Response
+		resp.Header.SetProtocol([]byte("HTTP/2"))
+		resp.SkipBody = true
+		resp.SetBodyStream(strings.NewReader("hi"), 2)
+		_ = resp.Header.AddTrailer("X-Sum")
+		var wire bytes.Buffer
+		w := bufio.NewWriter(&wire)
+		err := resp.Write(w)
+		_ = w.Flush()
+		if got := wire.String(); err != nil || !strings.Contains(got, "Content-Length: 2\r\n") || !strings.HasSuffix(got, "\r\n\r\n") ||
+			strings.Contains(got, "Transfer-Encoding") {
+			t.Fatalf("a response whose body is skipped is written as %q (%v), want its header with the length", got, err)
+		}
+	})
+}
+
+// An HTTP/1.1 client gets the trailers of a response that is relayed from a
+// multiplexed protocol, after a chunked body. An HTTP/1.0 client can't read
+// one, and gets the body with its length.
+func TestServerRelaysTrailersOfMultiplexedResponseByClientVersion(t *testing.T) {
+	t.Parallel()
+	for _, streamed := range []bool{false, true} {
+		name := "buffered"
+		if streamed {
+			name = "streamed"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := &Server{Handler: func(ctx *RequestCtx) {
+				// As a response an HTTP/2 client filled in arrives.
+				ctx.Response.Header.SetProtocol([]byte("HTTP/2"))
+				_ = ctx.Response.Header.AddTrailer("X-Sum")
+				ctx.Response.Header.Set("X-Sum", "abc")
+				if streamed {
+					ctx.Response.SetBodyStream(strings.NewReader("hi"), 2)
+				} else {
+					ctx.Response.SetBodyString("hi")
+				}
+			}}
+			serve := func(version string) string {
+				rw := &readWriter{}
+				rw.r.WriteString("GET / " + version + "\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+				if err := s.ServeConn(rw); err != nil {
+					t.Fatalf("ServeConn() error: %v", err)
+				}
+				return rw.w.String()
+			}
+			if got := serve("HTTP/1.1"); !strings.HasSuffix(got, "\r\n\r\n2\r\nhi\r\n0\r\nX-Sum: abc\r\n\r\n") {
+				t.Errorf("an HTTP/1.1 client gets %q, want a chunked body with the trailer after it", got)
+			}
+			if got := serve("HTTP/1.0"); !strings.HasSuffix(got, "\r\n\r\nhi") || !strings.Contains(got, "Content-Length: 2\r\n") ||
+				strings.Contains(got, "Transfer-Encoding") {
+				t.Errorf("an HTTP/1.0 client gets %q, want the body with its length", got)
+			}
+		})
+	}
+}

@@ -1580,6 +1580,16 @@ func (h *header) wireIsHTTP11() bool {
 	return !h.noHTTP11 || isMultiplexedProtocol(h.protocol)
 }
 
+// chunksStreamForTrailers reports whether an HTTP/1 serialization chunks the
+// message's body stream although its length is known. A message of a
+// multiplexed protocol can have a declared length and trailers both, and
+// HTTP/1 has a trailer section after a chunked body only: written with its
+// length, the message would announce trailers and leave them out. A message
+// that HTTP/1 read or the application made is written with its length.
+func (h *header) chunksStreamForTrailers() bool {
+	return len(h.trailer) > 0 && isMultiplexedProtocol(h.protocol)
+}
+
 // lazyStreamReader is NewStreamReader for a protocol stream's response body:
 // sw starts on the first Read, or in release when the body is never read, so
 // it runs after the handler and never while the header block is encoded. It

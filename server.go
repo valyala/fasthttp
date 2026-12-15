@@ -3372,8 +3372,14 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolSe
 		}
 		if !isHTTP11 {
 			// HTTP/1.0 clients can't read chunked encoding, so let
-			// Response.Write keep Content-Length framing for them.
+			// Response.Write keep Content-Length framing for them. A
+			// response relayed from a multiplexed protocol is no longer
+			// that protocol's here, which would have it written with
+			// HTTP/1.1's framing.
 			ctx.Response.Header.noHTTP11 = true
+			if isMultiplexedProtocol(ctx.Response.Header.protocol) {
+				ctx.Response.Header.protocol = ctx.Response.Header.protocol[:0]
+			}
 		}
 
 		if serverNameLine != nil && !ctx.Response.Header.hasServer() {
