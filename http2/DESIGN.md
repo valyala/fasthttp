@@ -159,7 +159,9 @@ A `Host` may be spelled differently from the `:authority` it comes with, in
 case or by the port that is the scheme's default; one that names another
 host or port makes the request malformed. The client checks a request's
 method, scheme and path as the server checks the ones it receives, and
-sends none it would refuse itself. A final response's status has three
+sends none it would refuse itself. An `OPTIONS *` goes out with its asterisk
+under `DisablePathNormalizing`, as over HTTP/1: the URI's normalizer makes
+`/%2A` of it otherwise. A final response's status has three
 digits and isn't informational, or its stream fails with `INTERNAL_ERROR`
 before a field is encoded.
 With `DisableHeaderNamesNormalizing`, ordinary request fields are stored under
