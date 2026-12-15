@@ -2588,6 +2588,12 @@ func (resp *Response) brotliBodyInline(level int, inline bool) {
 		return
 	}
 
+	if resp.Header.StatusCode() == StatusPartialContent {
+		// The body is the range of the uncompressed body that
+		// Content-Range gives. Do not compress it.
+		return
+	}
+
 	if !resp.Header.isCompressibleContentType() {
 		// The content-type cannot be compressed.
 		return
@@ -2635,6 +2641,12 @@ func (resp *Response) gzipBodyInline(level int, inline bool) {
 	if len(resp.Header.ContentEncoding()) > 0 {
 		// It looks like the body is already compressed.
 		// Do not compress it again.
+		return
+	}
+
+	if resp.Header.StatusCode() == StatusPartialContent {
+		// The body is the range of the uncompressed body that
+		// Content-Range gives. Do not compress it.
 		return
 	}
 
@@ -2687,6 +2699,12 @@ func (resp *Response) deflateBodyInline(level int, inline bool) {
 		return
 	}
 
+	if resp.Header.StatusCode() == StatusPartialContent {
+		// The body is the range of the uncompressed body that
+		// Content-Range gives. Do not compress it.
+		return
+	}
+
 	if !resp.Header.isCompressibleContentType() {
 		// The content-type cannot be compressed.
 		return
@@ -2725,6 +2743,10 @@ func (resp *Response) deflateBodyInline(level int, inline bool) {
 
 func (resp *Response) zstdBody(level int) {
 	if len(resp.Header.ContentEncoding()) > 0 {
+		return
+	}
+
+	if resp.Header.StatusCode() == StatusPartialContent {
 		return
 	}
 
