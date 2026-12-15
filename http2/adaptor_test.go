@@ -223,3 +223,27 @@ func TestTrailerDeclaredByTheBodyWriterEndsTheStream(t *testing.T) {
 		t.Fatalf("trailer X-Result = %q, want the writer's: \"complete\"", got)
 	}
 }
+
+// A stream has no connection of its own to set a deadline on. The adaptor
+// reports that as net/http does, with the error http.ResponseController's
+// callers look for, like the Hijack it can't do either.
+func TestAdaptedDeadlinesAreNotSupportedOverHTTP2(t *testing.T) {
+	results := make(chan [2]error, 1)
+	handler := fasthttpadaptor.NewFastHTTPHandlerFunc(func(w stdhttp.ResponseWriter, _ *stdhttp.Request) {
+		controller := stdhttp.NewResponseController(w)
+		results <- [2]error{
+			controller.SetReadDeadline(time.Now().Add(time.Minute)),
+			controller.SetWriteDeadline(time.Now().Add(time.Minute)),
+		}
+	})
+	testServer := newTestServer(t, &fasthttp.Server{Handler: handler}, ServerConfig{})
+	resp, err := testServer.client.Get(testServer.URL("/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	got := <-results
+	if !errors.Is(got[0], stdhttp.ErrNotSupported) || !errors.Is(got[1], stdhttp.ErrNotSupported) {
+		t.Fatalf("SetReadDeadline() = %v, SetWriteDeadline() = %v; want http.ErrNotSupported from both", got[0], got[1])
+	}
+}
