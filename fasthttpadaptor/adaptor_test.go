@@ -1041,6 +1041,183 @@ func TestHandlerStreamClientDisconnect(t *testing.T) {
 	}
 }
 
+// A response without a body is done as soon as its header is flushed, and the
+// server goes on to the next request of the connection in the same RequestCtx
+// while the handler of the first one is still running. What that handler
+// reads of its request stays its own: the body, and the values of its context.
+func TestHandlerRequestOutlivesFlushedResponse(t *testing.T) {
+	t.Parallel()
+
+	flushed := make(chan struct{})
+	secondRunning := make(chan struct{})
+	firstDone := make(chan struct{})
+	type seen struct {
+		body  string
+		value any
+		err   error
+	}
+	first := make(chan seen, 1)
+	adapted := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/first" {
+			close(secondRunning)
+			<-firstDone
+			return
+		}
+		defer close(firstDone)
+		// Part of the body is read before the response is flushed, the
+		// rest after it.
+		var head [1]byte
+		_, err := io.ReadFull(r.Body, head[:])
+		w.WriteHeader(http.StatusNoContent)
+		w.(http.Flusher).Flush() //nolint:forcetypeassert
+		close(flushed)
+		<-secondRunning
+		rest, restErr := io.ReadAll(r.Body)
+		first <- seen{
+			body:  string(head[:]) + string(rest),
+			value: r.Context().Value("path"),
+			err:   errors.Join(err, restErr),
+		}
+	})
+	s := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetUserValue("path", string(ctx.Path()))
+		adapted(ctx)
+	}}
+	ln := fasthttputil.NewInmemoryListener()
+	go s.Serve(ln) //nolint:errcheck
+	defer ln.Close()
+
+	c, err := ln.Dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	br := bufio.NewReader(c)
+	if _, err := c.Write([]byte("POST /first HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\none")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-flushed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Flush didn't return")
+	}
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("reading the first response: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("first status = %d, want 204", resp.StatusCode)
+	}
+	if _, err := c.Write([]byte("POST /second HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\ntwo")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-first:
+		if got.err != nil || got.body != "one" || got.value != "/first" {
+			t.Fatalf("with the next request being served, the first handler read the body %q (%v) and the context value %v; want its own: \"one\" and \"/first\"",
+				got.body, got.err, got.value)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first handler didn't read its request")
+	}
+	resp, err = http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("reading the second response: %v", err)
+	}
+	_ = resp.Body.Close()
+}
+
+// A client that goes away ends a flushed response too, and with it the
+// request as far as the server is concerned. The handler still gets the
+// values of its context until it returns.
+func TestHandlerContextValuesOutliveClientDisconnect(t *testing.T) {
+	t.Parallel()
+
+	flushed := make(chan struct{})
+	served := make(chan struct{})
+	type seen struct {
+		body  string
+		value any
+	}
+	got := make(chan seen, 1)
+	adapted := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("chunk"))
+		w.(http.Flusher).Flush() //nolint:forcetypeassert
+		close(flushed)
+		<-served
+		body, _ := io.ReadAll(r.Body)
+		got <- seen{body: string(body), value: r.Context().Value("path")}
+	})
+	s := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetUserValue("path", string(ctx.Path()))
+		adapted(ctx)
+	}}
+	client, server := net.Pipe()
+	go func() {
+		_ = s.ServeConn(server)
+		close(served)
+	}()
+	if _, err := client.Write([]byte("POST /first HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\none")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-flushed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Flush didn't return")
+	}
+	_ = client.Close()
+	select {
+	case seen := <-got:
+		if seen.body != "one" || seen.value != "/first" {
+			t.Fatalf("with its client gone, the handler read the body %q and the context value %v; want \"one\" and \"/first\"", seen.body, seen.value)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler didn't read its request")
+	}
+}
+
+// After Hijack the server recycles the RequestCtx, and the buffer its request
+// body is in, while the handler has the connection. The outer handler writing
+// another body into that buffer stands for the request that is read into it
+// next.
+func TestHandlerRequestBodyOutlivesHijack(t *testing.T) {
+	t.Parallel()
+
+	rewritten := make(chan struct{})
+	got := make(chan string, 1)
+	adapted := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			got <- err.Error()
+			return
+		}
+		defer conn.Close()
+		<-rewritten
+		body, _ := io.ReadAll(r.Body)
+		got <- string(body)
+	})
+	s := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		adapted(ctx)
+		ctx.Request.SetBodyString("two")
+		close(rewritten)
+	}}
+	client, server := net.Pipe()
+	defer client.Close()
+	go s.ServeConn(server) //nolint:errcheck
+	if _, err := client.Write([]byte("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\none")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case body := <-got:
+		if body != "one" {
+			t.Fatalf("after Hijack the handler read the body %q, want its own: \"one\"", body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler didn't read its request")
+	}
+}
+
 // A HEAD response discards the stream while CompressHandler's goroutine may
 // still be reading it; the pre-flush buffer must not be recycled under it.
 func TestHandlerFlushedHeadWithCompression(t *testing.T) {

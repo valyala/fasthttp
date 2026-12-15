@@ -4,6 +4,7 @@ package fasthttpadaptor
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -70,19 +71,28 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 // Ownership of values implementing io.Closer moves to ServeHTTP. They are
 // removed from the fasthttp request and closed when ServeHTTP returns.
 //
+// A handler can keep running after Flush or Hijack while the server is done
+// with the RequestCtx and reuses it: a flushed response without a body, or
+// one whose client went away, isn't read to its end. From Flush or Hijack on
+// the handler reads the rest of its request body from a copy, and after
+// Flush Value returns the user values the RequestCtx had then.
+//
 // So it is advisable using this function only for quick net/http -> fasthttp
 // switching. Then manually convert net/http handlers to fasthttp handlers
 // according to https://github.com/valyala/fasthttp#switching-from-nethttp-to-fasthttp .
 func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
 		var r http.Request
-		if err := ConvertRequest(ctx, &r, true); err != nil {
+		body, err := convertRequest(ctx, &r, true)
+		if err != nil {
 			ctx.Logger().Printf("cannot parse requestURI %q: %v", r.RequestURI, err)
 			ctx.Error("Internal Server Error", fasthttp.StatusInternalServerError)
 			return
 		}
 
 		w := acquireWriter(ctx)
+		w.body.data = body
+		r.Body = &w.body
 		// Serve the net/http handler concurrently so we can react to Flush/Hijack.
 		go func() {
 			req := r.WithContext(&w.requestContext)
@@ -238,6 +248,14 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			// body the server skips, flush them alone.
 			ctx.Response.ImmediateHeaderFlush = len(w.stream.pre) == 0 || bodySkipped(ctx)
 
+			// The server has the response from here on, and can be done
+			// with it and with the RequestCtx before ServeHTTP returns: a
+			// response without a body isn't read to its end, nor is one
+			// whose client is gone. What the handler still reads of the
+			// request is made its own first.
+			w.body.detach()
+			w.requestContext.snapshot(ctx)
+
 			// Signal the writer that streaming is ready so Flush() can return.
 			close(w.streamReady)
 
@@ -365,7 +383,9 @@ const (
 // RequestCtxKey is a context key. It can be used in net/http handlers adapted
 // by NewFastHTTPHandler with Context.Value to access the *fasthttp.RequestCtx
 // the request is served on, until the request is hijacked. The server may
-// reuse the RequestCtx from then on, so Value returns nil instead.
+// reuse the RequestCtx from then on, so Value returns nil instead. After
+// Flush the RequestCtx is still returned, and is the request's only for as
+// long as the server sends the response.
 var RequestCtxKey = &contextKey{"fasthttp-request-ctx"}
 
 // contextKey is a value for use with context.WithValue. It's used as
@@ -382,6 +402,10 @@ type handlerContext struct {
 
 	mu       sync.RWMutex
 	detached *fasthttp.RequestCtx
+	// flushed is set once the response is flushed, with the user values the
+	// RequestCtx had then in values, nil for none.
+	flushed bool
+	values  *fasthttp.RequestCtx
 }
 
 func (c *handlerContext) Value(key any) any {
@@ -394,7 +418,29 @@ func (c *handlerContext) Value(key any) any {
 		// The RequestCtx the writer was acquired with.
 		return c.Context
 	}
+	if c.flushed {
+		if c.values == nil {
+			return nil
+		}
+		return c.values.Value(key)
+	}
 	return c.Context.Value(key)
+}
+
+// snapshot keeps the user values of ctx for a handler that flushed its
+// response. The server may reuse ctx before the handler returns, and a
+// lookup in it would then find the values of another request.
+func (c *handlerContext) snapshot(ctx *fasthttp.RequestCtx) {
+	var values *fasthttp.RequestCtx
+	ctx.VisitUserValuesAll(func(key, value any) {
+		if values == nil {
+			values = new(fasthttp.RequestCtx)
+		}
+		values.SetUserValue(key, value)
+	})
+	c.mu.Lock()
+	c.flushed, c.values = true, values
+	c.mu.Unlock()
 }
 
 func (c *handlerContext) detach(ctx *fasthttp.RequestCtx) {
@@ -412,10 +458,47 @@ func (c *handlerContext) detach(ctx *fasthttp.RequestCtx) {
 	c.detached = values
 }
 
+// requestBody is the body an adapted handler reads. It starts out as the
+// bytes the RequestCtx holds, which the server reuses for the next request
+// once it is done with this one. After Flush or Hijack that can be while
+// ServeHTTP is still running, so what is left to read is copied then.
+type requestBody struct {
+	mu   sync.Mutex
+	data []byte
+}
+
+func (b *requestBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data)
+	b.data = b.data[n:]
+	return n, nil
+}
+
+func (b *requestBody) Close() error {
+	return nil
+}
+
+// detach stops the body from referring to the RequestCtx. A Read that is in
+// progress finishes first.
+func (b *requestBody) detach() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.data) == 0 {
+		b.data = nil
+		return
+	}
+	b.data = bytes.Clone(b.data)
+}
+
 // Writer implements http.ResponseWriter + http.Flusher + http.Hijacker +
 // SetReadDeadline/SetWriteDeadline (for http.ResponseController) for the adaptor.
 type writer struct {
 	requestContext handlerContext
+	body           requestBody
 	ctx            *fasthttp.RequestCtx
 	h              http.Header
 	statusCode     atomic.Int64
@@ -592,6 +675,7 @@ func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		}
 	}
 
+	w.body.detach()
 	w.requestContext.detach(w.ctx)
 	select {
 	case w.modeCh <- modeHijacked:
