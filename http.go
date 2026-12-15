@@ -2466,9 +2466,11 @@ func (req *Request) writeHeader(w *bufio.Writer) error {
 
 func (req *Request) writeHeaderWithBasicAuth(w *bufio.Writer) error {
 	h := &req.Header
+	// A field counts whatever the case of its name, which is the caller's
+	// when the header doesn't normalize names.
 	first, repeated := -1, false
 	for i := range h.h {
-		if !bytes.Equal(h.h[i].key, strAuthorization) {
+		if !caseInsensitiveCompare(h.h[i].key, strAuthorization) {
 			continue
 		}
 		if first >= 0 {
@@ -2495,7 +2497,7 @@ func (req *Request) writeHeaderWithBasicAuth(w *bufio.Writer) error {
 		defer func() { h.h = all }()
 		h.h = append(make([]argsKV, 0, len(all)), all[:first+1]...)
 		for i := first + 1; i < len(all); i++ {
-			if !bytes.Equal(all[i].key, strAuthorization) {
+			if !caseInsensitiveCompare(all[i].key, strAuthorization) {
 				h.h = append(h.h, all[i])
 			}
 		}

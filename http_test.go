@@ -3275,6 +3275,53 @@ func TestRequestWriteURLAuthKeepsAuthorization(t *testing.T) {
 	}
 }
 
+// With header name normalization disabled an Authorization field keeps the
+// case its caller gave it, and is the request's Authorization all the same:
+// the URL's credentials don't add a second field next to it.
+func TestRequestWriteURLAuthWithoutNormalizing(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		fields [][2]string
+		want   []string
+	}{
+		{"a field of another case", [][2]string{{"authorization", "Bearer token"}}, []string{"authorization: Bearer token"}},
+		{"an empty field of another case", [][2]string{{"authorization", ""}}, []string{"authorization: Basic dXNlcjpwYXNz"}},
+		{
+			"an empty field, then one of another case",
+			[][2]string{{"AUTHORIZATION", ""}, {"authorization", "Bearer token"}},
+			[]string{"AUTHORIZATION: Basic dXNlcjpwYXNz"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req Request
+			req.Header.DisableNormalizing()
+			req.SetRequestURI("http://user:pass@example.com/foo")
+			for _, field := range tc.fields {
+				req.Header.Add(field[0], field[1])
+			}
+			var w bytes.Buffer
+			bw := bufio.NewWriter(&w)
+			if err := req.Write(bw); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if err := bw.Flush(); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var got []string
+			for line := range strings.SplitSeq(w.String(), "\r\n") {
+				if name, _, ok := strings.Cut(line, ":"); ok && strings.EqualFold(name, HeaderAuthorization) {
+					got = append(got, line)
+				}
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("the request was written with %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRequestWriteConnectTargetAfterURIAccess(t *testing.T) {
 	t.Parallel()
 
