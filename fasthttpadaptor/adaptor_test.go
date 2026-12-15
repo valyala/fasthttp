@@ -3011,3 +3011,47 @@ func TestHandlerLateNilContentTypeIsIgnored(t *testing.T) {
 		}
 	}
 }
+
+// A []byte user value can be a part of the request, here its body. After
+// Hijack the server goes on with the RequestCtx, and the handler's context
+// has a copy of the value, as it has after Flush.
+func TestHandlerContextBytesOutliveHijack(t *testing.T) {
+	rewritten := make(chan struct{})
+	got := make(chan [2]string, 1)
+	adapted := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		<-rewritten
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		v, _ := r.Context().Value("body").([]byte)
+		got <- [2]string{string(body), string(v)}
+	})
+	s := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetUserValue("body", ctx.PostBody())
+		adapted(ctx)
+		ctx.Request.SetBodyString("two")
+		close(rewritten)
+	}}
+	client, server := net.Pipe()
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+	go func() { _ = s.ServeConn(server) }()
+	if _, err := io.WriteString(client, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\none"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case seen := <-got:
+		if seen != [2]string{"one", "one"} {
+			t.Fatalf("after Hijack the handler read the body %q and the []byte context value %q, want its own: \"one\" twice", seen[0], seen[1])
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler did not resume")
+	}
+}
