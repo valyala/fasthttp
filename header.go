@@ -3763,7 +3763,11 @@ func (h *RequestHeader) AppendBytes(dst []byte) []byte {
 
 	host := h.Host()
 	if len(host) > 0 && !h.disableSpecialHeader {
-		dst = appendHeaderLine(dst, strHost, host)
+		if host[0] == '[' {
+			dst = appendIPv6HostHeaderLine(dst, host)
+		} else {
+			dst = appendHeaderLine(dst, strHost, host)
+		}
 	}
 
 	contentType := h.ContentType()
@@ -3807,6 +3811,26 @@ func appendHeaderLine(dst, key, value []byte) []byte {
 	dst = append(dst, key...)
 	dst = append(dst, ':', ' ')
 	dst = append(dst, value...)
+	return append(dst, '\r', '\n')
+}
+
+// appendIPv6HostHeaderLine appends the Host header line for a host in
+// brackets, leaving out the zone of the IPv6 literal: "[fe80::1%en0]:8080"
+// is written as "[fe80::1]:8080". The zone names an interface of the sending
+// host and must not be sent (RFC 9844 section 6); net/http leaves it out too.
+// The header keeps it, so the request can still be sent again to the same
+// address.
+func appendIPv6HostHeaderLine(dst, host []byte) []byte {
+	// The zone may hold an escaped ']', so the closing bracket is the last one.
+	end := bytes.LastIndexByte(host, ']')
+	zi := bytes.IndexByte(host, '%')
+	if zi < 0 || zi > end {
+		return appendHeaderLine(dst, strHost, host)
+	}
+	dst = append(dst, strHost...)
+	dst = append(dst, ':', ' ')
+	dst = append(dst, host[:zi]...)
+	dst = append(dst, host[end:]...)
 	return append(dst, '\r', '\n')
 }
 
