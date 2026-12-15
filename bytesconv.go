@@ -297,6 +297,9 @@ func AppendUint(dst []byte, n int) []byte {
 // int on the current platform.
 func ParseUint(buf []byte) (int, error) {
 	v, n, err := parseUintBuf(buf)
+	if err != nil {
+		return -1, err
+	}
 	if n != len(buf) {
 		return -1, errUnexpectedTrailingChar
 	}

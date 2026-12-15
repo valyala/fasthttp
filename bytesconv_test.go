@@ -779,3 +779,24 @@ func TestLowercaseBytesMatchesTable(t *testing.T) {
 		}
 	}
 }
+
+func TestParseUintErrorKind(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		in  string
+		err error
+	}{
+		{"", errEmptyInt},
+		{"foobar234", errUnexpectedFirstChar},
+		{"-123", errUnexpectedFirstChar},
+		{"123w", errUnexpectedTrailingChar},
+		{"12345678901234567890", errTooLongInt},
+		{"1234567890123456789012", errTooLongInt},
+	} {
+		n, err := ParseUint([]byte(tc.in))
+		if n != -1 || !errors.Is(err, tc.err) {
+			t.Fatalf("ParseUint(%q) = %d, %v; want -1, %v", tc.in, n, err, tc.err)
+		}
+	}
+}
