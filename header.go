@@ -769,9 +769,13 @@ func (h *ResponseHeader) SetTrailerBytes(trailer []byte) error {
 	// The default line keeps its place in the header section: no trailer
 	// value returns over it.
 	h.upfrontServer()
-	dates := h.dateFields()
+	var key [len(HeaderDate)]byte
+	var value [dateValueScratch]byte
+	date, dateValue, returns := h.returningDate(trailer, false, key[:0], value[:0])
 	err := h.setTrailerBytes(trailer, h.dedicatedServer())
-	h.setReturnedDate(dates)
+	if returns {
+		h.setDateField(date, dateValue)
+	}
 	return err
 }
 
@@ -799,6 +803,29 @@ type dedicated struct {
 	key   []byte
 	value *[]byte
 	set   *bool
+}
+
+// trailerListHas reports whether trailer, a Trailer field value, names key as
+// setTrailerBytes reads the names: the valid ones, normalized. trailer may
+// alias bufV, so only bufK serves as scratch here.
+func (h *header) trailerListHas(trailer, key []byte) bool {
+	for list, i := trailer, -1; i+1 < len(list); {
+		list = list[i+1:]
+		i = bytes.IndexByte(list, ',')
+		if i < 0 {
+			i = len(list)
+		}
+		name := trim(list[:i])
+		if !isValidTrailerKey(name) || isBadTrailer(name) {
+			continue
+		}
+		h.bufK = append(h.bufK[:0], name...)
+		normalizeHeaderKeyValidated(h.bufK, h.disableNormalizing)
+		if bytes.Equal(h.bufK, key) {
+			return true
+		}
+	}
+	return false
 }
 
 // setTrailerBytes replaces the announced set. Local values of dropped names return
@@ -2217,11 +2244,7 @@ func (h *ResponseHeader) del(key []byte) {
 	case HeaderConnection:
 		h.connectionClose = false
 	case HeaderTrailer:
-		h.upfrontServer()
-		h.restoreTrailer(h.dedicatedServer())
-		dates := h.dateFields()
-		h.unannounceTrailers()
-		h.setReturnedDate(dates)
+		h.delTrailer()
 	}
 	h.h = delAllArgs(h.h, b2s(key))
 	h.trailerH = delAllArgs(h.trailerH, b2s(key))
@@ -2293,34 +2316,50 @@ func (h *ResponseHeader) setDateField(key, value []byte) {
 	}
 }
 
-// dateFields returns the number of Date fields in the header section.
-func (h *ResponseHeader) dateFields() int {
-	n := 0
-	for i := range h.h {
-		if caseInsensitiveCompare(h.h[i].key, strDate) {
-			n++
-		}
+// delTrailer withdraws every trailer announcement: the values of the trailer
+// section return to the header section.
+func (h *ResponseHeader) delTrailer() {
+	h.upfrontServer()
+	h.restoreTrailer(h.dedicatedServer())
+	var key [len(HeaderDate)]byte
+	var value [dateValueScratch]byte
+	date, dateValue, returns := h.returningDate(nil, true, key[:0], value[:0])
+	h.unannounceTrailers()
+	if returns {
+		h.setDateField(date, dateValue)
 	}
-	return n
 }
 
-// setReturnedDate sets the Date that came back from the trailer section when
-// its announcement was dropped, given the number of Date fields the header
-// section held before. Values come back behind the fields that were there, as
-// Add would have put them, and Add replaces the Date: the last one that came
-// back is the header's Date.
-func (h *ResponseHeader) setReturnedDate(before int) {
-	n, last := 0, -1
-	for i := range h.h {
-		if caseInsensitiveCompare(h.h[i].key, strDate) {
-			n++
-			last = i
+// dateValueScratch is room for the value of a Date that returns from the
+// trailer section: an HTTP date is 29 bytes.
+const dateValueScratch = 48
+
+// returningDate finds the Date that returns from the trailer section to the
+// header section when trailer announcements are withdrawn: all of them, or
+// the ones that trailer, the Trailer value that replaces them, no longer
+// names. Values come back as Add would have put them into the header
+// section, and Add replaces the Date, so the Date that returns is the last
+// one the trailer section holds under a name that goes, in the order the
+// section holds them, which is the order they were added in. Whoever
+// withdraws the announcements sets it with setDateField once the values are
+// back, whichever order they came back in.
+//
+// The field is appended to key and value, since the trailer section is
+// rewritten before it is set. returns is false if no Date comes back, which
+// is known without a look at the header section.
+func (h *ResponseHeader) returningDate(trailer []byte, all bool, key, value []byte) (date, dateValue []byte, returns bool) {
+	for i := len(h.trailerH) - 1; i >= 0; i-- {
+		kv := &h.trailerH[i]
+		if kv.receivedTrailer || !caseInsensitiveCompare(kv.key, strDate) {
+			continue
 		}
+		if !all && h.trailerListHas(trailer, kv.key) {
+			// Still announced: the value stays where it is.
+			continue
+		}
+		return append(key, kv.key...), append(value, kv.value...), true
 	}
-	if n > before && n > 1 {
-		// The field that is rewritten is in front of the one it is given.
-		h.setDateField(h.h[last].key, h.h[last].value)
-	}
+	return nil, nil, false
 }
 
 // setSpecialHeader handles special headers and return true when a header is processed.

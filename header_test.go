@@ -7146,3 +7146,83 @@ func TestResponseHeaderDateReturnsFromTrailerOnce(t *testing.T) {
 		}
 	}
 }
+
+// Which Date returns doesn't depend on how its announcement is withdrawn, nor
+// on how many Date fields the header section has before and after: it is the
+// last one the trailer section holds under a name that goes, in the order
+// the values were added in.
+func TestResponseHeaderDateReturningFromTrailerIsTheLastAdded(t *testing.T) {
+	t.Parallel()
+
+	dates := func(h *ResponseHeader) []string {
+		var lines []string
+		for line := range strings.SplitSeq(h.String(), "\r\n") {
+			if len(line) > 5 && strings.EqualFold(line[:5], "date:") {
+				lines = append(lines, line)
+			}
+		}
+		return lines
+	}
+	for _, drop := range []string{"Del", "SetTrailer"} {
+		t.Run("two spellings, withdrawn by "+drop, func(t *testing.T) {
+			t.Parallel()
+
+			var h ResponseHeader
+			h.DisableNormalizing()
+			h.noDefaultDate = true
+			if err := h.AddTrailer("Date, date"); err != nil {
+				t.Fatal(err)
+			}
+			h.Add("date", "first")
+			h.Add("Date", "last")
+			if drop == "Del" {
+				h.Del(HeaderTrailer)
+			} else if err := h.SetTrailer("X-Other"); err != nil {
+				t.Fatal(err)
+			}
+			if got := dates(&h); len(got) != 1 || got[0] != "Date: last" {
+				t.Fatalf("the header is written with %q, want the Date that was added last", got)
+			}
+		})
+	}
+	// As many Date fields leave the header section for the trailer section
+	// as return from it.
+	t.Run("an announcement replaced by another spelling", func(t *testing.T) {
+		t.Parallel()
+
+		var h ResponseHeader
+		h.DisableNormalizing()
+		h.noDefaultDate = true
+		const wire = "HTTP/1.1 200 OK\r\nDate: older\r\nDate: old\r\nTrailer: date\r\nTransfer-Encoding: chunked\r\n\r\n"
+		if err := h.Read(bufio.NewReader(strings.NewReader(wire))); err != nil {
+			t.Fatal(err)
+		}
+		h.Add("date", "first")
+		h.Add("date", "last")
+		if err := h.SetTrailer("Date"); err != nil {
+			t.Fatal(err)
+		}
+		if got := dates(&h); len(got) != 1 || got[0] != "date: last" {
+			t.Fatalf("the header is written with %q, want the date that was added last", got)
+		}
+	})
+	// A Date whose announcement stays is a trailer still, and the header's
+	// Date is left alone.
+	t.Run("an announcement that stays", func(t *testing.T) {
+		t.Parallel()
+
+		var h ResponseHeader
+		h.noDefaultDate = true
+		h.Set(HeaderDate, "upfront")
+		if err := h.AddTrailer("X-Sum"); err != nil {
+			t.Fatal(err)
+		}
+		h.Set("X-Sum", "1")
+		if err := h.SetTrailer("X-Sum, X-More"); err != nil {
+			t.Fatal(err)
+		}
+		if got := dates(&h); len(got) != 1 || got[0] != "Date: upfront" {
+			t.Fatalf("the header is written with %q, want its own Date", got)
+		}
+	})
+}
