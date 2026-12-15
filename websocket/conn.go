@@ -232,8 +232,10 @@ func (c *Conn) closeWith(err error) {
 	c.rdWatch.stopWatch()
 	c.wrWatch.stopWatch()
 	// A hijacked conn's Close is a no-op until the handler returns, unless
-	// the connection is counted for MaxConnsPerIP: the deadline unblocks
-	// reads and writes meanwhile, and a socket in sight is closed at once.
+	// the Server has KeepHijackedConns set or counts the connection for
+	// MaxConnsPerIP: with either, it closes the connection at once. The
+	// deadline unblocks reads and writes without them, and a socket in sight
+	// is closed at once.
 	_ = c.nc.SetDeadline(aLongTimeAgo)
 	if c.vw != nil {
 		_ = c.vw.Close()

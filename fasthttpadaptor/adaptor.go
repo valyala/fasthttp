@@ -248,7 +248,9 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		case modeAborted:
 			releaseWriter(w)
 			// Hijacking skips the response write and leaves teardown to the
-			// server; the callback's Close only acts under KeepHijackedConns.
+			// server; the callback's Close only acts under KeepHijackedConns,
+			// and on a connection counted for MaxConnsPerIP, which it closes
+			// and whose place under that limit it gives back.
 			ctx.HijackSetNoResponse(true)
 			ctx.Hijack(func(c net.Conn) { _ = c.Close() })
 
