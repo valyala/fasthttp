@@ -538,6 +538,41 @@ func releaseRequestBodyChunk(chunk *requestBodyChunk) {
 	}
 }
 
+// responseState follows the server's side of the stream. The pump and
+// the handler can both outlive it.
+type responseState uint8
+
+const (
+	// Informational responses leave the final response pending.
+	responsePending responseState = iota
+	// The final headers went out. A pump or StreamHandler supplies DATA.
+	responseStreaming
+	// The producer is done. The flush still owes END_STREAM.
+	responseEnding
+	// From here on the server sends no more DATA.
+	responseEnded
+	// A reset can leave a push in the stream table while its handler
+	// returns. Frames on it still have to be checked against whether its
+	// response headers had taken it out of the reserved state.
+	responseResetBeforeHeaders
+	responseResetAfterHeaders
+)
+
+// responsePumpState follows the pump until the owner hears it returned.
+// A reset stops its output at once, but its Read may still be blocked.
+type responsePumpState uint8
+
+const (
+	pumpIdle responsePumpState = iota
+	pumpRunning
+	pumpStopping
+	pumpDone
+)
+
+func (p responsePumpState) active() bool {
+	return p == pumpRunning || p == pumpStopping
+}
+
 type serverStream struct {
 	streamFlowState
 
@@ -561,9 +596,8 @@ type serverStream struct {
 	expectedBody   int64
 	unconsumedFlow int64
 
-	remoteClosed bool
-	localClosed  bool
-	isReset      bool
+	remoteClosed  bool
+	responseState responseState
 	// wireClosed marks the stream closed in both directions on the wire; it
 	// then no longer counts toward SETTINGS_MAX_CONCURRENT_STREAMS.
 	wireClosed bool
@@ -629,24 +663,20 @@ type serverStream struct {
 	priority             priority
 	requestBodyDiscarded bool
 	// resetSent marks a stream this server sent RST_STREAM for; frames that
-	// arrive on it afterwards are ignored.
+	// arrive on it afterwards are ignored. That includes NO_ERROR after
+	// a complete response to an upload still in progress.
 	resetSent bool
 
 	pendingData         []byte
 	pendingAck          chan error
 	pendingWrite        *streamWrite
-	responseEOF         bool
 	responseHasTrailers bool
-	responseHeaderSent  bool
 	// informationalSent says that a 1xx went out: a promised stream is
 	// open on the wire from its first HEADERS, final or not.
-	informationalSent   bool
-	responseBytes       int64
-	expectedResponse    int64
-	responsePumpStarted bool
-	responsePumpDone    bool
-	// pumpCanceled marks a pump the connection cut short.
-	pumpCanceled bool
+	informationalSent bool
+	responseBytes     int64
+	expectedResponse  int64
+	pumpState         responsePumpState
 	// pumpMu orders the reader's close between the pump and the connection:
 	// pumpCloseOwned gives it to the connection, pumpClosedReader records
 	// the pump's own close.
@@ -802,16 +832,32 @@ type requestCharges struct {
 	bufferedBytes int64
 }
 
+func (s *serverStream) responseHeaderSent() bool {
+	return s.responseState != responsePending && s.responseState != responseResetBeforeHeaders
+}
+
+func (s *serverStream) resetResponse() {
+	if s.responseHeaderSent() {
+		s.responseState = responseResetAfterHeaders
+	} else {
+		s.responseState = responseResetBeforeHeaders
+	}
+}
+
+func (s *serverStream) isReset() bool {
+	return s.responseState == responseResetBeforeHeaders || s.responseState == responseResetAfterHeaders
+}
+
 // sendClosed reports whether the server is done sending on the stream: it
 // has no send window left to speak of.
 func (s *serverStream) sendClosed() bool {
-	return s.isReset || s.localClosed
+	return s.responseState >= responseEnded
 }
 
 // precedesFinalResponse reports whether the handler may still send frames
 // that must come before the final response.
 func (s *serverStream) precedesFinalResponse() bool {
-	return !s.isReset && !s.localClosed && !s.responseHeaderSent && !s.handlerDone
+	return s.responseState == responsePending && !s.handlerDone
 }
 
 func (s *serverStream) Deadline() (time.Time, bool) {

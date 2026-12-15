@@ -920,7 +920,7 @@ func TestClosingRequestBodyReturnsFlowCredit(t *testing.T) {
 					c.creditMu.Unlock()
 					connWindow = c.recv.window
 					stream := c.streams[1]
-					unconsumed, streamWindow, isReset = stream.unconsumedFlow, stream.recv.window, stream.isReset
+					unconsumed, streamWindow, isReset = stream.unconsumedFlow, stream.recv.window, stream.isReset()
 				})
 				return applied
 			})
@@ -3024,8 +3024,8 @@ func TestBufferedRequestBodiesRespectConfiguredBudget(t *testing.T) {
 	if conn.bufferedRequestBytes != limit || first.bufferedBytes != limit {
 		t.Fatalf("buffered bytes = connection:%d stream:%d, want %d", conn.bufferedRequestBytes, first.bufferedBytes, limit)
 	}
-	if !second.isReset || second.bufferedBytes != 0 {
-		t.Fatalf("over-budget stream = {reset:%v buffered:%d}, want reset with no retained body", second.isReset, second.bufferedBytes)
+	if !second.isReset() || second.bufferedBytes != 0 {
+		t.Fatalf("over-budget stream = {reset:%v buffered:%d}, want reset with no retained body", second.isReset(), second.bufferedBytes)
 	}
 }
 
@@ -3066,9 +3066,9 @@ func TestProcessDataDoesNotDoubleCreditClosedRequestBody(t *testing.T) {
 	if stream.recv.window+stream.recv.pending != windowSize {
 		t.Fatalf("stream credit = %d+%d, want %d", stream.recv.window, stream.recv.pending, windowSize)
 	}
-	if stream.isReset || !stream.requestBodyDiscarded || stream.unconsumedFlow != 0 {
+	if stream.isReset() || !stream.requestBodyDiscarded || stream.unconsumedFlow != 0 {
 		t.Fatalf("DATA on a closed body left reset=%v discard=%v unconsumed=%d; want the upload dropped",
-			stream.isReset, stream.requestBodyDiscarded, stream.unconsumedFlow)
+			stream.isReset(), stream.requestBodyDiscarded, stream.unconsumedFlow)
 	}
 }
 
@@ -3247,6 +3247,143 @@ func TestResetStreamWakesBlockedRequestBody(t *testing.T) {
 	conn.maybeFinalizeStream(stream)
 }
 
+func TestServerResponseState(t *testing.T) {
+	conn := newServerConn(testProtocolContext(t), nil, &serverConfig{})
+	defer conn.cancel(nil)
+	conn.framer = xhttp2.NewFramer(io.Discard, nil)
+	conn.openStreams = 1
+	stream := newServerStream(conn, 1)
+	conn.streams[1] = stream
+	stream.handlerStarted = true // keep the stream for inspection after END_STREAM
+	stream.request = &fasthttp.RequestCtx{}
+
+	early := serverCommand{
+		kind: serverCommandInformational, streamID: 1, statusCode: fasthttp.StatusEarlyHints,
+		header: &stream.request.Response.Header, result: make(chan error, 1),
+	}
+	if err := conn.processCommand(&early); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-early.result; err != nil || !stream.precedesFinalResponse() {
+		t.Fatalf("after 103: state %d, error %v", stream.responseState, err)
+	}
+	stream.request.SetBodyString("ok")
+	if err := conn.sendResponse(stream, stream.request); err != nil {
+		t.Fatal(err)
+	}
+	if stream.responseState != responseEnding || stream.sendClosed() || stream.precedesFinalResponse() {
+		t.Fatalf("buffered response before flush: state %d", stream.responseState)
+	}
+	if err := conn.processCommand(&early); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-early.result; !errors.Is(err, ErrStreamClosed) {
+		t.Fatalf("103 after final headers: %v", err)
+	}
+	if err := conn.flushResponses(); err != nil {
+		t.Fatal(err)
+	}
+	// The upload was open. The server sent RST_STREAM(NO_ERROR) after
+	// END_STREAM, without failing the response.
+	if stream.responseState != responseEnded || !stream.resetSent || !stream.wireClosed || stream.isReset() {
+		t.Fatalf("after flush: state %d, reset sent %v, wire closed %v", stream.responseState, stream.resetSent, stream.wireClosed)
+	}
+}
+
+func TestServerResetRemembersResponseHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state responseState
+		sent  bool
+	}{
+		{"reserved", responsePending, false},
+		{"streaming", responseStreaming, true},
+		{"flushing", responseEnding, true},
+		{"ended", responseEnded, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := &serverConn{activePushes: 1, streams: make(map[uint32]*serverStream)}
+			stream := newServerStream(conn, 2)
+			conn.streams[2] = stream
+			stream.isPush, stream.handlerStarted = true, true
+			stream.responseState = tc.state
+			for range 2 {
+				if err := conn.processRST(&incomingFrame{streamID: 2, errCode: xhttp2.ErrCodeCancel}); err != nil {
+					t.Fatal(err)
+				}
+				if !stream.isReset() || !stream.sendClosed() || stream.responseHeaderSent() != tc.sent || conn.activePushes != 0 {
+					t.Fatalf("after reset: state %d, headers sent %v, active pushes %d", stream.responseState, stream.responseHeaderSent(), conn.activePushes)
+				}
+			}
+		})
+	}
+}
+
+// The pump reports its return separately from the last byte: on success
+// it can return before the flush, and on reset after the wire slot is free.
+func TestResponsePumpState(t *testing.T) {
+	for _, reset := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reset=%t", reset), func(t *testing.T) {
+			conn := newServerConn(testProtocolContext(t), nil, &serverConfig{})
+			defer conn.cancel(nil)
+			conn.initQueues()
+			conn.framer = xhttp2.NewFramer(io.Discard, nil)
+			conn.openStreams = 1
+			stream := newServerStream(conn, 1)
+			conn.streams[1] = stream
+			stream.handlerStarted = true // keep the stream for inspection
+			stream.request = &fasthttp.RequestCtx{}
+			stream.request.SetBodyStream(strings.NewReader("x"), 1)
+			defer conn.workers.Wait()
+			defer stream.cancel(ErrStreamClosed)
+			if !stream.hasUnpumpedBody() || stream.pumpState.active() {
+				t.Fatal("body already owned by a pump")
+			}
+			if err := conn.sendResponse(stream, stream.request); err != nil {
+				t.Fatal(err)
+			}
+			process := func(want serverCommandKind) {
+				t.Helper()
+				select {
+				case cmd := <-conn.commands:
+					if cmd.kind != want {
+						t.Fatalf("pump command = %d, want %d", cmd.kind, want)
+					}
+					if err := conn.processCommand(&cmd); err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("missing pump command %d", want)
+				}
+			}
+			process(serverCommandResponseData)
+			if stream.pumpState != pumpRunning || stream.responseState != responseStreaming {
+				t.Fatalf("after DATA: pump %d, response %d", stream.pumpState, stream.responseState)
+			}
+			if reset {
+				conn.teardownStream(stream, ErrStreamClosed)
+				conn.cancelResponsePump(stream)
+				if !stream.wireClosed || stream.pumpState != pumpStopping || !stream.pumpState.active() {
+					t.Fatalf("after reset: pump %d, wire closed %v", stream.pumpState, stream.wireClosed)
+				}
+			} else {
+				if err := conn.flushResponses(); err != nil {
+					t.Fatal(err)
+				}
+				process(serverCommandResponseEOF)
+			}
+			process(serverCommandResponsePumpDone)
+			conn.cancelResponsePump(stream)
+			if stream.pumpState != pumpDone || stream.pumpState.active() {
+				t.Fatalf("after return: pump %d", stream.pumpState)
+			}
+			if !reset && stream.responseState != responseEnding {
+				t.Fatalf("response state = %d before the last flush", stream.responseState)
+			}
+		})
+	}
+}
+
 func TestServerStreamFinalizerWaitsForAllOwners(t *testing.T) {
 	conn := &serverConn{
 		config:              serverConfig{maxConcurrentStreams: 1},
@@ -3254,10 +3391,10 @@ func TestServerStreamFinalizerWaitsForAllOwners(t *testing.T) {
 		closedClientStreams: make(map[uint32]bool),
 	}
 	stream := newServerStream(conn, 1)
-	stream.localClosed = true
+	stream.responseState = responseEnded
 	stream.remoteClosed = true
 	stream.handlerStarted = true
-	stream.responsePumpStarted = true
+	stream.pumpState = pumpRunning
 	conn.streams[stream.id] = stream
 
 	conn.maybeFinalizeStream(stream)
@@ -3269,7 +3406,7 @@ func TestServerStreamFinalizerWaitsForAllOwners(t *testing.T) {
 	if conn.streams[stream.id] == nil {
 		t.Fatal("stream finalized while response pump was active")
 	}
-	stream.responsePumpDone = true
+	stream.pumpState = pumpDone
 	conn.maybeFinalizeStream(stream)
 	if conn.streams[1] != nil {
 		t.Fatal("terminal stream was not finalized after all owners completed")
@@ -3718,8 +3855,8 @@ func TestCancelAcceptedStreamWriteReportsPartialAndDropsRemainder(t *testing.T) 
 	if result.n != 2 || !isTimeout(result.err) {
 		t.Fatalf("write result = %d, %v; want 2, timeout", result.n, result.err)
 	}
-	if len(stream.pendingData) != 0 || !stream.isReset {
-		t.Fatalf("canceled write left pending=%d reset=%v", len(stream.pendingData), stream.isReset)
+	if len(stream.pendingData) != 0 || !stream.isReset() {
+		t.Fatalf("canceled write left pending=%d reset=%v", len(stream.pendingData), stream.isReset())
 	}
 }
 
@@ -3753,8 +3890,8 @@ func TestResponseWriteTimeoutResetsStream(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("response deadline didn't fire")
 	}
-	if !stream.isReset || len(stream.pendingData) != 0 {
-		t.Fatalf("stream = {reset:%v pending:%d}, want reset and released", stream.isReset, len(stream.pendingData))
+	if !stream.isReset() || len(stream.pendingData) != 0 {
+		t.Fatalf("stream = {reset:%v pending:%d}, want reset and released", stream.isReset(), len(stream.pendingData))
 	}
 	frame, err := xhttp2.NewFramer(nil, &wire).ReadFrame()
 	if err != nil {
@@ -3774,7 +3911,7 @@ func TestStreamHandlerDoneReleasesClosedStream(t *testing.T) {
 	stream := &serverStream{
 		id:            1,
 		conn:          conn,
-		localClosed:   true,
+		responseState: responseEnded,
 		remoteClosed:  true,
 		streamHandler: func(fasthttp.StreamConn) {},
 	}
@@ -5124,7 +5261,7 @@ func TestServerOwnResetsDontCountAsRapidResets(t *testing.T) {
 	// Complete responses sent before the request ended.
 	for _, id := range []uint32{1, 3} {
 		stream := newServerStream(conn, id)
-		stream.localClosed = true
+		stream.responseState = responseEnded
 		conn.streams[id] = stream
 		if err := conn.finishResponse(stream); err != nil {
 			t.Fatalf("early response on stream %d: %v", id, err)
@@ -5961,7 +6098,7 @@ func TestRequestReadTimeoutDuringErrorResponseIsIgnored(t *testing.T) {
 		}},
 		{name: "pumping-error-response", setup: func(stream *serverStream) {
 			stream.job, stream.jobState = jobNone, jobStateFinished
-			stream.handlerDone, stream.responsePumpStarted = true, true
+			stream.handlerDone, stream.pumpState = true, pumpRunning
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -5975,9 +6112,9 @@ func TestRequestReadTimeoutDuringErrorResponseIsIgnored(t *testing.T) {
 			if err := conn.processCommand(&command); err != nil {
 				t.Fatalf("processCommand() error: %v", err)
 			}
-			if stream.isReset || !errors.Is(stream.jobErr, fasthttp.ErrGetOnly) || stream.refusedDuringJob || stream.body.isClosed {
+			if stream.isReset() || !errors.Is(stream.jobErr, fasthttp.ErrGetOnly) || stream.refusedDuringJob || stream.body.isClosed {
 				t.Fatalf("stream after the timeout = {reset:%v err:%v refused:%v bodyClosed:%v}, want unchanged",
-					stream.isReset, stream.jobErr, stream.refusedDuringJob, stream.body.isClosed)
+					stream.isReset(), stream.jobErr, stream.refusedDuringJob, stream.body.isClosed)
 			}
 		})
 	}
@@ -8170,7 +8307,7 @@ func TestResponseWriteTimeoutIsNotPostponedByFlushes(t *testing.T) {
 	default:
 		t.Fatal("repeated flushes postponed the response deadline")
 	}
-	if !stream.isReset {
+	if !stream.isReset() {
 		t.Fatal("stalled stream wasn't reset")
 	}
 }
@@ -8198,32 +8335,32 @@ func TestResponseWriteTimeoutOutlivesProgress(t *testing.T) {
 	if err := conn.processCommand(&stale); err != nil {
 		t.Fatalf("processing stale timeout: %v", err)
 	}
-	if stream.isReset {
+	if stream.isReset() {
 		t.Fatal("a timeout of another generation reset the stream")
 	}
 	current := serverCommand{kind: serverCommandResponseWriteTimeout, streamID: 1, generation: stream.writeTimeoutGen, err: errWriteTimeout}
 	if err := conn.processCommand(&current); err != nil {
 		t.Fatalf("processing current timeout: %v", err)
 	}
-	if !stream.isReset {
+	if !stream.isReset() {
 		t.Fatal("the response deadline didn't reset the incomplete response")
 	}
 
 	conn, stream = stalledResponseConn(t, time.Hour)
-	stream.responseEOF = true
+	stream.responseState = responseEnding
 	conn.send.window = 1 << 20
 	stream.send.window = 1 << 20
 	if err := conn.flushResponses(); err != nil {
 		t.Fatalf("flushResponses() error: %v", err)
 	}
-	if !stream.localClosed || stream.writeTimer != nil {
-		t.Fatalf("completed response: localClosed=%v timer=%v, want closed and disarmed", stream.localClosed, stream.writeTimer != nil)
+	if !stream.sendClosed() || stream.writeTimer != nil {
+		t.Fatalf("completed response: localClosed=%v timer=%v, want closed and disarmed", stream.sendClosed(), stream.writeTimer != nil)
 	}
 	late := serverCommand{kind: serverCommandResponseWriteTimeout, streamID: 1, generation: stream.writeTimeoutGen, err: errWriteTimeout}
 	if err := conn.processCommand(&late); err != nil {
 		t.Fatalf("processing late timeout: %v", err)
 	}
-	if stream.isReset {
+	if stream.isReset() {
 		t.Fatal("a timeout after the response completed reset the stream")
 	}
 }
@@ -8272,7 +8409,7 @@ func testResponseWriteTimeoutEndsHeldUpFlush(t *testing.T, maxFrameSize int) {
 	stream.send.window = 1 << 20
 	stream.writeTimeout = 20 * time.Millisecond
 	stream.pendingData = bytes.Repeat([]byte("b"), 4<<10)
-	stream.responseEOF = true
+	stream.responseState = responseEnding
 	conn.streams[stream.id] = stream
 	conn.armResponseWriteTimeout(stream)
 	conn.queueFlush(stream)
@@ -8294,7 +8431,7 @@ func testResponseWriteTimeoutEndsHeldUpFlush(t *testing.T, maxFrameSize int) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the flush didn't return")
 	}
-	if !stream.isReset {
+	if !stream.isReset() {
 		t.Fatal("the response went on past its deadline")
 	}
 }
@@ -11409,7 +11546,7 @@ func TestResponsePastItsDeadlineIsNotSent(t *testing.T) {
 	stream.jobReturned = time.Now().Add(-time.Minute)
 	conn.armResponseWriteTimeout(stream)
 	stream.pendingData = []byte("already late")
-	stream.responseEOF = true
+	stream.responseState = responseEnding
 	conn.queueFlush(stream)
 	if err := conn.flushResponses(); err != nil {
 		t.Fatal(err)

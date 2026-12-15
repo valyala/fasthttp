@@ -1059,7 +1059,7 @@ func TestResetEndsBoundedStreamReaderBody(t *testing.T) {
 				inspectOwner(t, conn, func(owner *serverConn) {
 					queued = len(owner.jobQueue) - owner.jobQueueHead
 					first := owner.streams[1]
-					pumpRunning = first != nil && first.responsePumpStarted && !first.responsePumpDone
+					pumpRunning = first != nil && first.pumpState.active()
 				})
 				t.Fatalf("after reset, encoding=%q: pump running=%v, queued=%d", fields["content-encoding"], pumpRunning, queued)
 			}
@@ -2036,7 +2036,7 @@ func TestBodylessResponseEndsUploadForItsBodyWriter(t *testing.T) {
 		inspectOwner(t, conn, func(owner *serverConn) {
 			if stream := owner.streams[1]; stream != nil {
 				dropping = stream.bodyClosing != 0
-				sent = stream.responseHeaderSent
+				sent = stream.responseHeaderSent()
 			}
 		})
 		if err := peer.framer.WriteData(1, true, nil); err != nil {

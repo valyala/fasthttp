@@ -181,6 +181,19 @@ const (
 	failureConnection
 )
 
+// clientPushState follows an accepted promise until its response is
+// ready for PushHandler.Handle. A failed push never reaches pushComplete.
+type clientPushState uint8
+
+const (
+	pushNone clientPushState = iota
+	// Reserved (remote) until the first HEADERS, even an informational
+	// response (RFC 9113, Section 5.1).
+	pushReserved
+	pushResponding
+	pushComplete
+)
+
 type clientStream struct {
 	streamFlowState
 
@@ -233,16 +246,11 @@ type clientStream struct {
 	responseBody          *responseBody
 	discardResponseBody   bool
 	err                   error
-	isPush                bool
-	// reserved marks a promised stream before its first HEADERS, the reserved
-	// (remote) state of RFC 9113, Section 5.1: only HEADERS, RST_STREAM and
-	// PRIORITY may arrive.
-	reserved          bool
-	pushComplete      bool
-	promisedRequest   *fasthttp.Request
-	lifecycleReleased bool
-	callerDone        bool
-	poolable          bool
+	pushState             clientPushState
+	promisedRequest       *fasthttp.Request
+	lifecycleReleased     bool
+	callerDone            bool
+	poolable              bool
 }
 
 // retryable reports whether HostClient's policy may replay the request after
@@ -830,7 +838,7 @@ func (c *clientConn) failStreamLocked(stream *clientStream, cause error, kind fa
 	stream.remoteClosed = true
 	stream.bodyDone = true
 	c.interruptRequestBodyLocked(stream)
-	if !stream.isPush {
+	if stream.pushState == pushNone {
 		c.sendResultLocked(stream, clientResult{retry: stream.retryable(kind, cause), err: cause})
 	}
 	c.maybeFinalizeStreamLocked(stream)
@@ -903,11 +911,11 @@ func (c *clientConn) maybeFinalizeStreamLocked(stream *clientStream) {
 		stream.parentRequest = nil
 	}
 	c.activeStreams--
-	if stream.isPush {
+	if stream.pushState != pushNone {
 		c.activePushStreams--
 		request := stream.promisedRequest
 		response := stream.resp
-		if stream.pushComplete {
+		if stream.pushState == pushComplete {
 			handler := c.config.pushHandler
 			c.pushCallbacks++
 			go func() {

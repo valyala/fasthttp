@@ -288,7 +288,7 @@ func (c *clientConn) refuseHeadersLocked(stream *clientStream) error {
 func (c *clientConn) openRequestStreamsLocked() uint32 {
 	open := uint32(0)
 	for _, stream := range c.streams {
-		if !stream.isPush && (!stream.localClosed || !stream.remoteClosed) {
+		if stream.pushState == pushNone && (!stream.localClosed || !stream.remoteClosed) {
 			open++
 		}
 	}

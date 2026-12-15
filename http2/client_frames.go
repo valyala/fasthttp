@@ -386,8 +386,9 @@ func (c *clientConn) processResponseHeaders(frame *decodedClientHeaders) error {
 		// otherwise ignored (RFC 9113, Section 5.1).
 		return nil
 	}
-	// Any HEADERS, informational included, ends the reserved state.
-	stream.reserved = false
+	if stream.pushState == pushReserved {
+		stream.pushState = pushResponding
+	}
 	reject := func(cause error) error {
 		c.mu.Unlock()
 		c.resetStream(frame.streamID, xhttp2.ErrCodeProtocol, cause, failurePeer)
@@ -574,7 +575,7 @@ func (c *clientConn) processResponseData(frame *xhttp2.DataFrame) error {
 		c.restoreConnectionWindow(flowLength)
 		return nil
 	}
-	if stream.reserved {
+	if stream.pushState == pushReserved {
 		c.mu.Unlock()
 		return peerError(xhttp2.ErrCodeProtocol, "http2: data on reserved push stream")
 	}
@@ -881,11 +882,11 @@ func (c *clientConn) endResponseLocked(stream *clientStream, responseErr error) 
 	switch {
 	case responseErr != nil:
 		stream.err = responseErr
-		if !stream.isPush {
+		if stream.pushState == pushNone {
 			c.sendResultLocked(stream, clientResult{retry: stream.retryable(failurePeer, responseErr), err: responseErr})
 		}
-	case stream.isPush:
-		stream.pushComplete = true
+	case stream.pushState != pushNone:
+		stream.pushState = pushComplete
 	case !stream.isStreaming:
 		c.maybeSendResponseLocked(stream)
 	}
@@ -956,7 +957,7 @@ func (c *clientConn) processWindowUpdate(frame *xhttp2.WindowUpdateFrame) error 
 		return nil
 	}
 	if stream := c.streams[frame.StreamID]; stream != nil {
-		if stream.reserved {
+		if stream.pushState == pushReserved {
 			c.mu.Unlock()
 			return peerError(xhttp2.ErrCodeProtocol, "http2: window update on reserved push stream")
 		}
@@ -1002,7 +1003,7 @@ func (c *clientConn) processGoAway(frame *xhttp2.GoAwayFrame) error {
 	}
 	for _, stream := range c.streams {
 		// LastStreamID covers client-initiated streams only, not pushes.
-		if !stream.isPush && stream.id > frame.LastStreamID && !stream.responseHeader {
+		if stream.pushState == pushNone && stream.id > frame.LastStreamID && !stream.responseHeader {
 			c.failStreamLocked(stream, goAwayErr, failureConnection)
 		}
 	}
@@ -1152,8 +1153,7 @@ func (c *clientConn) finishPushPromise(
 		},
 		expectedResponseBytes: -1,
 		maxResponseBodySize:   c.responseBodyLimit(false),
-		isPush:                true,
-		reserved:              true,
+		pushState:             pushReserved,
 		promisedRequest:       promised,
 		callerDone:            true,
 		poolable:              true,

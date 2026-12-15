@@ -1272,7 +1272,7 @@ func (c *serverConn) cancelExcessPromises() error {
 	}
 	var promised []uint32
 	for id, stream := range c.streams {
-		reserved := stream.isPush && !stream.responseHeaderSent && !stream.informationalSent && !stream.wireClosed
+		reserved := stream.isPush && !stream.responseHeaderSent() && !stream.informationalSent && !stream.wireClosed
 		if reserved {
 			promised = append(promised, id)
 		}
@@ -1331,7 +1331,7 @@ func (c *serverConn) processHeaders(event *incomingFrame) error {
 		}
 		// RFC 9113, Section 5.1: reserved (local) until the push response
 		// HEADERS go out, half-closed (remote) after.
-		if existing.isPush && !existing.responseHeaderSent {
+		if existing.isPush && !existing.responseHeaderSent() {
 			return &serverError{code: xhttp2.ErrCodeProtocol, err: errFrameOnReservedStream}
 		}
 		if event.hasPriority && event.streamID == event.dependency {
@@ -1582,7 +1582,7 @@ func (c *serverConn) applyQueuedCredit() error {
 		queue[i] = nil
 		consumed, closeRequested := body.takeCredit()
 		stream := c.streams[body.streamID]
-		if stream == nil || stream.body != body || stream.isReset {
+		if stream == nil || stream.body != body || stream.isReset() {
 			continue
 		}
 		if closeRequested {
@@ -1716,7 +1716,7 @@ func (c *serverConn) handleJobDone(stream *serverStream, statusCode int) error {
 	stream.job = jobNone
 	stream.jobState = jobStateFinished
 	stream.handlerDone = true
-	if stream.isReset {
+	if stream.isReset() {
 		c.maybeFinalizeStream(stream)
 		return nil
 	}
@@ -1921,7 +1921,7 @@ func (c *serverConn) processData(event *incomingFrame) error {
 	if stream.resetSent {
 		return c.consumeConnectionBytes(flowLength)
 	}
-	if stream.isPush && !stream.responseHeaderSent {
+	if stream.isPush && !stream.responseHeaderSent() {
 		return &serverError{code: xhttp2.ErrCodeProtocol, err: errFrameOnReservedStream}
 	}
 	if stream.remoteClosed {
@@ -2043,7 +2043,7 @@ func (c *serverConn) finishRequestBody(stream *serverStream) error {
 	if stream.body != nil {
 		stream.body.complete()
 	}
-	if stream.localClosed {
+	if stream.sendClosed() {
 		c.closeOnWire(stream)
 	}
 	if stream.handlerPending() {
@@ -2192,9 +2192,8 @@ func (peerResetError) Unwrap() error {
 // writes report too. The wire-side RST_STREAM, if any, is the caller's
 // business.
 func (c *serverConn) teardownStream(stream *serverStream, cause error) {
-	stream.isReset = true
+	stream.resetResponse()
 	stream.remoteClosed = true
-	stream.localClosed = true
 	c.closeOnWire(stream)
 	c.dequeueJob(stream)
 	stream.cancel(cause)
@@ -2214,7 +2213,6 @@ func (c *serverConn) teardownStream(stream *serverStream, cause error) {
 	}
 	c.stopResponseWriteTimeout(stream)
 	stream.pendingData = nil
-	stream.responseEOF = false
 	if !stream.handlerStarted || stream.handlerDone {
 		c.maybeFinalizeStream(stream)
 	}
@@ -2413,12 +2411,12 @@ func (c *serverConn) processCommand(command *serverCommand) error {
 		c.streamedOutput(stream)
 		return err
 	case serverCommandResponseData:
-		if stream.isReset || stream.localClosed {
+		if stream.sendClosed() {
 			command.fail(stream.closedError())
 			return nil
 		}
 		responseBusy := len(stream.pendingData) != 0 || stream.pendingAck != nil ||
-			stream.pendingWrite != nil || stream.responseEOF
+			stream.pendingWrite != nil || stream.responseState == responseEnding
 		if responseBusy {
 			command.fail(errors.New("http2: response stream has pending data"))
 			return nil
@@ -2439,7 +2437,7 @@ func (c *serverConn) processCommand(command *serverCommand) error {
 		c.streamedOutput(stream)
 		return nil
 	case serverCommandResponseEOF:
-		if stream.isReset || stream.localClosed {
+		if stream.sendClosed() {
 			command.result <- stream.closedError()
 			return nil
 		}
@@ -2460,7 +2458,7 @@ func (c *serverConn) processCommand(command *serverCommand) error {
 		// chunk over HTTP/1. An adapted net/http handler's TrailerPrefix
 		// fields are declared this late.
 		stream.responseHasTrailers = len(stream.request.Response.Header.PeekTrailerKeys()) != 0
-		stream.responseEOF = true
+		stream.responseState = responseEnding
 		c.queueFlush(stream)
 		c.streamedOutput(stream)
 		if stream.pendingData == nil {
@@ -2470,15 +2468,15 @@ func (c *serverConn) processCommand(command *serverCommand) error {
 		}
 		return nil
 	case serverCommandResponsePumpDone:
-		stream.responsePumpDone = true
+		stream.pumpState = pumpDone
 		c.maybeFinalizeStream(stream)
 		return nil
 	case serverCommandStreamHandlerDone:
 		stream.handlerDone = true
-		if stream.localClosed {
+		if stream.sendClosed() {
 			return c.finishResponse(stream)
 		}
-		stream.responseEOF = true
+		stream.responseState = responseEnding
 		c.queueFlush(stream)
 		c.streamedOutput(stream)
 		return nil
@@ -2615,7 +2613,7 @@ func (c *serverConn) handleHandlerDone(stream *serverStream, requestCtx *fasthtt
 		}
 		requestCtx = replacement
 	}
-	if stream.isReset {
+	if stream.isReset() {
 		c.maybeFinalizeStream(stream)
 		return nil
 	}
@@ -2711,7 +2709,7 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 		if err := c.writeHeaderBlock(stream.id, false, block); err != nil {
 			return err
 		}
-		stream.responseHeaderSent = true
+		stream.responseState = responseStreaming
 		c.startStreamHandler(stream, streamHandler)
 		return nil
 	}
@@ -2775,8 +2773,7 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 		if err := c.writeHeaderBlock(stream.id, true, block); err != nil {
 			return err
 		}
-		stream.responseHeaderSent = true
-		stream.localClosed = true
+		stream.responseState = responseEnded
 		return c.finishResponse(stream)
 	}
 	if response.IsBodyStream() {
@@ -2784,7 +2781,7 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 		if err := c.writeHeaderBlock(stream.id, false, block); err != nil {
 			return err
 		}
-		stream.responseHeaderSent = true
+		stream.responseState = responseStreaming
 		// Before anything reads the body: a trailer its producer announces
 		// from here on doesn't take the header section's fields with it,
 		// which have gone out.
@@ -2801,16 +2798,15 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 	if err := c.writeHeaderBlock(stream.id, endStream, block); err != nil {
 		return err
 	}
-	stream.responseHeaderSent = true
 	if endStream {
-		stream.localClosed = true
+		stream.responseState = responseEnded
 		return c.finishResponse(stream)
 	}
 	c.armResponseWriteTimeout(stream)
 	if len(body) != 0 {
 		stream.pendingData = body
 	}
-	stream.responseEOF = true
+	stream.responseState = responseEnding
 	c.queueFlush(stream)
 	return nil
 }
@@ -2821,7 +2817,7 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 // response holds stays the raw one, which a cancel takes from it to close
 // under the pump's Read.
 func (c *serverConn) startResponsePump(stream *serverStream, requestCtx *fasthttp.RequestCtx) {
-	stream.responsePumpStarted = true
+	stream.pumpState = pumpRunning
 	// The pump runs in the request's slot, as the handler did. It reads a
 	// reader of the application's, which a reset of the stream doesn't
 	// always wake. A response that no job made has no slot yet.
@@ -3012,7 +3008,7 @@ func (c *serverConn) handleBodyClosed(stream *serverStream, closeErr error) erro
 		return nil
 	}
 	stream.discarding = nil
-	if stream.isReset || stream.request != requestCtx {
+	if stream.isReset() || stream.request != requestCtx {
 		c.maybeFinalizeStream(stream)
 		return nil
 	}
@@ -3050,10 +3046,10 @@ func (c *serverConn) logf(format string, args ...any) {
 // goroutine of its own so that a Read the pump is blocked in returns. The
 // Close is the pump's otherwise, and whoever takes it does so under pumpMu.
 func (c *serverConn) cancelResponsePump(stream *serverStream) {
-	if !stream.responsePumpStarted || stream.responsePumpDone || stream.pumpCanceled {
+	if stream.pumpState != pumpRunning {
 		return
 	}
-	stream.pumpCanceled = true
+	stream.pumpState = pumpStopping
 	stream.pumpMu.Lock()
 	if !stream.pumpClosedReader && c.closeBodyOffLoop(stream, stream.request, true) {
 		stream.pumpCloseOwned = true
@@ -3198,7 +3194,7 @@ func (c *serverConn) flushStream(stream *serverStream, drain bool) (bool, error)
 		if !stream.writeDeadline.IsZero() && !time.Now().Before(stream.writeDeadline) {
 			return false, c.abortStream(stream.id, xhttp2.ErrCodeInternal, errWriteTimeout)
 		}
-		canSendData := len(stream.pendingData) != 0 && !stream.isReset && !stream.localClosed
+		canSendData := len(stream.pendingData) != 0 && !stream.sendClosed()
 		if !canSendData {
 			break
 		}
@@ -3210,7 +3206,7 @@ func (c *serverConn) flushStream(stream *serverStream, drain bool) (bool, error)
 			// Flow control blocks the stream; the response deadline keeps running.
 			return false, nil
 		}
-		isLast := amount == len(stream.pendingData) && stream.responseEOF && !stream.responseHasTrailers
+		isLast := amount == len(stream.pendingData) && stream.responseState == responseEnding && !stream.responseHasTrailers
 		if err := c.framer.WriteData(stream.id, isLast, stream.pendingData[:amount]); err != nil {
 			return false, err
 		}
@@ -3230,7 +3226,7 @@ func (c *serverConn) flushStream(stream *serverStream, drain bool) (bool, error)
 			}
 		}
 		if isLast {
-			stream.localClosed = true
+			stream.responseState = responseEnded
 			return false, c.finishResponse(stream)
 		}
 		if !drain {
@@ -3238,7 +3234,7 @@ func (c *serverConn) flushStream(stream *serverStream, drain bool) (bool, error)
 		}
 	}
 
-	responseComplete := len(stream.pendingData) == 0 && stream.responseEOF && !stream.localClosed
+	responseComplete := len(stream.pendingData) == 0 && stream.responseState == responseEnding
 	if !responseComplete {
 		return false, nil
 	}
@@ -3246,7 +3242,7 @@ func (c *serverConn) flushStream(stream *serverStream, drain bool) (bool, error)
 		if err := c.framer.WriteData(stream.id, true, nil); err != nil {
 			return false, err
 		}
-		stream.localClosed = true
+		stream.responseState = responseEnded
 		return false, c.finishResponse(stream)
 	}
 	encoded, err := c.encodeResponseTrailers(stream)
@@ -3265,7 +3261,7 @@ func (c *serverConn) flushStream(stream *serverStream, drain bool) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	stream.localClosed = true
+	stream.responseState = responseEnded
 	return false, c.finishResponse(stream)
 }
 
@@ -3286,9 +3282,7 @@ func (c *serverConn) compactFlushQueue() {
 		if stream == nil {
 			continue
 		}
-		pendingEOF := len(stream.pendingData) == 0 && stream.responseEOF
-		pendingData := len(stream.pendingData) != 0 && !stream.isReset
-		if !stream.localClosed && (pendingData || pendingEOF) {
+		if !stream.sendClosed() && (len(stream.pendingData) != 0 || stream.responseState == responseEnding) {
 			remaining = append(remaining, streamID)
 			continue
 		}
@@ -3316,7 +3310,6 @@ func (c *serverConn) writeHeaderBlock(streamID uint32, endStream bool, block []b
 }
 
 func (c *serverConn) finishResponse(stream *serverStream) error {
-	stream.responseEOF = false
 	c.stopResponseWriteTimeout(stream)
 	if stream.pendingAck != nil {
 		stream.pendingAck <- nil
@@ -3394,7 +3387,7 @@ func (s *serverStream) closeOwnRequestBodyOf(requestCtx *fasthttp.RequestCtx) {
 // handler's wrapper is heard of. That response isn't looked at: the context
 // is released by its last user.
 func (s *serverStream) hasUnpumpedBody() bool {
-	return !s.responsePumpStarted && s.request != nil && s.request.LastTimeoutErrorResponse() == nil &&
+	return s.pumpState == pumpIdle && s.request != nil && s.request.LastTimeoutErrorResponse() == nil &&
 		s.request.Response.IsBodyStream()
 }
 
@@ -3408,10 +3401,10 @@ func (c *serverConn) maybeFinalizeStream(stream *serverStream) bool {
 	if stream.handlerStarted && !stream.handlerDone {
 		return false
 	}
-	if stream.responsePumpStarted && !stream.responsePumpDone {
+	if stream.pumpState.active() {
 		return false
 	}
-	if !stream.isReset && (!stream.localClosed || !stream.remoteClosed) {
+	if !stream.sendClosed() || !stream.remoteClosed {
 		return false
 	}
 	if stream.bodyClosing != 0 {
@@ -3434,7 +3427,6 @@ func (c *serverConn) maybeFinalizeStream(stream *serverStream) bool {
 		stream.pendingWrite = nil
 	}
 	stream.pendingData = nil
-	stream.responseEOF = false
 	if stream.body != nil {
 		stream.body.discardWithError(ErrStreamClosed)
 	}
@@ -3615,11 +3607,12 @@ func (c *serverConn) releaseAllStreams() {
 	}
 	for range len(c.streams) {
 		stream := <-ready
-		stream.isReset = true
-		stream.localClosed = true
+		stream.resetResponse()
 		stream.remoteClosed = true
 		stream.handlerDone = true
-		stream.responsePumpDone = true
+		if stream.pumpState.active() {
+			stream.pumpState = pumpDone
+		}
 		stream.bodyClosing = 0
 		stream.cancel(ErrStreamClosed)
 		c.maybeFinalizeStream(stream)
@@ -3650,7 +3643,7 @@ func (c *serverConn) abortStream(streamID uint32, code xhttp2.ErrCode, cause err
 
 func (c *serverConn) writeReset(streamID uint32, code xhttp2.ErrCode, cause error, peerInduced bool) error {
 	stream := c.streams[streamID]
-	if stream != nil && (stream.isReset || stream.resetSent) {
+	if stream != nil && (stream.isReset() || stream.resetSent) {
 		return nil
 	}
 	if peerInduced {

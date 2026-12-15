@@ -2949,13 +2949,17 @@ func runPushPromise(t *testing.T, parentID uint32, parentURI, authority string) 
 	parent.SetRequestURI(parentURI)
 	pushes := &rejectingPushHandler{}
 	writer := bufio.NewWriter(&out)
+	parentStream := &clientStream{id: parentID, parentRequest: parent}
+	if parentID&1 == 0 {
+		parentStream.pushState = pushResponding
+	}
 	conn := &clientConn{
 		writeSem:       make(chan struct{}, 1),
 		config:         clientConfig{maxHeaderListSize: 64 << 10, maxConcurrentStreams: 8, pushHandler: pushes},
 		framer:         xhttp2.NewFramer(writer, &wire),
 		bufferedWriter: writer,
 		headerDecoder:  newHeaderCodec(defaultHeaderTableSize, 64<<10),
-		streams:        map[uint32]*clientStream{parentID: {id: parentID, parentRequest: parent, isPush: parentID&1 == 0}},
+		streams:        map[uint32]*clientStream{parentID: parentStream},
 	}
 	installTestWriter(t, conn)
 	frame, err := conn.framer.ReadFrame()
@@ -4540,6 +4544,50 @@ func promisePush(peer *clientPeer, parentID, promisedID uint32, method, authorit
 		BlockFragment: peer.encode(":method", method, ":scheme", "http", ":authority", authority, ":path", path),
 		EndHeaders:    true,
 	})
+}
+
+// The first HEADERS opens a promise, even when the final response is
+// still to come. Only a completed push reaches Handle.
+func TestClientPushState(t *testing.T) {
+	ln := listenPeer(t)
+	pushes := &testPushHandler{t: t, acceptedPath: make(chan string, 1), responseBody: make(chan string, 1)}
+	hc, transport := newPeerClient(t, ln, &ClientConfig{PushHandler: pushes})
+	done := doAsync(hc, fasthttp.MethodGet, "/", nil, nil)
+	peer := acceptPeer(t, ln)
+	parent := peer.nextHeaders()
+	promisePush(peer, parent.streamID, 2, fasthttp.MethodGet, parent.header(":authority"), "/pushed")
+	check := func(want clientPushState, finalHeaders bool) {
+		t.Helper()
+		peer.sync()
+		conn := poolConns(transport, hc)[0]
+		conn.mu.Lock()
+		defer conn.mu.Unlock()
+		if conn.streams[parent.streamID].pushState != pushNone {
+			t.Fatal("parent marked as a push")
+		}
+		stream := conn.streams[2]
+		if stream == nil || stream.pushState != want || stream.responseHeader != finalHeaders {
+			t.Fatalf("want push state %d, final headers %v", want, finalHeaders)
+		}
+	}
+	check(pushReserved, false)
+	peer.writeHeaders(2, false, ":status", "103")
+	check(pushResponding, false)
+	peer.writeHeaders(2, false, ":status", "200")
+	check(pushResponding, true)
+	peer.writeData(2, true, []byte("complete"))
+	peer.writeHeaders(parent.streamID, true, ":status", "200")
+	if err := waitResultOf(t, done); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case body := <-pushes.responseBody:
+		if body != "complete" {
+			t.Fatalf("pushed body = %q", body)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("completed push wasn't delivered")
+	}
 }
 
 // GOAWAY's last stream ID covers client-initiated streams, so it doesn't end
