@@ -1533,11 +1533,12 @@ func TestTimedOutHandlersStartedBodyWriterIsEnded(t *testing.T) {
 	}
 }
 
-// What a timed-out handler's context holds is released when nothing reads
-// its response any more: a compressor the handler started is in the
-// application's stream, which may use what the user values hold. They are
-// closed after it has returned, and the slot comes back then.
-func TestTimedOutHandlersCompressorEndsBeforeItsResources(t *testing.T) {
+// A compressor a timed-out handler started is in the application's stream,
+// in a Read that returns when it does. The request keeps its slot until the
+// compressor has returned. The user values aren't kept for it: what ends
+// that Read may be one of them, and the stream isn't known to end a Read
+// with its Close, so it isn't closed under it either.
+func TestTimedOutHandlersCompressorKeepsTheSlotNotTheUserValues(t *testing.T) {
 	body := newStalledBody()
 	release := sync.OnceFunc(func() { close(body.release) })
 	defer release()
@@ -1569,11 +1570,22 @@ func TestTimedOutHandlersCompressorEndsBeforeItsResources(t *testing.T) {
 		t.Fatalf("status=%q, reset=%v", status, reset)
 	}
 	finish()
-	if eventually(200*time.Millisecond, func() bool { return cleaned.Load() != 0 }) {
-		t.Errorf("user value closed while compressor is reading; jobs=%d", runningJobsOf(t, conn))
+	waitUntil(t, "the user value's Close", func() bool { return cleaned.Load() == 1 })
+	select {
+	case <-body.closed:
+		t.Fatal("the body stream was closed under the compressor's Read")
+	default:
+	}
+	if eventually(200*time.Millisecond, func() bool { return runningJobsOf(t, conn) == 0 }) {
+		t.Fatal("the request gave its slot back with the compressor in the body stream")
 	}
 	release()
 	waitUntil(t, "context release", func() bool { return cleaned.Load() == 1 && runningJobsOf(t, conn) == 0 })
+	select {
+	case <-body.closed:
+	case <-time.After(time.Second):
+		t.Fatal("the compressor didn't close the body stream")
+	}
 }
 
 // panicUnderCloseBody is a body stream that allows a Close under its Read,

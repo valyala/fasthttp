@@ -463,10 +463,16 @@ Starting a disposal, waiting for it and releasing what it may still use are
 three things. The response of a handler that timed out is never sent, and
 the Server releases what its context holds in that order: body writers find
 their writes failing, those that already run as much as those that never
-started, which run all the same; they and a compressor that was started are
-waited for; then the user values, the multipart files and the body streams
-go, and the release is reported. A panic of the stream's `Close` is recovered
-and logged there too. A context that a body writer still runs with is
+started, which run all the same, and they are waited for. A compressor that
+was started has its output ended, and is waited for where the application's
+stream ends a `Read` with its `Close`; then the user values, the multipart
+files and the request's body stream go. Any other stream returns from its
+`Read` when it does, and what ends that `Read` may be one of the user
+values, a pipe's writer for one, so they don't wait for it: the compressor
+is waited for after them, and the release is reported when it has returned.
+(Over HTTP/1, where nobody waits for the context, nobody waits for that
+compressor either, as nobody did.) A panic of the stream's `Close` is
+recovered and logged there too. A context that a body writer still runs with is
 released by that writer when it returns, and like any other: it is reset
 then, callback included.
 

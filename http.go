@@ -2898,18 +2898,11 @@ func (s *compressedBodyStream) closeUnread() bool {
 	return true
 }
 
-// interrupt is Close for a caller that reads no more of the body, at its end
-// or before, while the compressor may be in a Read of the original stream.
-// The compressed output ends at once. The original stream is closed under
-// the compressor only if its type allows a Close during a Read; any other is
-// closed by the compressor, when its Read of it returns. interrupt returns
-// when the compressor has let go of the original stream.
-//
-// A panic of the original stream doesn't get out of it, whether the Close
-// made here panicked or the compressor recovered one from the stream's Read
-// or Close: interrupt returns them as one *ErrBodyStreamWritePanic, and
-// otherwise the Close error.
-func (s *compressedBodyStream) interrupt() error {
+// end is what interrupt does before it waits: the compressed output ends,
+// and the original stream is closed under the compressor if its type allows
+// a Close during a Read. It is all a caller does that can't wait for the
+// compressor yet.
+func (s *compressedBodyStream) end() {
 	s.closeReadOnce.Do(func() {
 		defer func() {
 			if recovered := recover(); recovered != nil {
@@ -2926,6 +2919,21 @@ func (s *compressedBodyStream) interrupt() error {
 			}
 		}
 	})
+}
+
+// interrupt is Close for a caller that reads no more of the body, at its end
+// or before, while the compressor may be in a Read of the original stream.
+// The compressed output ends at once. The original stream is closed under
+// the compressor only if its type allows a Close during a Read; any other is
+// closed by the compressor, when its Read of it returns. interrupt returns
+// when the compressor has let go of the original stream.
+//
+// A panic of the original stream doesn't get out of it, whether the Close
+// made here panicked or the compressor recovered one from the stream's Read
+// or Close: interrupt returns them as one *ErrBodyStreamWritePanic, and
+// otherwise the Close error.
+func (s *compressedBodyStream) interrupt() error {
+	s.end()
 	<-s.done
 	// In the order they happen in: a Read fails, the interrupter closes the
 	// stream, or else the compressor does.
@@ -2978,17 +2986,22 @@ func (s *compressedBodyStream) discard() error {
 	return err
 }
 
-// compressorStarted reports whether bodyStream is one a body is compressed
-// with whose compressor was started, by a first Read of the compressed body:
-// something of fasthttp's reads the application's stream then, or did.
-func compressorStarted(bodyStream io.Reader) bool {
+// startedCompressor returns bodyStream's compressor if bodyStream is one a
+// body is compressed with and the compressor was started, by a first Read of
+// the compressed body: something of fasthttp's reads the application's stream
+// then, or did. Otherwise it returns nil.
+func startedCompressor(bodyStream io.Reader) *compressedBodyStream {
+	var compressed *compressedBodyStream
 	switch bodyStream := bodyStream.(type) {
 	case *compressedBodyStream:
-		return bodyStream.r != nil
+		compressed = bodyStream
 	case *boundedCompressedBodyStream:
-		return bodyStream.r != nil
+		compressed = &bodyStream.compressedBodyStream
 	}
-	return false
+	if compressed == nil || compressed.r == nil {
+		return nil
+	}
+	return compressed
 }
 
 // write compresses the original stream into bw and ends the output, which

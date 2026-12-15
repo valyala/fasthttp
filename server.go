@@ -2068,16 +2068,36 @@ func (ctx *RequestCtx) releaseTimeoutResources() {
 }
 
 // releaseResources releases what a context that isn't reset holds, and tells
-// the protocol that waits for it. A compressor that reads the response's
-// body stream is done with it first, being code that may use what the
-// context holds. A stream nothing reads is closed last, as it always was.
+// the protocol that waits for it. A stream nothing reads is closed last, as
+// it always was.
+//
+// A compressor the handler started reads the response's body stream on a
+// goroutine of its own, and that stream is code that may use what the
+// context holds. So the compressed body is ended first. Where the stream
+// ends a Read with its Close, the compressor is done with it before anything
+// else is released. Any other stream returns from its Read when it does,
+// and what ends that Read may be among the user values, a pipe's writer for
+// one: nothing waits for it before they are closed. A protocol's context
+// isn't released before the compressor has returned, as its request stays
+// charged until then and a body writer the compressor reads from may be
+// using the context. Over HTTP/1 nobody waits, as nobody did: the compressor
+// closes the stream when it gets there.
 func (ctx *RequestCtx) releaseResources() {
-	if compressorStarted(ctx.Response.bodyStream) {
-		ctx.discardResponseBodyStream()
+	compressor := startedCompressor(ctx.Response.bodyStream)
+	if compressor != nil {
+		if closesDuringRead(compressor.bodyStream) {
+			ctx.discardResponseBodyStream()
+			compressor = nil
+		} else {
+			compressor.end()
+		}
 	}
 	ctx.Request.ResetUserValues()
 	ctx.Request.RemoveMultipartFormFiles()
 	_ = ctx.Request.CloseBodyStream()
+	if compressor != nil && ctx.protocolStream == nil {
+		ctx.Response.bodyStream = nil
+	}
 	ctx.discardResponseBodyStream()
 	ctx.reportProtocolRelease()
 }

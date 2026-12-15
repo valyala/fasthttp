@@ -1050,6 +1050,10 @@ type HostClient struct {
 	connsWait       *wantConnQueue
 	connsCount      int
 	connsCleanerRun bool
+	// maxConnsGrown is closed, and forgotten, when SetMaxConns raises the
+	// limit: what a protocol transport's waiting requests are woken with.
+	// It is made when the first of them asks for it.
+	maxConnsGrown chan struct{}
 
 	addrsLock        sync.Mutex
 	tlsConfigMapLock sync.Mutex
@@ -2053,10 +2057,16 @@ var ErrTimeout = &timeoutError{}
 func (c *HostClient) SetMaxConns(newMaxConns int) {
 	c.connsLock.Lock()
 	defer c.connsLock.Unlock()
+	limit := c.maxConnsLocked()
 	c.MaxConns = newMaxConns
 	// Grown capacity must reach requests already parked in the wait queue.
 	for c.connsCount < c.maxConnsLocked() && c.serveWaiterLocked() {
 		c.connsCount++
+	}
+	// And the requests a protocol transport has waiting in a queue of its own.
+	if c.maxConnsGrown != nil && c.maxConnsLocked() > limit {
+		close(c.maxConnsGrown)
+		c.maxConnsGrown = nil
 	}
 }
 

@@ -144,6 +144,22 @@ func (ctx *ProtocolClientContext) MaxConns() int {
 	return hc.maxConnsLocked()
 }
 
+// MaxConnsGrown returns a channel that is closed when SetMaxConns next
+// raises the HostClient's connection limit. A request that waits in a
+// transport's own queue for a connection it may not dial yet takes the
+// channel before it reads the limit, and reads the limit again when the
+// channel is closed: HostClient wakes the requests in its own queue, and
+// doesn't know of a transport's.
+func (ctx *ProtocolClientContext) MaxConnsGrown() <-chan struct{} {
+	hc := ctx.hostClient
+	hc.connsLock.Lock()
+	defer hc.connsLock.Unlock()
+	if hc.maxConnsGrown == nil {
+		hc.maxConnsGrown = make(chan struct{})
+	}
+	return hc.maxConnsGrown
+}
+
 // PrepareRequest applies to req what Request.Write settles before a request
 // goes out: the Host header and request URI derived from the URI, the
 // buffered body (a multipart form or POST arguments) and its Content-Length.

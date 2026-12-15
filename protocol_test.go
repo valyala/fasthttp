@@ -3369,10 +3369,90 @@ func TestProtocolReleaseEndsStartedBodyWriter(t *testing.T) {
 	}
 }
 
-// What a context holds is released when nothing of its response reads any
-// more: a compressor that the application started is in the application's
-// stream, which may use what the request's user values hold.
-func TestProtocolReleaseEndsCompressorBeforeUserValues(t *testing.T) {
+// stalledConn is a body stream that allows a Close under its Read, as a
+// net.Conn does: its second Read waits for the Close, which ends it.
+type stalledConn struct {
+	net.Conn
+
+	reading  chan struct{}
+	closed   chan struct{}
+	closes   atomic.Int32
+	returned atomic.Bool
+	read     bool
+}
+
+func (c *stalledConn) Read(p []byte) (int, error) {
+	if !c.read {
+		c.read = true
+		return copy(p, "a chunk for the compressor"), nil
+	}
+	close(c.reading)
+	<-c.closed
+	c.returned.Store(true)
+	return 0, io.ErrClosedPipe
+}
+
+func (c *stalledConn) Close() error {
+	if c.closes.Add(1) == 1 {
+		close(c.closed)
+	}
+	return nil
+}
+
+// closerFunc is a user value whose Close is the function.
+type closerFunc func()
+
+func (f closerFunc) Close() error {
+	f()
+	return nil
+}
+
+// A compressor that the handler started is in the application's stream,
+// which may use what the request's user values hold. Where that stream ends
+// a Read with its Close, the compressor has returned before they are closed.
+func TestProtocolReleaseEndsInterruptibleCompressorBeforeUserValues(t *testing.T) {
+	t.Parallel()
+	body := &stalledConn{reading: make(chan struct{}), closed: make(chan struct{})}
+	var readAtClose atomic.Int32
+	proceed := make(chan struct{})
+	reported := timedOutProtocolRequest(t, &Server{}, func(ctx *RequestCtx) {
+		ctx.SetUserValue("resource", closerFunc(func() {
+			readAtClose.Store(1)
+			if body.returned.Load() {
+				readAtClose.Store(2)
+			}
+		}))
+		ctx.SetContentType("text/plain")
+		ctx.SetBodyStream(body, -1)
+		ctx.Response.gzipBody(CompressDefaultCompression)
+		_, _ = ctx.Response.BodyStream().Read(make([]byte, 1))
+		<-proceed
+	})
+	select {
+	case <-body.reading:
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("the compressor isn't reading the body stream")
+	}
+	close(proceed)
+	select {
+	case <-reported:
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("the release wasn't reported")
+	}
+	if got := readAtClose.Load(); got != 2 {
+		t.Fatalf("the user value was closed with the compressor in its Read of the body stream (state %d)", got)
+	}
+	if closes := body.closes.Load(); closes != 1 {
+		t.Fatalf("the body stream was closed %d times, want once", closes)
+	}
+}
+
+// A stream that isn't known to end a Read with its Close returns from that
+// Read when it does, and what ends it may be among the user values: they are
+// closed without waiting for the compressor, and the stream isn't closed
+// under its Read. The protocol hears of the release when the compressor has
+// returned and closed the stream.
+func TestProtocolReleaseDoesNotHoldUserValuesForACompressor(t *testing.T) {
 	t.Parallel()
 	body := newStalledBody("")
 	var closes atomic.Int32
@@ -3391,13 +3471,17 @@ func TestProtocolReleaseEndsCompressorBeforeUserValues(t *testing.T) {
 		t.Fatal("the compressor isn't reading the body stream")
 	}
 	close(proceed)
+	deadline := time.Now().Add(testTimeout(time.Second))
+	for closes.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if closes.Load() != 1 || body.closes.Load() != 0 {
+		t.Fatalf("with the compressor in a Read: %d user values closed, want 1; body stream closed %d times, want none", closes.Load(), body.closes.Load())
+	}
 	select {
 	case <-reported:
 		t.Fatal("the release was reported with the compressor in the body stream")
 	case <-time.After(50 * time.Millisecond):
-	}
-	if closes.Load() != 0 || body.closes.Load() != 0 {
-		t.Fatalf("with the compressor in a Read: %d user values closed, body stream closed %d times", closes.Load(), body.closes.Load())
 	}
 	close(body.release)
 	select {
@@ -3408,6 +3492,79 @@ func TestProtocolReleaseEndsCompressorBeforeUserValues(t *testing.T) {
 	if closes.Load() != 1 || body.closes.Load() != 1 {
 		t.Fatalf("after the release: %d user values closed, body stream closed %d times, want one of each", closes.Load(), body.closes.Load())
 	}
+}
+
+// The Read a compressor waits in may be one that only a user value ends: the
+// writer of a pipe that the body stream, with something in front of it,
+// reads. A release that waited for the compressor first would wait for
+// itself.
+func TestProtocolReleaseClosesTheUserValueACompressorWaitsFor(t *testing.T) {
+	t.Parallel()
+	for _, overProtocol := range []bool{true, false} {
+		pipeReader, pipeWriter := io.Pipe()
+		reading, proceed := make(chan struct{}), make(chan struct{})
+		inner := func(ctx *RequestCtx) {
+			ctx.SetUserValue("writer", pipeWriter)
+			ctx.SetContentType("text/plain")
+			// Not a Closer, and not a pipe to whoever looks at its type.
+			ctx.SetBodyStream(io.MultiReader(strings.NewReader("a chunk for the compressor"), readSignal{pipeReader, reading}), -1)
+			ctx.Response.gzipBody(CompressDefaultCompression)
+			_, _ = ctx.Response.BodyStream().Read(make([]byte, 1))
+			<-reading
+			<-proceed
+		}
+		if overProtocol {
+			reported := timedOutProtocolRequest(t, &Server{}, inner)
+			close(proceed)
+			select {
+			case <-reported:
+			case <-time.After(testTimeout(time.Second)):
+				t.Fatal("the release waits for a compressor that waits for a user value")
+			}
+			continue
+		}
+		// Over HTTP/1 the handler's place under TimeoutHandler comes back.
+		server := &Server{Concurrency: 1, Handler: TimeoutHandler(inner, 10*time.Millisecond, "timeout")}
+		rw := &readWriter{}
+		rw.r.WriteString("GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n")
+		if err := server.ServeConn(rw); err != nil {
+			t.Fatal(err)
+		}
+		close(proceed)
+		slots := server.getConcurrencyCh()
+		free := func() bool {
+			select {
+			case slots <- struct{}{}:
+				<-slots
+				return true
+			default:
+				return false
+			}
+		}
+		deadline := time.Now().Add(testTimeout(time.Second))
+		for !free() {
+			if time.Now().After(deadline) {
+				t.Fatal("the timed-out handler's cleanup waits for a compressor that waits for a user value")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
+// readSignal says when its reader is first read.
+type readSignal struct {
+	io.Reader
+
+	reading chan struct{}
+}
+
+func (r readSignal) Read(p []byte) (int, error) {
+	select {
+	case <-r.reading:
+	default:
+		close(r.reading)
+	}
+	return r.Reader.Read(p)
 }
 
 // gatedCloser is a Close that says it was entered and waits.

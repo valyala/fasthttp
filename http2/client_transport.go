@@ -304,6 +304,12 @@ func (p *clientPool) acquireStream(
 	}()
 	var connWaitDeadline time.Time
 	for {
+		// Taken before the limit is read: a SetMaxConns in between closes
+		// the channel the wait below has.
+		var limitGrown <-chan struct{}
+		if queued {
+			limitGrown = ctx.MaxConnsGrown()
+		}
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
@@ -421,11 +427,16 @@ func (p *clientPool) acquireStream(
 				return nil, nil, fasthttp.ErrNoFreeConns
 			}
 		}
-		if err := waitForClientEvent(waiter.ready, deadline, maxWait); err != nil {
+		dequeued, err := waitForClientEvent(waiter.ready, limitGrown, deadline, maxWait)
+		if err != nil {
 			return nil, nil, err
 		}
-		// The wakeup dequeued the waiter.
-		queued = false
+		// A wakeup dequeued the waiter. A raised MaxConns leaves it in the
+		// queue, where it keeps its place if the limit isn't what it waits
+		// for.
+		if dequeued {
+			queued = false
+		}
 	}
 }
 
@@ -591,24 +602,32 @@ func (p *clientPool) closeIdle() {
 	}
 }
 
-// waitForClientEvent waits for notify. The request deadline ends the wait
-// with ErrTimeout, a positive maxWait with ErrNoFreeConns.
-func waitForClientEvent(notify <-chan struct{}, deadline time.Time, maxWait time.Duration) error {
+// waitForClientEvent waits for notify, the waiter's wakeup, which it reports
+// as true, or for limitGrown, HostClient's connection limit being raised. The
+// request deadline ends the wait with ErrTimeout, a positive maxWait with
+// ErrNoFreeConns.
+func waitForClientEvent(notify, limitGrown <-chan struct{}, deadline time.Time, maxWait time.Duration) (bool, error) {
 	wait, expiry := clientEventWait(time.Until(deadline), !deadline.IsZero(), maxWait)
 	if expiry != nil && wait <= 0 {
-		return expiry
+		return false, expiry
 	}
 	if expiry == nil {
-		<-notify
-		return nil
+		select {
+		case <-notify:
+			return true, nil
+		case <-limitGrown:
+			return false, nil
+		}
 	}
 	timer := fasthttp.AcquireTimer(wait)
 	defer fasthttp.ReleaseTimer(timer)
 	select {
 	case <-notify:
-		return nil
+		return true, nil
+	case <-limitGrown:
+		return false, nil
 	case <-timer.C:
-		return expiry
+		return false, expiry
 	}
 }
 

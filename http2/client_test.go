@@ -4169,6 +4169,57 @@ func TestPoolWaitersQueueStaysFIFOAndBounded(t *testing.T) {
 	}
 }
 
+// A request that waits for a connection it may not dial takes the capacity
+// HostClient.SetMaxConns adds, as a request in HostClient's own queue does:
+// it dials the connection the raised limit allows, and doesn't wait for a
+// stream to finish or for MaxConnWaitTimeout.
+func TestMaxConnsWaitersWakeWhenSetMaxConnsRaisesTheLimit(t *testing.T) {
+	client, peer := net.Pipe()
+	defer peer.Close()
+	var dials atomic.Int32
+	errSecondDial := errors.New("the second connection was dialed")
+	hc := &fasthttp.HostClient{
+		Addr:                      "test.local:80",
+		MaxConns:                  1,
+		MaxConnWaitTimeout:        3 * time.Second,
+		MaxIdemponentCallAttempts: 1,
+		Dial: func(string) (net.Conn, error) {
+			if dials.Add(1) > 1 {
+				return nil, errSecondDial
+			}
+			return client, nil
+		},
+	}
+	transport := NewTransport(ClientConfig{Mode: PriorKnowledge, MaxConcurrentStreams: 1})
+	if err := hc.RegisterProtocolTransport(transport); err != nil {
+		t.Fatal(err)
+	}
+	defer hc.CloseIdleConnections()
+	held := doAsync(hc, fasthttp.MethodGet, "/held", nil, nil)
+	waitUntil(t, "the connection is in use", func() bool { return len(poolConns(transport, hc)) == 1 })
+	pool := clientPoolFor(t, transport, hc)
+	waiting := doAsync(hc, fasthttp.MethodGet, "/waiting", nil, nil)
+	waitUntil(t, "the second request waits", func() bool { return pool.waiters.Load() == 1 })
+	// Lowering the limit, or setting it to what it is, wakes nobody.
+	hc.SetMaxConns(1)
+	select {
+	case err := <-waiting:
+		t.Fatalf("the waiting request returned %v with the limit unchanged", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	hc.SetMaxConns(2)
+	select {
+	case err := <-waiting:
+		if !errors.Is(err, errSecondDial) {
+			t.Errorf("the waiting request returned %v after %d dials, want the dial the raised limit allows", err, dials.Load())
+		}
+	case <-time.After(2 * time.Second):
+		t.Errorf("the waiting request wasn't woken by SetMaxConns(2): %d dials", dials.Load())
+	}
+	_ = peer.Close()
+	_ = waitResultOf(t, held)
+}
+
 // Requests waiting under MaxConns take capacity a peer's SETTINGS frame adds.
 func TestMaxConnsWaitersWakeWhenPeerRaisesStreamLimit(t *testing.T) {
 	ln := listenPeer(t)
