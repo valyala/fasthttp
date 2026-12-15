@@ -163,19 +163,53 @@ func (c *clientConn) writeRequestHeaders(
 		c.controlsInFlight += len(controls)
 	}
 	c.mu.Unlock()
+	// The batch stays counted until it is flushed or the connection has
+	// failed, as the control sender's is; settle ends that on every way out.
+	settle := func() {
+		if len(controls) != 0 {
+			c.mu.Lock()
+			c.controlsInFlight -= len(controls)
+			c.openingControls = controls[:0]
+			c.mu.Unlock()
+		}
+	}
+	// giveUp leaves without the request: the controls that were written go
+	// out all the same, since nothing else would flush them.
+	giveUp := func(cause error) error {
+		var flushErr error
+		if len(controls) != 0 {
+			flushErr = c.bufferedWriter.Flush()
+		}
+		settle()
+		_ = c.finishWrite(flushErr)
+		return cause
+	}
 	if len(controls) != 0 {
 		var err error
-		for i := range controls {
-			if err = c.writeControlFrame(&controls[i]); err != nil {
-				break
-			}
+		for i := 0; i < len(controls) && err == nil; i++ {
+			err = c.writeControlFrame(&controls[i])
 		}
-		c.mu.Lock()
-		c.controlsInFlight -= len(controls)
-		c.openingControls = controls[:0]
-		c.mu.Unlock()
 		if err != nil {
+			settle()
+			// The connection fails with the write, and the request, which
+			// has sent nothing and isn't registered yet, with the
+			// connection: it may go to another.
+			c.mu.Lock()
+			c.failStreamLocked(stream, err, failureConnection)
+			c.mu.Unlock()
 			return c.finishWrite(err)
+		}
+		// The writes may have waited for the peer. What has changed since
+		// is looked at again before the encoder sees the request: nothing
+		// of it is owed to the peer yet.
+		c.mu.Lock()
+		err = c.refuseHeadersLocked(stream)
+		c.mu.Unlock()
+		if err == nil && !deadline.IsZero() && !time.Now().Before(deadline) {
+			err = fasthttp.ErrTimeout
+		}
+		if err != nil {
+			return giveUp(err)
 		}
 	}
 
@@ -187,13 +221,15 @@ func (c *clientConn) writeRequestHeaders(
 		c.config.enableExtendedConnect,
 	)
 	if err != nil {
-		_ = c.unlockWrite(nil)
+		_ = giveUp(err)
 		c.mu.Lock()
 		c.failStreamLocked(stream, err, failureLocal)
 		c.mu.Unlock()
 		return err
 	}
-	return c.commitRequestHeaders(stream, endStream, block)
+	err = c.commitRequestHeaders(stream, endStream, block)
+	settle()
+	return err
 }
 
 // commitRequestHeaders writes block and releases the write slot. An encoded

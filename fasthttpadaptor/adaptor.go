@@ -37,7 +37,9 @@ import (
 //     http.ResponseController.SetReadDeadline cannot control upload read timeouts.
 //   - Over a multiplexed protocol such as HTTP/2 a request has no connection
 //     of its own: http.ResponseController's SetReadDeadline and
-//     SetWriteDeadline return http.ErrNotSupported.
+//     SetWriteDeadline return http.ErrNotSupported, until the server is
+//     done with the response; after that they fail as they do on any
+//     response the server has finished.
 //   - Hijack after Flush returns http.ErrNotSupported because the server
 //     has already taken over the response stream.
 //
@@ -65,7 +67,9 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 //     http.ResponseController.SetReadDeadline cannot control upload read timeouts.
 //   - Over a multiplexed protocol such as HTTP/2 a request has no connection
 //     of its own: http.ResponseController's SetReadDeadline and
-//     SetWriteDeadline return http.ErrNotSupported.
+//     SetWriteDeadline return http.ErrNotSupported, until the server is
+//     done with the response; after that they fail as they do on any
+//     response the server has finished.
 //   - Hijack after Flush returns http.ErrNotSupported because the server
 //     has already taken over the response stream.
 //

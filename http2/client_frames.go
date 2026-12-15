@@ -819,7 +819,7 @@ func (c *clientConn) sendControl() {
 		}
 		clear(c.creditStreams)
 		controls, c.controls = c.controls, controls[:0]
-		c.controlsInFlight = len(controls)
+		c.controlsInFlight += len(controls)
 		c.mu.Unlock()
 		var err error
 		if connIncrement != 0 {
@@ -842,7 +842,7 @@ func (c *clientConn) sendControl() {
 		}
 		if len(controls) != 0 {
 			c.mu.Lock()
-			c.controlsInFlight = 0
+			c.controlsInFlight -= len(controls)
 			c.mu.Unlock()
 		}
 		transportErr := err

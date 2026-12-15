@@ -254,3 +254,39 @@ func TestClientResponseReportsItsProtocol(t *testing.T) {
 		t.Errorf("the response has Protocol() = %q with IsHTTP11() = %v, want HTTP/2 and false", got, resp.Header.IsHTTP11())
 	}
 }
+
+// A Connection field nominates under any spelling of its name: with names
+// that aren't normalized, a message read from HTTP/1 with a lowercase
+// `connection` goes on without the trailer it nominates, both ways.
+func TestTrailersConnectionNominatesInAnyCaseStayBehind(t *testing.T) {
+	const fields = "connection: x-local\r\nTransfer-Encoding: chunked\r\nTrailer: X-Local, X-Keep\r\n\r\n2\r\nhi\r\n0\r\nX-Local: here\r\nX-Keep: yes\r\n\r\n"
+	check := func(kind string, local, keep []byte) {
+		if string(keep) != "yes" {
+			t.Errorf("%s lost X-Keep: %q", kind, keep)
+		}
+		if len(local) > 0 {
+			t.Errorf("%s retained X-Local: %s", kind, local)
+		}
+	}
+	s := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		check("request", ctx.Request.Header.PeekTrailer("X-Local"), ctx.Request.Header.PeekTrailer("X-Keep"))
+		var upstream fasthttp.Response
+		upstream.Header.DisableNormalizing()
+		if err := upstream.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\n" + fields))); err != nil {
+			t.Error(err)
+			return
+		}
+		upstream.CopyTo(&ctx.Response)
+	}}, ServerConfig{})
+	hc := newPriorKnowledgeHostClient(t, s.listener.Addr().String())
+	var req fasthttp.Request
+	req.Header.DisableNormalizing()
+	if err := req.Read(bufio.NewReader(strings.NewReader("POST / HTTP/1.1\r\nHost: example.org\r\n" + fields))); err != nil {
+		t.Fatal(err)
+	}
+	var resp fasthttp.Response
+	if err := hc.DoTimeout(&req, &resp, 3*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	check("response", resp.Header.PeekTrailer("X-Local"), resp.Header.PeekTrailer("X-Keep"))
+}

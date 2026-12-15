@@ -267,7 +267,7 @@ regularFields:
 		// Past the limit a block goes on being read only for a Connection
 		// field that may take fields out of it again.
 		if headerSize > maxHeaderListSize && !nominates {
-			if nominates = hasConnectionField(req.Header.All()); !nominates {
+			if nominates = len(connectionOptions(req.Header.All())) != 0; !nominates {
 				break
 			}
 		}
@@ -456,7 +456,7 @@ func (h *headerEncoder) encodeStatusHeaders(
 		// Past the limit a block goes on being read only for a Connection
 		// field that may take fields out of it again.
 		if headerSize > maxHeaderListSize && !nominates {
-			if nominates = hasConnectionField(header.All()); !nominates {
+			if nominates = len(connectionOptions(header.All())) != 0; !nominates {
 				break
 			}
 		}
@@ -519,10 +519,7 @@ func (h *headerEncoder) encodeTrailerHeaders(
 	maxHeaderListSize uint64,
 ) ([]byte, error) {
 	// The body's producer is done: the header is the caller's to read.
-	var options []string
-	for _, value := range header.PeekAll(fasthttp.HeaderConnection) {
-		options = appendConnectionOptions(options, value)
-	}
+	options := connectionOptions(header.All())
 	return h.encodeTrailerSection(header.TrailerHeader(), options, "response", maxHeaderListSize, errResponseHeaderTooLarge)
 }
 
@@ -545,13 +542,17 @@ func (h *headerEncoder) encodeTrailerSection(
 	fields := (*scratch)[:0]
 	defer h.releaseFields()
 	var validateErr error
+	var nominated func(name string) bool
+	if len(options) != 0 {
+		nominated = nominatedBy(options)
+	}
 	for key, value, rest := nextHeaderLine(section); key != nil; key, value, rest = nextHeaderLine(rest) {
 		name := stringsCache.name(key)
 		if name == "te" || isConnectionSpecificHeader(name) {
 			validateErr = fmt.Errorf("http2: invalid %s trailer %q", kind, name)
 			break
 		}
-		if len(options) != 0 && slices.Contains(options, name) {
+		if nominated != nil && nominated(name) {
 			continue
 		}
 		field, err := newWireField(stringsCache, name, value)
@@ -1270,15 +1271,33 @@ var (
 	strTE        = []byte("te")
 )
 
-// hasConnectionField reports whether fields, a header's All, has a Connection
-// field.
-func hasConnectionField(fields iter.Seq2[[]byte, []byte]) bool {
-	for key := range fields {
+// connectionOptions returns the names that the Connection fields of fields,
+// a header's All, nominate, in whichever case those fields are spelled.
+func connectionOptions(fields iter.Seq2[[]byte, []byte]) []string {
+	var options []string
+	for key, value := range fields {
 		if bytes.EqualFold(key, strConnection) {
-			return true
+			options = appendConnectionOptions(options, value)
 		}
 	}
-	return false
+	return options
+}
+
+// nominatedBy returns what reports whether a name is one of options: a scan
+// for the few names a Connection field has, an index where a message
+// nominates many.
+func nominatedBy(options []string) func(name string) bool {
+	if len(options) <= 8 {
+		return func(name string) bool { return slices.Contains(options, name) }
+	}
+	index := make(map[string]struct{}, len(options))
+	for _, option := range options {
+		index[option] = struct{}{}
+	}
+	return func(name string) bool {
+		_, ok := index[name]
+		return ok
+	}
 }
 
 var strConnection = []byte("connection")
@@ -1289,19 +1308,7 @@ func dropConnectionOptions(fields []hpack.HeaderField, options []string, headerS
 	if len(options) == 0 {
 		return fields, headerSize
 	}
-	// A scan per field for the few names a Connection field has; an index
-	// where a message nominates many.
-	nominated := func(name string) bool { return slices.Contains(options, name) }
-	if len(options) > 8 {
-		index := make(map[string]struct{}, len(options))
-		for _, option := range options {
-			index[option] = struct{}{}
-		}
-		nominated = func(name string) bool {
-			_, ok := index[name]
-			return ok
-		}
-	}
+	nominated := nominatedBy(options)
 	kept := fields[:0]
 	for _, field := range fields {
 		if nominated(field.Name) {

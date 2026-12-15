@@ -328,8 +328,9 @@ type clientConn struct {
 	creditConn    int64
 	creditStreams map[uint32]int64
 	controls      []controlFrame
-	// controlsInFlight counts the batch sendControl detached and hasn't
-	// written yet; controlOverflow marks a connection that exceeded
+	// controlsInFlight counts the batches that were detached and aren't
+	// flushed yet: sendControl's, and the one a request's HEADERS write
+	// ahead of themselves. controlOverflow marks a connection that exceeded
 	// maxQueuedControlFrames and is failing.
 	controlsInFlight int
 	// openingControls is the storage of the queue a request's HEADERS took

@@ -26,7 +26,7 @@ func (c *serverConn) cancelExcessPromises() error {
 	}
 	var promised []uint32
 	for id, stream := range c.streams {
-		reserved := stream.isPush && !stream.responseHeaderSent() && !stream.informationalSent && !stream.wireClosed
+		reserved := stream.pushReserved() && !stream.wireClosed
 		if reserved {
 			promised = append(promised, id)
 		}

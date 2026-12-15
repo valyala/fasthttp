@@ -17,11 +17,11 @@ import (
 )
 
 // ErrStreamClosed is the error of an operation on a stream that its peer
-// reset or its connection ended, which errors.Is matches: a request body's
-// Read, and a StreamConn's Read or Write. On the client a peer's reset is a
-// *StreamError besides, which has the code it came with. An operation on a
-// StreamConn after its own Close fails with net.ErrClosed, as a net.Conn's
-// does.
+// reset, which errors.Is matches: a request body's Read, and a StreamConn's
+// Read or Write. On the client a peer's reset is a *StreamError besides,
+// which has the code it came with. A connection that is lost fails its
+// streams with what it was lost to, and an operation on a StreamConn after
+// its own Close fails with net.ErrClosed, as a net.Conn's does.
 var ErrStreamClosed = errors.New("http2: stream closed")
 
 type responseBody struct {
@@ -836,6 +836,13 @@ func (s *serverStream) responseHeaderSent() bool {
 	return s.responseState != responsePending && s.responseState != responseResetBeforeHeaders
 }
 
+// pushReserved reports whether s is a promised stream none of whose HEADERS
+// went out, a 103's included: it is reserved, where one that sent any is
+// half-closed for the peer (RFC 9113, Section 5.1).
+func (s *serverStream) pushReserved() bool {
+	return s.isPush && !s.responseHeaderSent() && !s.informationalSent
+}
+
 func (s *serverStream) resetResponse() {
 	if s.responseHeaderSent() {
 		s.responseState = responseResetAfterHeaders
@@ -851,6 +858,8 @@ func (s *serverStream) isReset() bool {
 // sendClosed reports whether the server is done sending on the stream: it
 // has no send window left to speak of.
 func (s *serverStream) sendClosed() bool {
+	// The states from responseEnded on are the ones nothing more is sent
+	// in: a state added to the enum goes on the side of it that it is.
 	return s.responseState >= responseEnded
 }
 

@@ -323,6 +323,12 @@ func (p *clientPool) acquireStream(
 			return nil, nil, nil
 		}
 		now := time.Now()
+		// A wait for capacity that is over is over for a connection that
+		// has room only now as well as for a dial.
+		if !connWaitDeadline.IsZero() && !now.Before(connWaitDeadline) {
+			p.mu.Unlock()
+			return nil, nil, fasthttp.ErrNoFreeConns
+		}
 		var expired []*clientConn
 		if len(p.conns) == 1 {
 			conn := p.conns[0]
@@ -366,11 +372,6 @@ func (p *clientPool) acquireStream(
 		// A retiring connection frees its slot, like a dial in progress.
 		waitForSlot := atLimit && p.retiring == 0
 		if !p.dialing && !atLimit {
-			if !connWaitDeadline.IsZero() && !now.Before(connWaitDeadline) {
-				// It waited for capacity for as long as it may.
-				p.mu.Unlock()
-				return nil, nil, fasthttp.ErrNoFreeConns
-			}
 			p.dialing = true
 			p.mu.Unlock()
 			if queued {

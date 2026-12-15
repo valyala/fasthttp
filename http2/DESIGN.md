@@ -253,7 +253,7 @@ gRPC works without dedicated API:
   block it went out with. (A writer the handler started itself, by reading
   the body before it returned, runs while the header block is made: it sets
   the values of trailers that were declared before, and declares none.)
-  The writer runs after the handler returned: once
+  A writer the server starts runs after the handler returned: once
   the pump reads the body, after the response headers went out, so values it
   sets never race with header encoding; or, when the body is never read (a
   bodyless or replaced response, a stream reset first), once the stream is
@@ -527,9 +527,10 @@ The connection answers for the bodies it is handed and for what it replaces
 itself. A response the application replaces, with `ctx.Error`, `SetBody` or
 `Response.Reset` inside its handler, is the `Response`'s to close, as it is
 over HTTP/1: its completion callback runs in that call, and a compressor
-the handler had started by reading its own response is closed under, not
-waited for. That is the application's goroutine to account for, like one it
-starts itself.
+the handler had started by reading its own response has its stream closed
+under it. Where that stream ends a `Read` with its `Close`, the call waits
+for the compressor; any other stream's compressor is not waited for, and is
+the application's goroutine to account for, like one it starts itself.
 
 An accepted `StreamConn` closes in order on the server: END_STREAM, then
 RST_STREAM(NO_ERROR) once the StreamHandler has returned, for a peer that

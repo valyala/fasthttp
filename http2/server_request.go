@@ -20,7 +20,7 @@ func (c *serverConn) processHeaders(event *incomingFrame) error {
 		}
 		// RFC 9113, Section 5.1: reserved (local) until the push response
 		// HEADERS go out, half-closed (remote) after.
-		if existing.isPush && !existing.responseHeaderSent() {
+		if existing.pushReserved() {
 			return &serverError{code: xhttp2.ErrCodeProtocol, err: errFrameOnReservedStream}
 		}
 		if event.hasPriority && event.streamID == event.dependency {
@@ -519,7 +519,7 @@ func (c *serverConn) processData(event *incomingFrame) error {
 	if stream.resetSent {
 		return c.consumeConnectionBytes(flowLength)
 	}
-	if stream.isPush && !stream.responseHeaderSent() {
+	if stream.pushReserved() {
 		return &serverError{code: xhttp2.ErrCodeProtocol, err: errFrameOnReservedStream}
 	}
 	if stream.remoteClosed {

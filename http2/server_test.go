@@ -6707,6 +6707,56 @@ func TestLoweredStreamLimitKeepsAPushThatSentItsHints(t *testing.T) {
 	}
 }
 
+// A promised stream is half-closed for the peer from its first HEADERS, a
+// 103's too: DATA or HEADERS the peer sends on it then is a stream error,
+// STREAM_CLOSED, where on a reserved stream it ends the connection.
+func TestFramesOnAPushThatSentItsHintsAreStreamErrors(t *testing.T) {
+	for _, kind := range []string{"data", "headers"} {
+		t.Run(kind, func(t *testing.T) {
+			finish := make(chan struct{})
+			defer close(finish)
+			s := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+				if string(ctx.Path()) == "/" {
+					if err := ctx.Push("/hint", nil); err != nil {
+						t.Error(err)
+					}
+					return
+				}
+				ctx.Response.Header.Set("Link", "</logo>; rel=preload")
+				if err := ctx.EarlyHints(); err != nil {
+					t.Error(err)
+				}
+				<-finish
+			}}, ServerConfig{EnablePush: true})
+			p := dialRawPeer(t, s.listener.Addr().String())
+			p.framer.ReadMetaHeaders = nil
+			p.request(1, "/", true)
+			p.readHeaders(2, func(f xhttp2.Frame) bool { h, ok := f.(*xhttp2.HeadersFrame); return ok && h.StreamID == 2 })
+			if kind == "data" {
+				if err := p.framer.WriteData(2, true, nil); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				p.writeHeaders(2, true, [2]string{"x-trailer", "done"})
+			}
+			p.readHeaders(2, func(f xhttp2.Frame) bool {
+				switch f := f.(type) {
+				case *xhttp2.GoAwayFrame:
+					t.Fatalf("after push 103 got GOAWAY(%v), want stream error on half-closed stream 2", f.ErrCode)
+				case *xhttp2.RSTStreamFrame:
+					if f.StreamID == 2 {
+						if f.ErrCode != xhttp2.ErrCodeStreamClosed {
+							t.Errorf("reset %v", f.ErrCode)
+						}
+						return true
+					}
+				}
+				return false
+			})
+		})
+	}
+}
+
 // A promised request can't declare content or carry connection-specific fields
 // (RFC 9113, Section 8.4): Push rejects such PushOptions.Header fields before
 // anything reaches the wire, whatever the key's case.

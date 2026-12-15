@@ -4378,6 +4378,51 @@ func TestMaxConnWaitTimeoutOutlastsARaisedLimit(t *testing.T) {
 	}
 }
 
+// A waiter that a raised limit woke looks at the pool again when it gets its
+// lock, which here is after its wait for capacity is over and after the
+// connection it waited for has room: the wait is over for that connection
+// too.
+func TestMaxConnWaitTimeoutOutlastsALateRescan(t *testing.T) {
+	const budget = 150 * time.Millisecond
+	ln := listenPeer(t)
+	hc, tr := newPeerClient(t, ln, &ClientConfig{MaxConcurrentStreams: 1})
+	hc.MaxConns, hc.MaxConnWaitTimeout = 1, budget
+	hc.MaxIdemponentCallAttempts = 1
+	held := doAsync(hc, "GET", "/held", nil, nil)
+	p := acceptPeer(t, ln)
+	id := p.nextHeaders().streamID
+	pool := clientPoolFor(t, tr, hc)
+	later := doAsync(hc, "GET", "/later", nil, nil)
+	waitUntil(t, "waiter in queue", func() bool { return pool.waiters.Load() == 1 })
+	time.Sleep(20 * time.Millisecond)
+	pool.mu.Lock()
+	unlock := sync.OnceFunc(pool.mu.Unlock)
+	defer unlock()
+	hc.SetMaxConns(2)
+	time.Sleep(budget + 50*time.Millisecond)
+	p.writeHeaders(id, true, ":status", "200")
+	if err := waitResultOf(t, held); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	for {
+		select {
+		case err := <-later:
+			if !errors.Is(err, fasthttp.ErrNoFreeConns) {
+				t.Errorf("late acquisition returned %v", err)
+			}
+			return
+		case f := <-p.frames:
+			if f.typ == xhttp2.FrameHeaders {
+				p.writeHeaders(f.streamID, true, ":status", "200")
+				t.Errorf("sent stream %d on a connection whose slot freed only after MaxConnWaitTimeout", f.streamID)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("no result after releasing the pool")
+		}
+	}
+}
+
 // Requests waiting under MaxConns take capacity a peer's SETTINGS frame adds.
 func TestMaxConnsWaitersWakeWhenPeerRaisesStreamLimit(t *testing.T) {
 	ln := listenPeer(t)
