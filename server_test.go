@@ -5714,6 +5714,68 @@ func TestRequestCtxInit(t *testing.T) {
 	}
 }
 
+// Server.NoDefaultDate is for every response the server writes, also one
+// that isn't the response the handler was given: one that Error or
+// NotModified reset, a timeout's, one copied over it, and the answer to a
+// request the server couldn't read. Server.NoDefaultContentType is for the
+// message of a timeout too, which is the server's own.
+func TestServerNoDefaultDateAndContentTypeOfEveryResponse(t *testing.T) {
+	t.Parallel()
+
+	// The handler under TimeoutHandler returns when the test is over.
+	over := make(chan struct{})
+	defer close(over)
+	for _, tt := range []struct {
+		name    string
+		handler RequestHandler
+		request string
+		status  int
+		// defaultContentType says that the response sets the default
+		// Content-Type itself, as Error does.
+		defaultContentType bool
+	}{
+		{name: "the handler's", status: StatusOK, handler: func(ctx *RequestCtx) { ctx.SetBodyString("body") }},
+		{name: "Error", status: StatusBadRequest, defaultContentType: true, handler: func(ctx *RequestCtx) { ctx.Error("message", StatusBadRequest) }},
+		{name: "NotModified", status: StatusNotModified, handler: func(ctx *RequestCtx) { ctx.NotModified() }},
+		{name: "TimeoutError", status: StatusRequestTimeout, handler: func(ctx *RequestCtx) { ctx.TimeoutError("late") }},
+		{
+			name: "TimeoutHandler", status: StatusRequestTimeout,
+			handler: TimeoutHandler(func(*RequestCtx) { <-over }, time.Millisecond, "timeout"),
+		},
+		{name: "a response copied over it", status: StatusOK, handler: func(ctx *RequestCtx) {
+			var resp Response
+			resp.Header.SetNoDefaultContentType(true)
+			resp.SetBodyString("body")
+			resp.CopyTo(&ctx.Response)
+		}},
+		{
+			name: "a request that can't be read", status: StatusBadRequest, defaultContentType: true,
+			request: "GET / HTTP/1.1\r\nHost : example.org\r\n\r\n",
+			handler: func(*RequestCtx) {},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Server{Handler: tt.handler, NoDefaultDate: true, NoDefaultContentType: true}
+			rw := &readWriter{}
+			request := tt.request
+			if request == "" {
+				request = "GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n"
+			}
+			rw.r.WriteString(request)
+			_ = s.ServeConn(rw)
+			head, _, _ := strings.Cut(rw.w.String(), "\r\n\r\n")
+			if !strings.HasPrefix(head, fmt.Sprintf("HTTP/1.1 %d ", tt.status)) {
+				t.Fatalf("unexpected response: %q", head)
+			}
+			hasDate := strings.Contains(head, "\r\nDate:")
+			hasContentType := strings.Contains(head, "\r\nContent-Type:")
+			if hasDate || hasContentType != tt.defaultContentType {
+				t.Fatalf("response header %q: a Date: %v, want none; a Content-Type: %v, want %v", head, hasDate, hasContentType, tt.defaultContentType)
+			}
+		})
+	}
+}
+
 func TestServerTimeoutHandlerCleanup(t *testing.T) {
 	t.Parallel()
 
