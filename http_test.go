@@ -3293,6 +3293,11 @@ func TestRequestWriteURLAuthWithoutNormalizing(t *testing.T) {
 			[][2]string{{"AUTHORIZATION", ""}, {"authorization", "Bearer token"}},
 			[]string{"AUTHORIZATION: Basic dXNlcjpwYXNz"},
 		},
+		{
+			"a field, then one of another case",
+			[][2]string{{"authorization", "Bearer one"}, {"AUTHORIZATION", "Bearer two"}},
+			[]string{"authorization: Bearer one", "AUTHORIZATION: Bearer two"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var req Request
@@ -3301,22 +3306,36 @@ func TestRequestWriteURLAuthWithoutNormalizing(t *testing.T) {
 			for _, field := range tc.fields {
 				req.Header.Add(field[0], field[1])
 			}
-			var w bytes.Buffer
-			bw := bufio.NewWriter(&w)
-			if err := req.Write(bw); err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if err := bw.Flush(); err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			var got []string
-			for line := range strings.SplitSeq(w.String(), "\r\n") {
-				if name, _, ok := strings.Cut(line, ":"); ok && strings.EqualFold(name, HeaderAuthorization) {
-					got = append(got, line)
+			// The credentials are in the header for the write alone: it has
+			// the caller's fields again afterwards, and is written the same
+			// a second time.
+			for range 2 {
+				var w bytes.Buffer
+				bw := bufio.NewWriter(&w)
+				if err := req.Write(bw); err != nil {
+					t.Fatalf("unexpected error: %v", err)
 				}
-			}
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("the request was written with %q, want %q", got, tc.want)
+				if err := bw.Flush(); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				var got []string
+				for line := range strings.SplitSeq(w.String(), "\r\n") {
+					if name, _, ok := strings.Cut(line, ":"); ok && strings.EqualFold(name, HeaderAuthorization) {
+						got = append(got, line)
+					}
+				}
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Fatalf("the request was written with %q, want %q", got, tc.want)
+				}
+				var kept [][2]string
+				for name, value := range req.Header.All() {
+					if strings.EqualFold(string(name), HeaderAuthorization) {
+						kept = append(kept, [2]string{string(name), string(value)})
+					}
+				}
+				if !reflect.DeepEqual(kept, tc.fields) {
+					t.Fatalf("the header has %q after the write, want %q", kept, tc.fields)
+				}
 			}
 		})
 	}
