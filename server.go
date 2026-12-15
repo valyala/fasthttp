@@ -1968,17 +1968,14 @@ func (ctx *RequestCtx) releaseTimeoutResources() {
 	// A handler that read from its compressed response started the
 	// compressor, which reads the handler's body stream on a goroutine of
 	// its own, and that stream is code that may use what is released below.
-	// So the response's body is closed first, which ends the compressed
-	// output and closes the stream. Where the stream ends a Read with its
-	// Close, the compressor is done with it before anything else is
-	// released. Any other stream returns from its Read when it does, and
-	// what ends that Read may be among the user values, a pipe's writer for
-	// one: nothing waits for it, as nothing did.
-	if done, interruptible := startedCompressor(ctx.Response.bodyStream); done != nil {
+	// Where the stream ends a Read with its Close, closing the compressed
+	// body waits for the compressor, and that comes first. Any other stream
+	// returns from its Read when it does, and what ends that Read, or lets
+	// its Close return, may be among the user values, a pipe's writer for
+	// one: its response is closed last, as it always was, and nothing waits
+	// for it.
+	if compressorClosesDuringRead(ctx.Response.bodyStream) {
 		ctx.closeUnsentResponseBody()
-		if interruptible {
-			<-done
-		}
 	}
 	ctx.Request.ResetUserValues()
 	ctx.Request.RemoveMultipartFormFiles()
@@ -1986,12 +1983,10 @@ func (ctx *RequestCtx) releaseTimeoutResources() {
 	ctx.closeUnsentResponseBody()
 }
 
-// startedCompressor returns the channel that is closed when bodyStream's
-// compressor has returned, if bodyStream is a compressed body whose
-// compressor was started, by a first Read of the compressed body. It also
-// reports whether the stream the compressor reads ends a Read with its
-// Close, so that closing the compressed body makes the compressor return.
-func startedCompressor(bodyStream io.Reader) (done <-chan struct{}, interruptible bool) {
+// compressorClosesDuringRead reports whether bodyStream is a compressed body
+// whose compressor was started, by a first Read of the compressed body, and
+// reads a stream that ends a Read with its Close.
+func compressorClosesDuringRead(bodyStream io.Reader) bool {
 	var compressed *compressedBodyStream
 	switch bodyStream := bodyStream.(type) {
 	case *compressedBodyStream:
@@ -1999,29 +1994,14 @@ func startedCompressor(bodyStream io.Reader) (done <-chan struct{}, interruptibl
 	case *boundedCompressedBodyStream:
 		compressed = &bodyStream.compressedBodyStream
 	}
-	if compressed == nil || compressed.r == nil {
-		return nil, false
-	}
-	return compressed.done, closesDuringRead(compressed.bodyStream)
-}
-
-// closesDuringRead reports whether bodyStream's Close may be called while a
-// Read of it is in progress, and ends that Read: a net.Conn, as
-// SetBodyStreamWriter's pipe is, an io.PipeReader, and the reader
-// NewBoundedStreamReader returns. For any other reader io.Closer doesn't say.
-func closesDuringRead(bodyStream io.Reader) bool {
-	switch bodyStream.(type) {
-	case net.Conn, *io.PipeReader, *streamPipe:
-		return true
-	}
-	return false
+	return compressed != nil && compressed.r != nil && closesDuringRead(compressed.bodyStream)
 }
 
 // closeUnsentResponseBody closes the body stream of a response that is never
 // written. A panic of its Close is the stream's failure, as it is while a
 // response is written: recovered, logged as *ErrBodyStreamWritePanic, and not
 // tried again. One that the compressor's goroutine recovered from the
-// stream's Close, and the compressed body's Close returns, is logged too.
+// stream, and the compressed body's Close returns, is logged too.
 func (ctx *RequestCtx) closeUnsentResponseBody() {
 	defer func() {
 		if r := recover(); r != nil {
