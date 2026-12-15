@@ -16,7 +16,11 @@ import (
 	xhttp2 "golang.org/x/net/http2"
 )
 
-var errStreamClosed = errors.New("http2: stream closed")
+// ErrStreamClosed is the error of an operation on a stream that is over,
+// which errors.Is matches: a StreamConn's after its own Close, and a request
+// body's or a StreamConn's after the peer reset the stream. On the client a
+// peer's reset is a *StreamError besides, which has the code it came with.
+var ErrStreamClosed = errors.New("http2: stream closed")
 
 type responseBody struct {
 	mu           sync.Mutex
@@ -136,7 +140,7 @@ func (b *responseBody) write(p []byte) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.isClosed {
-		return errStreamClosed
+		return ErrStreamClosed
 	}
 	// bytes.Buffer.Write never fails.
 	b.buffer.Write(p)
@@ -348,7 +352,7 @@ func (b *requestBody) Close() error {
 	post := b.conn != nil && !b.ownerDiscarded && !b.closePosted
 	b.closePosted = true
 	b.isClosed = true
-	b.err = errStreamClosed
+	b.err = ErrStreamClosed
 	b.dropChunksLocked()
 	b.ready.Broadcast()
 	wake := false
@@ -376,7 +380,7 @@ func (b *requestBody) writeChunk(incoming requestBodyChunk) error {
 	defer b.mu.Unlock()
 	if b.isClosed {
 		releaseRequestBodyChunk(&incoming)
-		return errStreamClosed
+		return ErrStreamClosed
 	}
 	if len(incoming.data) == 0 {
 		releaseRequestBodyChunk(&incoming)
@@ -814,12 +818,15 @@ func (s *serverStream) Deadline() (time.Time, bool) {
 func (s *serverStream) Done() <-chan struct{} {
 	s.cancelMu.Lock()
 	defer s.cancelMu.Unlock()
+	if s.done != nil {
+		// The channel every earlier call returned, as a context's Done
+		// has it: cancel has closed it.
+		return s.done
+	}
 	if s.cancelCause != nil {
 		return closedStreamDone
 	}
-	if s.done == nil {
-		s.done = make(chan struct{})
-	}
+	s.done = make(chan struct{})
 	return s.done
 }
 
@@ -862,12 +869,12 @@ func (s *serverStream) cause() error {
 }
 
 // closedError is the error an operation on the stream gets once it is reset
-// or gone: its terminal cause, else errStreamClosed.
+// or gone: its terminal cause, else ErrStreamClosed.
 func (s *serverStream) closedError() error {
 	if cause := s.cause(); cause != nil {
 		return cause
 	}
-	return errStreamClosed
+	return ErrStreamClosed
 }
 
 func (s *serverStream) WriteInformational(statusCode int, header *fasthttp.ResponseHeader) error {
@@ -936,7 +943,7 @@ func (s *serverStream) AcceptStream(handler fasthttp.StreamHandler) error {
 	// A handler TimeoutHandler gave up on may still call this after its
 	// request was replaced and released.
 	if s.hasAbandonedRequest {
-		return errStreamClosed
+		return ErrStreamClosed
 	}
 	if !s.isTunnelRequest() {
 		return errors.New("http2: request isn't a connect")
@@ -1352,7 +1359,7 @@ func (c *streamConn) write(p []byte, gen *streamCut) (int, error) {
 // streamError reports the owner's answer for a stream that is gone as the
 // stream's terminal cause.
 func (c *streamConn) streamError(err error) error {
-	if errors.Is(err, errStreamClosed) {
+	if errors.Is(err, ErrStreamClosed) {
 		return c.stream.closedError()
 	}
 	return err

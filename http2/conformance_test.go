@@ -2,8 +2,10 @@ package http2
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,47 @@ import (
 
 // Rules of RFC 9113, 9218 and 8441 that a request, a SETTINGS frame or a
 // stream's state has to meet.
+
+// A request whose Host names another entity than its :authority is malformed
+// (RFC 9113, Section 8.3.1). The two name the same one when they differ in
+// case, or in a port that is the default of the request's scheme, and no
+// other port.
+func TestHostMayDifferFromAuthorityInSpellingOnly(t *testing.T) {
+	protocol := testProtocolContext(t)
+	for _, tc := range []struct {
+		scheme, authority, host string
+		same                    bool
+	}{
+		{"http", "example.com", "EXAMPLE.COM", true},
+		{"http", "example.com", "EXAMPLE.COM:80", true},
+		{"http", "example.com:80", "example.com", true},
+		{"https", "example.com", "example.com:443", true},
+		{"https", "[2001:db8::1]:443", "[2001:DB8::1]", true},
+		{"https", "example.com", "example.com:80", false},
+		{"http", "example.com", "example.com:443", false},
+		{"http", "example.com", "example.com:8080", false},
+		{"http", "example.com", "example.org", false},
+		{"http", "example.com", "example.com80", false},
+		{"http", "a", "a:80:80", false},
+	} {
+		t.Run(tc.scheme+" "+tc.authority+" "+tc.host, func(t *testing.T) {
+			var request fasthttp.RequestCtx
+			parsed, err := populateRequest(&request, []hpack.HeaderField{
+				{Name: ":method", Value: "GET"},
+				{Name: ":scheme", Value: tc.scheme},
+				{Name: ":authority", Value: tc.authority},
+				{Name: ":path", Value: "/"},
+				{Name: "host", Value: tc.host},
+			}, protocol, false)
+			if accepted := err == nil && parsed.refusal == nil; accepted != tc.same {
+				t.Fatalf("populateRequest() accepted the request: %v (error %v), want %v", accepted, err, tc.same)
+			}
+			if tc.same && string(request.Host()) != tc.authority {
+				t.Fatalf("Host() = %q, want the :authority %q", request.Host(), tc.authority)
+			}
+		})
+	}
+}
 
 // An :authority that is present isn't empty: Host stands in for one that is
 // absent, and not for that (RFC 9113, Section 8.3.1). The authority of a
@@ -171,6 +214,52 @@ func TestSettingsThatMayNotChange(t *testing.T) {
 				if err := server.applySettings([]xhttp2.Setting{{ID: id, Val: 0}}); err == nil {
 					t.Errorf("server accepted %v transition from 1 to 0", id)
 				}
+			}
+		})
+	}
+}
+
+// A SETTINGS frame can hold a setting more than once, and its entries take
+// effect in order (RFC 9113, Section 6.5.3). After the first frame an entry
+// that changes SETTINGS_NO_RFC7540_PRIORITIES is the change RFC 9218, Section
+// 2.1 forbids, also when the next entry takes it back; in the first frame the
+// last entry is the value.
+func TestPriorityModeMayNotChangeWithinALaterFrame(t *testing.T) {
+	settingsFrame := func(t *testing.T, settings ...xhttp2.Setting) *xhttp2.SettingsFrame {
+		t.Helper()
+		var wire bytes.Buffer
+		if err := xhttp2.NewFramer(&wire, nil).WriteSettings(settings...); err != nil {
+			t.Fatal(err)
+		}
+		frame, err := xhttp2.NewFramer(nil, &wire).ReadFrame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return frame.(*xhttp2.SettingsFrame) //nolint:forcetypeassert
+	}
+	for _, settled := range []uint32{0, 1} {
+		t.Run(strconv.Itoa(int(settled)), func(t *testing.T) {
+			value := xhttp2.Setting{ID: xhttp2.SettingNoRFC7540Priorities, Val: settled}
+			other := xhttp2.Setting{ID: xhttp2.SettingNoRFC7540Priorities, Val: 1 - settled}
+			client := settingsTestConn(t, 0)
+			server := &serverConn{}
+			if err := client.processSettings(settingsFrame(t, other, value)); err != nil {
+				t.Fatalf("client, first frame: %v", err)
+			}
+			if err := server.applySettings([]xhttp2.Setting{other, value}); err != nil {
+				t.Fatalf("server, first frame: %v", err)
+			}
+			if client.peerNoRFC7540Priorities != settled || server.peerNoRFC7540Priorities != settled {
+				t.Fatalf("settled value = %d (client), %d (server); want %d",
+					client.peerNoRFC7540Priorities, server.peerNoRFC7540Priorities, settled)
+			}
+			err := client.processSettings(settingsFrame(t, other, value))
+			if code, sent := goAwayCode(err); !sent || code != xhttp2.ErrCodeProtocol {
+				t.Errorf("client: a change that the same frame takes back returned %v, want PROTOCOL_ERROR", err)
+			}
+			err = server.applySettings([]xhttp2.Setting{other, value})
+			if failure, ok := errors.AsType[*serverError](err); !ok || failure.code != xhttp2.ErrCodeProtocol {
+				t.Errorf("server: a change that the same frame takes back returned %v, want PROTOCOL_ERROR", err)
 			}
 		})
 	}

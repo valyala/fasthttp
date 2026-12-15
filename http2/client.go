@@ -71,7 +71,7 @@ func (e *StreamError) Unwrap() error {
 // Is reports a reset stream as a closed one, as the server's StreamConn
 // reports the peer's reset.
 func (e *StreamError) Is(target error) bool {
-	return target == errStreamClosed
+	return target == ErrStreamClosed
 }
 
 // GoAwayError reports that a stream was above the last stream ID accepted by

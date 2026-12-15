@@ -1,6 +1,7 @@
 package http2
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -88,6 +89,32 @@ func BenchmarkServersWithFasthttpClient(b *testing.B) {
 
 func BenchmarkHeaderCodec(b *testing.B) {
 	wire := benchmarkRequestHeaderFrame(b)
+	// The path a server's reader takes: its own frame reader, whose HEADERS
+	// frame is reused, and the decoding of a header block into an event.
+	b.Run("server-reader", func(b *testing.B) {
+		reader := bufio.NewReaderSize(&cyclingReader{data: wire}, defaultReadBufferSize)
+		framer := xhttp2.NewFramer(io.Discard, reader)
+		framer.SetReuseFrames()
+		conn := &serverConn{
+			framer:        framer,
+			frames:        newFrameReader(framer, reader),
+			headerDecoder: newHeaderCodec(defaultHeaderTableSize, defaultMaxHeaderListSize),
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			frame, err := conn.frames.readFrame()
+			if err != nil {
+				b.Fatal(err)
+			}
+			event := conn.decodeIncomingHeaders(frame.(*headersFrame)) //nolint:forcetypeassert
+			if len(event.fields) != 4 || event.err != nil || event.truncated {
+				b.Fatalf("decode = (%d fields, truncated=%v, err=%v)", len(event.fields), event.truncated, event.err)
+			}
+			releaseIncomingFrame(&event)
+		}
+	})
+	// The same codec behind x/net's frame reader, which allocates the frame.
 	b.Run("private-codec", func(b *testing.B) {
 		framer := xhttp2.NewFramer(io.Discard, &cyclingReader{data: wire})
 		codec := newHeaderCodec(defaultHeaderTableSize, 64<<10)
@@ -713,7 +740,7 @@ func BenchmarkRequestBodyTinyChunks(b *testing.B) {
 						b.Fatal(err)
 					}
 				}
-				body.discardWithError(errStreamClosed)
+				body.discardWithError(ErrStreamClosed)
 			}
 		})
 	}

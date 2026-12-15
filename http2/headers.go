@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -230,11 +231,15 @@ func (h *headerEncoder) encodeRequestHeaders(
 	fields := (*scratch)[:0]
 	defer h.releaseFields()
 	var validateErr error
+	var options []string
 regularFields:
 	for key, value := range req.Header.All() {
 		name := stringsCache.name(key)
 		switch name {
-		case "host", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade":
+		case "host", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade":
+			continue
+		case "connection":
+			options = appendConnectionOptions(options, value)
 			continue
 		case "authorization":
 			if len(wire.authorization) != 0 {
@@ -255,13 +260,14 @@ regularFields:
 			validateErr = err
 			break
 		}
-		fieldSize := uint64(len(name) + len(field.Value) + 32)
-		if headerSize+fieldSize > maxHeaderListSize {
-			validateErr = errors.New("http2: request header list exceeds peer limit")
-			break
-		}
-		headerSize += fieldSize
+		headerSize += uint64(len(name) + len(field.Value) + 32)
 		fields = append(fields, field)
+	}
+	// The size is judged without the fields a Connection field takes out,
+	// which may follow them.
+	fields, headerSize = dropConnectionOptions(fields, options, headerSize)
+	if validateErr == nil && headerSize > maxHeaderListSize {
+		validateErr = errors.New("http2: request header list exceeds peer limit")
 	}
 	if validateErr == nil && len(wire.contentType) != 0 {
 		field := hpack.HeaderField{Name: "content-type", Value: stringsCache.value(wire.contentType, false)}
@@ -400,6 +406,7 @@ func (h *headerEncoder) encodeStatusHeaders(
 	fields := (*scratch)[:0]
 	defer h.releaseFields()
 	var validateErr error
+	var options []string
 	// What the block is made of is the header section, which this iteration
 	// yields and nothing else is asked for: a body writer that already runs,
 	// started by a Read of the handler's, may be setting a trailer.
@@ -407,6 +414,10 @@ func (h *headerEncoder) encodeStatusHeaders(
 		name := stringsCache.name(key)
 		// RFC 9113, Section 8.2.2: connection-specific fields don't go out;
 		// TE belongs in requests only.
+		if name == "connection" {
+			options = appendConnectionOptions(options, value)
+			continue
+		}
 		if name == "te" || isConnectionSpecificHeader(name) {
 			continue
 		}
@@ -430,13 +441,14 @@ func (h *headerEncoder) encodeStatusHeaders(
 			validateErr = err
 			break
 		}
-		fieldSize := uint64(len(name) + len(field.Value) + 32)
-		if headerSize+fieldSize > maxHeaderListSize {
-			validateErr = errResponseHeaderTooLarge
-			break
-		}
-		headerSize += fieldSize
+		headerSize += uint64(len(name) + len(field.Value) + 32)
 		fields = append(fields, field)
+	}
+	// The size is judged without the fields a Connection field takes out,
+	// which may follow them.
+	fields, headerSize = dropConnectionOptions(fields, options, headerSize)
+	if validateErr == nil && headerSize > maxHeaderListSize {
+		validateErr = errResponseHeaderTooLarge
 	}
 	*scratch = fields
 	if validateErr != nil {
@@ -716,6 +728,22 @@ func nextHeaderLine(b []byte) (key, value, rest []byte) {
 	return line[:colon], line[colon+len(": "):], b[end+len("\r\n"):]
 }
 
+// writeHeaderFrames emits block as the HEADERS frame of streamID and the
+// CONTINUATIONs for what a frame of maxFrameSize doesn't hold. The lock, the
+// flush and the stream's state are the caller's.
+func writeHeaderFrames(framer *xhttp2.Framer, streamID uint32, block []byte, endStream bool, maxFrameSize int) error {
+	first := min(len(block), maxFrameSize)
+	if err := framer.WriteHeaders(xhttp2.HeadersFrameParam{
+		StreamID:      streamID,
+		BlockFragment: block[:first],
+		EndStream:     endStream,
+		EndHeaders:    first == len(block),
+	}); err != nil {
+		return err
+	}
+	return writeContinuationFrames(framer, streamID, block[first:], maxFrameSize)
+}
+
 // writeContinuationFrames emits block, the part of a field block its opening
 // HEADERS or PUSH_PROMISE frame could not carry, as CONTINUATIONs of at most
 // maxFrameSize bytes (RFC 9113, Section 6.10).
@@ -972,10 +1000,8 @@ func populateRequest(
 	if !httpguts.ValidHostHeader(authority) {
 		return parsedRequest{}, fmt.Errorf("%w: invalid authority", errInvalidRequestHeaders)
 	}
-	if host != "" && host != authority {
-		if !strings.EqualFold(host, authority) {
-			return parsedRequest{}, fmt.Errorf("%w: host and authority differ", errInvalidRequestHeaders)
-		}
+	if host != "" && host != authority && !sameAuthority(host, authority, scheme) {
+		return parsedRequest{}, fmt.Errorf("%w: host and authority differ", errInvalidRequestHeaders)
 	}
 	if err := validateRequestTarget(method, scheme, path); err != nil {
 		return parsedRequest{}, err
@@ -1065,6 +1091,34 @@ func transportScheme(isTLS bool) string {
 	return "http"
 }
 
+// sameAuthority reports whether a Host and an :authority that aren't spelled
+// alike name the same entity, the difference RFC 9113, Section 8.3.1 makes a
+// request malformed for: a host doesn't depend on its case, and the port that
+// is the scheme's default is the same as none (RFC 9110, Section 4.2.3).
+func sameAuthority(host, authority, scheme string) bool {
+	return strings.EqualFold(withoutDefaultPort(host, scheme), withoutDefaultPort(authority, scheme))
+}
+
+// withoutDefaultPort returns authority without its port where that is the
+// default of scheme, http's or https's.
+func withoutDefaultPort(authority, scheme string) string {
+	var port string
+	switch {
+	case strings.EqualFold(scheme, "http"):
+		port = ":80"
+	case strings.EqualFold(scheme, "https"):
+		port = ":443"
+	default:
+		return authority
+	}
+	host, found := strings.CutSuffix(authority, port)
+	// The colon is the port's where the host is in brackets or has none.
+	if !found || host == "" || host[len(host)-1] != ']' && strings.IndexByte(host, ':') >= 0 {
+		return authority
+	}
+	return host
+}
+
 func validScheme(scheme string) bool {
 	if scheme == "" {
 		return false
@@ -1148,6 +1202,61 @@ func validateRequestTarget(method, scheme, path string) error {
 		return fmt.Errorf("%w: invalid :scheme", errInvalidRequestHeaders)
 	}
 	return nil
+}
+
+// appendConnectionOptions appends the field names that an HTTP/1 Connection
+// field nominates, lowercased, to dst: the fields of those names are the
+// connection's as much as the ones every message leaves out, and don't go
+// into an HTTP/2 message either (RFC 9110, Section 7.6.1; RFC 9113, Section
+// 8.2.2). The names that are left out anyway aren't appended, nor is TE,
+// whose "trailers" a request keeps without the nomination HTTP/1 asks for.
+func appendConnectionOptions(dst []string, value []byte) []string {
+	for len(value) != 0 {
+		option := value
+		if i := bytes.IndexByte(value, ','); i >= 0 {
+			option, value = value[:i], value[i+1:]
+		} else {
+			value = nil
+		}
+		option = bytes.Trim(option, " \t")
+		switch {
+		case len(option) == 0,
+			bytes.EqualFold(option, strClose),
+			bytes.EqualFold(option, strKeepAlive),
+			bytes.EqualFold(option, strTE):
+			continue
+		}
+		name := asciiLower(string(option))
+		if name == "host" || isConnectionSpecificHeader(name) {
+			continue
+		}
+		dst = append(dst, name)
+	}
+	return dst
+}
+
+var (
+	strClose     = []byte("close")
+	strKeepAlive = []byte("keep-alive")
+	strTE        = []byte("te")
+)
+
+// dropConnectionOptions removes from fields the ones options nominates, and
+// their sizes from headerSize.
+func dropConnectionOptions(fields []hpack.HeaderField, options []string, headerSize uint64) ([]hpack.HeaderField, uint64) {
+	if len(options) == 0 {
+		return fields, headerSize
+	}
+	kept := fields[:0]
+	for _, field := range fields {
+		if slices.Contains(options, field.Name) {
+			headerSize -= uint64(len(field.Name) + len(field.Value) + 32)
+			continue
+		}
+		kept = append(kept, field)
+	}
+	clear(fields[len(kept):])
+	return kept, headerSize
 }
 
 // protocolName is the protocol a message this package filled in reports.

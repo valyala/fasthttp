@@ -2558,8 +2558,8 @@ func TestRequestBodyCloseReleasesOwnedChunks(t *testing.T) {
 	if released != 1 {
 		t.Fatalf("released chunks = %d, want 1", released)
 	}
-	if _, err := body.Read(make([]byte, 1)); !errors.Is(err, errStreamClosed) {
-		t.Fatalf("Read() error = %v, want %v", err, errStreamClosed)
+	if _, err := body.Read(make([]byte, 1)); !errors.Is(err, ErrStreamClosed) {
+		t.Fatalf("Read() error = %v, want %v", err, ErrStreamClosed)
 	}
 }
 
@@ -2650,7 +2650,7 @@ func TestProcessStreamingDataTransfersOwnershipWithoutConsumingPayload(t *testin
 	if conn.recv.pending != 4 || stream.unconsumedFlow != 0 {
 		t.Fatalf("after body read: pending connection update = %d, unconsumed flow = %d; want 4 and 0", conn.recv.pending, stream.unconsumedFlow)
 	}
-	stream.body.discardWithError(errStreamClosed)
+	stream.body.discardWithError(ErrStreamClosed)
 }
 
 func TestProcessDataBatchesConnectionCreditForClosedStream(t *testing.T) {
@@ -3046,7 +3046,7 @@ func TestProcessDataDoesNotDoubleCreditClosedRequestBody(t *testing.T) {
 	stream := newServerStream(conn, 1)
 	stream.handlerStarted = true
 	stream.body = newRequestBody(nil, 0)
-	stream.body.discardWithError(errStreamClosed)
+	stream.body.discardWithError(ErrStreamClosed)
 	conn.streams[stream.id] = stream
 	event := incomingFrame{
 		streamID:   stream.id,
@@ -3232,13 +3232,13 @@ func TestResetStreamWakesBlockedRequestBody(t *testing.T) {
 		_, err := stream.body.Read(make([]byte, 1))
 		readDone <- err
 	}()
-	if err := conn.resetStream(stream.id, xhttp2.ErrCodeCancel, errStreamClosed); err != nil {
+	if err := conn.resetStream(stream.id, xhttp2.ErrCodeCancel, ErrStreamClosed); err != nil {
 		t.Fatalf("resetStream() error: %v", err)
 	}
 	select {
 	case err := <-readDone:
-		if !errors.Is(err, errStreamClosed) {
-			t.Fatalf("request body Read() error = %v, want %v", err, errStreamClosed)
+		if !errors.Is(err, ErrStreamClosed) {
+			t.Fatalf("request body Read() error = %v, want %v", err, ErrStreamClosed)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("request body Read() remained blocked after reset")
@@ -3642,8 +3642,8 @@ func TestPeerResetDiscardsAlreadyCreditedRequestBody(t *testing.T) {
 	if err := conn.processRST(&incomingFrame{streamID: stream.id, errCode: xhttp2.ErrCodeCancel}); err != nil {
 		t.Fatalf("processRST() error: %v", err)
 	}
-	if n, err := stream.body.Read(make([]byte, 4)); n != 0 || !errors.Is(err, errStreamClosed) {
-		t.Fatalf("request body Read() = (%d, %v), want (0, %v)", n, err, errStreamClosed)
+	if n, err := stream.body.Read(make([]byte, 4)); n != 0 || !errors.Is(err, ErrStreamClosed) {
+		t.Fatalf("request body Read() = (%d, %v), want (0, %v)", n, err, ErrStreamClosed)
 	}
 }
 
@@ -3670,7 +3670,7 @@ func TestPeerResetDropsPendingResponseBufferBeforeAcknowledging(t *testing.T) {
 	if err := conn.processRST(&incomingFrame{streamID: stream.id, errCode: xhttp2.ErrCodeCancel}); err != nil {
 		t.Fatalf("processing peer reset: %v", err)
 	}
-	if err := <-ack; !errors.Is(err, errStreamClosed) {
+	if err := <-ack; !errors.Is(err, ErrStreamClosed) {
 		t.Fatalf("pending DATA acknowledgement = %v, want stream closed", err)
 	}
 	for i := range buffer {
@@ -4145,7 +4145,7 @@ func TestStreamConnCloseOutlivingHandler(t *testing.T) {
 		call func() error
 		want error
 	}{
-		"CloseRead":  {conn.CloseRead, errStreamClosed},
+		"CloseRead":  {conn.CloseRead, ErrStreamClosed},
 		"CloseWrite": {conn.CloseWrite, nil},
 	} {
 		result := make(chan error, 1)
@@ -4289,8 +4289,8 @@ func TestTimedOutHandlerCannotReachItsStream(t *testing.T) {
 				peer.waitForAny(2*time.Second, "rst_NO_ERROR")
 			}
 			close(late)
-			if err := <-result; !errors.Is(err, errStreamClosed) {
-				t.Fatalf("AcceptStream() from the abandoned handler = %v, want %v", err, errStreamClosed)
+			if err := <-result; !errors.Is(err, ErrStreamClosed) {
+				t.Fatalf("AcceptStream() from the abandoned handler = %v, want %v", err, ErrStreamClosed)
 			}
 		})
 	}
@@ -4351,8 +4351,8 @@ func TestTimedOutHandlerHijackAndInterimAreIgnored(t *testing.T) {
 	}
 
 	close(late)
-	if err := <-hints; !errors.Is(err, errStreamClosed) {
-		t.Fatalf("EarlyHints() after the final response = %v, want %v", err, errStreamClosed)
+	if err := <-hints; !errors.Is(err, ErrStreamClosed) {
+		t.Fatalf("EarlyHints() after the final response = %v, want %v", err, ErrStreamClosed)
 	}
 	if err := peer.framer.WritePing(false, [8]byte{1}); err != nil {
 		t.Fatalf("WritePing() error: %v", err)
@@ -4796,6 +4796,46 @@ func TestRequestDeadlineDoesNotExposeTransportTimeout(t *testing.T) {
 	conn.stopRequestReadTimeout(stream)
 	if deadline, ok := stream.Deadline(); ok {
 		t.Fatalf("Deadline() changed after body completion: %v", deadline)
+	}
+}
+
+// A :status is three digits (RFC 9110, Section 15): a final response with a
+// status that isn't, or with an informational one, fails its stream before a
+// field of it reaches the HPACK encoder. An unassigned code of three digits
+// goes out as it is.
+func TestFinalResponseStatusIsThreeDigits(t *testing.T) {
+	for _, tc := range []struct {
+		code  int
+		valid bool
+	}{
+		{code: 99},
+		{code: 1000},
+		{code: fasthttp.StatusSwitchingProtocols},
+		{code: 299, valid: true},
+		{code: 999, valid: true},
+	} {
+		t.Run(strconv.Itoa(tc.code), func(t *testing.T) {
+			testServer := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+				ctx.SetStatusCode(tc.code)
+			}}, ServerConfig{})
+			peer := dialRawPeer(t, testServer.listener.Addr().String())
+			peer.request(1, "/", true)
+			status, reset := streamOutcome(peer, 1)
+			if tc.valid {
+				if status != strconv.Itoa(tc.code) || reset != nil {
+					t.Fatalf("status = %q, reset = %v; want the response", status, reset)
+				}
+				return
+			}
+			if status != "" || reset == nil || *reset != xhttp2.ErrCodeInternal {
+				t.Fatalf("status = %q, reset = %v; want the stream failed with INTERNAL_ERROR and no :status sent", status, reset)
+			}
+			// The connection and its HPACK state go on.
+			peer.request(3, "/", true)
+			if status, reset := streamOutcome(peer, 3); reset == nil || status != "" {
+				t.Fatalf("second request: status = %q, reset = %v", status, reset)
+			}
+		})
 	}
 }
 
@@ -9087,6 +9127,35 @@ func TestIdleStreamWorkersAreReapedOnASilentConnection(t *testing.T) {
 	get("/")
 	if dials := testServer.dials.Load(); dials != 1 {
 		t.Fatalf("test used %d connections", dials)
+	}
+}
+
+// A worker leaves the connection's registry by the place it has there, which
+// the last one takes over: every worker left is found at its place whatever
+// the order the others went in.
+func TestStreamWorkerRegistryKeepsPlaces(t *testing.T) {
+	conn := &serverConn{}
+	workers := make([]*streamWorker, 6)
+	for i := range workers {
+		workers[i] = &streamWorker{conn: conn, registered: len(conn.allWorkers)}
+		conn.allWorkers = append(conn.allWorkers, workers[i])
+	}
+	for _, leaving := range []int{1, 5, 0, 3, 4, 2} {
+		conn.forgetStreamWorker(workers[leaving])
+		workers[leaving] = nil
+		left := 0
+		for i, worker := range workers {
+			if worker == nil {
+				continue
+			}
+			left++
+			if worker.registered >= len(conn.allWorkers) || conn.allWorkers[worker.registered] != worker {
+				t.Fatalf("after worker %d left, worker %d isn't at its place %d of %d", leaving, i, worker.registered, len(conn.allWorkers))
+			}
+		}
+		if len(conn.allWorkers) != left {
+			t.Fatalf("after worker %d left, the registry holds %d workers, want %d", leaving, len(conn.allWorkers), left)
+		}
 	}
 }
 

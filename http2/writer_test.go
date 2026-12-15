@@ -147,6 +147,49 @@ func TestAsyncFrameWriterRejectsZeroProgress(t *testing.T) {
 	}
 }
 
+// closeAndWait's timeout is one budget for the whole of the drain: the wait
+// for the barrier's place in a full queue and the wait for the write loop to
+// reach it share it, each getting what was left. A peer that reads slowly
+// enough to keep each of them within the timeout doesn't stretch the drain
+// past it.
+func TestWriterDrainHasOneBudget(t *testing.T) {
+	const budget = 300 * time.Millisecond
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	signaled := &writeSignalConn{Conn: conn, started: make(chan struct{})}
+	w := newAsyncFrameWriter(signaled, 4, 1, 5*time.Second)
+	// One batch in the write loop's hands, one filling the queue.
+	if _, err := w.Write([]byte("aaaa")); err != nil {
+		t.Fatal(err)
+	}
+	<-signaled.started
+	if _, err := w.Write([]byte("bbbb")); err != nil {
+		t.Fatal(err)
+	}
+	// The peer takes the first batch late in the budget and the second well
+	// after it: the barrier is queued in time, and reached too late.
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		var data [4]byte
+		for _, wait := range []time.Duration{budget * 5 / 6, budget * 5 / 6} {
+			time.Sleep(wait)
+			if _, err := io.ReadFull(peer, data[:]); err != nil {
+				return
+			}
+		}
+	}()
+	start := time.Now()
+	err := w.closeAndWait(budget)
+	elapsed := time.Since(start)
+	_ = peer.Close()
+	<-readDone
+	if err == nil {
+		t.Fatalf("closeAndWait(%v) = nil after %v: its waits each had the whole timeout", budget, elapsed)
+	}
+}
+
 type writeSignalConn struct {
 	net.Conn
 

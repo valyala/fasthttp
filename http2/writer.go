@@ -204,12 +204,16 @@ func (w *asyncFrameWriter) waitSpace() error {
 }
 
 // closeAndWait transfers the producer's final batch and waits for all accepted
-// bytes to reach the connection. timeout bounds graceful shutdown; zero waits
+// bytes to reach the connection. timeout is what the whole of it may take,
+// each of its waits getting what the ones before it left; zero waits
 // indefinitely.
 func (w *asyncFrameWriter) closeAndWait(timeout time.Duration) error {
-	// The deadline bounds Flush's wait for queue space.
+	// The zero deadline is the wait without a bound.
+	var deadline time.Time
 	if timeout > 0 {
-		w.setDeadline(time.Now().Add(timeout))
+		deadline = time.Now().Add(timeout)
+		// It bounds Flush's wait for queue space too.
+		w.setDeadline(deadline)
 		defer w.setDeadline(time.Time{})
 	}
 	if err := w.Flush(); err != nil && !errors.Is(err, net.ErrClosed) {
@@ -221,31 +225,43 @@ func (w *asyncFrameWriter) closeAndWait(timeout time.Duration) error {
 	w.sendMu.Lock()
 	if w.closing.Swap(true) {
 		w.sendMu.Unlock()
-		return w.waitDone(timeout)
+		return w.waitDone(deadline)
 	}
 	w.sendMu.Unlock()
-	if !w.sendWriteBarrier(barrier, timeout) {
+	if !w.sendWriteBarrier(barrier, deadline) {
 		w.recordFailure(errWriteTimeout)
 		w.stopOnce.Do(func() { close(w.stop) })
 		_ = w.conn.Close()
-		_ = w.waitDone(timeout)
+		// Not a part of the drain, which is over: the write loop's exit
+		// from a connection that is closed.
+		_ = w.waitDone(deadlineAfter(timeout))
 		return w.err()
 	}
 
-	if err := w.waitWriteBarrier(barrier, timeout); err != nil {
+	if err := w.waitWriteBarrier(barrier, deadline); err != nil {
 		w.abort(err)
 		return err
 	}
+	// Everything is written: what is left is the write loop's exit.
 	w.stopOnce.Do(func() { close(w.stop) })
-	return w.waitDone(timeout)
+	return w.waitDone(deadlineAfter(timeout))
+}
+
+// deadlineAfter is the deadline of a wait of at most timeout that starts now;
+// the zero one, which is no bound, for a timeout that isn't positive.
+func deadlineAfter(timeout time.Duration) time.Time {
+	if timeout <= 0 {
+		return time.Time{}
+	}
+	return time.Now().Add(timeout)
 }
 
 // sendWriteBarrier queues barrier behind the accepted batches and reports
 // whether the queue took it.
-func (w *asyncFrameWriter) sendWriteBarrier(barrier chan error, timeout time.Duration) bool {
+func (w *asyncFrameWriter) sendWriteBarrier(barrier chan error, deadline time.Time) bool {
 	var expired <-chan time.Time
-	if timeout > 0 {
-		timer := fasthttp.AcquireTimer(timeout)
+	if !deadline.IsZero() {
+		timer := fasthttp.AcquireTimer(time.Until(deadline))
 		defer fasthttp.ReleaseTimer(timer)
 		expired = timer.C
 	}
@@ -262,10 +278,10 @@ func (w *asyncFrameWriter) sendWriteBarrier(barrier chan error, timeout time.Dur
 // waitWriteBarrier waits for the write loop to reach the barrier, or to exit.
 // discardQueued answers the barriers it drains, but one can land in the queue
 // after its final pass, and then only done ever fires.
-func (w *asyncFrameWriter) waitWriteBarrier(barrier <-chan error, timeout time.Duration) error {
+func (w *asyncFrameWriter) waitWriteBarrier(barrier <-chan error, deadline time.Time) error {
 	var expired <-chan time.Time
-	if timeout > 0 {
-		timer := fasthttp.AcquireTimer(timeout)
+	if !deadline.IsZero() {
+		timer := fasthttp.AcquireTimer(time.Until(deadline))
 		defer fasthttp.ReleaseTimer(timer)
 		expired = timer.C
 	}
@@ -279,10 +295,10 @@ func (w *asyncFrameWriter) waitWriteBarrier(barrier <-chan error, timeout time.D
 	}
 }
 
-func (w *asyncFrameWriter) waitDone(timeout time.Duration) error {
+func (w *asyncFrameWriter) waitDone(deadline time.Time) error {
 	var expired <-chan time.Time
-	if timeout > 0 {
-		timer := fasthttp.AcquireTimer(timeout)
+	if !deadline.IsZero() {
+		timer := fasthttp.AcquireTimer(time.Until(deadline))
 		defer fasthttp.ReleaseTimer(timer)
 		expired = timer.C
 	}

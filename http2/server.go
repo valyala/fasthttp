@@ -1205,14 +1205,16 @@ func (c *serverConn) applySettings(settings []xhttp2.Setting) error {
 			final.maxHeaderListSize = setting.Val
 			final.hasMaxHeaderListSize = true
 		case xhttp2.SettingNoRFC7540Priorities:
+			// RFC 9218, Section 2.1: every entry after the first frame, one
+			// that a later entry of the same frame takes back as well.
+			if c.peerPrioritySettled && setting.Val != c.peerNoRFC7540Priorities {
+				return &serverError{code: xhttp2.ErrCodeProtocol, err: errors.New("http2: SETTINGS_NO_RFC7540_PRIORITIES changed")}
+			}
 			noRFC7540Priorities = setting.Val
 		}
 	}
-	// RFC 9218, Section 2.1: the value of the first SETTINGS frame, zero
-	// when it has none, is the peer's for the connection.
-	if c.peerPrioritySettled && noRFC7540Priorities != c.peerNoRFC7540Priorities {
-		return &serverError{code: xhttp2.ErrCodeProtocol, err: errors.New("http2: SETTINGS_NO_RFC7540_PRIORITIES changed")}
-	}
+	// The value of the first SETTINGS frame, zero when it has none, is the
+	// peer's for the connection.
 	c.peerPrioritySettled, c.peerNoRFC7540Priorities = true, noRFC7540Priorities
 
 	if window.set {
@@ -2153,7 +2155,7 @@ func (c *serverConn) processRST(event *incomingFrame) error {
 }
 
 // peerResetError is a stream's cause after the peer's RST_STREAM; it unwraps
-// to errStreamClosed.
+// to ErrStreamClosed.
 type peerResetError struct {
 	code xhttp2.ErrCode
 }
@@ -2163,7 +2165,7 @@ func (e peerResetError) Error() string {
 }
 
 func (peerResetError) Unwrap() error {
-	return errStreamClosed
+	return ErrStreamClosed
 }
 
 // teardownStream moves stream to its terminal state and unblocks every caller
@@ -2361,7 +2363,7 @@ func (c *serverConn) processCommand(command *serverCommand) error {
 	}
 	stream := c.streams[command.streamID]
 	if stream == nil {
-		command.fail(errStreamClosed)
+		command.fail(ErrStreamClosed)
 		return nil
 	}
 	switch command.kind {
@@ -2373,7 +2375,7 @@ func (c *serverConn) processCommand(command *serverCommand) error {
 		return c.handleJobDone(stream, command.statusCode)
 	case serverCommandInformational:
 		if !stream.precedesFinalResponse() {
-			command.result <- errStreamClosed
+			command.result <- ErrStreamClosed
 			return nil
 		}
 		block, err := c.encodeInformationalHeaders(command.statusCode, command.header, c.peerMaxHeaderListSize)
@@ -2653,7 +2655,12 @@ var headerContentLength = []byte(fasthttp.HeaderContentLength)
 func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.RequestCtx) error {
 	response := &requestCtx.Response
 	statusCode := response.StatusCode()
-	if statusCode >= 100 && statusCode < 200 {
+	if statusCode < 100 || statusCode > 999 {
+		// A :status is three digits (RFC 9110, Section 15), and a client
+		// takes a response with any other for malformed.
+		return c.abortStream(stream.id, xhttp2.ErrCodeInternal, errors.New("http2: response status code isn't three digits"))
+	}
+	if statusCode < 200 {
 		return c.abortStream(stream.id, xhttp2.ErrCodeInternal, errors.New("http2: final response cannot be informational"))
 	}
 	hasContentLength := len(response.Header.PeekCanonical(headerContentLength)) != 0
@@ -3279,16 +3286,7 @@ func (c *serverConn) failEncode(streamID uint32, err error) error {
 }
 
 func (c *serverConn) writeHeaderBlock(streamID uint32, endStream bool, block []byte) error {
-	firstLength := min(len(block), c.peerMaxFrameSize)
-	if err := c.framer.WriteHeaders(xhttp2.HeadersFrameParam{
-		StreamID:      streamID,
-		BlockFragment: block[:firstLength],
-		EndStream:     endStream,
-		EndHeaders:    firstLength == len(block),
-	}); err != nil {
-		return err
-	}
-	return writeContinuationFrames(c.framer, streamID, block[firstLength:], c.peerMaxFrameSize)
+	return writeHeaderFrames(c.framer, streamID, block, endStream, c.peerMaxFrameSize)
 }
 
 func (c *serverConn) finishResponse(stream *serverStream) error {
@@ -3315,7 +3313,7 @@ func (c *serverConn) finishResponse(stream *serverStream) error {
 		stream.resetSent = true
 		stream.remoteClosed = true
 		if stream.body != nil {
-			stream.body.discardWithError(errStreamClosed)
+			stream.body.discardWithError(ErrStreamClosed)
 		}
 		c.restoreUnconsumedFlow(stream)
 	}
@@ -3402,17 +3400,17 @@ func (c *serverConn) maybeFinalizeStream(stream *serverStream) bool {
 	c.stopRequestReadTimeout(stream)
 	c.stopResponseWriteTimeout(stream)
 	if stream.pendingAck != nil {
-		stream.pendingAck <- errStreamClosed
+		stream.pendingAck <- ErrStreamClosed
 		stream.pendingAck = nil
 	}
 	if stream.pendingWrite != nil {
-		stream.pendingWrite.complete(errStreamClosed)
+		stream.pendingWrite.complete(ErrStreamClosed)
 		stream.pendingWrite = nil
 	}
 	stream.pendingData = nil
 	stream.responseEOF = false
 	if stream.body != nil {
-		stream.body.discardWithError(errStreamClosed)
+		stream.body.discardWithError(ErrStreamClosed)
 	}
 	c.restoreUnconsumedFlow(stream)
 	c.closeOnWire(stream)
@@ -3424,7 +3422,7 @@ func (c *serverConn) maybeFinalizeStream(stream *serverStream) bool {
 	if stream.id&1 == 1 {
 		c.trackClosedClientStream(stream.id, stream.resetSent)
 	}
-	stream.cancel(errStreamClosed)
+	stream.cancel(ErrStreamClosed)
 	// What becomes of the context is for the Server to say, by who may
 	// still use it. A body stream the server cut short has no user left once
 	// its pump has returned, unless it is a SetBodyStreamWriter writer's.
@@ -3597,7 +3595,7 @@ func (c *serverConn) releaseAllStreams() {
 		stream.handlerDone = true
 		stream.responsePumpDone = true
 		stream.bodyClosing = 0
-		stream.cancel(errStreamClosed)
+		stream.cancel(ErrStreamClosed)
 		c.maybeFinalizeStream(stream)
 	}
 }

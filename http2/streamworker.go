@@ -9,6 +9,10 @@ type streamWorker struct {
 	conn        *serverConn
 	stream      chan *serverStream
 	lastUseTime time.Time
+	// registered is the worker's place in conn.allWorkers, so that the
+	// workers of a burst that go idle together leave it without a search
+	// each.
+	registered int
 }
 
 // maxIdleStreamWorkerDuration keeps a burst of concurrency from pinning
@@ -172,7 +176,7 @@ func (c *serverConn) acquireStreamWorker() *streamWorker {
 	}
 	// Buffered: this worker has not reached its receive yet, and the owner
 	// must not wait for it to be scheduled.
-	worker := &streamWorker{conn: c, stream: make(chan *serverStream, 1)}
+	worker := &streamWorker{conn: c, stream: make(chan *serverStream, 1), registered: len(c.allWorkers)}
 	c.allWorkers = append(c.allWorkers, worker)
 	c.workers.Go(worker.run)
 	return worker
@@ -230,17 +234,15 @@ func (c *serverConn) reapIdleStreamWorkers() {
 	c.idleWorkers = c.idleWorkers[:remaining]
 }
 
+// forgetStreamWorker takes worker out of allWorkers; the last one takes its
+// place.
 func (c *serverConn) forgetStreamWorker(worker *streamWorker) {
-	for i, candidate := range c.allWorkers {
-		if candidate != worker {
-			continue
-		}
-		last := len(c.allWorkers) - 1
-		c.allWorkers[i] = c.allWorkers[last]
-		c.allWorkers[last] = nil
-		c.allWorkers = c.allWorkers[:last]
-		return
-	}
+	last := len(c.allWorkers) - 1
+	moved := c.allWorkers[last]
+	c.allWorkers[worker.registered] = moved
+	moved.registered = worker.registered
+	c.allWorkers[last] = nil
+	c.allWorkers = c.allWorkers[:last]
 }
 
 // stopStreamWorkers must precede workers.Wait; a worker inside a handler exits

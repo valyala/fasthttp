@@ -45,12 +45,9 @@ func (c *clientConn) writeRequest(
 	if err := c.writeRequestHeaders(stream, endStream, req, wire, deadline); err != nil {
 		return err
 	}
-	if endStream {
-		c.mu.Lock()
-		stream.localClosed = true
-		c.maybeFinalizeStreamLocked(stream)
-		c.mu.Unlock()
-	}
+	// A request that its HEADERS end was closed on this side as they were
+	// committed, under the lock that registered the stream: the end of
+	// its response finalizes it.
 	if keepOpen || endStream {
 		return nil
 	}
@@ -102,16 +99,7 @@ func (c *clientConn) writeRequestTrailers(stream *clientStream, req *fasthttp.Re
 		// the peer at the start of its next block.
 		err = c.framer.WriteData(streamID, true, nil)
 	} else {
-		first := min(len(block), maxFrameSize)
-		err = c.framer.WriteHeaders(xhttp2.HeadersFrameParam{
-			StreamID:      streamID,
-			BlockFragment: block[:first],
-			EndStream:     true,
-			EndHeaders:    first == len(block),
-		})
-		if err == nil {
-			err = writeContinuationFrames(c.framer, streamID, block[first:], maxFrameSize)
-		}
+		err = writeHeaderFrames(c.framer, streamID, block, true, maxFrameSize)
 	}
 	if err == nil {
 		err = c.bufferedWriter.Flush()
@@ -224,16 +212,7 @@ func (c *clientConn) commitRequestHeaders(stream *clientStream, endStream bool, 
 	maxFrameSize := c.peerMaxFrameSize
 	c.mu.Unlock()
 
-	first := min(len(block), maxFrameSize)
-	err := c.framer.WriteHeaders(xhttp2.HeadersFrameParam{
-		StreamID:      streamID,
-		BlockFragment: block[:first],
-		EndStream:     endStream,
-		EndHeaders:    first == len(block),
-	})
-	if err == nil {
-		err = writeContinuationFrames(c.framer, streamID, block[first:], maxFrameSize)
-	}
+	err := writeHeaderFrames(c.framer, streamID, block, endStream, maxFrameSize)
 	if err == nil && canceled {
 		err = c.framer.WriteRSTStream(streamID, xhttp2.ErrCodeCancel)
 	}

@@ -629,6 +629,89 @@ func TestOutboundRequestMethodAndTargetAreValidated(t *testing.T) {
 	}
 }
 
+// The fields an HTTP/1 Connection field nominates are that connection's, as
+// much as the ones every message leaves out: a message translated to HTTP/2
+// goes without them (RFC 9110, Section 7.6.1; RFC 9113, Section 8.2.2),
+// wherever the Connection field stands, and they don't count toward the size
+// of the block. TE stays, with the one value a request may have.
+func TestOutboundMessagesDropTheFieldsConnectionNominates(t *testing.T) {
+	// One decoder for the blocks of one encoder, whose table they share.
+	newDecode := func(t *testing.T) func(block []byte) map[string]string {
+		var got map[string]string
+		decoder := hpack.NewDecoder(defaultHeaderTableSize, func(field hpack.HeaderField) {
+			got[field.Name] = field.Value
+		})
+		return func(block []byte) map[string]string {
+			t.Helper()
+			got = map[string]string{}
+			if _, err := decoder.Write(block); err != nil {
+				t.Fatal(err)
+			}
+			return got
+		}
+	}
+	check := func(t *testing.T, got map[string]string) {
+		t.Helper()
+		for _, name := range []string{"x-local", "x-other", "connection", "keep-alive"} {
+			if value, ok := got[name]; ok {
+				t.Errorf("%s: %q went out", name, value)
+			}
+		}
+		if got["x-keep"] != "yes" {
+			t.Errorf("x-keep = %q, want the end-to-end field kept", got["x-keep"])
+		}
+	}
+	large := strings.Repeat("a", 512)
+	for _, connectionFirst := range []bool{false, true} {
+		name := "nominated before"
+		if connectionFirst {
+			name = "nominated after"
+		}
+		t.Run(name, func(t *testing.T) {
+			set := func(add func(key, value string)) {
+				if connectionFirst {
+					add("Connection", "keep-alive, x-LOCAL , TE,x-other")
+				}
+				add("X-Local", large)
+				add("X-Keep", "yes")
+				add("X-Other", "1")
+				add("Keep-Alive", "timeout=5")
+				if !connectionFirst {
+					add("Connection", "keep-alive, x-LOCAL , TE,x-other")
+				}
+			}
+			var enc headerEncoder
+			enc.initHeaderEncoder(defaultHeaderTableSize)
+			decode := newDecode(t)
+			// A limit the nominated field alone would exceed.
+			const limit = 400
+
+			var req fasthttp.Request
+			req.SetRequestURI("http://example.com/")
+			set(req.Header.Add)
+			req.Header.Add("TE", "trailers")
+			block, err := enc.encodeRequestHeaders(&req, wireOnlyFields{}, limit, false)
+			if err != nil {
+				t.Fatalf("encodeRequestHeaders() error: %v", err)
+			}
+			got := decode(block)
+			check(t, got)
+			if got["te"] != "trailers" {
+				t.Errorf("te = %q, want it kept", got["te"])
+			}
+
+			var resp fasthttp.Response
+			set(resp.Header.Add)
+			server := &fasthttp.Server{NoDefaultDate: true, NoDefaultServerHeader: true}
+			block, err = enc.encodeResponseHeaders(server, &resp, limit, nil)
+			if err != nil {
+				t.Fatalf("encodeResponseHeaders() error: %v", err)
+			}
+			check(t, decode(block))
+		})
+	}
+}
+
 // RFC 8441, Section 4: :protocol is one protocol-name token. populateRequest
 // rejects anything else, an empty present value included, and
 // encodeRequestHeaders refuses to send one before the HPACK encoder sees the

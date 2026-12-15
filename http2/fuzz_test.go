@@ -5,8 +5,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"strconv"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/valyala/fasthttp"
 	xhttp2 "golang.org/x/net/http2"
@@ -120,6 +124,11 @@ func FuzzHPACKRequestHeaders(f *testing.F) {
 	})
 }
 
+// FuzzFrameSequence feeds the event loop's frame handling the frames that
+// open no stream: SETTINGS, PING, WINDOW_UPDATE, PRIORITY_UPDATE, GOAWAY, and
+// RST_STREAM or DATA for streams that aren't there. A server's reader decodes
+// HEADERS itself, on another path; FuzzServerConnection covers that one and
+// what follows from a request.
 func FuzzFrameSequence(f *testing.F) {
 	var seed bytes.Buffer
 	framer := xhttp2.NewFramer(&seed, nil)
@@ -147,16 +156,13 @@ func FuzzFrameSequence(f *testing.F) {
 			if err != nil {
 				return
 			}
+			if _, ok := frame.(*xhttp2.HeadersFrame); ok {
+				return
+			}
 			event := incomingFrameFromWire(frame)
-			switch event.kind {
-			case incomingFrameHeaders:
+			if err := conn.processFrame(&event); err != nil {
 				releaseIncomingFrame(&event)
 				return
-			default:
-				if err := conn.processFrame(&event); err != nil {
-					releaseIncomingFrame(&event)
-					return
-				}
 			}
 			if conn.send.window < 0 || conn.send.window > 1<<31-1 {
 				t.Fatalf("peer connection window = %d", conn.send.window)
@@ -173,6 +179,106 @@ func FuzzFrameSequence(f *testing.F) {
 				t.Fatalf("prioritized idle streams %d + open streams %d > %d", liveHints, conn.openStreams, conn.config.maxConcurrentStreams)
 			}
 			releaseIncomingFrame(&event)
+		}
+	})
+}
+
+// FuzzServerConnection feeds a served connection what a client sends after
+// its preface. The bytes reach the server's own frame reader and its event
+// loop, so request streams open, their handlers run and their responses are
+// written, whatever follows. The connection has to end once the client has
+// ended its side.
+func FuzzServerConnection(f *testing.F) {
+	var block bytes.Buffer
+	encoder := hpack.NewEncoder(&block)
+	headerBlock := func(method string, extra ...hpack.HeaderField) []byte {
+		block.Reset()
+		fields := append([]hpack.HeaderField{
+			{Name: ":method", Value: method},
+			{Name: ":scheme", Value: "http"},
+			{Name: ":authority", Value: "example.com"},
+			{Name: ":path", Value: "/"},
+		}, extra...)
+		for _, field := range fields {
+			if err := encoder.WriteField(field); err != nil {
+				f.Fatal(err)
+			}
+		}
+		return bytes.Clone(block.Bytes())
+	}
+	frames := func(write func(framer *xhttp2.Framer) error) []byte {
+		var wire bytes.Buffer
+		framer := xhttp2.NewFramer(&wire, nil)
+		if err := framer.WriteSettings(); err != nil {
+			f.Fatal(err)
+		}
+		if err := write(framer); err != nil {
+			f.Fatal(err)
+		}
+		return wire.Bytes()
+	}
+	// The seed whose request has to reach the handler: what shows that the
+	// target opens streams.
+	get := frames(func(framer *xhttp2.Framer) error {
+		return framer.WriteHeaders(xhttp2.HeadersFrameParam{
+			StreamID: 1, BlockFragment: headerBlock(fasthttp.MethodGet), EndStream: true, EndHeaders: true,
+		})
+	})
+	f.Add(get)
+	encoder = hpack.NewEncoder(&block)
+	f.Add(frames(func(framer *xhttp2.Framer) error {
+		post := headerBlock(fasthttp.MethodPost, hpack.HeaderField{Name: "content-length", Value: "5"})
+		if err := framer.WriteHeaders(xhttp2.HeadersFrameParam{StreamID: 1, BlockFragment: post[:4]}); err != nil {
+			return err
+		}
+		if err := framer.WriteContinuation(1, true, post[4:]); err != nil {
+			return err
+		}
+		if err := framer.WriteData(1, false, []byte("he")); err != nil {
+			return err
+		}
+		if err := framer.WriteWindowUpdate(1, 1<<16); err != nil {
+			return err
+		}
+		if err := framer.WriteData(1, true, []byte("llo")); err != nil {
+			return err
+		}
+		return framer.WriteRSTStream(3, xhttp2.ErrCodeCancel)
+	}))
+
+	var handled atomic.Int64
+	testServer := newTestServer(f, &fasthttp.Server{
+		StreamRequestBody: true,
+		Logger:            log.New(io.Discard, "", 0),
+		Handler: func(ctx *fasthttp.RequestCtx) {
+			handled.Add(1)
+			ctx.SetBody(ctx.PostBody())
+		},
+	}, ServerConfig{MaxConcurrentStreams: 8, EnablePush: true, EnableExtendedConnect: true})
+	addr := testServer.listener.Addr().String()
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		before := handled.Load()
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Skip(err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		ended := make(chan error, 1)
+		go func() {
+			_, err := io.Copy(io.Discard, conn)
+			ended <- err
+		}()
+		// A server that closes on what it read may refuse the rest.
+		if _, err := conn.Write(append([]byte(clientPreface), data...)); err == nil {
+			_ = conn.(*net.TCPConn).CloseWrite() //nolint:forcetypeassert
+		}
+		if err := <-ended; isTimeout(err) {
+			t.Fatal("the connection wasn't closed after the client had ended its side")
+		}
+		if bytes.Equal(data, get) && handled.Load() == before {
+			t.Fatal("the seed's request didn't reach the handler")
 		}
 	})
 }

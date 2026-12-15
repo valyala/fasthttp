@@ -5,14 +5,18 @@ The `http2` package implements HTTP/2 directly on fasthttp's `Request`,
 
 ## Concurrency model
 
-One goroutine (the "owner") holds all connection state: stream table,
-settings, HPACK tables, flow control windows, GOAWAY state and the response
-schedule. There are no locks around this state.
+This is the server's. One goroutine (the "owner") holds a connection's
+state: stream table, settings, the HPACK encoder, flow control windows,
+GOAWAY state and the response schedule. There are no locks around this
+state. (The client, whose requests arrive on their callers' goroutines,
+keeps its connection's state under a mutex and its writes under a slot of
+their own.)
 
 The other goroutines per connection are:
 
 - a reader, blocked in `ReadFrame`, which sends frames to the owner over a
-  bounded channel
+  bounded channel. The HPACK decoder is its own: a header block is decoded
+  where it is read, and reaches the owner as fields
 - a writer, which only calls `net.Conn.Write` on byte batches prepared by the
   owner
 - one worker goroutine per active stream to run the handler; workers are
@@ -27,10 +31,12 @@ values, the completion callback of its response, the `Close` of a body
 stream the handler put on the request; and the `Close` of a response body
 stream the server doesn't read to its end. A body stream that an Expect
 callback put on the request is closed with the callback's job, before the
-upload it accepted takes its place. One thing runs
-on the owner, which serves nothing else of the connection meanwhile, so it
-must not block: `Server.HeaderReceived`, which decides how a stream's body is
-read before any worker has the stream.
+upload it accepted takes its place. Two things run
+on the owner, which serves nothing else of the connection meanwhile, so
+they must not block: `Server.HeaderReceived`, which decides how a stream's
+body is read before any worker has the stream, and `Server.ConnState`, when
+a connection's first request makes it active and its last one leaves it
+idle.
 
 Response scheduling uses RFC 9218 urgency. Within the same urgency,
 non-incremental responses are sent one at a time in stream ID order and
@@ -146,7 +152,16 @@ buffered body that completes empty reports `ContentLength()` 0 without a
 `Transfer-Encoding` entry, as HTTP/1's empty chunked body does.
 Header names go on the wire lowercase. Sensitive fields are never-indexed.
 A handler's `TE` response field is dropped with the other connection-specific
-fields (RFC 9113, Section 8.2.2); HTTP/1 writes it.
+fields (RFC 9113, Section 8.2.2); HTTP/1 writes it. The fields an HTTP/1
+`Connection` field nominates are that connection's too: a message that was
+read from HTTP/1 and is sent on goes without them, in either direction.
+A `Host` may be spelled differently from the `:authority` it comes with, in
+case or by the port that is the scheme's default; one that names another
+host or port makes the request malformed. The client checks a request's
+method, scheme and path as the server checks the ones it receives, and
+sends none it would refuse itself. A final response's status has three
+digits and isn't informational, or its stream fails with `INTERNAL_ERROR`
+before a field is encoded.
 With `DisableHeaderNamesNormalizing`, ordinary request fields are stored under
 their lowercase wire names, so `Peek` with a canonical name misses them; the
 special-header accessors and `All()` keep their own behavior.
@@ -159,7 +174,11 @@ the header itself stays off the wire. `MaxRequestsPerConn` stays HTTP/1-only.
 
 Push and extended CONNECT exist but are off by default. Push is same-origin
 GET/HEAD, promised only on client-initiated streams and limited to 16
-pushes at a time within the concurrent stream count. Extended CONNECT
+pushes at a time within the concurrent stream count. A promise counts
+toward the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` from the moment it is
+made; when the peer lowers the limit before a promised response has
+started, the promises that no longer fit are reset, the last one first.
+Extended CONNECT
 requires the peer's
 `SETTINGS_ENABLE_CONNECT_PROTOCOL=1`. `RequestCtx.AcceptStream` and
 `HostClient.OpenStream` expose the stream as a `fasthttp.StreamConn`.
@@ -206,14 +225,18 @@ included). A second `content-length` field in a response or promised request
 block is malformed. Response `Trailer` declarations follow the HTTP/1 parser
 (names accumulate, header-section fields stay put, a forbidden name fails the
 response); a declaration on a 1xx block isn't validated. A peer's reset
-reaches both `StreamConn` ends as an error matching the closed-stream
-sentinel; the client's keeps its `*StreamError` identity.
+reaches both `StreamConn` ends, and the reader of a request body, as an
+error matching `ErrStreamClosed`; the client's keeps its `*StreamError`
+identity.
 
 gRPC works without dedicated API:
 
 - unary: normal handler + `AddTrailer("Grpc-Status")`
 - streaming: `Server.StreamRequestBody` + `ctx.RequestBodyStream()` +
-  `SetBodyStreamWriter`. Every `Flush` produces a DATA frame boundary.
+  `SetBodyStreamWriter`. A `Flush` hands what was written to the
+  connection at once. It isn't a DATA frame boundary: what several flushes
+  wrote while the connection was busy goes out together, and gRPC's own
+  message framing is what delimits messages.
   Trailers are encoded after the stream writer returns, so the writer may
   still set trailer values. The writer runs after the handler returned: once
   the pump reads the body, after the response headers went out, so values it
@@ -270,6 +293,11 @@ Two independent upload defaults are intentional:
 `MaxUploadBufferPerConnection` controls this wire-level window only. It limits
 unconsumed DATA in flight and is replenished as the server copies or consumes
 request bytes; it is not a cap on the total size of ordinary buffered bodies.
+Consumed credit is announced in batches: it is held back while it is under
+half the window and the peer has more left than is held. Both sides look at
+that again whenever the connection's window is debited, since the streams
+nobody reads can spend the rest of it after the bytes of another were
+consumed, and the held credit is then all that one can be sent with.
 A streamed body's reader records what it consumed, and its Close, under the
 body's mutex and queues the body on the connection without blocking; the
 owner applies the coalesced records when it runs, so a Read never waits on a

@@ -1015,7 +1015,7 @@ func TestStreamConnZeroLengthReadReportsPeerReset(t *testing.T) {
 			_, err = conn.Read(nil)
 			return err != nil
 		})
-		if !errors.Is(err, errStreamClosed) {
+		if !errors.Is(err, ErrStreamClosed) {
 			t.Fatalf("Read(nil) after the reset = %v, want the peer reset", err)
 		}
 		if _, readErr := conn.Read(make([]byte, 1)); !errors.Is(readErr, err) {
@@ -1025,14 +1025,14 @@ func TestStreamConnZeroLengthReadReportsPeerReset(t *testing.T) {
 }
 
 // A peer's reset reaches a client StreamConn as a *StreamError that matches
-// errStreamClosed, as the server's StreamConn reports its peer's reset; a
+// ErrStreamClosed, as the server's StreamConn reports its peer's reset; a
 // read side the peer ended stays at EOF, and REFUSED_STREAM keeps matching
 // ErrRefusedStream.
 func TestStreamConnPeerResetMatchesClosedStream(t *testing.T) {
 	refused := &StreamError{ErrCode: uint32(xhttp2.ErrCodeRefusedStream)}
-	if !errors.Is(refused, ErrRefusedStream) || !errors.Is(refused, errStreamClosed) {
-		t.Fatalf("REFUSED_STREAM matches ErrRefusedStream=%v errStreamClosed=%v, want both",
-			errors.Is(refused, ErrRefusedStream), errors.Is(refused, errStreamClosed))
+	if !errors.Is(refused, ErrRefusedStream) || !errors.Is(refused, ErrStreamClosed) {
+		t.Fatalf("REFUSED_STREAM matches ErrRefusedStream=%v ErrStreamClosed=%v, want both",
+			errors.Is(refused, ErrRefusedStream), errors.Is(refused, ErrStreamClosed))
 	}
 	canceled := &StreamError{ErrCode: uint32(xhttp2.ErrCodeCancel)}
 	if errors.Is(canceled, ErrRefusedStream) {
@@ -1055,8 +1055,8 @@ func TestStreamConnPeerResetMatchesClosedStream(t *testing.T) {
 			_, err = conn.Write([]byte("x"))
 			return err != nil
 		})
-		if _, ok := errors.AsType[*StreamError](err); !ok || !errors.Is(err, errStreamClosed) {
-			t.Fatalf("Write() after the reset = %v, want a *StreamError matching errStreamClosed", err)
+		if _, ok := errors.AsType[*StreamError](err); !ok || !errors.Is(err, ErrStreamClosed) {
+			t.Fatalf("Write() after the reset = %v, want a *StreamError matching ErrStreamClosed", err)
 		}
 		if _, err := conn.Read(buf); !errors.Is(err, io.EOF) {
 			t.Fatalf("Read() after the reset = %v, want EOF", err)
@@ -1091,7 +1091,7 @@ func TestStreamConnPeerResetMatchesClosedStream(t *testing.T) {
 			_, err = conn.Write([]byte("x"))
 			return err != nil
 		})
-		if !errors.Is(err, errStreamClosed) {
+		if !errors.Is(err, ErrStreamClosed) {
 			t.Fatalf("Write() after the reset = %v, want the peer reset", err)
 		}
 	})

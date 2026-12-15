@@ -280,15 +280,17 @@ func (c *clientConn) processSettings(frame *xhttp2.SettingsFrame) error {
 				c.mu.Unlock()
 				return peerError(xhttp2.ErrCodeProtocol, "http2: invalid SETTINGS_NO_RFC7540_PRIORITIES")
 			}
+			// RFC 9218, Section 2.1: every entry after the first frame, one
+			// that a later entry of the same frame takes back as well.
+			if c.receivedSettings && setting.Val != c.peerNoRFC7540Priorities {
+				c.mu.Unlock()
+				return peerError(xhttp2.ErrCodeProtocol, "http2: SETTINGS_NO_RFC7540_PRIORITIES changed")
+			}
 			noRFC7540Priorities = setting.Val
 		}
 	}
-	// RFC 9218, Section 2.1: the value of the first SETTINGS frame, zero
-	// when it has none, is the server's for the connection.
-	if c.receivedSettings && noRFC7540Priorities != c.peerNoRFC7540Priorities {
-		c.mu.Unlock()
-		return peerError(xhttp2.ErrCodeProtocol, "http2: SETTINGS_NO_RFC7540_PRIORITIES changed")
-	}
+	// The value of the first SETTINGS frame, zero when it has none, is the
+	// server's for the connection.
 	c.peerNoRFC7540Priorities = noRFC7540Priorities
 	if window.set {
 		// RFC 9113, Section 6.9.2: the windows of the streams a request is

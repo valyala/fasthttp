@@ -49,7 +49,7 @@ func TestRequestBodyDiscardWaitsForTrailerCommit(t *testing.T) {
 	<-committing
 	discarded := make(chan struct{})
 	go func() {
-		body.discardWithError(errStreamClosed)
+		body.discardWithError(ErrStreamClosed)
 		close(discarded)
 	}()
 	select {
@@ -64,13 +64,51 @@ func TestRequestBodyDiscardWaitsForTrailerCommit(t *testing.T) {
 	}
 }
 
+// A stream is the context of its work, and a context's Done returns the same
+// channel on every call: the one a caller has from before the stream ended is
+// the one it has afterwards. A stream that ended before anybody asked shares
+// the closed one.
+func TestStreamDoneKeepsItsChannel(t *testing.T) {
+	conn := &serverConn{ctx: context.Background()}
+	stream := &serverStream{conn: conn}
+	before := stream.Done()
+	select {
+	case <-before:
+		t.Fatal("Done is closed before the stream ended")
+	default:
+	}
+	stream.cancel(context.Canceled)
+	if after := stream.Done(); after != before {
+		t.Fatal("Done returned another channel once the stream had ended")
+	}
+	select {
+	case <-before:
+	default:
+		t.Fatal("Done isn't closed after the stream ended")
+	}
+	if err := stream.Err(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Err() = %v, want context.Canceled", err)
+	}
+
+	ended := &serverStream{conn: conn}
+	ended.cancel(context.Canceled)
+	if first, second := ended.Done(), ended.Done(); first != second {
+		t.Fatal("Done of a stream that had ended returned two channels")
+	}
+	select {
+	case <-ended.Done():
+	default:
+		t.Fatal("Done of a stream that had ended isn't closed")
+	}
+}
+
 // A result the owner posted before it stopped is reported as on the normal
 // path: the stream's terminal cause for a stream that is gone.
 func TestStreamConnAbandonedWriteReportsTerminalCause(t *testing.T) {
 	cause := errors.New("cause")
 	conn := &streamConn{stream: &serverStream{cancelCause: cause}}
 	write := &streamWrite{result: make(chan streamWriteResult, 1)}
-	write.result <- streamWriteResult{n: 1, err: errStreamClosed}
+	write.result <- streamWriteResult{n: 1, err: ErrStreamClosed}
 	if n, err := conn.abandonedWriteResult(write); n != 1 || !errors.Is(err, cause) {
 		t.Fatalf("abandonedWriteResult() = %d, %v; want 1, %v", n, err, cause)
 	}

@@ -128,10 +128,10 @@ func TestTeardownPoolsStreamWhileWorkerPostsCompletion(t *testing.T) {
 	conn.streams[stream.id] = stream
 	conn.openStreams++
 	conn.startJob(stream, jobHandler)
-	conn.failPendingStreams(errStreamClosed)
+	conn.failPendingStreams(ErrStreamClosed)
 	conn.stopStreamWorkers()
 	defer conn.workers.Wait()
-	defer conn.cancel(errStreamClosed)
+	defer conn.cancel(ErrStreamClosed)
 
 	released := make(chan struct{})
 	go func() {
