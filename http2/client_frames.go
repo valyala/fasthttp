@@ -308,6 +308,14 @@ func (c *clientConn) processSettings(frame *xhttp2.SettingsFrame) error {
 		}
 		c.peerInitialStreamWindow = int64(window.value)
 	}
+	if !c.receivedSettings && !streamLimitChanged {
+		// The assumption made for the time before the server's SETTINGS
+		// ends with them: a first frame without the setting leaves it at
+		// its initial value, which is no limit (RFC 9113, Section 6.5.2).
+		// The configured MaxConcurrentStreams still bounds the streams.
+		c.peerMaxConcurrentStreams = math.MaxUint32
+		streamLimitChanged = true
+	}
 	c.receivedSettings = true
 	c.signalLocked()
 	if streamLimitChanged {
@@ -457,7 +465,7 @@ func (c *clientConn) processResponseHeaders(frame *decodedClientHeaders) error {
 	// A 204 or 304 has no body to stream: the response completes at END_STREAM
 	// as a buffered one does, with no body stream for the caller to close, as
 	// over HTTP/1.
-	if stream.isStreaming && !stream.isOpenStream && (status == 204 || status == 304) {
+	if stream.isStreaming && !stream.isOpenStream && !stream.isHead && responseHasNoBody(stream) {
 		stream.isStreaming = false
 	}
 	if stream.isStreaming {
@@ -530,8 +538,11 @@ func (c *clientConn) rejectHeaderBlock(streamID uint32, code xhttp2.ErrCode, cau
 	return nil
 }
 
+// responseHasNoBody reports whether the response is defined to have no
+// content. A tunnel's 204 isn't: any 2xx to a CONNECT opens the tunnel (RFC
+// 9110, Section 9.3.6), and the DATA that follows is the tunnel's.
 func responseHasNoBody(stream *clientStream) bool {
-	return stream.isHead || stream.statusCode == 204 || stream.statusCode == 304
+	return stream.isHead || stream.statusCode == 304 || stream.statusCode == 204 && !stream.isTunnel()
 }
 
 // isTunnel reports whether s is a successful CONNECT, whose bytes carry no
@@ -569,6 +580,7 @@ func (c *clientConn) processResponseData(frame *xhttp2.DataFrame) error {
 		c.mu.Unlock()
 		return errConnectionWindowExceeded()
 	}
+	c.recordCreditLocked(0, c.recv.starved(), 0)
 	// rejectData returns the frame's flow to the connection and resets the
 	// stream; it takes over the lock the caller still holds.
 	rejectData := func(code xhttp2.ErrCode, cause error) error {

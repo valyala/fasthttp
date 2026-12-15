@@ -104,6 +104,7 @@ var (
 	errFrameOnReservedStream     = errors.New("http2: client frame on a reserved stream")
 	errRequestHeaderTooLarge     = errors.New("http2: request header list exceeds MaxHeaderListSize")
 	errHijackWithoutResponse     = errors.New("http2: handler hijacked the request without a response")
+	errPromiseOverPeerLimit      = errors.New("http2: the peer lowered its stream limit below the promised stream")
 )
 
 type serverCommandKind uint8
@@ -1242,6 +1243,9 @@ func (c *serverConn) applySettings(settings []xhttp2.Setting) error {
 	}
 	if final.hasMaxConcurrentStreams {
 		c.peerMaxConcurrentStreams = final.maxConcurrentStreams
+		if err := c.cancelExcessPromises(); err != nil {
+			return err
+		}
 	}
 	if final.hasMaxFrameSize {
 		c.peerMaxFrameSize = int(final.maxFrameSize)
@@ -1251,6 +1255,30 @@ func (c *serverConn) applySettings(settings []xhttp2.Setting) error {
 	}
 	// ENABLE_CONNECT_PROTOCOL and NO_RFC7540_PRIORITIES from a client are
 	// validated and otherwise ignored.
+	return nil
+}
+
+// cancelExcessPromises resets the promised streams that a lowered
+// SETTINGS_MAX_CONCURRENT_STREAMS leaves no place for, the last promised
+// first. A promise whose response hasn't started is only reserved, and its
+// HEADERS would open a stream past the limit (RFC 9113, Section 5.1.2). The
+// pushes that are open already complete, as that section allows.
+func (c *serverConn) cancelExcessPromises() error {
+	if c.activePushes <= c.peerMaxConcurrentStreams {
+		return nil
+	}
+	var reserved []uint32
+	for id, stream := range c.streams {
+		if stream.isPush && !stream.responseHeaderSent && !stream.wireClosed {
+			reserved = append(reserved, id)
+		}
+	}
+	slices.Sort(reserved)
+	for i := len(reserved) - 1; i >= 0 && c.activePushes > c.peerMaxConcurrentStreams; i-- {
+		if err := c.abortStream(reserved[i], xhttp2.ErrCodeCancel, errPromiseOverPeerLimit); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1864,6 +1892,12 @@ func (c *serverConn) processData(event *incomingFrame) error {
 	payloadBytes := int64(len(event.data))
 	if !c.recv.debit(flowLength) {
 		return &serverError{code: xhttp2.ErrCodeFlowControl, err: errors.New("http2: connection receive window exceeded")}
+	}
+	if increment := c.recv.starved(); increment != 0 {
+		c.recv.grant(increment)
+		if err := c.framer.WriteWindowUpdate(0, uint32(increment)); err != nil { // #nosec G115
+			return err
+		}
 	}
 	if stream == nil {
 		if err := c.consumeConnectionBytes(flowLength); err != nil {
@@ -2808,6 +2842,18 @@ func (c *serverConn) pumpResponse(stream *serverStream, requestCtx *fasthttp.Req
 			}
 		}
 		if readErr == nil {
+			if n == 0 {
+				// A Read that returned nothing told the owner nothing, so
+				// this is where a stream that ended meanwhile is seen:
+				// the Read that was in progress is over, and another
+				// isn't started for it.
+				select {
+				case <-stream.Done():
+					_ = stream.closePumpReader(requestCtx)
+					return
+				default:
+				}
+			}
 			continue
 		}
 		failure := readErr

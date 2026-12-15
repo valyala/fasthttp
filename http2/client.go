@@ -39,6 +39,7 @@ var (
 	errTooManyControlFrames = errors.New("http2: too many queued control frames")
 	errResponseComplete     = errors.New("http2: response completed before the request body")
 	errUnsupportedProtocol  = errors.New("http2: server negotiated a protocol other than h2 or http/1.1")
+	errOpenStreamWithBody   = errors.New("http2: OpenStream request must not have a body")
 )
 
 // gracefulWriterDrainTimeout bounds a closing connection's last writes, its
@@ -667,13 +668,24 @@ func (c *clientConn) openStream(
 		c.cancelStream(stream, errors.New("http2: OpenStream requires an extended CONNECT request"), failureLocal)
 		return c.waitResult(stream, deadline, failureLocal)
 	}
-	if stream.hasBodyStream || len(stream.req.Body()) != 0 {
-		c.cancelStream(stream, errors.New("http2: OpenStream request must not have a body"), failureLocal)
+	// Settled as Request.Write settles a request, which is where the Host of
+	// the URI and the Authorization of its credentials come from. The
+	// Content-Length: 0 that comes with it stays off the wire: a tunnel has
+	// no content.
+	var body []byte
+	err := errOpenStreamWithBody
+	if !stream.hasBodyStream {
+		if body, _, err = ctx.PrepareRequest(stream.req); err == nil && len(body) != 0 {
+			err = errOpenStreamWithBody
+		}
+	}
+	if err != nil {
+		c.cancelStream(stream, err, failureLocal)
 		return c.waitResult(stream, deadline, failureLocal)
 	}
-	// Not prepared as a Request.Write: that adds Content-Length: 0, which a
-	// CONNECT must not carry.
-	if err := c.writeRequest(stream, nil, wireOnlyFields{}, nil, true, writeDeadline); err != nil {
+	wire := wireOnlyFields{tunnel: true}
+	wire.authorization, _ = ctx.RequestAuthorization(stream.req, nil)
+	if err := c.writeRequest(stream, nil, wire, nil, true, writeDeadline); err != nil {
 		c.cancelStream(stream, err, failureLocal)
 	}
 	readDeadline, _ := phaseDeadline(deadline, ctx.ReadTimeout())

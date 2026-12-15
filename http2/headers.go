@@ -71,6 +71,24 @@ type headerEncoder struct {
 	authority *requestAuthority
 }
 
+// maxKeptHeaderFields is the size of the field scratch a connection keeps
+// between blocks: far more fields than an ordinary block has.
+const maxKeptHeaderFields = 256
+
+// releaseFields empties the field scratch once a block is encoded. Nothing
+// else holds on to the values that are too large for the string cache, and a
+// block with fewer fields than an earlier one would leave those in the tail
+// of the array for as long as the connection lives. An array that one
+// unusually long block grew isn't kept either.
+func (h *headerEncoder) releaseFields() {
+	if cap(h.fields) > maxKeptHeaderFields {
+		h.fields = nil
+		return
+	}
+	clear(h.fields)
+	h.fields = h.fields[:0]
+}
+
 // requestAuthority is what a connection keeps to validate the authority of
 // its requests. uri parses one for its structure, valid is the last one that
 // passed, which a connection keeps sending, wire what is left of one without
@@ -102,6 +120,10 @@ type wireOnlyFields struct {
 	// authorization is RequestAuthorization's value, made of the URL's
 	// credentials. It stands for every Authorization field of the header.
 	authorization []byte
+	// tunnel is set for a request that opens a tunnel. It has no content, so
+	// the Content-Length that settling a request stores stays off the wire,
+	// where it would be read as the length of the tunnel's bytes.
+	tunnel bool
 }
 
 // encodeRequestHeaders encodes req's header block, with the fields of wire
@@ -142,6 +164,12 @@ func (h *headerEncoder) encodeRequestHeaders(
 		return nil, err
 	}
 
+	// The method and the target are checked as this package's server checks
+	// the ones it receives, like the authority: a request it would refuse as
+	// malformed isn't sent.
+	if !httpguts.ValidHeaderFieldName(method) {
+		return nil, fmt.Errorf("%w: invalid :method", errInvalidRequestHeaders)
+	}
 	var pseudoFields [5]hpack.HeaderField
 	pseudoCount := 1
 	pseudoFields[0] = hpack.HeaderField{Name: ":method", Value: method}
@@ -159,10 +187,15 @@ func (h *headerEncoder) encodeRequestHeaders(
 		if !httpguts.ValidHeaderFieldName(connectProtocol) {
 			return nil, errors.New("http2: invalid :protocol token")
 		}
+		scheme := stringsCache.value(uri.Scheme(), false)
+		path := stringsCache.value(uri.RequestURI(), false)
+		if err := validateRequestTarget(method, scheme, path); err != nil {
+			return nil, err
+		}
 		addPseudo(":protocol", connectProtocol)
-		addPseudo(":scheme", stringsCache.value(uri.Scheme(), false))
+		addPseudo(":scheme", scheme)
 		addPseudo(":authority", authority)
-		addPseudo(":path", stringsCache.value(uri.RequestURI(), false))
+		addPseudo(":path", path)
 	case method == fasthttp.MethodConnect:
 		// RFC 9113, Section 8.5: the host and port to connect to.
 		if !authorityHasPort(authority) {
@@ -174,6 +207,9 @@ func (h *headerEncoder) encodeRequestHeaders(
 		path := stringsCache.value(uri.RequestURI(), false)
 		if path == "" {
 			path = "/"
+		}
+		if err := validateRequestTarget(method, scheme, path); err != nil {
+			return nil, err
 		}
 		addPseudo(":scheme", scheme)
 		addPseudo(":authority", authority)
@@ -192,6 +228,7 @@ func (h *headerEncoder) encodeRequestHeaders(
 	}
 	// The HPACK encoder is stateful: nothing reaches it until the whole block fits.
 	fields := (*scratch)[:0]
+	defer h.releaseFields()
 	var validateErr error
 regularFields:
 	for key, value := range req.Header.All() {
@@ -201,6 +238,10 @@ regularFields:
 			continue
 		case "authorization":
 			if len(wire.authorization) != 0 {
+				continue
+			}
+		case "content-length":
+			if wire.tunnel {
 				continue
 			}
 		case "te":
@@ -357,6 +398,7 @@ func (h *headerEncoder) encodeStatusHeaders(
 		return nil, errResponseHeaderTooLarge
 	}
 	fields := (*scratch)[:0]
+	defer h.releaseFields()
 	var validateErr error
 	// What the block is made of is the header section, which this iteration
 	// yields and nothing else is asked for: a body writer that already runs,
@@ -463,6 +505,7 @@ func (h *headerEncoder) encodeTrailerSection(
 	encoder, buffer, stringsCache, scratch := h.encoder, &h.buffer, &h.strings, &h.fields
 	headerSize := uint64(0)
 	fields := (*scratch)[:0]
+	defer h.releaseFields()
 	var validateErr error
 	for key, value, rest := nextHeaderLine(section); key != nil; key, value, rest = nextHeaderLine(rest) {
 		name := stringsCache.name(key)

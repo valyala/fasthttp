@@ -80,6 +80,9 @@ func (r *frameReader) readFrame() (any, error) {
 		return nil, err
 	}
 	if header.Type != xhttp2.FrameHeaders {
+		if payloadTooShort(header) {
+			return nil, xhttp2.ConnectionError(xhttp2.ErrCodeFrameSize)
+		}
 		frame, readErr := r.framer.ReadFrameForHeader(header)
 		if readErr != nil {
 			return nil, &frameReadError{frameType: header.Type, err: readErr}
@@ -93,6 +96,26 @@ func (r *frameReader) readFrame() (any, error) {
 		return nil, err
 	}
 	return &r.headers, nil
+}
+
+// payloadTooShort reports whether the payload can't hold the fields the
+// frame's type and flags make mandatory, a FRAME_SIZE_ERROR (RFC 9113, Section
+// 4.2). It covers the two types for which x/net reports io.ErrUnexpectedEOF
+// instead, which is also what a connection that ends inside a frame reads as.
+func payloadTooShort(header xhttp2.FrameHeader) bool {
+	switch header.Type {
+	case xhttp2.FrameData:
+		return header.Flags.Has(xhttp2.FlagDataPadded) && header.Length == 0
+	case xhttp2.FramePushPromise:
+		// The promised stream ID, after the pad length if there is one.
+		mandatory := uint32(4)
+		if header.Flags.Has(xhttp2.FlagPushPromisePadded) {
+			mandatory++
+		}
+		return header.Length < mandatory
+	default:
+		return false
+	}
 }
 
 // readHeadersPayload parses the payload as x/net's parseHeadersFrame does,

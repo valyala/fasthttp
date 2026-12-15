@@ -2243,6 +2243,42 @@ func TestMalformedHeadersPaddingIsProtocolError(t *testing.T) {
 	}
 }
 
+// A frame that arrived whole and is too short for its mandatory fields is a
+// FRAME_SIZE_ERROR (RFC 9113, Section 4.2) on either side, not the end of the
+// connection that x/net's io.ErrUnexpectedEOF reads as.
+func TestFrameTooShortForItsFieldsIsFrameSizeError(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		kind    xhttp2.FrameType
+		flags   xhttp2.Flags
+		payload []byte
+	}{
+		{"padded DATA without a pad length", xhttp2.FrameData, xhttp2.FlagDataPadded, nil},
+		{"PUSH_PROMISE with a cut stream ID", xhttp2.FramePushPromise, xhttp2.FlagPushPromiseEndHeaders, []byte{0, 0, 0}},
+		{
+			"padded PUSH_PROMISE with a cut stream ID",
+			xhttp2.FramePushPromise,
+			xhttp2.FlagPushPromiseEndHeaders | xhttp2.FlagPushPromisePadded,
+			[]byte{0, 0, 0, 0},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var wire bytes.Buffer
+			if err := xhttp2.NewFramer(&wire, nil).WriteRawFrame(tc.kind, tc.flags, 1, tc.payload); err != nil {
+				t.Fatal(err)
+			}
+			reader := bufio.NewReader(&wire)
+			_, err := newFrameReader(xhttp2.NewFramer(nil, reader), reader).readFrame()
+			if code := errorCode(err); err == nil || code != xhttp2.ErrCodeFrameSize {
+				t.Errorf("readFrame() error = %v, which the server reports as %v; want FRAME_SIZE_ERROR", err, code)
+			}
+			if code, sent := goAwayCode(err); !sent || code != xhttp2.ErrCodeFrameSize {
+				t.Errorf("readFrame() error = %v, which the client reports as %v (sent: %v); want FRAME_SIZE_ERROR", err, code, sent)
+			}
+		})
+	}
+}
+
 func TestMalformedHeaderStreamIDCannotBeReused(t *testing.T) {
 	var wire bytes.Buffer
 	conn := &serverConn{
@@ -2805,6 +2841,32 @@ func TestRecvWindowReturnsCreditThePeerRunsShortOf(t *testing.T) {
 	}
 }
 
+// A debit can leave the peer with no more than the credit that is held back,
+// without another byte being consumed.
+func TestRecvWindowReturnsHeldCreditAfterADebit(t *testing.T) {
+	w := recvWindow{window: 400}
+	w.debit(100)
+	if increment := w.consume(100, 400); increment != 0 {
+		t.Fatalf("increment with 300 left = %d, want it held back", increment)
+	}
+	w.debit(150)
+	if increment := w.starved(); increment != 0 {
+		t.Fatalf("increment with 150 left = %d, want it held back", increment)
+	}
+	w.debit(100)
+	increment := w.starved()
+	if increment != 100 {
+		t.Fatalf("increment with 50 left = %d, want 100", increment)
+	}
+	w.grant(increment)
+	if w.window != 150 || w.pending != 0 {
+		t.Fatalf("window = %d pending = %d, want 150 and 0", w.window, w.pending)
+	}
+	if increment := w.starved(); increment != 0 {
+		t.Fatalf("increment with nothing held = %d, want 0", increment)
+	}
+}
+
 // Request bodies nobody reads can pin most of the connection window. A stream
 // whose data was consumed must still return its connection credit, or the
 // whole connection stalls.
@@ -2859,6 +2921,68 @@ func TestConsumedBodyReturnsConnectionCreditUnderPinnedWindow(t *testing.T) {
 		update, ok := frame.(*xhttp2.WindowUpdateFrame)
 		return ok && update.StreamID == 0
 	})
+}
+
+// The other order: a stream's data is consumed while the connection window is
+// still mostly open, so its credit is held back, and the bodies nobody reads
+// arrive afterwards. Once they have spent the rest of the window the held
+// credit is all the read stream can be sent with.
+func TestConsumedBodyReturnsConnectionCreditOnceTheWindowIsPinned(t *testing.T) {
+	const chunk = defaultMaxFrameSize
+	release := make(chan struct{})
+	defer close(release)
+	testServer := newTestServer(t, &fasthttp.Server{
+		StreamRequestBody: true,
+		Handler: func(ctx *fasthttp.RequestCtx) {
+			if string(ctx.Path()) == "/hold" {
+				<-release
+				return
+			}
+			_, _ = io.Copy(io.Discard, ctx.RequestBodyStream())
+		},
+	}, ServerConfig{MaxUploadBufferPerConnection: defaultInitialWindowSize, MaxUploadBufferPerStream: 2 * chunk})
+	peer := dialRawPeer(t, testServer.listener.Addr().String())
+	if err := peer.framer.WriteSettingsAck(); err != nil {
+		t.Fatal(err)
+	}
+	send := func(id uint32, path string, length int) {
+		peer.writeHeaders(id, false,
+			[2]string{":method", "POST"}, [2]string{":scheme", "http"},
+			[2]string{":authority", "example.com"}, [2]string{":path", path},
+		)
+		for sent := 0; sent < length; sent += chunk {
+			if err := peer.framer.WriteData(id, false, make([]byte, min(chunk, length-sent))); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	credit := uint32(0)
+	observe := func(frame xhttp2.Frame) {
+		if update, ok := frame.(*xhttp2.WindowUpdateFrame); ok && update.StreamID == 0 {
+			credit += update.Increment
+		}
+	}
+	// A quarter of the connection window, which stream 1's handler reads: its
+	// stream-level update shows that it has.
+	send(1, "/read", chunk)
+	peer.readHeaders(1, func(frame xhttp2.Frame) bool {
+		observe(frame)
+		update, ok := frame.(*xhttp2.WindowUpdateFrame)
+		return ok && update.StreamID == 1
+	})
+	// The rest of the window, to the byte.
+	send(3, "/hold", 2*chunk)
+	send(5, "/hold", defaultInitialWindowSize-3*chunk)
+	if err := peer.framer.WritePing(false, [8]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	peer.readHeaders(0, func(frame xhttp2.Frame) bool {
+		observe(frame)
+		return isPingAck(frame)
+	})
+	if credit == 0 {
+		t.Fatalf("the handler consumed %d bytes, but the connection window stays at zero: stream 1 can't be sent another byte", chunk)
+	}
 }
 
 func TestBufferedRequestBodiesRespectConfiguredBudget(t *testing.T) {
@@ -3232,6 +3356,67 @@ func TestResetDuringBodyStreamWriterKeepsRequestCtxOutOfPool(t *testing.T) {
 	peer.readHeaders(5, isStreamEnd(5))
 	if third := nextCtx(); third != second && third != first {
 		t.Fatalf("no RequestCtx was pooled: %p and %p, then %p", first, second, third)
+	}
+}
+
+// emptyThenEOFReader blocks in its first Read, which returns nothing, and
+// counts the Reads it is asked for.
+type emptyThenEOFReader struct {
+	started chan struct{}
+	resume  chan struct{}
+	closed  chan int
+	reads   int
+}
+
+func (r *emptyThenEOFReader) Read([]byte) (int, error) {
+	r.reads++
+	if r.reads == 1 {
+		close(r.started)
+		<-r.resume
+		return 0, nil
+	}
+	return 0, io.EOF
+}
+
+func (r *emptyThenEOFReader) Close() error {
+	r.closed <- r.reads
+	return nil
+}
+
+// A Read that is in progress when its stream is reset is left to return. One
+// that returns nothing is retried for a stream that goes on; for the stream
+// that was reset meanwhile another Read, which could block as long again with
+// the request's slot held, isn't started.
+func TestResetStreamPumpDoesNotReadAgainAfterAnEmptyRead(t *testing.T) {
+	body := &emptyThenEOFReader{started: make(chan struct{}), resume: make(chan struct{}), closed: make(chan int, 1)}
+	resume := sync.OnceFunc(func() { close(body.resume) })
+	defer resume()
+	testServer := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetBodyStream(body, -1)
+	}}, ServerConfig{})
+	peer := dialRawPeer(t, testServer.listener.Addr().String())
+	peer.request(1, "/", true)
+	select {
+	case <-body.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the body stream was never read")
+	}
+	if err := peer.framer.WriteRSTStream(1, xhttp2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	// The server has processed the reset once it answers the PING after it.
+	if err := peer.framer.WritePing(false, [8]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	peer.readHeaders(1, isPingAck)
+	resume()
+	select {
+	case reads := <-body.closed:
+		if reads != 1 {
+			t.Fatalf("the body stream of a reset stream was read %d times, want only the Read that was in progress", reads)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the body stream wasn't closed")
 	}
 }
 
@@ -6229,6 +6414,62 @@ func TestPushPromiseFitsPeerMaxFrameSize(t *testing.T) {
 	}
 	if !sawPromise {
 		t.Fatal("no PUSH_PROMISE before the parent response")
+	}
+}
+
+// A promised stream is only reserved until its response starts, and the peer
+// can lower SETTINGS_MAX_CONCURRENT_STREAMS in between. The promises the new
+// limit has no place for are cancelled, the last one first, and not opened
+// past it; the one that fits gets its response.
+func TestLoweredStreamLimitCancelsReservedPushes(t *testing.T) {
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	pushed := make(chan error, 2)
+	testServer := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		if string(ctx.Path()) != "/" {
+			<-release
+			return
+		}
+		pushed <- ctx.Push("/first", nil)
+		pushed <- ctx.Push("/second", nil)
+	}}, ServerConfig{EnablePush: true})
+	peer := dialRawPeer(t, testServer.listener.Addr().String())
+	// The promised streams' frames are told apart by type and ID alone.
+	peer.framer.ReadMetaHeaders = nil
+	peer.request(1, "/", true)
+	for range 2 {
+		if err := <-pushed; err != nil {
+			t.Fatalf("Push() error: %v", err)
+		}
+	}
+	if err := peer.framer.WriteSettings(xhttp2.Setting{ID: xhttp2.SettingMaxConcurrentStreams, Val: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.framer.WritePing(false, [8]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	resets := map[uint32]xhttp2.ErrCode{}
+	opened := map[uint32]bool{}
+	observe := func(frame xhttp2.Frame) {
+		switch frame := frame.(type) {
+		case *xhttp2.RSTStreamFrame:
+			resets[frame.StreamID] = frame.ErrCode
+		case *xhttp2.HeadersFrame:
+			opened[frame.StreamID] = true
+		}
+	}
+	peer.readHeaders(0, func(frame xhttp2.Frame) bool {
+		observe(frame)
+		return isPingAck(frame)
+	})
+	unblock()
+	peer.readHeaders(0, func(frame xhttp2.Frame) bool {
+		observe(frame)
+		return opened[2] || len(resets) == 2
+	})
+	if code, reset := resets[4]; !reset || code != xhttp2.ErrCodeCancel || opened[4] || !opened[2] || len(resets) != 1 {
+		t.Fatalf("with the limit lowered to 1: resets = %v, opened = %v; want stream 4 cancelled and stream 2 answered", resets, opened)
 	}
 }
 

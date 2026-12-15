@@ -589,6 +589,7 @@ func TestClientAcceptsServerEnablePushZero(t *testing.T) {
 	}
 	output := bufio.NewWriter(io.Discard)
 	conn := &clientConn{
+		pool:           &clientPool{},
 		writeSem:       make(chan struct{}, 1),
 		config:         clientConfig{maxEncoderTableSize: defaultHeaderTableSize},
 		framer:         xhttp2.NewFramer(output, nil),
@@ -616,6 +617,7 @@ func TestClientRepeatedHeaderTableSizeSettingsSignalTheSmallest(t *testing.T) {
 	}
 	output := bufio.NewWriter(io.Discard)
 	conn := &clientConn{
+		pool:           &clientPool{},
 		writeSem:       make(chan struct{}, 1),
 		config:         clientConfig{maxEncoderTableSize: defaultHeaderTableSize},
 		framer:         xhttp2.NewFramer(output, nil),
@@ -634,6 +636,57 @@ func TestClientRepeatedHeaderTableSizeSettingsSignalTheSmallest(t *testing.T) {
 	}
 	if block := conn.buffer.Bytes(); !bytes.HasPrefix(block, []byte{0x20, 0x3f, 0xe1, 0x1f}) {
 		t.Fatalf("header block = %x, want size updates to 0 then %d first", block, defaultHeaderTableSize)
+	}
+}
+
+// A buffered response's bytes are consumed as they arrive, and their credit is
+// held back while most of the connection window is open. A streamed response
+// nobody reads then spends the rest of it: the held credit is all the first
+// response can be sent with.
+func TestConsumedResponseReturnsConnectionCreditOnceTheWindowIsPinned(t *testing.T) {
+	const chunk = defaultMaxFrameSize
+	ln := listenPeer(t)
+	hc, _ := newPeerClient(t, ln, &ClientConfig{
+		MaxResponseBufferPerConnection: defaultInitialWindowSize,
+		MaxResponseBufferPerStream:     defaultInitialWindowSize,
+	})
+	read := doAsync(hc, fasthttp.MethodGet, "/read", nil, nil)
+	peer := acceptPeer(t, ln)
+	readID := peer.nextHeaders().streamID
+	peer.writeHeaders(readID, false, ":status", "200")
+	peer.writeData(readID, false, make([]byte, chunk))
+
+	credit := uint32(0)
+	observe := func(frame peerFrame) {
+		if frame.typ == xhttp2.FrameWindowUpdate && frame.streamID == 0 {
+			credit += frame.increment
+		}
+	}
+	held := &fasthttp.Response{StreamBody: true}
+	heldDone := doAsync(hc, fasthttp.MethodGet, "/hold", nil, held)
+	frames := peer.until(func(frame peerFrame) bool {
+		observe(frame)
+		return frame.typ == xhttp2.FrameHeaders
+	})
+	heldID := frames[len(frames)-1].streamID
+	peer.writeHeaders(heldID, false, ":status", "200")
+	if err := waitResultOf(t, heldDone); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = held.CloseBodyStream() }()
+	// The rest of the window, to the byte.
+	for sent := chunk; sent < defaultInitialWindowSize; sent += chunk {
+		peer.writeData(heldID, false, make([]byte, min(chunk, defaultInitialWindowSize-sent)))
+	}
+	for _, frame := range peer.sync() {
+		observe(frame)
+	}
+	peer.writeData(readID, true, nil)
+	if err := waitResultOf(t, read); err != nil {
+		t.Fatal(err)
+	}
+	if credit == 0 {
+		t.Fatalf("%d bytes were consumed, but the connection window stays at zero: the first response can't be sent another byte", chunk)
 	}
 }
 
@@ -1237,6 +1290,47 @@ func TestExtendedConnectRequiresPeerSetting(t *testing.T) {
 	}
 	if got := string(resp.Body()); got != "ok" {
 		t.Fatalf("regular response body = %q, want ok", got)
+	}
+}
+
+// An OpenStream request is settled as Request.Write settles any request: the
+// URI's host stands for a Host set before it unless UseHostHeader says
+// otherwise, and the URI's credentials make the Authorization. A
+// Content-Length, the zero that settling stores or one the caller set, stays
+// off the wire, where the peer would take it for the length of the tunnel's
+// bytes.
+func TestOpenStreamRequestIsSettledLikeAnyRequest(t *testing.T) {
+	ln := listenPeer(t)
+	hc, _ := newPeerClient(t, ln, &ClientConfig{EnableExtendedConnect: true})
+	var req fasthttp.Request
+	req.Header.SetMethod(fasthttp.MethodConnect)
+	req.Header.SetConnectProtocol("websocket")
+	req.Header.SetHost("old.example")
+	req.Header.SetContentLength(0)
+	req.SetRequestURI("http://user:secret@" + hc.Addr + "/ws")
+	done := make(chan error, 1)
+	go func() {
+		var resp fasthttp.Response
+		conn, err := hc.OpenStream(&req, &resp)
+		if err == nil {
+			_ = conn.Close()
+		}
+		done <- err
+	}()
+	peer := acceptPeer(t, ln, xhttp2.Setting{ID: xhttp2.SettingEnableConnectProtocol, Val: 1})
+	headers := peer.nextHeaders()
+	peer.writeHeaders(headers.streamID, true, ":status", "200")
+	if err := waitResultOf(t, done); err != nil {
+		t.Fatalf("OpenStream() error: %v", err)
+	}
+	if got := headers.header(":authority"); got != hc.Addr {
+		t.Errorf(":authority = %q, want the URI's host %q", got, hc.Addr)
+	}
+	if got := headers.header("authorization"); got != "Basic dXNlcjpzZWNyZXQ=" {
+		t.Errorf("authorization = %q, want the one made of the URI's credentials", got)
+	}
+	if got := headers.header("content-length"); got != "" {
+		t.Errorf("content-length = %q on a request that opens a tunnel", got)
 	}
 }
 
@@ -3989,6 +4083,92 @@ func clientPoolFor(t testing.TB, transport *Transport, hc *fasthttp.HostClient) 
 	return value.(*clientPool) //nolint:forcetypeassert
 }
 
+// The 100 streams a client assumes a connection takes is for the time before
+// the server's SETTINGS. A first frame without SETTINGS_MAX_CONCURRENT_STREAMS
+// leaves the setting at its initial value, no limit (RFC 9113, Section 6.5.2),
+// and the configured MaxConcurrentStreams is what bounds the connection.
+func TestFirstSettingsWithoutStreamLimitEndTheAssumedOne(t *testing.T) {
+	const assumed = 100
+	ln := listenPeer(t)
+	hc, _ := newPeerClient(t, ln, &ClientConfig{MaxConcurrentStreams: 2 * assumed})
+	hc.MaxConns = 1
+	pending := []<-chan error{doAsync(hc, fasthttp.MethodGet, "/held", nil, nil)}
+	peer := acceptPeer(t, ln)
+	ids := []uint32{peer.nextHeaders().streamID}
+	// The client has the SETTINGS once it answers a PING that follows them.
+	peer.sync()
+	for range assumed - 1 {
+		pending = append(pending, doAsync(hc, fasthttp.MethodGet, "/held", nil, nil))
+		ids = append(ids, peer.nextHeaders().streamID)
+	}
+	next := doAsync(hc, fasthttp.MethodGet, "/next", nil, nil)
+	select {
+	case err := <-next:
+		t.Errorf("request %d on a connection without a stream limit: %v", assumed+1, err)
+	case frame := <-peer.frames:
+		if frame.typ != xhttp2.FrameHeaders {
+			t.Fatalf("unexpected frame: %+v", frame)
+		}
+		ids = append(ids, frame.streamID)
+		pending = append(pending, next)
+	case <-time.After(5 * time.Second):
+		t.Errorf("request %d was never sent", assumed+1)
+	}
+	for _, id := range ids {
+		peer.writeHeaders(id, true, ":status", "200")
+	}
+	for _, done := range pending {
+		if err := waitResultOf(t, done); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// The queue of waiting requests is first in, first out whatever is woken,
+// added or withdrawn in between. Waking its first doesn't move the others,
+// and the array doesn't grow with the number of waiters that passed through.
+func TestPoolWaitersQueueStaysFIFOAndBounded(t *testing.T) {
+	pool := &clientPool{transport: &Transport{}}
+	var waiting []*poolWaiter
+	enqueue := func() {
+		waiter := &poolWaiter{ready: make(chan struct{}, 1)}
+		waiting = append(waiting, waiter)
+		pool.startWaiting(waiter)
+	}
+	wokenFirst := func() {
+		t.Helper()
+		select {
+		case <-waiting[0].ready:
+			waiting = waiting[1:]
+		default:
+			t.Fatal("a wakeup passed the first waiter over")
+		}
+	}
+	for range 8 {
+		enqueue()
+	}
+	for range 10000 {
+		enqueue()
+		pool.streamFreed()
+		wokenFirst()
+	}
+	if got := cap(pool.queue); got > 64 {
+		t.Fatalf("the queue's array holds %d entries for %d waiters", got, len(waiting))
+	}
+	pool.stopWaiting(waiting[3])
+	waiting = slices.Delete(waiting, 3, 4)
+	if got := int(pool.waiters.Load()); got != len(waiting) {
+		t.Fatalf("waiters = %d, want %d", got, len(waiting))
+	}
+	pool.capacityChanged()
+	for len(waiting) != 0 {
+		wokenFirst()
+	}
+	if got := pool.waiters.Load(); got != 0 {
+		t.Fatalf("waiters = %d after all were woken", got)
+	}
+}
+
 // Requests waiting under MaxConns take capacity a peer's SETTINGS frame adds.
 func TestMaxConnsWaitersWakeWhenPeerRaisesStreamLimit(t *testing.T) {
 	ln := listenPeer(t)
@@ -6654,6 +6834,7 @@ func settingsTestConn(t *testing.T, streams int) *clientConn {
 	t.Helper()
 	output := bufio.NewWriter(io.Discard)
 	conn := &clientConn{
+		pool:           &clientPool{},
 		writeSem:       make(chan struct{}, 1),
 		config:         clientConfig{maxEncoderTableSize: defaultHeaderTableSize},
 		framer:         xhttp2.NewFramer(output, nil),
@@ -8900,6 +9081,82 @@ func TestClientQueuedResetsCountTowardControlBound(t *testing.T) {
 	}
 	if err := waitResultOf(t, upload); err == nil {
 		t.Fatal("the upload on the failed connection succeeded")
+	}
+}
+
+// A complete response that beats the request body ends the upload with a
+// reset. The write slot it needs may be held by another stream's upload for
+// as long as the peer takes to read it: the caller, whose response is
+// complete, gets it without waiting for that.
+func TestEarlyResponseDoesNotWaitForAnotherStreamsUpload(t *testing.T) {
+	ln := listenPeer(t)
+	hc, transport := newPeerClient(t, ln, &ClientConfig{WriteByteTimeout: 10 * time.Second})
+	peer, c := warmParkingPeer(t, ln, hc, transport)
+	defer func() { _ = peer.conn.Close() }()
+	body, feed := io.Pipe()
+	defer feed.Close()
+	done := make(chan error, 1)
+	go func() {
+		req := fasthttp.AcquireRequest()
+		defer fasthttp.ReleaseRequest(req)
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.SetRequestURI("http://" + hc.Addr + "/early")
+		req.SetBodyStream(body, -1)
+		done <- hc.Do(req, nil)
+	}()
+	id := peer.nextHeaders(t).StreamID
+	waitUntil(t, "the upload waits for its body", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.streams[id] != nil && c.streams[id].readingBody
+	})
+	upload := parkUpload(t, hc, c)
+	peer.writeHeaders(t, id, true, ":status", "413", "content-length", "0")
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Do() error = %v, want the complete response", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("Do() waits for the write slot another stream's upload holds, with its response complete")
+		// Closing the connection ends both requests.
+		_ = peer.conn.Close()
+		_ = waitResultOf(t, done)
+	}
+	_ = peer.conn.Close()
+	if err := waitResultOf(t, upload); err == nil {
+		t.Error("the upload on the closed connection succeeded")
+	}
+}
+
+// slowEmptyReader takes a while over a first Read that returns nothing, and
+// counts the Reads it is asked for.
+type slowEmptyReader struct {
+	delay time.Duration
+	reads int
+}
+
+func (r *slowEmptyReader) Read([]byte) (int, error) {
+	r.reads++
+	if r.reads == 1 {
+		time.Sleep(r.delay)
+		return 0, nil
+	}
+	return 0, io.EOF
+}
+
+// The write deadline is looked at before every Read of a request body, also
+// of one whose Read can't be ended from outside: the Read that was in
+// progress when the deadline passed returns by itself, and no other is
+// started. One that returned nothing has sent nothing that would have found
+// the deadline passed.
+func TestUploadStartsNoReadPastTheWriteDeadline(t *testing.T) {
+	var c clientConn
+	var stream clientStream
+	body := &slowEmptyReader{delay: 50 * time.Millisecond}
+	err := c.sendRequestStream(&stream, body, false, time.Now().Add(10*time.Millisecond))
+	if body.reads != 1 || !errors.Is(err, fasthttp.ErrTimeout) {
+		t.Fatalf("sendRequestStream() = %v after %d reads, want ErrTimeout after the one that was in progress", err, body.reads)
 	}
 }
 

@@ -32,11 +32,13 @@ type clientPool struct {
 	// use; the cleanup that empties it then removes it, h1Only included.
 	closeRequested bool
 
-	// FIFO of requests waiting for a dial or MaxConns capacity. wakeMu is a
-	// leaf lock: connections signal waiters under their own lock.
-	wakeMu  sync.Mutex
-	queue   []*poolWaiter
-	waiters atomic.Int32 // len(queue)
+	// FIFO of requests waiting for a dial or MaxConns capacity: queue from
+	// queueHead on, so that waking the first doesn't move the rest. wakeMu
+	// is a leaf lock: connections signal waiters under their own lock.
+	wakeMu    sync.Mutex
+	queue     []*poolWaiter
+	queueHead int
+	waiters   atomic.Int32 // len(queue) - queueHead
 }
 
 type poolWaiter struct {
@@ -491,7 +493,7 @@ func (p *clientPool) dial(ctx *fasthttp.ProtocolClientContext) (*clientConn, *fa
 func (p *clientPool) startWaiting(waiter *poolWaiter) {
 	p.wakeMu.Lock()
 	p.queue = append(p.queue, waiter)
-	p.waiters.Store(int32(len(p.queue))) // #nosec G115
+	p.queueChangedLocked()
 	p.wakeMu.Unlock()
 }
 
@@ -500,9 +502,9 @@ func (p *clientPool) startWaiting(waiter *poolWaiter) {
 // the cleanup a failed dial couldn't finish while requests were queued.
 func (p *clientPool) stopWaiting(waiter *poolWaiter) {
 	p.wakeMu.Lock()
-	if i := slices.Index(p.queue, waiter); i >= 0 {
-		p.queue = slices.Delete(p.queue, i, i+1)
-		p.waiters.Store(int32(len(p.queue))) // #nosec G115
+	if i := slices.Index(p.queue[p.queueHead:], waiter); i >= 0 {
+		p.queue = slices.Delete(p.queue, p.queueHead+i, p.queueHead+i+1)
+		p.queueChangedLocked()
 	} else {
 		// Dequeued by a wakeup it didn't take.
 		select {
@@ -511,7 +513,7 @@ func (p *clientPool) stopWaiting(waiter *poolWaiter) {
 		}
 		p.wakeLocked(1)
 	}
-	last := len(p.queue) == 0
+	last := p.waiters.Load() == 0
 	p.wakeMu.Unlock()
 	if last {
 		p.transport.removePoolIfEmpty(p.hc, p, false)
@@ -519,12 +521,25 @@ func (p *clientPool) stopWaiting(waiter *poolWaiter) {
 }
 
 func (p *clientPool) wakeLocked(n int) {
-	n = min(n, len(p.queue))
-	for _, waiter := range p.queue[:n] {
-		waiter.ready <- struct{}{}
+	n = min(n, len(p.queue)-p.queueHead)
+	for i := p.queueHead; i < p.queueHead+n; i++ {
+		p.queue[i].ready <- struct{}{}
+		p.queue[i] = nil
 	}
-	p.queue = slices.Delete(p.queue, 0, n)
-	p.waiters.Store(int32(len(p.queue))) // #nosec G115
+	p.queueHead += n
+	p.queueChangedLocked()
+}
+
+// queueChangedLocked publishes the queue's length, and reclaims the room in
+// front of its head once that is the larger part of the array: every waiter
+// is moved once for the woken ones that made the room.
+func (p *clientPool) queueChangedLocked() {
+	if p.queueHead != 0 && p.queueHead >= len(p.queue)-p.queueHead {
+		n := copy(p.queue, p.queue[p.queueHead:])
+		clear(p.queue[n:])
+		p.queue, p.queueHead = p.queue[:n], 0
+	}
+	p.waiters.Store(int32(len(p.queue) - p.queueHead)) // #nosec G115
 }
 
 // streamFreed wakes the first waiter: a stream finished.
@@ -544,7 +559,7 @@ func (p *clientPool) capacityChanged() {
 		return
 	}
 	p.wakeMu.Lock()
-	p.wakeLocked(len(p.queue))
+	p.wakeLocked(len(p.queue) - p.queueHead)
 	p.wakeMu.Unlock()
 }
 

@@ -134,16 +134,13 @@ func (c *clientConn) abandonRequestBodyAndUnlock(stream *clientStream) {
 	}
 	sendReset := c.resetAllowedLocked(stream)
 	stream.localClosed = true
-	streamID := stream.id
-	c.mu.Unlock()
-	// Written before the stream is finalized: an idle drain must not close
-	// the connection under the reset.
 	if sendReset {
-		_ = c.writeControl(func() error {
-			return c.framer.WriteRSTStream(streamID, xhttp2.ErrCodeCancel)
-		})
+		// Queued, as every other reset is: the write slot may be held by
+		// another stream's upload for as long as the peer takes to read it,
+		// and the caller, whose response is complete, isn't made to wait
+		// for it.
+		c.queueControlLocked(controlFrame{kind: controlReset, streamID: stream.id, code: xhttp2.ErrCodeCancel})
 	}
-	c.mu.Lock()
 	c.maybeFinalizeStreamLocked(stream)
 	c.mu.Unlock()
 }
@@ -351,7 +348,10 @@ func (c *clientConn) sendRequestStream(
 			c.mu.Unlock()
 			return errResponseComplete
 		}
-		if interruptible && !deadline.IsZero() && !time.Now().Before(deadline) {
+		// No Read is started past the deadline, whether or not one that is
+		// in progress can be ended: a Read that returned nothing has sent
+		// nothing that would have found the deadline passed.
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
 			c.mu.Unlock()
 			return fasthttp.ErrTimeout
 		}

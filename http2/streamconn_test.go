@@ -522,6 +522,26 @@ func TestOpenStreamIgnoresMaxResponseBodySize(t *testing.T) {
 	}
 }
 
+// Any 2xx to a CONNECT opens the tunnel (RFC 9110, Section 9.3.6): the DATA
+// after a 204 is the tunnel's, not content the status forbids.
+func TestOpenStreamTunnelsAfterA204(t *testing.T) {
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetStatusCode(fasthttp.StatusNoContent)
+		_ = ctx.AcceptStream(func(conn fasthttp.StreamConn) {
+			_, _ = conn.Write([]byte("hi"))
+			_ = conn.CloseWrite()
+			_, _ = io.Copy(io.Discard, conn)
+		})
+	}}
+	testServer := newTestServer(t, server, ServerConfig{EnableExtendedConnect: true})
+	conn := openTestStreamConn(t, testServer, &fasthttp.HostClient{})
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if got, err := io.ReadAll(conn); err != nil || string(got) != "hi" {
+		t.Fatalf("ReadAll() = %q, %v; want the tunnel's bytes", got, err)
+	}
+}
+
 // A result the read loop posted as the deadline fired stands, and the stream it
 // carries stays open.
 func TestWaitResultKeepsAResultPostedAtTheDeadline(t *testing.T) {

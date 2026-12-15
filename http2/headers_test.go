@@ -545,6 +545,90 @@ func TestValidFieldValueBytesMatchesHTTPGuts(t *testing.T) {
 	}
 }
 
+// The field scratch holds a block's values only while the block is encoded.
+// Nothing else holds on to one that is too large for the string cache, and it
+// would stay in the array, past the fields of a shorter block, for as long as
+// the connection lives.
+func TestHeaderEncoderReleasesTheFieldsOfABlock(t *testing.T) {
+	var enc headerEncoder
+	enc.initHeaderEncoder(defaultHeaderTableSize)
+	server := &fasthttp.Server{NoDefaultDate: true, NoDefaultServerHeader: true}
+	var resp fasthttp.Response
+	for range 4 {
+		resp.Header.Add("X-Large", strings.Repeat("a", maxCachedHeaderValueSize+1))
+	}
+	if _, err := enc.encodeResponseHeaders(server, &resp, defaultMaxHeaderListSize, nil); err != nil {
+		t.Fatal(err)
+	}
+	held := 0
+	for _, field := range enc.fields[:cap(enc.fields)] {
+		held += len(field.Value)
+	}
+	if held != 0 || len(enc.fields) != 0 {
+		t.Fatalf("the scratch holds %d bytes of values in %d fields after the block was encoded", held, len(enc.fields))
+	}
+}
+
+// A request's method and target are checked as this package's server checks
+// the ones it receives: what it would refuse as malformed is refused before
+// it is sent, with the HPACK encoder untouched.
+func TestOutboundRequestMethodAndTargetAreValidated(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rawPath   bool
+		configure func(*fasthttp.Request)
+		wantPath  string
+	}{
+		{name: "a method that isn't a token", configure: func(req *fasthttp.Request) { req.Header.SetMethod("BAD METHOD") }},
+		{name: "a scheme that starts with a digit", configure: func(req *fasthttp.Request) { req.URI().SetScheme("2bad") }},
+		{name: "a path without its slash", rawPath: true, configure: func(req *fasthttp.Request) { req.URI().SetPath("relative") }},
+		{name: "a space in the query", configure: func(req *fasthttp.Request) { req.URI().SetQueryString("q=a b") }},
+		{name: "an asterisk without OPTIONS", rawPath: true, configure: func(req *fasthttp.Request) { req.SetRequestURI("*") }},
+		{
+			name: "an asterisk with OPTIONS", rawPath: true, wantPath: "*",
+			configure: func(req *fasthttp.Request) {
+				req.Header.SetMethod(fasthttp.MethodOptions)
+				req.SetRequestURI("*")
+			},
+		},
+		{name: "an escaped space", wantPath: "/?q=a%20b", configure: func(req *fasthttp.Request) { req.URI().SetQueryString("q=a%20b") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var enc headerEncoder
+			enc.initHeaderEncoder(defaultHeaderTableSize)
+			var req fasthttp.Request
+			req.Header.SetHost("example.com")
+			req.SetRequestURI("/")
+			req.URI().DisablePathNormalizing = tc.rawPath
+			tc.configure(&req)
+			// As HostClient sets it for a request, which may have a new URI.
+			req.URI().DisablePathNormalizing = tc.rawPath
+			block, err := enc.encodeRequestHeaders(&req, wireOnlyFields{}, 1<<20, false)
+			if tc.wantPath == "" {
+				if !errors.Is(err, errInvalidRequestHeaders) || enc.buffer.Len() != 0 {
+					t.Fatalf("encodeRequestHeaders() = (%d bytes, %v) with %d bytes at the HPACK encoder, want the request refused", len(block), err, enc.buffer.Len())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("encodeRequestHeaders() error: %v", err)
+			}
+			var path string
+			decoder := hpack.NewDecoder(defaultHeaderTableSize, func(field hpack.HeaderField) {
+				if field.Name == ":path" {
+					path = field.Value
+				}
+			})
+			if _, err := decoder.Write(block); err != nil {
+				t.Fatal(err)
+			}
+			if path != tc.wantPath {
+				t.Fatalf(":path = %q, want %q", path, tc.wantPath)
+			}
+		})
+	}
+}
+
 // RFC 8441, Section 4: :protocol is one protocol-name token. populateRequest
 // rejects anything else, an empty present value included, and
 // encodeRequestHeaders refuses to send one before the HPACK encoder sees the
