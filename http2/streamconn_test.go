@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -540,6 +541,176 @@ func TestOpenStreamTunnelsAfterA204(t *testing.T) {
 	if got, err := io.ReadAll(conn); err != nil || string(got) != "hi" {
 		t.Fatalf("ReadAll() = %q, %v; want the tunnel's bytes", got, err)
 	}
+}
+
+// A CONNECT has no content (RFC 9110, Section 9.3.6). The DATA after an
+// accepted one is the tunnel's, whatever Content-Length the request came
+// with: it isn't measured against it.
+func TestTunnelDataIsNotMeasuredAgainstAContentLength(t *testing.T) {
+	for _, kind := range []string{"plain", "extended"} {
+		t.Run(kind, func(t *testing.T) {
+			testServer := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+				_ = ctx.AcceptStream(func(conn fasthttp.StreamConn) {
+					_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+					_, _ = io.Copy(conn, conn)
+				})
+			}}, ServerConfig{EnableExtendedConnect: true})
+			peer := dialRawPeer(t, testServer.listener.Addr().String())
+			// The server's SETTINGS say that it takes an extended CONNECT.
+			peer.readHeaders(0, func(frame xhttp2.Frame) bool {
+				settings, ok := frame.(*xhttp2.SettingsFrame)
+				return ok && !settings.IsAck()
+			})
+			if err := peer.framer.WriteSettingsAck(); err != nil {
+				t.Fatal(err)
+			}
+			fields := [][2]string{{":method", "CONNECT"}, {":authority", "example.org:443"}}
+			if kind == "extended" {
+				fields = append(fields, [2]string{":protocol", "echo"}, [2]string{":scheme", "http"}, [2]string{":path", "/echo"})
+			}
+			peer.writeHeaders(1, false, append(fields, [2]string{"content-length", "0"})...)
+			if status, reset := streamOutcomeAtHeaders(peer, 1); status != "200" || reset != nil {
+				t.Fatalf("CONNECT: status = %q, reset = %v; want the tunnel", status, reset)
+			}
+			if err := peer.framer.WriteData(1, true, []byte("hi")); err != nil {
+				t.Fatal(err)
+			}
+			var echoed string
+			peer.readHeaders(1, func(frame xhttp2.Frame) bool {
+				switch frame := frame.(type) {
+				case *xhttp2.RSTStreamFrame:
+					if frame.StreamID == 1 {
+						t.Fatalf("the tunnel's first bytes were answered with %v", frame.ErrCode)
+					}
+				case *xhttp2.DataFrame:
+					if frame.StreamID == 1 {
+						echoed += string(frame.Data())
+						return frame.StreamEnded()
+					}
+				}
+				return false
+			})
+			if echoed != "hi" {
+				t.Fatalf("the tunnel echoed %q, want %q", echoed, "hi")
+			}
+		})
+	}
+}
+
+// streamOutcomeAtHeaders reads to the first HEADERS or RST_STREAM of streamID,
+// and returns the status of the one or the code of the other.
+func streamOutcomeAtHeaders(peer *rawPeer, streamID uint32) (status string, reset *xhttp2.ErrCode) {
+	peer.t.Helper()
+	statuses := peer.readHeaders(streamID, func(frame xhttp2.Frame) bool {
+		switch frame := frame.(type) {
+		case *xhttp2.MetaHeadersFrame:
+			return frame.StreamID == streamID
+		case *xhttp2.RSTStreamFrame:
+			if frame.StreamID == streamID {
+				code := frame.ErrCode
+				reset = &code
+				return true
+			}
+		}
+		return false
+	})
+	if len(statuses) != 0 {
+		status = statuses[len(statuses)-1]
+	}
+	return status, reset
+}
+
+// Both ends of a tunnel exchange a greeting and then write a window's worth
+// before they read. Each has consumed the greeting, whose credit it holds
+// back while most of the window is open, and the other's write spends the
+// rest: the held part is all that write can finish with, and it is given
+// when the window is spent, without waiting for a Read that comes after the
+// Write.
+func TestTunnelPeersThatWriteFirstGetTheCreditThatIsHeld(t *testing.T) {
+	const window = 8
+	ready := make(chan error, 2)
+	begin := make(chan struct{})
+	finish := make(chan struct{})
+	start := sync.OnceFunc(func() { close(begin) })
+	end := sync.OnceFunc(func() { close(finish) })
+	defer end()
+	defer start()
+	type result struct {
+		side string
+		n    int
+		err  error
+	}
+	results := make(chan result, 2)
+	exchange := func(side string, conn fasthttp.StreamConn) {
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := conn.Write([]byte("hi")); err != nil {
+			ready <- err
+			return
+		}
+		var greeting [2]byte
+		_, err := io.ReadFull(conn, greeting[:])
+		ready <- err
+		if err != nil {
+			return
+		}
+		<-begin
+		// A window's worth, of which the peer holds the greeting's part back.
+		_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+		n, err := conn.Write([]byte("12345678"))
+		results <- result{side, n, err}
+		<-finish
+	}
+	testServer, owners := newOwnedTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		if err := ctx.AcceptStream(func(conn fasthttp.StreamConn) { exchange("server", conn) }); err != nil {
+			t.Error(err)
+		}
+	}}, ServerConfig{EnableExtendedConnect: true, MaxUploadBufferPerStream: window})
+	client := &fasthttp.HostClient{Addr: testServer.listener.Addr().String()}
+	if err := ConfigureHostClient(client, ClientConfig{Mode: PriorKnowledge, EnableExtendedConnect: true, MaxResponseBufferPerStream: window}); err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseIdleConnections()
+	var req fasthttp.Request
+	req.Header.SetMethod(fasthttp.MethodConnect)
+	req.Header.SetConnectProtocol("echo")
+	req.SetRequestURI(testServer.URL("/echo"))
+	var resp fasthttp.Response
+	conn, err := client.OpenStream(&req, &resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	go exchange("client", conn)
+	for range 2 {
+		select {
+		case err := <-ready:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("greeting exchange timed out")
+		}
+	}
+	owner := <-owners
+	waitUntil(t, "the server has applied its read of the greeting", func() bool {
+		applied := false
+		inspectOwner(t, owner, func(c *serverConn) {
+			applied = c.settingsAcked && c.streams[1] != nil && c.streams[1].unconsumedFlow == 0
+		})
+		return applied
+	})
+	start()
+	for range 2 {
+		select {
+		case r := <-results:
+			if r.n != window || r.err != nil {
+				t.Errorf("the %s wrote %d of %d bytes with both greetings consumed: %v", r.side, r.n, window, r.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("a Write didn't return")
+		}
+	}
+	end()
 }
 
 // A result the read loop posted as the deadline fired stands, and the stream it

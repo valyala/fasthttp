@@ -37,10 +37,12 @@ func (w *recvWindow) consume(amount, windowSize int64) int64 {
 }
 
 // starved returns the credit held back once the peer has no more left than
-// that, or 0. A connection's window needs it after a debit as well: consume
-// decides when bytes are read, and the streams nobody reads can spend the
-// rest of the window afterwards, which leaves the held credit as all that a
-// stream somebody does read can be sent with.
+// that, or 0. A window needs it after a debit as well: consume decides when
+// bytes are read. The streams nobody reads can spend the rest of a
+// connection's window afterwards, which leaves the held credit as all that
+// a stream somebody does read can be sent with; and a stream whose reader
+// writes first, as a tunnel's may, has its window spent by a peer that
+// waits for the held part of it.
 func (w *recvWindow) starved() int64 {
 	if w.pending == 0 || w.pending < w.window {
 		return 0

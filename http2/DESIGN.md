@@ -163,7 +163,14 @@ sends none it would refuse itself. An `OPTIONS *` goes out with its asterisk
 under `DisablePathNormalizing`, as over HTTP/1: the URI's normalizer makes
 `/%2A` of it otherwise. A final response's status has three
 digits and isn't informational, or its stream fails with `INTERNAL_ERROR`
-before a field is encoded.
+before a field is encoded. A code of three digits past 599, which RFC 9110
+has no class for, goes out as the handler set it, as HTTP/1 writes it.
+A CONNECT has no content: a `Content-Length` it comes with doesn't measure
+the tunnel's DATA, and `OpenStream` sends none.
+A message that arrived over HTTP/2 with a known length and is written as
+HTTP/1 while its body is still being read keeps that length when it
+announced no trailers: a trailer section the peer sends unannounced is
+there to read at the body's end (`PeekTrailer`), and isn't written.
 With `DisableHeaderNamesNormalizing`, ordinary request fields are stored under
 their lowercase wire names, so `Peek` with a canonical name misses them; the
 special-header accessors and `All()` keep their own behavior.
@@ -242,7 +249,11 @@ gRPC works without dedicated API:
   Trailers are encoded after the stream writer returns, so the writer may
   still set trailer values, and declare a trailer the header block didn't
   know of: what the trailer section holds when the body ends is what
-  follows it, as over HTTP/1. The writer runs after the handler returned: once
+  follows it, as over HTTP/1, and a header field of the name stays in the
+  block it went out with. (A writer the handler started itself, by reading
+  the body before it returned, runs while the header block is made: it sets
+  the values of trailers that were declared before, and declares none.)
+  The writer runs after the handler returned: once
   the pump reads the body, after the response headers went out, so values it
   sets never race with header encoding; or, when the body is never read (a
   bodyless or replaced response, a stream reset first), once the stream is

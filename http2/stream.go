@@ -16,10 +16,12 @@ import (
 	xhttp2 "golang.org/x/net/http2"
 )
 
-// ErrStreamClosed is the error of an operation on a stream that is over,
-// which errors.Is matches: a StreamConn's after its own Close, and a request
-// body's or a StreamConn's after the peer reset the stream. On the client a
-// peer's reset is a *StreamError besides, which has the code it came with.
+// ErrStreamClosed is the error of an operation on a stream that its peer
+// reset or its connection ended, which errors.Is matches: a request body's
+// Read, and a StreamConn's Read or Write. On the client a peer's reset is a
+// *StreamError besides, which has the code it came with. An operation on a
+// StreamConn after its own Close fails with net.ErrClosed, as a net.Conn's
+// does.
 var ErrStreamClosed = errors.New("http2: stream closed")
 
 type responseBody struct {
@@ -636,6 +638,9 @@ type serverStream struct {
 	responseEOF         bool
 	responseHasTrailers bool
 	responseHeaderSent  bool
+	// informationalSent says that a 1xx went out: a promised stream is
+	// open on the wire from its first HEADERS, final or not.
+	informationalSent   bool
 	responseBytes       int64
 	expectedResponse    int64
 	responsePumpStarted bool

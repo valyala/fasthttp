@@ -324,7 +324,10 @@ type clientConn struct {
 	// written yet; controlOverflow marks a connection that exceeded
 	// maxQueuedControlFrames and is failing.
 	controlsInFlight int
-	controlOverflow  bool
+	// openingControls is the storage of the queue a request's HEADERS took
+	// to write ahead of themselves; the write slot's holder has it.
+	openingControls []controlFrame
+	controlOverflow bool
 	// maxControls and closeGrace replace maxQueuedControlFrames and
 	// openStreamCloseGrace when nonzero.
 	maxControls  int

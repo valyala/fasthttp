@@ -343,6 +343,16 @@ func (ctx *ProtocolServerContext) HasContentType(h *ResponseHeader) bool {
 	return len(h.contentType) != 0
 }
 
+// ResponseHeaderWritten tells resp that its header block is out and its
+// streamed body follows, as Response.Write has it while it writes one. A
+// trailer that the body's producer announces from then on follows the body
+// with the values it is given; the fields of that name which the header
+// section has went out with the block, and stay there. The protocol calls
+// it before it starts to read the body.
+func (ctx *ProtocolServerContext) ResponseHeaderWritten(resp *Response) {
+	resp.Header.written = true
+}
+
 // TakeResponseBodyStream takes resp's body stream from it and returns the
 // function that closes the stream, nil when resp has no stream. It is for a
 // stream no Read of the caller's is in progress on, read to its end or not at
@@ -1735,16 +1745,21 @@ func (s *sizedBodyReader) Read(p []byte) (int, error) {
 		if _, ok := s.r.(*os.File); ok {
 			return 0, io.EOF
 		}
-		for range 100 {
-			n, err := s.r.Read(s.probe[:])
-			if n > 0 {
-				return 0, errBodyStreamTooLong
-			}
-			if err != nil {
-				return 0, err
-			}
+		// One probe a call: a Read that returns nothing goes back to the
+		// caller, which looks at its stream and its deadline before it
+		// asks again.
+		n, err := s.r.Read(s.probe[:])
+		if n > 0 {
+			return 0, errBodyStreamTooLong
 		}
-		return 0, io.ErrNoProgress
+		if err != nil {
+			return 0, err
+		}
+		s.emptyReads++
+		if s.emptyReads >= 100 {
+			return 0, io.ErrNoProgress
+		}
+		return 0, nil
 	}
 	if int64(len(p)) > s.remaining {
 		p = p[:s.remaining]

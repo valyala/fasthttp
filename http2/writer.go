@@ -204,9 +204,10 @@ func (w *asyncFrameWriter) waitSpace() error {
 }
 
 // closeAndWait transfers the producer's final batch and waits for all accepted
-// bytes to reach the connection. timeout is what the whole of it may take,
+// bytes to reach the connection. timeout is what the whole of that may take,
 // each of its waits getting what the ones before it left; zero waits
-// indefinitely.
+// indefinitely. The write loop's exit, once everything is written or the
+// connection is closed under it, has a timeout of its own.
 func (w *asyncFrameWriter) closeAndWait(timeout time.Duration) error {
 	// The zero deadline is the wait without a bound.
 	var deadline time.Time

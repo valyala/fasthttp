@@ -597,6 +597,12 @@ func (c *clientConn) processResponseData(frame *xhttp2.DataFrame) error {
 	if !stream.recv.debit(flowLength) {
 		return rejectData(xhttp2.ErrCodeFlowControl, errResponseStreamWindowExceeded)
 	}
+	// What is held back of the stream's own credit is due as well once the
+	// peer has no more than that left: a peer that writes before it reads,
+	// as this side may be doing too, gets no other.
+	if !frame.StreamEnded() {
+		c.recordCreditLocked(frame.StreamID, 0, stream.recv.starved())
+	}
 	if responseHasNoBody(stream) && len(data) != 0 {
 		return rejectData(xhttp2.ErrCodeProtocol, errResponseBodyNotPermitted)
 	}

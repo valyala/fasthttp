@@ -229,5 +229,9 @@ func (h *headerEncoder) encodeRequestTrailers(
 	header *fasthttp.RequestHeader,
 	maxHeaderListSize uint64,
 ) ([]byte, error) {
-	return h.encodeTrailerSection(header.TrailerHeader(), "request", maxHeaderListSize, errRequestTrailerTooLarge)
+	var options []string
+	for _, value := range header.PeekAll(fasthttp.HeaderConnection) {
+		options = appendConnectionOptions(options, value)
+	}
+	return h.encodeTrailerSection(header.TrailerHeader(), options, "request", maxHeaderListSize, errRequestTrailerTooLarge)
 }

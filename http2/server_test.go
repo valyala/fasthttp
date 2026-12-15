@@ -6513,6 +6513,63 @@ func TestLoweredStreamLimitCancelsReservedPushes(t *testing.T) {
 	}
 }
 
+// A promised stream is open from its first HEADERS, a 103's too: it isn't
+// one of the reserved promises a lowered limit cancels. Of a promise that
+// has sent its hints and an earlier one that has sent nothing, the earlier
+// one goes.
+func TestLoweredStreamLimitKeepsAPushThatSentItsHints(t *testing.T) {
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	pushed := make(chan error, 2)
+	testServer := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		switch string(ctx.Path()) {
+		case "/":
+			pushed <- ctx.Push("/silent", nil)
+			pushed <- ctx.Push("/hints", nil)
+		case "/hints":
+			ctx.Response.Header.Set("Link", "</style.css>; rel=preload")
+			if err := ctx.EarlyHints(); err != nil {
+				t.Errorf("EarlyHints() error: %v", err)
+			}
+			<-release
+		default:
+			<-release
+		}
+	}}, ServerConfig{EnablePush: true})
+	peer := dialRawPeer(t, testServer.listener.Addr().String())
+	// The promised streams' frames are told apart by type and ID alone.
+	peer.framer.ReadMetaHeaders = nil
+	peer.request(1, "/", true)
+	for range 2 {
+		if err := <-pushed; err != nil {
+			t.Fatalf("Push() error: %v", err)
+		}
+	}
+	// Stream 4's 103.
+	peer.readHeaders(0, func(frame xhttp2.Frame) bool {
+		headers, ok := frame.(*xhttp2.HeadersFrame)
+		return ok && headers.StreamID == 4
+	})
+	if err := peer.framer.WriteSettings(xhttp2.Setting{ID: xhttp2.SettingMaxConcurrentStreams, Val: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.framer.WritePing(false, [8]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	resets := map[uint32]xhttp2.ErrCode{}
+	peer.readHeaders(0, func(frame xhttp2.Frame) bool {
+		if reset, ok := frame.(*xhttp2.RSTStreamFrame); ok {
+			resets[reset.StreamID] = reset.ErrCode
+		}
+		return isPingAck(frame)
+	})
+	unblock()
+	if code, reset := resets[2]; !reset || code != xhttp2.ErrCodeCancel || len(resets) != 1 {
+		t.Fatalf("with the limit lowered to 1: resets = %v; want the promise that sent nothing, stream 2, cancelled and no other", resets)
+	}
+}
+
 // A promised request can't declare content or carry connection-specific fields
 // (RFC 9113, Section 8.4): Push rejects such PushOptions.Header fields before
 // anything reaches the wire, whatever the key's case.

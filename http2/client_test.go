@@ -4220,6 +4220,72 @@ func TestMaxConnsWaitersWakeWhenSetMaxConnsRaisesTheLimit(t *testing.T) {
 	_ = waitResultOf(t, held)
 }
 
+// MaxConnWaitTimeout is one budget for a request's wait for capacity. When a
+// raised limit wakes two waiters, one dials the connection it allows and the
+// other waits on for that dial: with what is left of its budget, and not for
+// as long as the dial takes.
+func TestMaxConnWaitTimeoutOutlastsARaisedLimit(t *testing.T) {
+	const budget = 150 * time.Millisecond
+	client, peer := net.Pipe()
+	defer peer.Close()
+	var dials atomic.Int32
+	dialing, gate := make(chan struct{}), make(chan struct{})
+	finishDial := sync.OnceFunc(func() { close(gate) })
+	defer finishDial()
+	errDial := errors.New("the dial the raised limit allowed has ended")
+	hc := &fasthttp.HostClient{
+		Addr:                      "test.local:80",
+		MaxConns:                  1,
+		MaxConnWaitTimeout:        budget,
+		MaxIdemponentCallAttempts: 1,
+		Dial: func(string) (net.Conn, error) {
+			switch dials.Add(1) {
+			case 1:
+				return client, nil
+			case 2:
+				close(dialing)
+				<-gate
+			}
+			return nil, errDial
+		},
+	}
+	transport := NewTransport(ClientConfig{Mode: PriorKnowledge, MaxConcurrentStreams: 1})
+	if err := hc.RegisterProtocolTransport(transport); err != nil {
+		t.Fatal(err)
+	}
+	defer hc.CloseIdleConnections()
+	held := doAsync(hc, fasthttp.MethodGet, "/held", nil, nil)
+	waitUntil(t, "the connection is in use", func() bool { return len(poolConns(transport, hc)) == 1 })
+	pool := clientPoolFor(t, transport, hc)
+	first := doAsync(hc, fasthttp.MethodGet, "/first", nil, nil)
+	second := doAsync(hc, fasthttp.MethodGet, "/second", nil, nil)
+	waitUntil(t, "two requests wait", func() bool { return pool.waiters.Load() == 2 })
+	hc.SetMaxConns(2)
+	select {
+	case <-dialing:
+	case <-time.After(time.Second):
+		t.Fatal("the raised limit's connection wasn't dialed")
+	}
+	// The request that doesn't dial has its budget, which runs out while
+	// the dial is held.
+	var err error
+	select {
+	case err = <-first:
+	case err = <-second:
+	case <-time.After(4 * budget):
+		t.Errorf("the request that waits for the other's dial is still waiting after %v, with a budget of %v", 4*budget, budget)
+	}
+	if err != nil && !errors.Is(err, fasthttp.ErrNoFreeConns) {
+		t.Errorf("the request that waited returned %v, want ErrNoFreeConns", err)
+	}
+	finishDial()
+	_ = peer.Close()
+	_ = waitResultOf(t, held)
+	if got := dials.Load(); got != 2 {
+		t.Errorf("%d dials, want 2: the request whose wait was over dialed all the same", got)
+	}
+}
+
 // Requests waiting under MaxConns take capacity a peer's SETTINGS frame adds.
 func TestMaxConnsWaitersWakeWhenPeerRaisesStreamLimit(t *testing.T) {
 	ln := listenPeer(t)
@@ -9177,6 +9243,71 @@ func TestEarlyResponseDoesNotWaitForAnotherStreamsUpload(t *testing.T) {
 	_ = peer.conn.Close()
 	if err := waitResultOf(t, upload); err == nil {
 		t.Error("the upload on the closed connection succeeded")
+	}
+}
+
+// The reset that ends an upload its complete response beat is queued, and its
+// stream's place among the peer's concurrent streams is free at once. The
+// peer counts the stream until the reset arrives, so the request that takes
+// the place doesn't reach it first: a frame that opens a stream is written
+// after the queued frames that close one.
+func TestQueuedResetPrecedesTheRequestThatTakesItsPlace(t *testing.T) {
+	ln := listenPeer(t)
+	hc, transport := newPeerClient(t, ln, &ClientConfig{})
+	hc.MaxConns = 1
+	hc.MaxConnWaitTimeout = 3 * time.Second
+	body, feed := io.Pipe()
+	defer feed.Close()
+	done := make(chan error, 1)
+	go func() {
+		req := fasthttp.AcquireRequest()
+		defer fasthttp.ReleaseRequest(req)
+		req.SetRequestURI("http://" + hc.Addr + "/upload")
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.SetBodyStream(body, -1)
+		done <- hc.DoTimeout(req, nil, 4*time.Second)
+	}()
+	peer := acceptPeer(t, ln, xhttp2.Setting{ID: xhttp2.SettingMaxConcurrentStreams, Val: 1})
+	id := peer.nextHeaders().streamID
+	peer.sync()
+	c := poolConns(transport, hc)[0]
+	waitUntil(t, "the upload waits for its body", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.streams[id] != nil && c.streams[id].readingBody
+	})
+	// The control sender is held at the end of a write, with the write slot,
+	// while the reset is queued and the next request arrives.
+	if err := c.lockWrite(time.Now().Add(time.Second), nil); err != nil {
+		t.Fatal(err)
+	}
+	gate := &pauseAfterFlush{flushWriter: c.bufferedWriter, queued: make(chan struct{}), resume: make(chan struct{})}
+	resume := sync.OnceFunc(func() { close(gate.resume) })
+	defer resume()
+	c.bufferedWriter = gate
+	_ = c.unlockWrite(nil)
+	peer.write(func(framer *xhttp2.Framer) error { return framer.WritePing(false, [8]byte{42}) })
+	select {
+	case <-gate.queued:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the control sender didn't write the PING's answer")
+	}
+	peer.writeHeaders(id, true, ":status", "413", "content-length", "0")
+	if err := waitResultOf(t, done); err != nil {
+		t.Fatal(err)
+	}
+	next := doAsync(hc, fasthttp.MethodGet, "/next", nil, nil)
+	waitUntil(t, "the next request is under way", func() bool { return hc.PendingRequests() > 0 })
+	time.Sleep(10 * time.Millisecond)
+	resume()
+	frames := peer.until(func(frame peerFrame) bool { return frame.typ == xhttp2.FrameHeaders })
+	nextID := frames[len(frames)-1].streamID
+	peer.writeHeaders(nextID, true, ":status", "200")
+	if err := waitResultOf(t, next); err != nil {
+		t.Fatal(err)
+	}
+	if countResets(frames, id) != 1 {
+		t.Fatalf("HEADERS of stream %d arrived with %d resets of stream %d before them, want the one that frees its place at a peer limit of 1", nextID, countResets(frames, id), id)
 	}
 }
 

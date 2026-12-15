@@ -363,6 +363,11 @@ func (p *clientPool) acquireStream(
 		// A retiring connection frees its slot, like a dial in progress.
 		waitForSlot := atLimit && p.retiring == 0
 		if !p.dialing && !atLimit {
+			if !connWaitDeadline.IsZero() && !now.Before(connWaitDeadline) {
+				// It waited for capacity for as long as it may.
+				p.mu.Unlock()
+				return nil, nil, fasthttp.ErrNoFreeConns
+			}
 			p.dialing = true
 			p.mu.Unlock()
 			if queued {
@@ -419,10 +424,13 @@ func (p *clientPool) acquireStream(
 		p.mu.Unlock()
 
 		maxWait := time.Duration(0) // a dial or a retirement always finishes
-		if waitForSlot {
-			if connWaitDeadline.IsZero() {
-				connWaitDeadline = now.Add(p.hc.MaxConnWaitTimeout)
-			}
+		if waitForSlot && connWaitDeadline.IsZero() {
+			connWaitDeadline = now.Add(p.hc.MaxConnWaitTimeout)
+		}
+		// The wait for capacity is one wait from where it began, whatever
+		// the request waits for later: a dial that a raised limit allowed
+		// another request, or a retirement, has what is left of it.
+		if !connWaitDeadline.IsZero() {
 			if maxWait = time.Until(connWaitDeadline); maxWait <= 0 {
 				return nil, nil, fasthttp.ErrNoFreeConns
 			}

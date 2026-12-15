@@ -3901,3 +3901,70 @@ func TestServerRelaysTrailersOfMultiplexedResponseByClientVersion(t *testing.T) 
 		})
 	}
 }
+
+// countingEmptyReader returns nothing, and counts how often it was asked.
+type countingEmptyReader struct{ reads int }
+
+func (r *countingEmptyReader) Read([]byte) (int, error) {
+	r.reads++
+	return 0, nil
+}
+
+// A body of a declared length is probed for bytes past it once its length is
+// read. A probe that returns nothing goes back to the caller, one a Read: a
+// protocol looks at its stream and its deadline before it asks again, where a
+// run of probes inside one Read would have it wait through all of them. A
+// stream that never says anything is still given up after as many empty
+// reads as before.
+func TestSizedBodyStreamProbesOnceARead(t *testing.T) {
+	t.Parallel()
+	body := &countingEmptyReader{}
+	sized := sizedBodyStream(body, 0)
+	var p [8]byte
+	if n, err := sized.Read(p[:]); n != 0 || err != nil || body.reads != 1 {
+		t.Fatalf("Read() = %d, %v after %d reads of the stream; want 0, nil after one", n, err, body.reads)
+	}
+	var err error
+	for range 200 {
+		if _, err = sized.Read(p[:]); err != nil {
+			break
+		}
+	}
+	if !errors.Is(err, io.ErrNoProgress) || body.reads != 100 {
+		t.Fatalf("after %d empty reads of the stream: %v; want io.ErrNoProgress after 100", body.reads, err)
+	}
+}
+
+// A panic of the application's stream that the compressor's goroutine
+// recovered is logged when a context that isn't reset gives the response up,
+// over HTTP/1 too, where the compressor isn't waited for: nobody else looks
+// at what it ended with.
+func TestReleaseLogsThePanicACompressorRecovered(t *testing.T) {
+	t.Parallel()
+	for _, overProtocol := range []bool{true, false} {
+		logger := &testLogger{}
+		ctx := &RequestCtx{s: &Server{Logger: logger}}
+		if overProtocol {
+			ctx.protocolStream = context.Background()
+		}
+		var closes atomic.Int32
+		ctx.SetContentType("text/plain")
+		ctx.SetBodyStream(panicBodyCloser{strings.NewReader("late"), &closes}, -1)
+		ctx.Response.gzipBody(CompressDefaultCompression)
+		if _, err := io.Copy(io.Discard, ctx.Response.BodyStream()); err != nil {
+			t.Fatal(err)
+		}
+		compressor := startedCompressor(ctx.Response.bodyStream)
+		if compressor == nil {
+			t.Fatal("the compressor wasn't started")
+		}
+		<-compressor.done
+		ctx.releaseTimeoutResources()
+		logger.lock.Lock()
+		logged := strings.Count(logger.out, "panic while writing body stream: close boom")
+		logger.lock.Unlock()
+		if closes.Load() != 1 || logged != 1 {
+			t.Errorf("over a protocol: %v: the stream was closed %d times and its panic logged %d times, want once each", overProtocol, closes.Load(), logged)
+		}
+	}
+}

@@ -150,7 +150,34 @@ func (c *clientConn) writeRequestHeaders(
 		return err
 	}
 	maxHeaderListSize := c.peerMaxHeaderListSize
+	// A frame that closes a stream on the wire, a queued reset or
+	// END_STREAM, goes out before the frame that opens another: the stream
+	// it closes gave this one its place among the peer's concurrent
+	// streams, and the peer counts it until that frame has arrived. The
+	// queue is written in its order, under the slot the control sender
+	// writes it under, and before the block is encoded, as a SETTINGS ACK
+	// that changes the encoder's table has to be.
+	var controls []controlFrame
+	if len(c.controls) != 0 {
+		controls, c.controls = c.controls, c.openingControls[:0]
+		c.controlsInFlight += len(controls)
+	}
 	c.mu.Unlock()
+	if len(controls) != 0 {
+		var err error
+		for i := range controls {
+			if err = c.writeControlFrame(&controls[i]); err != nil {
+				break
+			}
+		}
+		c.mu.Lock()
+		c.controlsInFlight -= len(controls)
+		c.openingControls = controls[:0]
+		c.mu.Unlock()
+		if err != nil {
+			return c.finishWrite(err)
+		}
+	}
 
 	// Encoding fails only before it changes the encoder's state.
 	block, err := c.encodeRequestHeaders(

@@ -3,6 +3,7 @@ package http2
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"runtime"
 	"slices"
 	"strings"
@@ -709,6 +710,51 @@ func TestOutboundMessagesDropTheFieldsConnectionNominates(t *testing.T) {
 			}
 			check(t, decode(block))
 		})
+	}
+}
+
+// A trailer of a name the message's Connection field nominates is that
+// connection's, as a header field of the name is: the trailer section goes
+// without it, in a request and in a response.
+func TestOutboundTrailersDropTheFieldsConnectionNominates(t *testing.T) {
+	decode := func(t *testing.T, block []byte) map[string]string {
+		t.Helper()
+		got := map[string]string{}
+		decoder := hpack.NewDecoder(defaultHeaderTableSize, func(field hpack.HeaderField) { got[field.Name] = field.Value })
+		if _, err := decoder.Write(block); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	want := map[string]string{"x-keep": "yes"}
+	var enc headerEncoder
+	enc.initHeaderEncoder(defaultHeaderTableSize)
+	var req fasthttp.RequestHeader
+	req.Set("Connection", "keep-alive, x-LOCAL")
+	_ = req.AddTrailer("X-Local, X-Keep")
+	req.Set("X-Local", "here")
+	req.Set("X-Keep", "yes")
+	block, err := enc.encodeRequestTrailers(&req, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decode(t, block); !maps.Equal(got, want) {
+		t.Errorf("request trailers = %v, want %v", got, want)
+	}
+
+	enc = headerEncoder{}
+	enc.initHeaderEncoder(defaultHeaderTableSize)
+	var resp fasthttp.ResponseHeader
+	resp.Set("Connection", "x-LOCAL")
+	_ = resp.AddTrailer("X-Local, X-Keep")
+	resp.Set("X-Local", "here")
+	resp.Set("X-Keep", "yes")
+	block, err = enc.encodeTrailerHeaders(&resp, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decode(t, block); !maps.Equal(got, want) {
+		t.Errorf("response trailers = %v, want %v", got, want)
 	}
 }
 

@@ -2057,9 +2057,9 @@ func (ctx *RequestCtx) dropTimeoutHandlerRef() bool {
 // out, once nothing uses it, in three steps. The response is never sent, so
 // what produces its body is told so first: a protocol stream's body writers
 // find their writes failing, those that were never started included, which
-// run all the same. They are waited for, and so is the compressor of a
-// compressed body: both are code that may use what the context holds. Only
-// then is that released.
+// run all the same. They are waited for, being code that may use what the
+// context holds, and so is the compressor of a compressed body where
+// releaseResources says it can be. Only then is that released.
 func (ctx *RequestCtx) releaseTimeoutResources() {
 	if len(ctx.Response.streamWriters) != 0 && ctx.Response.releaseStreamWriters(ctx.releaseResources) {
 		return
@@ -2097,9 +2097,25 @@ func (ctx *RequestCtx) releaseResources() {
 	_ = ctx.Request.CloseBodyStream()
 	if compressor != nil && ctx.protocolStream == nil {
 		ctx.Response.bodyStream = nil
-		// What ending it recovered is still the stream's failure.
-		if err, ok := errors.AsType[*ErrBodyStreamWritePanic](compressor.closeReadErr); ok {
-			ctx.s.logger().Printf("error when releasing a response that wasn't sent: %v", err)
+		// What the stream panicked with is still its failure, whether
+		// ending it recovered that here or the compressor's goroutine
+		// does, now or when it gets there: nobody else will look.
+		logger := ctx.s.logger()
+		report := func() {
+			for _, err := range [...]error{compressor.compressErr, compressor.closeReadErr, compressor.closeErr} {
+				if err, ok := errors.AsType[*ErrBodyStreamWritePanic](err); ok {
+					logger.Printf("error when releasing a response that wasn't sent: %v", err)
+				}
+			}
+		}
+		select {
+		case <-compressor.done:
+			report()
+		default:
+			go func() {
+				<-compressor.done
+				report()
+			}()
 		}
 	}
 	ctx.discardResponseBodyStream()

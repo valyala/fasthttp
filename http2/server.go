@@ -1262,22 +1262,24 @@ func (c *serverConn) applySettings(settings []xhttp2.Setting) error {
 
 // cancelExcessPromises resets the promised streams that a lowered
 // SETTINGS_MAX_CONCURRENT_STREAMS leaves no place for, the last promised
-// first. A promise whose response hasn't started is only reserved, and its
-// HEADERS would open a stream past the limit (RFC 9113, Section 5.1.2). The
-// pushes that are open already complete, as that section allows.
+// first. A promise without HEADERS of its own yet is only reserved, and its
+// first, a 103's as much as the response's, would open a stream past the
+// limit (RFC 9113, Section 5.1.2). The pushes that are open already
+// complete, as that section allows.
 func (c *serverConn) cancelExcessPromises() error {
 	if c.activePushes <= c.peerMaxConcurrentStreams {
 		return nil
 	}
-	var reserved []uint32
+	var promised []uint32
 	for id, stream := range c.streams {
-		if stream.isPush && !stream.responseHeaderSent && !stream.wireClosed {
-			reserved = append(reserved, id)
+		reserved := stream.isPush && !stream.responseHeaderSent && !stream.informationalSent && !stream.wireClosed
+		if reserved {
+			promised = append(promised, id)
 		}
 	}
-	slices.Sort(reserved)
-	for i := len(reserved) - 1; i >= 0 && c.activePushes > c.peerMaxConcurrentStreams; i-- {
-		if err := c.abortStream(reserved[i], xhttp2.ErrCodeCancel, errPromiseOverPeerLimit); err != nil {
+	slices.Sort(promised)
+	for i := len(promised) - 1; i >= 0 && c.activePushes > c.peerMaxConcurrentStreams; i-- {
+		if err := c.abortStream(promised[i], xhttp2.ErrCodeCancel, errPromiseOverPeerLimit); err != nil {
 			return err
 		}
 	}
@@ -1408,6 +1410,12 @@ func (c *serverConn) processHeaders(event *incomingFrame) error {
 		parsed.refusal = err
 	}
 	isTunnel := stream.isTunnelRequest()
+	if isTunnel {
+		// A CONNECT has no content (RFC 9110, Section 9.3.6): the DATA that
+		// follows it is the tunnel's, and a Content-Length the request came
+		// with says nothing about how much of it there will be.
+		expectedBody = -1
+	}
 	stream.expectedBody = expectedBody
 	c.applyRequestConfig(stream, &requestConfig, isTunnel)
 	if parsed.priority != "" && !hasHint {
@@ -1922,6 +1930,17 @@ func (c *serverConn) processData(event *incomingFrame) error {
 	if !stream.recv.debit(flowLength) {
 		return c.rejectData(stream, flowLength, xhttp2.ErrCodeFlowControl, errStreamRecvWindowExceeded)
 	}
+	// What is held back of a stream's own credit is due as well once the
+	// peer has no more than that left: a peer that writes before it reads,
+	// as this side may be doing too, gets no other.
+	if !event.endStream {
+		if increment := stream.recv.starved(); increment != 0 {
+			stream.recv.grant(increment)
+			if err := c.framer.WriteWindowUpdate(stream.id, uint32(increment)); err != nil { // #nosec G115
+				return err
+			}
+		}
+	}
 	stream.bodyBytes += payloadBytes
 	if stream.expectedBody >= 0 && stream.bodyBytes > stream.expectedBody {
 		return c.rejectData(stream, flowLength, xhttp2.ErrCodeProtocol, errRequestBodyLengthMismatch)
@@ -2389,6 +2408,7 @@ func (c *serverConn) processCommand(command *serverCommand) error {
 			return nil
 		}
 		err = c.writeHeaderBlock(stream.id, false, block)
+		stream.informationalSent = true
 		command.result <- err
 		c.streamedOutput(stream)
 		return err
@@ -2765,6 +2785,10 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 			return err
 		}
 		stream.responseHeaderSent = true
+		// Before anything reads the body: a trailer its producer announces
+		// from here on doesn't take the header section's fields with it,
+		// which have gone out.
+		c.protocolContext.ResponseHeaderWritten(response)
 		c.armResponseWriteTimeout(stream)
 		c.startResponsePump(stream, requestCtx)
 		return nil

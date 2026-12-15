@@ -247,3 +247,29 @@ func TestAdaptedDeadlinesAreNotSupportedOverHTTP2(t *testing.T) {
 		t.Fatalf("SetReadDeadline() = %v, SetWriteDeadline() = %v; want http.ErrNotSupported from both", got[0], got[1])
 	}
 }
+
+// A trailer that is declared once the header block is out follows the body
+// with the value it is given. The field of that name which the header
+// section had went out with the block and stays there: it isn't sent again
+// with the trailers, as it isn't over HTTP/1.
+func TestLateTrailerLeavesTheHeaderFieldOfItsNameWhereItWent(t *testing.T) {
+	handler := fasthttpadaptor.NewFastHTTPHandlerFunc(func(w stdhttp.ResponseWriter, _ *stdhttp.Request) {
+		w.Header().Set("X-Both", "early")
+		w.(stdhttp.Flusher).Flush() //nolint:forcetypeassert
+		_, _ = io.WriteString(w, "ok")
+		w.Header().Set(stdhttp.TrailerPrefix+"X-Both", "late")
+	})
+	testServer := newTestServer(t, &fasthttp.Server{Handler: handler}, ServerConfig{})
+	resp, err := testServer.client.Get(testServer.URL("/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || string(body) != "ok" {
+		t.Fatalf("body = %q, %v", body, err)
+	}
+	if header, trailer := resp.Header.Values("X-Both"), resp.Trailer.Values("X-Both"); len(header) != 1 || header[0] != "early" || len(trailer) != 1 || trailer[0] != "late" {
+		t.Fatalf("X-Both: header %q, trailer %q; want \"early\" in the one and \"late\" in the other", header, trailer)
+	}
+}

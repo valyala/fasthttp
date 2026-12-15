@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"iter"
 	"net"
 	"slices"
 	"strconv"
@@ -232,6 +233,7 @@ func (h *headerEncoder) encodeRequestHeaders(
 	defer h.releaseFields()
 	var validateErr error
 	var options []string
+	nominates := false
 regularFields:
 	for key, value := range req.Header.All() {
 		name := stringsCache.name(key)
@@ -262,6 +264,13 @@ regularFields:
 		}
 		headerSize += uint64(len(name) + len(field.Value) + 32)
 		fields = append(fields, field)
+		// Past the limit a block goes on being read only for a Connection
+		// field that may take fields out of it again.
+		if headerSize > maxHeaderListSize && !nominates {
+			if nominates = hasConnectionField(req.Header.All()); !nominates {
+				break
+			}
+		}
 	}
 	// The size is judged without the fields a Connection field takes out,
 	// which may follow them.
@@ -407,6 +416,7 @@ func (h *headerEncoder) encodeStatusHeaders(
 	defer h.releaseFields()
 	var validateErr error
 	var options []string
+	nominates := false
 	// What the block is made of is the header section, which this iteration
 	// yields and nothing else is asked for: a body writer that already runs,
 	// started by a Read of the handler's, may be setting a trailer.
@@ -443,6 +453,13 @@ func (h *headerEncoder) encodeStatusHeaders(
 		}
 		headerSize += uint64(len(name) + len(field.Value) + 32)
 		fields = append(fields, field)
+		// Past the limit a block goes on being read only for a Connection
+		// field that may take fields out of it again.
+		if headerSize > maxHeaderListSize && !nominates {
+			if nominates = hasConnectionField(header.All()); !nominates {
+				break
+			}
+		}
 	}
 	// The size is judged without the fields a Connection field takes out,
 	// which may follow them.
@@ -501,15 +518,24 @@ func (h *headerEncoder) encodeTrailerHeaders(
 	header *fasthttp.ResponseHeader,
 	maxHeaderListSize uint64,
 ) ([]byte, error) {
-	return h.encodeTrailerSection(header.TrailerHeader(), "response", maxHeaderListSize, errResponseHeaderTooLarge)
+	// The body's producer is done: the header is the caller's to read.
+	var options []string
+	for _, value := range header.PeekAll(fasthttp.HeaderConnection) {
+		options = appendConnectionOptions(options, value)
+	}
+	return h.encodeTrailerSection(header.TrailerHeader(), options, "response", maxHeaderListSize, errResponseHeaderTooLarge)
 }
 
 // encodeTrailerSection encodes a serialized trailer section, as HTTP/1 writes
 // it: a header-section value of an announced name went out in the header
 // block. kind names the message in errors; limitErr reports the peer's list
 // limit.
+//
+// options are the names the message's Connection field nominates: a trailer
+// of one is that connection's as a header field of it is, and stays behind.
 func (h *headerEncoder) encodeTrailerSection(
 	section []byte,
+	options []string,
 	kind string,
 	maxHeaderListSize uint64,
 	limitErr error,
@@ -524,6 +550,9 @@ func (h *headerEncoder) encodeTrailerSection(
 		if name == "te" || isConnectionSpecificHeader(name) {
 			validateErr = fmt.Errorf("http2: invalid %s trailer %q", kind, name)
 			break
+		}
+		if len(options) != 0 && slices.Contains(options, name) {
+			continue
 		}
 		field, err := newWireField(stringsCache, name, value)
 		if err != nil {
@@ -1241,15 +1270,41 @@ var (
 	strTE        = []byte("te")
 )
 
+// hasConnectionField reports whether fields, a header's All, has a Connection
+// field.
+func hasConnectionField(fields iter.Seq2[[]byte, []byte]) bool {
+	for key := range fields {
+		if bytes.EqualFold(key, strConnection) {
+			return true
+		}
+	}
+	return false
+}
+
+var strConnection = []byte("connection")
+
 // dropConnectionOptions removes from fields the ones options nominates, and
 // their sizes from headerSize.
 func dropConnectionOptions(fields []hpack.HeaderField, options []string, headerSize uint64) ([]hpack.HeaderField, uint64) {
 	if len(options) == 0 {
 		return fields, headerSize
 	}
+	// A scan per field for the few names a Connection field has; an index
+	// where a message nominates many.
+	nominated := func(name string) bool { return slices.Contains(options, name) }
+	if len(options) > 8 {
+		index := make(map[string]struct{}, len(options))
+		for _, option := range options {
+			index[option] = struct{}{}
+		}
+		nominated = func(name string) bool {
+			_, ok := index[name]
+			return ok
+		}
+	}
 	kept := fields[:0]
 	for _, field := range fields {
-		if slices.Contains(options, field.Name) {
+		if nominated(field.Name) {
 			headerSize -= uint64(len(field.Name) + len(field.Value) + 32)
 			continue
 		}
