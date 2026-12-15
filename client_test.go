@@ -2027,6 +2027,132 @@ func TestPipelineClientQueuedRequestWaitsForConnectResponse(t *testing.T) {
 	}
 }
 
+func TestPipelineClientQueuedRequestWaitsForUpgradeResponse(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		response   string
+		statusCode int
+		reconnect  bool
+		repeated   bool
+	}{
+		{"accepted", "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n", StatusSwitchingProtocols, true, false},
+		{"rejected", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", StatusOK, false, false},
+		{"rejected and closed", "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", StatusOK, true, false},
+		{"repeated Connection header", "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n", StatusSwitchingProtocols, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				firstClient, firstPeer := net.Pipe()
+				defer firstPeer.Close()
+				nextClient, nextPeer := net.Pipe()
+				defer nextPeer.Close()
+				for _, peer := range []net.Conn{firstPeer, nextPeer} {
+					if err := peer.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				dials := make(chan net.Conn, 2)
+				dials <- firstClient
+				dials <- nextClient
+				c := &PipelineClient{
+					Addr:                "example.com",
+					MaxConns:            1,
+					MaxIdleConnDuration: 10 * time.Millisecond,
+					Dial: func(string) (net.Conn, error) {
+						select {
+						case conn := <-dials:
+							return conn, nil
+						default:
+							return nil, errors.New("unexpected dial")
+						}
+					},
+					Logger: &testLogger{},
+				}
+				t.Cleanup(func() { waitPipelineClientStopped(t, c) })
+
+				var upgradeReq, getReq Request
+				var upgradeResp, getResp Response
+				upgradeHeaders := "GET /upgrade HTTP/1.1\r\nHost: example.com\r\n"
+				if tc.repeated {
+					upgradeHeaders += "Connection: keep-alive\r\n"
+				}
+				upgradeHeaders += "Connection: Upgrade\r\nUpgrade: test\r\n\r\n"
+				if err := upgradeReq.Header.Read(bufio.NewReader(strings.NewReader(upgradeHeaders))); err != nil {
+					t.Fatal(err)
+				}
+				upgradeErr := make(chan error, 1)
+				go func() { upgradeErr <- c.DoTimeout(&upgradeReq, &upgradeResp, 5*time.Second) }()
+
+				br := bufio.NewReader(firstPeer)
+				var received Request
+				if err := received.Read(br); err != nil {
+					t.Fatalf("read Upgrade request: %v", err)
+				}
+				if tc.repeated {
+					got := received.Header.PeekAll(HeaderConnection)
+					if len(got) != 2 || string(got[0]) != "keep-alive" || string(got[1]) != "Upgrade" {
+						t.Fatalf("Connection headers = %q, want [keep-alive Upgrade]", got)
+					}
+				}
+
+				getReq.SetRequestURI("http://example.com/next")
+				getReq.Header.Set("X-Request-ID", "next")
+				getReq.Header.Set(HeaderAccept, "text/plain")
+				getErr := make(chan error, 1)
+				go func() { getErr <- c.DoTimeout(&getReq, &getResp, 5*time.Second) }()
+				firstRead := make(chan error, 1)
+				go func() {
+					_, err := br.Peek(1)
+					firstRead <- err
+				}()
+				synctest.Wait()
+				select {
+				case err := <-firstRead:
+					if err == nil {
+						t.Fatal("queued request reached the first connection before the Upgrade response")
+					}
+					t.Fatalf("first connection stopped before the Upgrade response: %v", err)
+				default:
+				}
+
+				if _, err := io.WriteString(firstPeer, tc.response); err != nil {
+					t.Fatalf("write Upgrade response: %v", err)
+				}
+				if err := <-upgradeErr; err != nil || upgradeResp.StatusCode() != tc.statusCode {
+					t.Fatalf("Upgrade response status = %d, error = %v, want %d", upgradeResp.StatusCode(), err, tc.statusCode)
+				}
+
+				peer := firstPeer
+				err := <-firstRead
+				if tc.reconnect {
+					if err != io.EOF {
+						t.Fatalf("read from first connection after Upgrade response: got %v, want EOF", err)
+					}
+					peer = nextPeer
+					br = bufio.NewReader(peer)
+				} else if err != nil {
+					t.Fatalf("read from reused connection: %v", err)
+				}
+				if err := received.Read(br); err != nil {
+					t.Fatalf("read queued GET: %v", err)
+				}
+				if !received.Header.IsGet() || string(received.URI().Path()) != "/next" ||
+					string(received.Header.Peek("X-Request-ID")) != "next" || string(received.Header.Peek(HeaderAccept)) != "text/plain" {
+					t.Fatalf("unexpected queued request:\n%s", &received)
+				}
+				if _, err := io.WriteString(peer, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); err != nil {
+					t.Fatalf("write GET response: %v", err)
+				}
+				if err := <-getErr; err != nil || getResp.StatusCode() != StatusOK || string(getResp.Body()) != "ok" {
+					t.Fatalf("GET response status = %d, body = %q, error = %v", getResp.StatusCode(), getResp.Body(), err)
+				}
+			})
+		})
+	}
+}
+
 func TestClientResponseReadAfterHead(t *testing.T) {
 	t.Parallel()
 
