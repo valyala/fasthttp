@@ -593,3 +593,38 @@ func TestEarlyHintsCarryTheHeaderSectionsLinks(t *testing.T) {
 		t.Fatalf("trailer-only Link: 103=%q, 200=%q, trailers=%q", earlyLink, finalLink, trailerLink)
 	}
 }
+
+// A Link is a hint under any spelling of its name: with names that aren't
+// normalized a `link` is the header section's Link all the same, and goes
+// out in the 103 as it goes out in the response.
+func TestEarlyHintsCarryALinkOfAnyCase(t *testing.T) {
+	const hint = "</style.css>; rel=preload"
+	report := make(chan error, 1)
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		header := &ctx.Response.Header
+		header.DisableNormalizing()
+		header.Set("link", hint)
+		report <- ctx.EarlyHints()
+		ctx.SetBodyString("ok")
+	}}
+	host := newTestServer(t, server, ServerConfig{})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	peer.request(1, "/", true)
+	links := map[string]string{}
+	peer.readHeaders(1, func(frame xhttp2.Frame) bool {
+		if headers, ok := frame.(*xhttp2.MetaHeadersFrame); ok && headers.StreamID == 1 {
+			for _, field := range headers.Fields {
+				if field.Name == "link" {
+					links[headers.PseudoValue("status")] = field.Value
+				}
+			}
+		}
+		return isStreamEnd(1)(frame)
+	})
+	if err := <-report; err != nil {
+		t.Fatal(err)
+	}
+	if links["103"] != hint || links["200"] != hint {
+		t.Fatalf("link fields by status = %v, want %q in the 103 and in the 200", links, hint)
+	}
+}

@@ -150,7 +150,14 @@ type StreamHandler func(StreamConn)
 // as a trailer and filed there goes out with the trailers, not ahead of the
 // response.
 func (ctx *RequestCtx) protocolEarlyHints() error {
-	links := peekAllArgBytesToDst(nil, ctx.Response.Header.h, strLink)
+	// The Link fields of the header section, in whichever case their names
+	// are spelled when names aren't normalized.
+	var links [][]byte
+	for i := range ctx.Response.Header.h {
+		if field := &ctx.Response.Header.h[i]; caseInsensitiveCompare(field.key, strLink) {
+			links = append(links, field.value)
+		}
+	}
 	if len(links) == 0 {
 		return nil
 	}

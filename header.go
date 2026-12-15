@@ -773,7 +773,10 @@ func (h *ResponseHeader) SetTrailerBytes(trailer []byte) error {
 	// The default line keeps its place in the header section: no trailer
 	// value returns over it.
 	h.upfrontServer()
-	return h.setTrailerBytes(trailer, h.dedicatedServer())
+	dates := h.dateFields()
+	err := h.setTrailerBytes(trailer, h.dedicatedServer())
+	h.setReturnedDate(dates)
+	return err
 }
 
 func (h *ResponseHeader) dedicatedServer() dedicated {
@@ -2096,20 +2099,20 @@ func (h *RequestHeader) VisitAllCookie(f func(key, value []byte)) {
 func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 	return func(yield func([]byte, []byte) bool) {
 		// With special headers disabled these live in h.h, as AppendBytes
-		// writes them.
-		if host := h.Host(); !h.disableSpecialHeader && len(host) > 0 && !yield(strHost, host) {
-			return
-		}
-		if !h.disableSpecialHeader && len(h.contentLengthBytes) > 0 && !yield(strContentLength, h.contentLengthBytes) {
-			return
-		}
-
-		if contentType := h.ContentType(); !h.disableSpecialHeader && len(contentType) > 0 && !yield(strContentType, contentType) {
-			return
-		}
-
-		if !h.disableSpecialHeader && len(h.userAgent) > 0 && !yield(strUserAgent, h.userAgent) {
-			return
+		// writes them, and nothing is looked up for them here.
+		if !h.disableSpecialHeader {
+			if host := h.Host(); len(host) > 0 && !yield(strHost, host) {
+				return
+			}
+			if len(h.contentLengthBytes) > 0 && !yield(strContentLength, h.contentLengthBytes) {
+				return
+			}
+			if contentType := h.ContentType(); len(contentType) > 0 && !yield(strContentType, contentType) {
+				return
+			}
+			if len(h.userAgent) > 0 && !yield(strUserAgent, h.userAgent) {
+				return
+			}
 		}
 
 		if len(h.trailer) > 0 && !yield(strTrailer, appendTrailerBytes(nil, h.trailer, strCommaSpace)) {
@@ -2130,7 +2133,9 @@ func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 				return
 			}
 		}
-		if h.ConnectionClose() && !hasConnectionValue(h.h, strClose) && !yield(strConnection, strClose) {
+		// A Connection that isn't a field is written for no request
+		// whose special headers are disabled.
+		if !h.disableSpecialHeader && h.ConnectionClose() && !hasConnectionValue(h.h, strClose) && !yield(strConnection, strClose) {
 			return
 		}
 	}
@@ -2228,7 +2233,9 @@ func (h *ResponseHeader) del(key []byte) {
 	case HeaderTrailer:
 		h.upfrontServer()
 		h.restoreTrailer(h.dedicatedServer())
+		dates := h.dateFields()
 		h.unannounceTrailers()
+		h.setReturnedDate(dates)
 	}
 	h.h = delAllArgs(h.h, b2s(key))
 	h.trailerH = delAllArgs(h.trailerH, b2s(key))
@@ -2271,6 +2278,63 @@ func (h *RequestHeader) del(key []byte) {
 	}
 	h.h = delAllArgs(h.h, b2s(key))
 	h.trailerH = delAllArgs(h.trailerH, b2s(key))
+}
+
+// setDateField keeps one Date field, named as key spells it. A header has
+// one Date whatever the case of its name, which only tells fields apart when
+// names aren't normalized.
+func (h *ResponseHeader) setDateField(key, value []byte) {
+	n, found := 0, false
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strDate) {
+			if found {
+				continue
+			}
+			found = true
+			kv := &h.h[i]
+			kv.key = append(kv.key[:0], key...)
+			kv.value = append(kv.value[:0], value...)
+			kv.noValue = false
+		}
+		if n != i {
+			h.h[n], h.h[i] = h.h[i], h.h[n]
+		}
+		n++
+	}
+	h.h = h.h[:n]
+	if !found {
+		h.h = appendArgBytes(h.h, key, value, argsHasValue)
+	}
+}
+
+// dateFields returns the number of Date fields in the header section.
+func (h *ResponseHeader) dateFields() int {
+	n := 0
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strDate) {
+			n++
+		}
+	}
+	return n
+}
+
+// setReturnedDate sets the Date that came back from the trailer section when
+// its announcement was dropped, given the number of Date fields the header
+// section held before. Values come back behind the fields that were there, as
+// Add would have put them, and Add replaces the Date: the last one that came
+// back is the header's Date.
+func (h *ResponseHeader) setReturnedDate(before int) {
+	n, last := 0, -1
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strDate) {
+			n++
+			last = i
+		}
+	}
+	if n > before && n > 1 {
+		// The field that is rewritten is in front of the one it is given.
+		h.setDateField(h.h[last].key, h.h[last].value)
+	}
 }
 
 // setSpecialHeader handles special headers and return true when a header is processed.
@@ -2340,7 +2404,7 @@ func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 		if caseInsensitiveCompare(strDate, key) {
 			// Kept as a field, as a parsed response holds it; on the wire the
 			// default Date replaces it unless NoDefaultDate.
-			h.h = setArgBytes(h.h, key, value, argsHasValue)
+			h.setDateField(key, value)
 			return true
 		}
 	}

@@ -683,24 +683,6 @@ func TestRequestRawHeaders(t *testing.T) {
 	})
 }
 
-func TestRequestHeaderAllRawSpecialHeadersOnce(t *testing.T) {
-	var h RequestHeader
-	h.DisableSpecialHeader()
-	h.Set(HeaderHost, "example.com")
-	h.Set(HeaderContentType, "text/plain")
-	h.Set(HeaderContentLength, "5")
-	h.Set("X-Custom", "1")
-	seen := map[string]int{}
-	for key := range h.All() {
-		seen[strings.ToLower(string(key))]++
-	}
-	for _, name := range []string{"host", "content-type", "content-length", "x-custom"} {
-		if seen[name] != 1 {
-			t.Fatalf("All() yielded %s %d times with special headers disabled: %v", name, seen[name], seen)
-		}
-	}
-}
-
 func TestRequestDisableSpecialHeaders(t *testing.T) {
 	t.Parallel()
 
@@ -6534,6 +6516,59 @@ func TestRequestHeaderAllSkipsUserAgentInRawMode(t *testing.T) {
 	}
 }
 
+// With special headers disabled, Host, Content-Type, Content-Length,
+// User-Agent and Connection are ordinary fields, and what was stored for them
+// isn't written: All yields the fields AppendBytes writes, each once.
+func TestRequestHeaderAllRawSpecialHeadersOnce(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		fields [][2]string
+	}{
+		{name: "nothing but what is stored"},
+		{name: "fields next to what is stored", fields: [][2]string{
+			{HeaderHost, "example.com"},
+			{HeaderContentType, "text/plain"},
+			{HeaderContentLength, "5"},
+			{HeaderUserAgent, "field"},
+			{HeaderConnection, "keep-alive"},
+			{"X-Custom", "1"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var h RequestHeader
+			h.SetUserAgent("stored")
+			h.SetConnectionClose()
+			h.DisableSpecialHeader()
+			want := map[string]int{}
+			for _, f := range tc.fields {
+				h.Set(f[0], f[1])
+				want[f[0]+": "+f[1]]++
+			}
+			// The length SetContentLength stores isn't a field either.
+			h.SetContentLength(7)
+
+			written := map[string]int{}
+			for _, line := range strings.Split(strings.TrimSuffix(h.String(), "\r\n\r\n"), "\r\n")[1:] {
+				written[line]++
+			}
+			if !reflect.DeepEqual(written, want) {
+				t.Fatalf("the header is written with the fields %v, want the ones that were set: %v", written, want)
+			}
+			got := map[string]int{}
+			for key, value := range h.All() {
+				got[string(key)+": "+string(value)]++
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("All() yielded %v with special headers disabled, want the fields that are written: %v", got, want)
+			}
+		})
+	}
+}
+
 // An empty special-header trailer value survives un-announcing as an ordinary
 // header line, since the dedicated storage reads an empty value as absent.
 func TestUnannounceKeepsEmptySpecialTrailer(t *testing.T) {
@@ -7028,23 +7063,32 @@ func TestSecureHeaderFieldErrorsDoNotQuoteBytes(t *testing.T) {
 	}
 }
 
+// A Date set on a response header is a field of it, as the Date of a response
+// that was read is. On the wire the default Date replaces either, and with
+// NoDefaultDate either is written.
 func TestResponseHeaderSetDateIsKept(t *testing.T) {
+	t.Parallel()
+
 	var h ResponseHeader
-	h.Set(HeaderDate, "Sun, 01 Nov 2026 10:00:00 GMT")
-	if got := string(h.Peek(HeaderDate)); got != "Sun, 01 Nov 2026 10:00:00 GMT" {
+	const date = "Sun, 01 Nov 2026 10:00:00 GMT"
+	h.Set(HeaderDate, date)
+	if got := string(h.Peek(HeaderDate)); got != date {
 		t.Fatalf("Peek(Date) = %q", got)
 	}
 	// On the wire the default Date still replaces it.
-	if s := h.String(); strings.Count(s, "Date:") != 1 || strings.Contains(s, "10:00:00") {
+	if s := h.String(); strings.Count(s, "Date:") != 1 || strings.Contains(s, date) {
 		t.Fatalf("header with a set Date = %q", s)
 	}
 	h.noDefaultDate = true
-	if s := h.String(); !strings.Contains(s, "Date: Sun, 01 Nov 2026 10:00:00 GMT") {
+	if s := h.String(); !strings.Contains(s, "Date: "+date) {
 		t.Fatalf("header with NoDefaultDate = %q", s)
 	}
 }
 
+// The default Date replaces a Date field under any spelling of its name.
 func TestResponseHeaderDateKeyUnderDisableNormalizing(t *testing.T) {
+	t.Parallel()
+
 	const date = "Sun, 01 Nov 2026 10:00:00 GMT"
 	var h ResponseHeader
 	h.DisableNormalizing()
@@ -7062,6 +7106,97 @@ func TestResponseHeaderDateKeyUnderDisableNormalizing(t *testing.T) {
 	h.Add("date", date)
 	if s := h.String(); strings.Count(s, "ate:") != 1 {
 		t.Fatalf("header after Add(date) = %q", s)
+	}
+	// It is the same header under another spelling of its name, which the
+	// field takes over with the value.
+	const later = "Mon, 02 Nov 2026 11:00:00 GMT"
+	h.Add("Date", later)
+	if s := h.String(); strings.Count(s, "ate:") != 1 || !strings.Contains(s, "\r\nDate: "+later+"\r\n") {
+		t.Fatalf("header after Add(Date) = %q, want the one Date it was given last", s)
+	}
+	if got := h.PeekAll("Date"); len(got) != 1 || string(got[0]) != later {
+		t.Fatalf("PeekAll(Date) = %q", got)
+	}
+}
+
+// A response read with a lowercase date, normalizing disabled, is written
+// with one Date line: the default one, or with NoDefaultDate the one it has.
+func TestResponseHeaderReadDateIsWrittenOnce(t *testing.T) {
+	t.Parallel()
+
+	const date = "Sun, 01 Nov 2026 10:00:00 GMT"
+	var h ResponseHeader
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\ndate: " + date + "\r\nContent-Length: 0\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if s := h.String(); strings.Count(strings.ToLower(s), "\r\ndate:") != 1 || strings.Contains(s, date) {
+		t.Fatalf("header = %q, want the default Date alone", s)
+	}
+	h.noDefaultDate = true
+	if s := h.String(); strings.Count(strings.ToLower(s), "\r\ndate:") != 1 || !strings.Contains(s, "date: "+date) {
+		t.Fatalf("header with NoDefaultDate = %q, want the date it was read with", s)
+	}
+}
+
+// A Date that returns to the header section when its trailer announcement is
+// dropped is added there as Add adds a Date: the header keeps one, the last
+// that came back.
+func TestResponseHeaderDateReturnsFromTrailerOnce(t *testing.T) {
+	t.Parallel()
+
+	const first, last = "Sun, 01 Nov 2026 10:00:00 GMT", "Mon, 02 Nov 2026 11:00:00 GMT"
+	for _, tc := range []struct {
+		name  string
+		build func(h *ResponseHeader) error
+	}{
+		{"both added under the announcement", func(h *ResponseHeader) error {
+			err := h.AddTrailer(HeaderDate)
+			h.Add(HeaderDate, first)
+			h.Add(HeaderDate, last)
+			return err
+		}},
+		{"one set before the announcement", func(h *ResponseHeader) error {
+			h.Set(HeaderDate, first)
+			err := h.AddTrailer(HeaderDate)
+			h.Add(HeaderDate, last)
+			return err
+		}},
+		{"one of another spelling in the header section", func(h *ResponseHeader) error {
+			h.DisableNormalizing()
+			h.Set("date", first)
+			err := h.AddTrailer(HeaderDate)
+			h.Set(HeaderDate, last)
+			return err
+		}},
+	} {
+		for _, drop := range []struct {
+			name string
+			do   func(h *ResponseHeader) error
+		}{
+			{"Del", func(h *ResponseHeader) error { h.Del(HeaderTrailer); return nil }},
+			{"SetTrailer", func(h *ResponseHeader) error { return h.SetTrailer("X-Other") }},
+		} {
+			t.Run(tc.name+"/"+drop.name, func(t *testing.T) {
+				t.Parallel()
+
+				var h ResponseHeader
+				h.noDefaultDate = true
+				if err := tc.build(&h); err != nil {
+					t.Fatal(err)
+				}
+				if err := drop.do(&h); err != nil {
+					t.Fatal(err)
+				}
+				if s := h.String(); strings.Count(strings.ToLower(s), "\r\ndate:") != 1 || !strings.Contains(s, "\r\nDate: "+last+"\r\n") {
+					t.Fatalf("header = %q, want the one Date that came back last", s)
+				}
+				h.noDefaultDate = false
+				if s := h.String(); strings.Count(strings.ToLower(s), "\r\ndate:") != 1 || strings.Contains(s, last) {
+					t.Fatalf("header = %q, want the default Date alone", s)
+				}
+			})
+		}
 	}
 }
 

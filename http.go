@@ -946,7 +946,15 @@ func (req *Request) BodyWriteTo(w io.Writer) error {
 func (resp *Response) BodyWriteTo(w io.Writer) error {
 	if resp.bodyStream != nil {
 		_, err := copyBodyStream(w, resp.bodyStream)
-		resp.closeBodyStream(err) //nolint:errcheck
+		closeErr := resp.closeBodyStream(err)
+		if err == nil {
+			// A Close error doesn't fail the write. A panic the compressor's
+			// goroutine recovered from the stream's Close does: it would
+			// have reached this caller from a body that isn't compressed.
+			if panicErr, ok := errors.AsType[*ErrBodyStreamWritePanic](closeErr); ok {
+				err = panicErr
+			}
+		}
 		return err
 	}
 	_, err := w.Write(resp.bodyBytes())
