@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"github.com/klauspost/compress/flate"
 	"github.com/klauspost/compress/gzip"
@@ -142,8 +144,16 @@ var (
 //   - CompressDefaultCompression
 //   - CompressHuffmanOnly
 func AppendGzipBytesLevel(dst, src []byte, level int) []byte {
+	return appendGzipBytesLevel(dst, src, level, false)
+}
+
+// appendGzipBytesLevel is AppendGzipBytesLevel, except that with inline set
+// it compresses on the calling goroutine while an inline slot is free.
+func appendGzipBytesLevel(dst, src []byte, level int, inline bool) []byte {
 	w := &byteSliceWriter{b: dst}
-	WriteGzipLevel(w, src, level) //nolint:errcheck
+	if !inline || !inlineCompressSlots.run(writeGzipNow, w, src, level) {
+		WriteGzipLevel(w, src, level) //nolint:errcheck
+	}
 	return w.b
 }
 
@@ -194,11 +204,16 @@ func stacklessWriteGzip(ctx any) {
 
 func nonblockingWriteGzip(ctxv any) {
 	ctx := ctxv.(*compressCtx) //nolint:forcetypeassert
-	zw := acquireRealGzipWriter(ctx.w, ctx.level)
+	writeGzipNow(ctx.w, ctx.p, ctx.level)
+}
 
-	zw.Write(ctx.p) //nolint:errcheck // no way to handle this error anyway
+// writeGzipNow gzips p to w, which must not block, on the calling goroutine.
+func writeGzipNow(w io.Writer, p []byte, level int) {
+	zw := acquireRealGzipWriter(w, level)
 
-	releaseRealGzipWriter(zw, ctx.level)
+	zw.Write(p) //nolint:errcheck // no way to handle this error anyway
+
+	releaseRealGzipWriter(zw, level)
 }
 
 // WriteGzip writes gzipped p to w and returns the number of compressed
@@ -263,8 +278,16 @@ func AppendGunzipBytesWithLimit(dst, src []byte, maxBodySize int) ([]byte, error
 //   - CompressDefaultCompression
 //   - CompressHuffmanOnly
 func AppendDeflateBytesLevel(dst, src []byte, level int) []byte {
+	return appendDeflateBytesLevel(dst, src, level, false)
+}
+
+// appendDeflateBytesLevel is AppendDeflateBytesLevel, except that with inline
+// set it compresses on the calling goroutine while an inline slot is free.
+func appendDeflateBytesLevel(dst, src []byte, level int, inline bool) []byte {
 	w := &byteSliceWriter{b: dst}
-	WriteDeflateLevel(w, src, level) //nolint:errcheck
+	if !inline || !inlineCompressSlots.run(writeDeflateNow, w, src, level) {
+		WriteDeflateLevel(w, src, level) //nolint:errcheck
+	}
 	return w.b
 }
 
@@ -315,17 +338,86 @@ func stacklessWriteDeflate(ctx any) {
 
 func nonblockingWriteDeflate(ctxv any) {
 	ctx := ctxv.(*compressCtx) //nolint:forcetypeassert
-	zw := acquireRealDeflateWriter(ctx.w, ctx.level)
+	writeDeflateNow(ctx.w, ctx.p, ctx.level)
+}
 
-	zw.Write(ctx.p) //nolint:errcheck // no way to handle this error anyway
+// writeDeflateNow deflates p to w, which must not block, on the calling
+// goroutine.
+func writeDeflateNow(w io.Writer, p []byte, level int) {
+	zw := acquireRealDeflateWriter(w, level)
 
-	releaseRealDeflateWriter(zw, ctx.level)
+	zw.Write(p) //nolint:errcheck // no way to handle this error anyway
+
+	releaseRealDeflateWriter(zw, level)
 }
 
 type compressCtx struct {
 	w     io.Writer
 	p     []byte
 	level int
+}
+
+// inlineCompressSlots bounds the compressions that run on the goroutine
+// asking for them instead of on a stackless worker, which is how
+// CompressHandler compresses for a Server with InlineCompression set.
+//
+// Handing the work to a worker and waiting for it takes two goroutine
+// switches, and on a server with idle Ps each one wakes an OS thread. What
+// the workers save is stack, which Server.InlineCompression puts in numbers.
+//
+// The workers also bound how many compressors are in use at a time, each
+// holding about a megabyte of state: every algorithm has its own pool of
+// GOMAXPROCS workers. The inline slots, GOMAXPROCS of them shared by gzip,
+// deflate and brotli, add at most that many more, and a compression that
+// finds them all taken waits for a worker as it would without them, so the
+// bound stays O(GOMAXPROCS). Like the worker pools, the number of slots is
+// fixed from GOMAXPROCS on first use and doesn't follow later changes to
+// it.
+var inlineCompressSlots compressSlots
+
+type compressSlots struct {
+	once  sync.Once
+	limit int64
+	inUse atomic.Int64
+}
+
+// init sets the number of slots on first use. The worker pools are sized the
+// same way: each stacklessWrite function makes its pool, with
+// stackless.NewBlockingFunc, the first time it is called.
+func (s *compressSlots) init() {
+	s.once.Do(func() {
+		s.limit = int64(runtime.GOMAXPROCS(-1))
+	})
+}
+
+// tryAcquire takes a slot if one is free. inUse never exceeds limit.
+func (s *compressSlots) tryAcquire() bool {
+	s.init()
+	for {
+		n := s.inUse.Load()
+		if n >= s.limit {
+			return false
+		}
+		if s.inUse.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+func (s *compressSlots) release() {
+	s.inUse.Add(-1)
+}
+
+// run compresses p to w with compress on the calling goroutine if a slot is
+// free, and reports whether it did.
+func (s *compressSlots) run(compress func(w io.Writer, p []byte, level int), w io.Writer, p []byte, level int) bool {
+	if !s.tryAcquire() {
+		return false
+	}
+	// Deferred, so that a compressor that panics doesn't keep its slot.
+	defer s.release()
+	compress(w, p, level)
+	return true
 }
 
 // WriteDeflate writes deflated p to w and returns the number of compressed

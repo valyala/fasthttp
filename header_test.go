@@ -4710,12 +4710,12 @@ func verifyRequestHeader(t *testing.T, h *RequestHeader, expectedContentLength i
 }
 
 type peeker interface {
-	Peek(key string) []byte
+	PeekTrailer(key string) []byte
 }
 
 func verifyTrailer(t *testing.T, h peeker, expectedTrailers map[string]string) {
 	for k, v := range expectedTrailers {
-		got := h.Peek(k)
+		got := h.PeekTrailer(k)
 		if !bytes.Equal(got, []byte(v)) {
 			t.Fatalf("Unexpected trailer %q. Expected %q. Got %q", k, v, got)
 		}
@@ -5816,8 +5816,8 @@ func TestTrailerSectionDedupesBeyondIndexThreshold(t *testing.T) {
 			t.Fatalf("trailer key %d = %q, want %q", i, key, names[i])
 		}
 	}
-	if got := string(req.Header.Peek(names[0])); got != "v" {
-		t.Fatalf("Peek(%s) = %q, want v", names[0], got)
+	if got := string(req.Header.PeekTrailer(names[0])); got != "v" {
+		t.Fatalf("PeekTrailer(%s) = %q, want v", names[0], got)
 	}
 }
 
@@ -5847,8 +5847,8 @@ func TestReadTrailerRecordsUnannouncedKeys(t *testing.T) {
 	if len(keys) != 1 || string(keys[0]) != "X-Late" {
 		t.Fatalf("trailer keys = %q, want [X-Late]", keys)
 	}
-	if got := string(h.Peek("X-Late")); got != "v" {
-		t.Fatalf("Peek(X-Late) = %q, want v", got)
+	if got := string(h.PeekTrailer("X-Late")); got != "v" {
+		t.Fatalf("PeekTrailer(X-Late) = %q, want v", got)
 	}
 }
 
@@ -5882,11 +5882,11 @@ func TestTrailerSectionProvenance(t *testing.T) {
 	if got := string(h.Peek("X-Mixed")); got != "upfront" {
 		t.Fatalf("Peek(X-Mixed) = %q, want the upfront value", got)
 	}
-	if got := h.PeekAll("X-Mixed"); len(got) != 2 || string(got[0]) != "upfront" || string(got[1]) != "late" {
-		t.Fatalf("PeekAll(X-Mixed) = %q, want [upfront late]", got)
+	if got := h.PeekAll("X-Mixed"); len(got) != 1 || string(got[0]) != "upfront" {
+		t.Fatalf("PeekAll(X-Mixed) = %q, want [upfront]", got)
 	}
-	if got := string(h.Peek("X-Late")); got != "v" {
-		t.Fatalf("Peek(X-Late) = %q, want v", got)
+	if got := string(h.PeekTrailer("X-Late")); got != "v" {
+		t.Fatalf("PeekTrailer(X-Late) = %q, want v", got)
 	}
 	var section []string
 	for k, v := range h.All() {
@@ -6137,8 +6137,8 @@ func TestTrailerPeekPrefersEmptyUpfrontValue(t *testing.T) {
 	if got := req.Header.Peek("X-E"); len(got) != 0 {
 		t.Fatalf("Peek(X-E) = %q, want the empty upfront value", got)
 	}
-	if got := req.Header.PeekAll("X-E"); len(got) != 2 || string(got[1]) != "late" {
-		t.Fatalf("PeekAll(X-E) = %q, want both sections", got)
+	if got := req.Header.PeekAll("X-E"); len(got) != 1 || len(got[0]) != 0 {
+		t.Fatalf("PeekAll(X-E) = %q, want only the empty upfront value", got)
 	}
 }
 
@@ -6273,8 +6273,9 @@ func TestTrailerSpecialHeaderReceivedOnlyAsTrailer(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := &req.Header
-	if string(h.UserAgent()) != "late" || string(h.Peek(HeaderUserAgent)) != "late" {
-		t.Fatalf("UserAgent() = %q, Peek = %q, want the trailer value", h.UserAgent(), h.Peek(HeaderUserAgent))
+	if len(h.UserAgent()) != 0 || len(h.Peek(HeaderUserAgent)) != 0 || string(h.PeekTrailer(HeaderUserAgent)) != "late" {
+		t.Fatalf("UserAgent() = %q, Peek = %q, PeekTrailer = %q, want only the trailer getter to see it",
+			h.UserAgent(), h.Peek(HeaderUserAgent), h.PeekTrailer(HeaderUserAgent))
 	}
 	if bytes.Contains(h.Header(), []byte("User-Agent:")) {
 		t.Fatalf("header block carries the trailer value: %q", h.Header())
@@ -6327,9 +6328,8 @@ func TestAddTrailerKeepsParsedSpecialSections(t *testing.T) {
 	}
 }
 
-// Dropping the announcement of a special header received several times in
-// the trailer section keeps every value: the first returns to its storage,
-// the rest become ordinary headers.
+// Dropping an announcement restores repeated response and local request
+// values, discarding received request trailers.
 func TestUnannounceKeepsRepeatedSpecialTrailers(t *testing.T) {
 	t.Parallel()
 
@@ -6360,10 +6360,12 @@ func TestUnannounceKeepsRepeatedSpecialTrailers(t *testing.T) {
 
 	var req Request
 	err = req.Read(bufio.NewReader(strings.NewReader(
-		"POST / HTTP/1.1\r\nHost: a\r\nTrailer: User-Agent\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nUser-Agent: ua1\r\nUser-Agent: ua2\r\n\r\n")))
+		"POST / HTTP/1.1\r\nHost: a\r\nTrailer: User-Agent\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nUser-Agent: wire1\r\nUser-Agent: wire2\r\n\r\n")))
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.Header.Add(HeaderUserAgent, "ua1")
+	req.Header.Add(HeaderUserAgent, "ua2")
 	if err := req.Header.SetTrailer("X-Other"); err != nil {
 		t.Fatal(err)
 	}
@@ -6418,8 +6420,11 @@ func TestTrailerSpecialHeaderPeekAllBothSections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := req.Header.PeekAll(HeaderUserAgent); len(got) != 2 || string(got[0]) != "upfront" || string(got[1]) != "late" {
-		t.Fatalf("PeekAll(User-Agent) = %q, want [upfront late]", got)
+	if got := req.Header.PeekAll(HeaderUserAgent); len(got) != 1 || string(got[0]) != "upfront" {
+		t.Fatalf("PeekAll(User-Agent) = %q, want [upfront]", got)
+	}
+	if got := req.Header.PeekAllTrailer(HeaderUserAgent); len(got) != 1 || string(got[0]) != "late" {
+		t.Fatalf("PeekAllTrailer(User-Agent) = %q, want [late]", got)
 	}
 	if string(req.Header.UserAgent()) != "upfront" {
 		t.Fatalf("UserAgent() = %q, want the upfront value", req.Header.UserAgent())
@@ -6560,15 +6565,15 @@ func TestTrailerSpecialHeaderEmptyUpfrontValue(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := "late"
-		if upfront != "" {
-			want = ""
+		// Request getters read the header section only.
+		if got := req.Header.UserAgent(); len(got) != 0 || len(req.Header.Peek(HeaderUserAgent)) != 0 {
+			t.Fatalf("upfront %q: UserAgent() = %q, Peek = %q, want empty", upfront, got, req.Header.Peek(HeaderUserAgent))
 		}
-		if got := string(req.Header.UserAgent()); got != want || string(req.Header.Peek(HeaderUserAgent)) != want {
-			t.Fatalf("upfront %q: UserAgent() = %q, Peek = %q, want %q", upfront, got, req.Header.Peek(HeaderUserAgent), want)
+		if got := req.Header.PeekAll(HeaderUserAgent); len(got) != 0 {
+			t.Fatalf("upfront %q: PeekAll = %q, want none", upfront, got)
 		}
-		if got := req.Header.PeekAll(HeaderUserAgent); len(got) != 1 || string(got[0]) != "late" {
-			t.Fatalf("upfront %q: PeekAll = %q, want [late]", upfront, got)
+		if got := string(req.Header.PeekTrailer(HeaderUserAgent)); got != "late" {
+			t.Fatalf("upfront %q: PeekTrailer = %q, want late", upfront, got)
 		}
 	}
 
@@ -6753,6 +6758,13 @@ func TestHeaderReadErrorKinds(t *testing.T) {
 			isNot:   []error{ErrUnsupportedRequestMethod},
 		},
 		{
+			name:    "request line without a protocol",
+			raw:     "GET /?token=SECRET\r\nHost: a\r\n\r\n",
+			message: fmt.Sprintf("cannot find whitespace in the first line of request %q", "GET /?token=SECRET\r\nHost: a\r\n\r\n"),
+			secure:  ErrRequestFirstLineMissingSpace,
+			isNot:   []error{ErrMissingRequestMethod, ErrEmptyRequestURI},
+		},
+		{
 			name:    "request with a transfer coding that fasthttp doesn't read",
 			raw:     "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
 			message: `unsupported transfer-encoding: "gzip, chunked"`,
@@ -6877,6 +6889,20 @@ func TestSecureFirstLineErrorsDoNotQuoteRequestBytes(t *testing.T) {
 			t.Fatalf("secure mode quotes the protocol token: %v", err)
 		}
 	})
+	t.Run("request line without a protocol", func(t *testing.T) {
+		var h RequestHeader
+		h.secureErrorLogMessage = true
+		err := h.Read(bufio.NewReader(strings.NewReader("GET /?token=SECRET\r\nHost: example.com\r\n\r\n")))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), "SECRET") {
+			t.Fatalf("secure mode quotes the header block: %v", err)
+		}
+		if !errors.Is(err, ErrRequestFirstLineMissingSpace) {
+			t.Fatalf("secure mode lost the error identity: %v", err)
+		}
+	})
 	t.Run("unsupported response version", func(t *testing.T) {
 		var h ResponseHeader
 		h.secureErrorLogMessage = true
@@ -6888,4 +6914,98 @@ func TestSecureFirstLineErrorsDoNotQuoteRequestBytes(t *testing.T) {
 			t.Fatalf("secure mode quotes the response protocol token: %v", err)
 		}
 	})
+}
+
+// SecureErrorLogMessage must keep field bytes, which can hold credentials,
+// out of header and trailer errors; without it the text stays the same.
+func TestSecureHeaderFieldErrorsDoNotQuoteBytes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		raw     string
+		read    func(h *header, r *bufio.Reader) error
+		want    error
+		message string
+	}{
+		{
+			name:    "request value with a control byte",
+			raw:     "GET / HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer SECRET\x7f\r\n\r\n",
+			want:    errInvalidHeaderValue,
+			message: `invalid header value "Bearer SECRET\x7f"`,
+		},
+		{
+			name:    "request line without a colon",
+			raw:     "GET / HTTP/1.1\r\nHost: h\r\nAuthorization Bearer SECRET\r\n\r\n",
+			want:    errHeaderMissingColon,
+			message: `malformed mime header: missing colon: "Authorization Bearer SECRET"`,
+		},
+		{
+			name:    "request key with a space before the colon",
+			raw:     "GET / HTTP/1.1\r\nHost: h\r\nAuthorization Bearer SECRET : x\r\n\r\n",
+			want:    errInvalidHeaderKey,
+			message: `invalid header key "Authorization Bearer SECRET "`,
+		},
+		{
+			name:    "request line with an invalid key byte",
+			raw:     "GET / HTTP/1.1\r\nHost: h\r\nX\x01Token: SECRET\r\n\r\n",
+			want:    errMalformedHeaderLine,
+			message: `malformed mime header line: "X\x01Token: SECRET"`,
+		},
+		{
+			name:    "response value with a control byte",
+			raw:     "HTTP/1.1 200 OK\r\nSet-Cookie: SECRET\x7f\r\nContent-Length: 0\r\n\r\n",
+			want:    errInvalidHeaderValue,
+			message: `invalid header value "SECRET\x7f"`,
+		},
+		{
+			name:    "response line without a colon",
+			raw:     "HTTP/1.1 200 OK\r\nSet-Cookie SECRET\r\nContent-Length: 0\r\n\r\n",
+			want:    errHeaderMissingColon,
+			message: `malformed mime header: missing colon: "Set-Cookie SECRET"`,
+		},
+		{
+			name: "trailer value with a control byte",
+			raw:  "X-Token: SECRET\x01\r\n\r\n",
+			read: func(h *header, r *bufio.Reader) error {
+				return h.ReadTrailer(r)
+			},
+			want:    errInvalidTrailerValue,
+			message: `invalid trailer value "SECRET\x01"`,
+		},
+	}
+	for _, tt := range tests {
+		for _, secure := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/secure=%v", tt.name, secure), func(t *testing.T) {
+				t.Parallel()
+
+				br := bufio.NewReader(strings.NewReader(tt.raw))
+				var err error
+				switch {
+				case tt.read != nil:
+					var h RequestHeader
+					h.secureErrorLogMessage = secure
+					err = tt.read(&h.header, br)
+				case strings.HasPrefix(tt.raw, "HTTP/"):
+					var h ResponseHeader
+					h.secureErrorLogMessage = secure
+					err = h.Read(br)
+				default:
+					var h RequestHeader
+					h.secureErrorLogMessage = secure
+					err = h.Read(br)
+				}
+				if !errors.Is(err, tt.want) {
+					t.Fatalf("error %v is not %q", err, tt.want)
+				}
+				if secure {
+					if strings.Contains(err.Error(), "SECRET") {
+						t.Fatalf("secure mode quotes the field: %v", err)
+					}
+				} else if !strings.Contains(err.Error(), tt.message) {
+					t.Fatalf("error %q does not contain %q", err, tt.message)
+				}
+			})
+		}
+	}
 }

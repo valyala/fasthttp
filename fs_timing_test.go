@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // BenchmarkFSSmallFile serves a cached small file over a pipelined
@@ -62,5 +63,35 @@ func benchmarkFSSmallFile(b *testing.B, fs *FS, path string, size int) {
 	}
 	if want := int64(b.N) * int64(size); c.written < want {
 		b.Fatalf("short write: %d < %d", c.written, want)
+	}
+}
+
+// BenchmarkFSDirectoryRedirect redirects a request for a directory without
+// its trailing slash once the directory's index is cached.
+func BenchmarkFSDirectoryRedirect(b *testing.B) {
+	dir := b.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "docs"), 0o750); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "docs", "index.html"), []byte("docs"), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	h := (&FS{Root: dir, IndexNames: []string{"index.html"}, CacheDuration: time.Hour}).NewRequestHandler()
+	var ctx RequestCtx
+	var req Request
+	req.SetRequestURI("/docs/")
+	ctx.Init(&req, nil, nil)
+	h(&ctx)
+	if ctx.Response.StatusCode() != StatusOK {
+		b.Fatalf("unexpected status code %d", ctx.Response.StatusCode())
+	}
+	req.SetRequestURI("/docs")
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx.Init(&req, nil, nil)
+		h(&ctx)
+		if ctx.Response.StatusCode() != StatusFound {
+			b.Fatalf("unexpected status code %d", ctx.Response.StatusCode())
+		}
 	}
 }

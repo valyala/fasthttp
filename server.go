@@ -25,7 +25,7 @@ var errNoCertOrKeyProvided = errors.New("cert or key has not provided")
 // Deprecated: ErrAlreadyServing is never returned from Serve. See issue #633.
 var ErrAlreadyServing = errors.New("fasthttp: server is already serving connections")
 
-// ErrNilConnection is returned when attempting to set deadlines on a nil connection.
+// ErrNilConnection is returned when attempting to set deadlines without an underlying connection.
 var ErrNilConnection = errors.New("fasthttp: nil connection")
 
 // ErrDeadlineUpdatesDisabled is returned when attempting to set deadlines on a RequestCtx
@@ -407,6 +407,26 @@ type Server struct {
 	// calling the request handler.
 	LazyRequestTime bool
 
+	// Compresses responses on the goroutine serving the request if set to
+	// true, instead of handing them to a worker goroutine.
+	//
+	// CompressHandler and its variants then gzip, deflate or brotli a
+	// response body that isn't streamed on the serving goroutine while
+	// one of GOMAXPROCS slots is free, and leave it to a worker otherwise.
+	// That saves two goroutine switches per response, which shows on a
+	// server with idle CPUs and not on a saturated one.
+	//
+	// The price is stack. A goroutine serving requests over plain TCP has
+	// 4 KB of it. Gzip and deflate grow that to 8 KB, which the goroutine
+	// keeps for as long as its connection lives. One serving over TLS, or
+	// running handlers that need 8 KB themselves, as those of frameworks
+	// with deep middleware chains do, has the 8 KB anyway. Brotli takes
+	// any of them to 16 KB while it compresses, and GC brings that back to
+	// 8 KB.
+	//
+	// By default responses are compressed on worker goroutines.
+	InlineCompression bool
+
 	// Rejects all non-GET requests if set to true.
 	//
 	// This option is useful as anti-DoS protection for servers
@@ -603,11 +623,13 @@ func CompressHandlerLevel(h RequestHandler, level int) RequestHandler {
 		if ctx.timedOut.Load() {
 			return
 		}
+		// A ctx that no server serves is compressed by the workers.
+		inline := ctx.s != nil && ctx.s.InlineCompression
 		switch {
 		case ctx.Request.Header.HasAcceptEncodingBytes(strGzip):
-			ctx.Response.gzipBody(level)
+			ctx.Response.gzipBodyInline(level, inline)
 		case ctx.Request.Header.HasAcceptEncodingBytes(strDeflate):
-			ctx.Response.deflateBody(level)
+			ctx.Response.deflateBodyInline(level, inline)
 		case ctx.Request.Header.HasAcceptEncodingBytes(strZstd):
 			ctx.Response.zstdBody(level)
 		}
@@ -639,13 +661,15 @@ func CompressHandlerBrotliLevel(h RequestHandler, brotliLevel, otherLevel int) R
 		if ctx.timedOut.Load() {
 			return
 		}
+		// A ctx that no server serves is compressed by the workers.
+		inline := ctx.s != nil && ctx.s.InlineCompression
 		switch {
 		case ctx.Request.Header.HasAcceptEncodingBytes(strBr):
-			ctx.Response.brotliBody(brotliLevel)
+			ctx.Response.brotliBodyInline(brotliLevel, inline)
 		case ctx.Request.Header.HasAcceptEncodingBytes(strGzip):
-			ctx.Response.gzipBody(otherLevel)
+			ctx.Response.gzipBodyInline(otherLevel, inline)
 		case ctx.Request.Header.HasAcceptEncodingBytes(strDeflate):
-			ctx.Response.deflateBody(otherLevel)
+			ctx.Response.deflateBodyInline(otherLevel, inline)
 		case ctx.Request.Header.HasAcceptEncodingBytes(strZstd):
 			ctx.Response.zstdBody(otherLevel)
 		}
@@ -2913,6 +2937,15 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				}
 			}
 
+			// A body whose Content-Length is already over the limit would be
+			// rejected once read, so reject it now. Sending 100 Continue first
+			// makes the client upload the body only to find the connection closed.
+			if continueReadingRequest && !s.StreamRequestBody && ctx.Request.Header.ContentLength() > maxRequestBodySize {
+				err = ErrBodyTooLarge
+				bw = s.writeErrorResponse(bw, ctx, serverName, err, writeTimeout, previousWriteTimeout)
+				break
+			}
+
 			if continueReadingRequest {
 				if bw == nil {
 					bw = acquireWriter(ctx)
@@ -3362,7 +3395,35 @@ type hijackConn struct {
 	s *Server
 }
 
+// UnsafeConn returns the connection under the hijacked one as the server
+// holds it: inside the server's wrapper for MaxConnsPerIP, if the connection
+// is counted for that limit.
+//
+// Use it to close the connection: closing the returned connection closes the
+// wrapper, which gives the connection's place under MaxConnsPerIP back. To
+// reach the connection's own type, use UnsafeRawConn.
 func (c *hijackConn) UnsafeConn() net.Conn {
+	return c.Conn
+}
+
+// UnsafeRawConn returns the connection UnsafeConn returns without the
+// server's wrapper for MaxConnsPerIP, and the same connection if it has no
+// such wrapper. Only that wrapper is skipped: a TLS connection and a wrapper
+// of the caller's are returned as they are.
+//
+// Use it to reach the connection's own type, as *net.TCPConn for a write
+// with writev. Closing the returned connection does not close the wrapper:
+// the connection keeps its place under MaxConnsPerIP until the wrapper is
+// closed as well. The server closes it when the handler returns. With
+// KeepHijackedConns it doesn't, and closing only the raw connection leaves
+// the place taken: close the hijacked connection too.
+func (c *hijackConn) UnsafeRawConn() net.Conn {
+	switch w := c.Conn.(type) {
+	case *perIPConn:
+		return w.Conn
+	case *perIPTLSConn:
+		return w.Conn
+	}
 	return c.Conn
 }
 
@@ -3608,8 +3669,6 @@ var fakeServer = func() *Server {
 }()
 
 type fakeAddrer struct {
-	net.Conn
-
 	laddr net.Addr
 	raddr net.Addr
 }
@@ -3620,6 +3679,18 @@ func (fa *fakeAddrer) RemoteAddr() net.Addr {
 
 func (fa *fakeAddrer) LocalAddr() net.Addr {
 	return fa.laddr
+}
+
+func (*fakeAddrer) SetDeadline(time.Time) error {
+	return ErrNilConnection
+}
+
+func (*fakeAddrer) SetReadDeadline(time.Time) error {
+	return ErrNilConnection
+}
+
+func (*fakeAddrer) SetWriteDeadline(time.Time) error {
+	return ErrNilConnection
 }
 
 func (fa *fakeAddrer) Read(p []byte) (int, error) {
@@ -3708,6 +3779,8 @@ func (s *Server) writeFastError(w io.Writer, statusCode int, msg string) {
 func defaultErrorHandler(ctx *RequestCtx, err error) {
 	if _, ok := err.(*ErrSmallBuffer); ok {
 		ctx.Error("Too big request header", StatusRequestHeaderFieldsTooLarge)
+	} else if errors.Is(err, ErrBodyTooLarge) {
+		ctx.Error("Request Entity Too Large", StatusRequestEntityTooLarge)
 	} else if netErr, ok := err.(*net.OpError); ok && netErr.Timeout() {
 		ctx.Error("Request timeout", StatusRequestTimeout)
 	} else {

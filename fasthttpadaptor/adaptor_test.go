@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/valyala/fasthttp"
@@ -313,6 +314,85 @@ func TestHijack(t *testing.T) {
 	}
 }
 
+func TestHijackRequestContextLifetime(t *testing.T) {
+	for _, path := range []string{"handoff", "connection-close", "deadline-error", "canceled"} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var closed bool
+				value := &closeTrackingReader{closed: &closed}
+				closeConn := make(chan struct{})
+				checkContext := make(chan struct{})
+				var servedCtx *fasthttp.RequestCtx
+				handler := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requestContext := r.Context()
+					if got := requestContext.Value(RequestCtxKey); got != servedCtx {
+						t.Errorf("RequestCtxKey = %v before Hijack, want the RequestCtx", got)
+					}
+					conn, _, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					// The server may reuse the RequestCtx from here on.
+					if got := requestContext.Value(RequestCtxKey); got != nil {
+						t.Errorf("RequestCtxKey = %v after Hijack, want nil", got)
+					}
+					<-closeConn
+					_ = conn.Close()
+					<-checkContext
+					if got := requestContext.Value("key"); got != value || closed {
+						t.Errorf("context value = %v, closed = %v before ServeHTTP returned", got, closed)
+					}
+				})
+				s := &fasthttp.Server{
+					NoDefaultDate: true,
+					Handler: func(ctx *fasthttp.RequestCtx) {
+						servedCtx = ctx
+						ctx.SetUserValue("key", value)
+						handler(ctx)
+						switch path {
+						case "connection-close":
+							ctx.HijackSetNoResponse(false)
+							ctx.Response.SetConnectionClose()
+						case "deadline-error":
+							// Clearing the deadline during handoff will fail.
+							_ = ctx.Conn().Close()
+						case "canceled":
+							ctx.Hijack(nil)
+						}
+					},
+				}
+				client, server := net.Pipe()
+				defer client.Close()
+				served := make(chan error, 1)
+				go func() { served <- s.ServeConn(server) }()
+				if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				if path == "connection-close" || path == "canceled" {
+					if _, err := io.Copy(io.Discard, client); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var wantErr error
+				if path == "deadline-error" {
+					wantErr = io.ErrClosedPipe
+				}
+				if err := <-served; !errors.Is(err, wantErr) {
+					t.Fatalf("ServeConn returned %v, want %v", err, wantErr)
+				}
+				close(closeConn)
+				synctest.Wait() // Let connection cleanup finish while ServeHTTP is still running.
+				close(checkContext)
+				synctest.Wait()
+				if !closed {
+					t.Error("context value still open after ServeHTTP returned")
+				}
+			})
+		})
+	}
+}
+
 func TestHijackedWriterReleasesEmptyBuffer(t *testing.T) {
 	var ctx fasthttp.RequestCtx
 	w := acquireWriter(&ctx)
@@ -498,6 +578,38 @@ func TestFlushHandlerClosed(t *testing.T) {
 	case <-clientCh:
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
+	}
+}
+
+func TestHijackAfterFlush(t *testing.T) {
+	t.Parallel()
+
+	s := &fasthttp.Server{Handler: NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		rc := http.NewResponseController(w)
+		if err := rc.Flush(); err != nil {
+			t.Error(err)
+			return
+		}
+		conn, rw, err := rc.Hijack()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if conn != nil || rw != nil || !errors.Is(err, http.ErrNotSupported) {
+			t.Errorf("Hijack after Flush = (%v, %v, %v), want (nil, nil, ErrNotSupported)", conn, rw, err)
+			return
+		}
+		// A failed hijack must leave the response stream writable.
+		_, _ = io.WriteString(w, "still streaming")
+	})}
+	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
+	go s.Serve(ln) //nolint:errcheck
+
+	req := httptest.NewRequest("GET", "/", http.NoBody)
+	req.Close = true
+	body, err := sendRequest(ln, req, 5*time.Second)
+	if err != nil || string(body) != "still streaming" {
+		t.Fatalf("unexpected response %q, error %v", body, err)
 	}
 }
 
@@ -1960,6 +2072,29 @@ func TestResponseControllerDeadlines(t *testing.T) {
 	}
 	if wrappedWriteErr != nil {
 		t.Fatalf("unexpected wrappedWriteErr: %v", wrappedWriteErr)
+	}
+}
+
+func TestResponseControllerDeadlinesAfterInit(t *testing.T) {
+	t.Parallel()
+
+	var req fasthttp.Request
+	req.SetRequestURI("http://example.com/")
+	var ctx fasthttp.RequestCtx
+	ctx.Init(&req, nil, nil)
+
+	var readErr, writeErr error
+	h := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		rc := http.NewResponseController(w)
+		readErr = rc.SetReadDeadline(time.Time{})
+		writeErr = rc.SetWriteDeadline(time.Time{})
+	})
+	h(&ctx)
+	if !errors.Is(readErr, http.ErrNotSupported) {
+		t.Errorf("SetReadDeadline: got %v, want http.ErrNotSupported", readErr)
+	}
+	if !errors.Is(writeErr, http.ErrNotSupported) {
+		t.Errorf("SetWriteDeadline: got %v, want http.ErrNotSupported", writeErr)
 	}
 }
 

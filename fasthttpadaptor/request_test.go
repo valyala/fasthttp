@@ -47,6 +47,72 @@ func TestConvertRequestPreservesDuplicateHeaders(t *testing.T) {
 	}
 }
 
+func TestConvertRequestStringsSurviveReuse(t *testing.T) {
+	var ctx fasthttp.RequestCtx
+	read := func(raw string) {
+		t.Helper()
+		ctx.Request.Reset()
+		if err := ctx.Request.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	read("POST /one?q=one HTTP/1.1\r\nHost: one.example\r\nAuthorization: first\r\nContent-Length: 0\r\n\r\n")
+	var r http.Request
+	if err := ConvertRequest(&ctx, &r, true); err != nil {
+		t.Fatal(err)
+	}
+
+	authorization := r.Header.Get("Authorization")
+
+	// Reuse the same buffers for a different request.
+	read("HEAD /two?q=two HTTP/1.0\r\nHost: two.example\r\nX-Other: other\r\n\r\n")
+	_ = ctx.Host()
+
+	if r.Method != "POST" || r.Proto != "HTTP/1.1" || r.Host != "one.example" {
+		t.Errorf("method %q, protocol %q, host %q", r.Method, r.Proto, r.Host)
+	}
+	if r.RequestURI != "/one?q=one" || r.URL.Path != "/one" || r.URL.RawQuery != "q=one" {
+		t.Errorf("request URI %q, URL %q", r.RequestURI, r.URL)
+	}
+	if authorization != "first" {
+		t.Errorf("retained Authorization = %q, want first", authorization)
+	}
+	if got := r.Header.Get("Authorization"); got != "first" {
+		t.Errorf("Authorization = %q, want first", got)
+	}
+}
+
+func TestConvertRequestClose(t *testing.T) {
+	var r http.Request
+	for _, tc := range []struct {
+		proto, connection string
+		wantClose         bool
+	}{
+		{"HTTP/1.1", "TE, close", true},
+		{"HTTP/1.1", "", false},
+		{"HTTP/1.0", "", true},
+		{"HTTP/1.0", "keep-alive", false},
+	} {
+		raw := "GET / " + tc.proto + "\r\nHost: example.com\r\n"
+		if tc.connection != "" {
+			raw += "Connection: " + tc.connection + "\r\n"
+		}
+		var ctx fasthttp.RequestCtx
+		if err := ctx.Request.Read(bufio.NewReader(strings.NewReader(raw + "\r\n"))); err != nil {
+			t.Fatal(err)
+		}
+		for _, forServer := range []bool{true, false} {
+			if err := ConvertRequest(&ctx, &r, forServer); err != nil {
+				t.Fatal(err)
+			}
+			if r.Close != tc.wantClose {
+				t.Errorf("%s Connection %q, forServer=%t: Close = %t, want %t", tc.proto, tc.connection, forServer, r.Close, tc.wantClose)
+			}
+		}
+	}
+}
+
 func TestConvertRequestTarget(t *testing.T) {
 	for _, tc := range []struct {
 		method, target, host, path, query string
@@ -57,6 +123,13 @@ func TestConvertRequestTarget(t *testing.T) {
 		{"GET", "http://files.example/p#frag", "files.example", "/p", ""},
 		{"GET", "//internal/report.txt?x=://", "", "/report.txt", "x=://"},
 		{"CONNECT", "x:/admin/users?id=1", "files.example", "/x:/admin/users", "id=1"},
+		{"CONNECT", "example.com:443", "example.com:443", "", ""},
+		{"CONNECT", "127.0.0.1:443", "127.0.0.1:443", "", ""},
+		{"CONNECT", "[::1]:443?x=1", "[::1]:443", "", "x=1"},
+		{"CONNECT", "www.example.com:80", "www.example.com", "", ""},
+		{"CONNECT", "www.example.com:80", "other.example", "", ""},
+		{"CONNECT", "[::1]:443", "[::1]", "", ""},
+		{"CONNECT", "/p", "www.example.com", "/p", ""},
 	} {
 		t.Run(tc.method+" "+tc.target, func(t *testing.T) {
 			var ctx fasthttp.RequestCtx
@@ -72,6 +145,13 @@ func TestConvertRequestTarget(t *testing.T) {
 			}
 			if tc.method == "CONNECT" && r.URL.Scheme != "" {
 				t.Errorf("unexpected scheme %q for CONNECT path", r.URL.Scheme)
+			}
+			// net/http puts an authority-form target in URL.Host and Host.
+			if authority, _, _ := strings.Cut(tc.target, "?"); tc.path == "" && (r.URL.Host != authority || r.Host != authority) {
+				t.Errorf("host %q, URL host %q for CONNECT authority, want %q", r.Host, r.URL.Host, authority)
+			}
+			if tc.path != "" && tc.host != "" && r.Host != tc.host {
+				t.Errorf("host %q, want %q", r.Host, tc.host)
 			}
 		})
 	}
@@ -1424,8 +1504,8 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		if string(parsed.Body()) != bodyContent {
 			t.Errorf("expected body %q, got %q", bodyContent, parsed.Body())
 		}
-		if string(parsed.Header.Peek("X-Checksum")) != "abc123" {
-			t.Errorf("expected trailer value abc123, got %q", parsed.Header.Peek("X-Checksum"))
+		if string(parsed.Header.PeekTrailer("X-Checksum")) != "abc123" {
+			t.Errorf("expected trailer value abc123, got %q", parsed.Header.PeekTrailer("X-Checksum"))
 		}
 	})
 
@@ -1557,8 +1637,8 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		if string(parsed.Body()) != bodyContent {
 			t.Errorf("expected body %q, got %q", bodyContent, parsed.Body())
 		}
-		if string(parsed.Header.Peek("X-Checksum")) != "abc123" {
-			t.Errorf("expected trailer value abc123, got %q", parsed.Header.Peek("X-Checksum"))
+		if string(parsed.Header.PeekTrailer("X-Checksum")) != "abc123" {
+			t.Errorf("expected trailer value abc123, got %q", parsed.Header.PeekTrailer("X-Checksum"))
 		}
 	})
 
@@ -1597,8 +1677,8 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		if string(parsed.Body()) != "data" {
 			t.Errorf("expected body data, got %q", parsed.Body())
 		}
-		if string(parsed.Header.Peek("X-Final")) != "done" {
-			t.Errorf("expected trailer value done, got %q", parsed.Header.Peek("X-Final"))
+		if string(parsed.Header.PeekTrailer("X-Final")) != "done" {
+			t.Errorf("expected trailer value done, got %q", parsed.Header.PeekTrailer("X-Final"))
 		}
 	})
 
@@ -1621,8 +1701,8 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		if string(req.Body()) != "data" {
 			t.Errorf("expected body data, got %q", req.Body())
 		}
-		if string(req.Header.Peek("X-Final")) != "done" {
-			t.Errorf("expected trailer value done, got %q", req.Header.Peek("X-Final"))
+		if string(req.Header.PeekTrailer("X-Final")) != "done" {
+			t.Errorf("expected trailer value done, got %q", req.Header.PeekTrailer("X-Final"))
 		}
 
 		var buf bytes.Buffer
@@ -1641,8 +1721,8 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		if string(parsed.Body()) != "data" {
 			t.Errorf("expected body data, got %q", parsed.Body())
 		}
-		if string(parsed.Header.Peek("X-Final")) != "done" {
-			t.Errorf("expected trailer value done, got %q", parsed.Header.Peek("X-Final"))
+		if string(parsed.Header.PeekTrailer("X-Final")) != "done" {
+			t.Errorf("expected trailer value done, got %q", parsed.Header.PeekTrailer("X-Final"))
 		}
 	})
 

@@ -141,6 +141,9 @@ type Response struct {
 
 	bodyRaw []byte
 
+	// completionCallback is called by Reset, see SetCompletionCallback.
+	completionCallback func()
+
 	// vec backs the header and body pair handed to writev, inline so that
 	// forming it costs no allocation; bufs is the slice WriteTo consumes.
 	vec  [2][]byte
@@ -595,6 +598,32 @@ func (req *Request) bodyBuffer() *bytebufferpool.ByteBuffer {
 	return req.body
 }
 
+// bufferBodyRaw copies the body set with SetBodyRaw into the body buffer,
+// reserving space for extra bytes to be appended so the buffer does not
+// immediately grow and copy bodyRaw a second time.
+func (resp *Response) bufferBodyRaw(extra int) {
+	bodyRaw := resp.bodyRaw
+	copyBodyRaw(resp.bodyBuffer(), bodyRaw, extra)
+}
+
+// bufferBodyRaw copies the body set with SetBodyRaw into the body buffer,
+// reserving space for extra bytes to be appended so the buffer does not
+// immediately grow and copy bodyRaw a second time.
+func (req *Request) bufferBodyRaw(extra int) {
+	bodyRaw := req.bodyRaw
+	copyBodyRaw(req.bodyBuffer(), bodyRaw, extra)
+}
+
+func copyBodyRaw(bb *bytebufferpool.ByteBuffer, bodyRaw []byte, extra int) {
+	n := len(bodyRaw) + extra
+	if cap(bb.B) < n {
+		bb.B = make([]byte, len(bodyRaw), n)
+		copy(bb.B, bodyRaw)
+		return
+	}
+	bb.B = append(bb.B[:0], bodyRaw...)
+}
+
 var (
 	responseBodyPool bytebufferpool.Pool
 	requestBodyPool  bytebufferpool.Pool
@@ -815,20 +844,26 @@ func (req *Request) BodyUncompressed() ([]byte, error) {
 func (req *Request) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
 	// Content codings are case-insensitive, see RFC 9110, section 8.4.1.
 	ce := req.Header.ContentEncoding()
+	var decode func(int) ([]byte, error)
 	switch {
 	case len(ce) == 0:
 		return req.Body(), nil
 	case caseInsensitiveCompare(ce, strDeflate):
-		return req.BodyInflateWithLimit(maxBodySize)
+		decode = req.BodyInflateWithLimit
 	case caseInsensitiveCompare(ce, strGzip):
-		return req.BodyGunzipWithLimit(maxBodySize)
+		decode = req.BodyGunzipWithLimit
 	case caseInsensitiveCompare(ce, strBr):
-		return req.BodyUnbrotliWithLimit(maxBodySize)
+		decode = req.BodyUnbrotliWithLimit
 	case caseInsensitiveCompare(ce, strZstd):
-		return req.BodyUnzstdWithLimit(maxBodySize)
+		decode = req.BodyUnzstdWithLimit
 	default:
 		return nil, ErrContentEncodingUnsupported
 	}
+	if body := req.Body(); len(body) == 0 {
+		// An empty body has nothing to decode.
+		return body, nil
+	}
+	return decode(maxBodySize)
 }
 
 // BodyUncompressed returns body data and if needed decompresses it from gzip,
@@ -858,20 +893,27 @@ func (resp *Response) BodyUncompressed() ([]byte, error) {
 func (resp *Response) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
 	// Content codings are case-insensitive, see RFC 9110, section 8.4.1.
 	ce := resp.Header.ContentEncoding()
+	var decode func(int) ([]byte, error)
 	switch {
 	case len(ce) == 0:
 		return resp.Body(), nil
 	case caseInsensitiveCompare(ce, strDeflate):
-		return resp.BodyInflateWithLimit(maxBodySize)
+		decode = resp.BodyInflateWithLimit
 	case caseInsensitiveCompare(ce, strGzip):
-		return resp.BodyGunzipWithLimit(maxBodySize)
+		decode = resp.BodyGunzipWithLimit
 	case caseInsensitiveCompare(ce, strBr):
-		return resp.BodyUnbrotliWithLimit(maxBodySize)
+		decode = resp.BodyUnbrotliWithLimit
 	case caseInsensitiveCompare(ce, strZstd):
-		return resp.BodyUnzstdWithLimit(maxBodySize)
+		decode = resp.BodyUnzstdWithLimit
 	default:
 		return nil, ErrContentEncodingUnsupported
 	}
+	if body := resp.Body(); len(body) == 0 {
+		// An empty body has nothing to decode. The response to a HEAD
+		// request carries the Content-Encoding of a GET but no body.
+		return body, nil
+	}
+	return decode(maxBodySize)
 }
 
 // BodyWriteTo writes request body to w.
@@ -903,12 +945,18 @@ func (resp *Response) BodyWriteTo(w io.Writer) error {
 //
 // It is safe re-using p after the function returns.
 func (resp *Response) AppendBody(p []byte) {
+	if resp.bodyRaw != nil {
+		resp.bufferBodyRaw(len(p))
+	}
 	resp.closeBodyStream(nil)  //nolint:errcheck
 	resp.bodyBuffer().Write(p) //nolint:errcheck
 }
 
 // AppendBodyString appends s to response body.
 func (resp *Response) AppendBodyString(s string) {
+	if resp.bodyRaw != nil {
+		resp.bufferBodyRaw(len(s))
+	}
 	resp.closeBodyStream(nil)        //nolint:errcheck
 	resp.bodyBuffer().WriteString(s) //nolint:errcheck
 }
@@ -1003,6 +1051,9 @@ func (req *Request) ReleaseBody(size int) {
 // It is forbidden to use the body passed to SwapBody after
 // the function returns.
 func (resp *Response) SwapBody(body []byte) []byte {
+	if resp.bodyRaw != nil {
+		resp.bufferBodyRaw(0)
+	}
 	bb := resp.bodyBuffer()
 
 	if resp.bodyStream != nil {
@@ -1028,6 +1079,9 @@ func (resp *Response) SwapBody(body []byte) []byte {
 // It is forbidden to use the body passed to SwapBody after
 // the function returns.
 func (req *Request) SwapBody(body []byte) []byte {
+	if req.bodyRaw != nil {
+		req.bufferBodyRaw(0)
+	}
 	bb := req.bodyBuffer()
 
 	if req.bodyStream != nil {
@@ -1077,6 +1131,9 @@ func (req *Request) Body() []byte {
 // It is safe re-using p after the function returns.
 func (req *Request) AppendBody(p []byte) {
 	req.RemoveMultipartFormFiles()
+	if req.bodyRaw != nil {
+		req.bufferBodyRaw(len(p))
+	}
 	req.closeBodyStream()     //nolint:errcheck
 	req.bodyBuffer().Write(p) //nolint:errcheck
 }
@@ -1084,6 +1141,9 @@ func (req *Request) AppendBody(p []byte) {
 // AppendBodyString appends s to request body.
 func (req *Request) AppendBodyString(s string) {
 	req.RemoveMultipartFormFiles()
+	if req.bodyRaw != nil {
+		req.bufferBodyRaw(len(s))
+	}
 	req.closeBodyStream()           //nolint:errcheck
 	req.bodyBuffer().WriteString(s) //nolint:errcheck
 }
@@ -1695,6 +1755,30 @@ func (resp *Response) Reset() {
 	resp.laddr = nil
 	resp.ImmediateHeaderFlush = false
 	resp.StreamBody = false
+	if cb := resp.completionCallback; cb != nil {
+		resp.completionCallback = nil
+		cb()
+	}
+}
+
+// SetCompletionCallback sets a function to call once the response is done
+// with its body, for example to release a buffer passed to SetBodyRaw.
+//
+// The callback is called once, by the next Reset of the response, after the
+// body has been dropped. Reset is called by ReleaseResponse, by the server
+// after it has written the response to the connection, and by methods that
+// replace the whole response, such as RequestCtx.Error. The callback isn't
+// called if the response is never reset, such as the response of a
+// RequestCtx abandoned after TimeoutError. It isn't copied by CopyTo.
+//
+// With RequestCtx.Hijack, the server resets the response only after the
+// hijack handler returns, so a long-running hijack handler keeps the body,
+// such as a buffer passed to SetBodyRaw, alive and delays the callback well
+// after the client has received the response.
+//
+// Setting a callback replaces the previous one. Pass nil to remove it.
+func (resp *Response) SetCompletionCallback(callback func()) {
+	resp.completionCallback = callback
 }
 
 func (resp *Response) resetSkipHeader() {
@@ -2492,6 +2576,12 @@ func (resp *Response) WriteDeflateLevel(w *bufio.Writer, level int) error {
 }
 
 func (resp *Response) brotliBody(level int) {
+	resp.brotliBodyInline(level, false)
+}
+
+// brotliBodyInline is brotliBody, on the calling goroutine under the
+// conditions gzipBodyInline gives.
+func (resp *Response) brotliBodyInline(level int, inline bool) {
 	if len(resp.Header.ContentEncoding()) > 0 {
 		// It looks like the body is already compressed.
 		// Do not compress it again.
@@ -2521,7 +2611,7 @@ func (resp *Response) brotliBody(level int) {
 			return
 		}
 		w := responseBodyPool.Get()
-		w.B = AppendBrotliBytesLevel(w.B, bodyBytes, level)
+		w.B = appendBrotliBytesLevel(w.B, bodyBytes, level, inline)
 
 		// Hack: swap resp.body with w.
 		if resp.body != nil {
@@ -2535,6 +2625,13 @@ func (resp *Response) brotliBody(level int) {
 }
 
 func (resp *Response) gzipBody(level int) {
+	resp.gzipBodyInline(level, false)
+}
+
+// gzipBodyInline is gzipBody, except that with inline set a body that isn't
+// streamed is compressed on the calling goroutine while an inline slot is
+// free.
+func (resp *Response) gzipBodyInline(level int, inline bool) {
 	if len(resp.Header.ContentEncoding()) > 0 {
 		// It looks like the body is already compressed.
 		// Do not compress it again.
@@ -2564,7 +2661,7 @@ func (resp *Response) gzipBody(level int) {
 			return
 		}
 		w := responseBodyPool.Get()
-		w.B = AppendGzipBytesLevel(w.B, bodyBytes, level)
+		w.B = appendGzipBytesLevel(w.B, bodyBytes, level, inline)
 
 		// Hack: swap resp.body with w.
 		if resp.body != nil {
@@ -2578,6 +2675,12 @@ func (resp *Response) gzipBody(level int) {
 }
 
 func (resp *Response) deflateBody(level int) {
+	resp.deflateBodyInline(level, false)
+}
+
+// deflateBodyInline is deflateBody, on the calling goroutine under the
+// conditions gzipBodyInline gives.
+func (resp *Response) deflateBodyInline(level int, inline bool) {
 	if len(resp.Header.ContentEncoding()) > 0 {
 		// It looks like the body is already compressed.
 		// Do not compress it again.
@@ -2607,7 +2710,7 @@ func (resp *Response) deflateBody(level int) {
 			return
 		}
 		w := responseBodyPool.Get()
-		w.B = AppendDeflateBytesLevel(w.B, bodyBytes, level)
+		w.B = appendDeflateBytesLevel(w.B, bodyBytes, level, inline)
 
 		// Hack: swap resp.body with w.
 		if resp.body != nil {
@@ -3181,7 +3284,9 @@ func (req *Request) VisitUserValues(visitor func([]byte, any)) {
 func (req *Request) VisitUserValuesAll(visitor func(any, any)) {
 	for i, n := 0, len(req.userValues.entries); i < n; i++ {
 		kv := &req.userValues.entries[i]
-		visitor(kv.key, kv.value)
+		if _, removed := kv.key.(removedUserDataKey); !removed {
+			visitor(kv.key, kv.value)
+		}
 	}
 }
 

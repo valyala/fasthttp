@@ -26,6 +26,10 @@ type BalancingClient interface {
 //     hybrid technique.
 //   - Dynamically decreases load on unhealthy clients.
 //
+// Clients and HealthCheck must be set before calling any LBClient methods.
+// Calling any method with an empty Clients panics, and setting HealthCheck
+// afterwards does not apply to Clients.
+//
 // It is forbidden copying LBClient instances. Create new instances instead.
 //
 // It is safe calling LBClient methods from concurrently running goroutines.
@@ -112,6 +116,9 @@ func (cc *LBClient) init() {
 // AddClient adds a new client to the balanced clients and
 // returns the new total number of clients.
 func (cc *LBClient) AddClient(c BalancingClient) int {
+	// Load LBClient.Clients first, so they are counted and kept in order.
+	cc.once.Do(cc.init)
+
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	cc.cs = append(cc.cs, &lbClient{
@@ -125,6 +132,10 @@ func (cc *LBClient) AddClient(c BalancingClient) int {
 // If rc returns true, the passed client will be removed.
 // Returns the new total number of clients.
 func (cc *LBClient) RemoveClients(rc func(BalancingClient) bool) int {
+	// Load LBClient.Clients first, otherwise rc doesn't see them and the
+	// first request brings them all back.
+	cc.once.Do(cc.init)
+
 	cc.mu.Lock()
 	// defer so a panic in the user-supplied rc can't leak the lock.
 	defer cc.mu.Unlock()

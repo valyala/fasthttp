@@ -4,6 +4,7 @@ package fasthttpadaptor
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -33,6 +34,8 @@ import (
 //   - Request bodies are fully buffered via ctx.PostBody() before invoking the
 //     adapted handler, even when StreamRequestBody is enabled. As a result,
 //     http.ResponseController.SetReadDeadline cannot control upload read timeouts.
+//   - Hijack after Flush returns http.ErrNotSupported because the server
+//     has already taken over the response stream.
 //
 // So it is advisable using this function only for quick net/http -> fasthttp
 // switching. Then manually convert net/http handlers to fasthttp handlers
@@ -56,6 +59,16 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 //   - Request bodies are fully buffered via ctx.PostBody() before invoking the
 //     adapted handler, even when StreamRequestBody is enabled. As a result,
 //     http.ResponseController.SetReadDeadline cannot control upload read timeouts.
+//   - Hijack after Flush returns http.ErrNotSupported because the server
+//     has already taken over the response stream.
+//
+// The request's Context wraps the RequestCtx rather than being it: a type
+// assertion to *fasthttp.RequestCtx fails, while Value reads the user values
+// set on the RequestCtx, and the RequestCtx itself under RequestCtxKey until
+// Hijack. Deadline, Done and Err are the RequestCtx's.
+// After Hijack, the adapted handler keeps the request's current context values.
+// Ownership of values implementing io.Closer moves to ServeHTTP. They are
+// removed from the fasthttp request and closed when ServeHTTP returns.
 //
 // So it is advisable using this function only for quick net/http -> fasthttp
 // switching. Then manually convert net/http handlers to fasthttp handlers
@@ -72,7 +85,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		w := acquireWriter(ctx)
 		// Serve the net/http handler concurrently so we can react to Flush/Hijack.
 		go func() {
-			req := r.WithContext(ctx)
+			req := r.WithContext(&w.requestContext)
 			defer func() {
 				// Like net/http, remove temporary uploads when ServeHTTP returns.
 				if req.MultipartForm != nil {
@@ -108,6 +121,9 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 				}
 
 				_ = w.Close()
+				if values := w.requestContext.detached; values != nil {
+					values.ResetUserValues()
+				}
 			}()
 
 			h.ServeHTTP(w, req)
@@ -346,12 +362,63 @@ const (
 	modeAborted
 )
 
+// RequestCtxKey is a context key. It can be used in net/http handlers adapted
+// by NewFastHTTPHandler with Context.Value to access the *fasthttp.RequestCtx
+// the request is served on, until the request is hijacked. The server may
+// reuse the RequestCtx from then on, so Value returns nil instead.
+var RequestCtxKey = &contextKey{"fasthttp-request-ctx"}
+
+// contextKey is a value for use with context.WithValue. It's used as
+// a pointer so it fits in an interface{} without allocation.
+type contextKey struct {
+	name string
+}
+
+func (k *contextKey) String() string { return "fasthttpadaptor context value " + k.name }
+
+// Keep contexts derived before Hijack pointing at the same set of values.
+type handlerContext struct {
+	context.Context //nolint:containedctx // Delegate deadlines and cancellation while overriding Value.
+
+	mu       sync.RWMutex
+	detached *fasthttp.RequestCtx
+}
+
+func (c *handlerContext) Value(key any) any {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.detached != nil {
+		return c.detached.Value(key)
+	}
+	if key == RequestCtxKey {
+		// The RequestCtx the writer was acquired with.
+		return c.Context
+	}
+	return c.Context.Value(key)
+}
+
+func (c *handlerContext) detach(ctx *fasthttp.RequestCtx) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	values := new(fasthttp.RequestCtx)
+	ctx.VisitUserValuesAll(values.SetUserValue)
+	// Remove from the original only after visiting it: removal reorders entries.
+	values.VisitUserValuesAll(func(key, value any) {
+		if _, ok := value.(io.Closer); ok {
+			ctx.RemoveUserValue(key)
+		}
+	})
+	c.detached = values
+}
+
 // Writer implements http.ResponseWriter + http.Flusher + http.Hijacker +
 // SetReadDeadline/SetWriteDeadline (for http.ResponseController) for the adaptor.
 type writer struct {
-	ctx        *fasthttp.RequestCtx
-	h          http.Header
-	statusCode atomic.Int64
+	requestContext handlerContext
+	ctx            *fasthttp.RequestCtx
+	h              http.Header
+	statusCode     atomic.Int64
 
 	mu           sync.Mutex
 	responseBody []byte
@@ -378,10 +445,11 @@ type writer struct {
 
 func acquireWriter(ctx *fasthttp.RequestCtx) *writer {
 	return &writer{
-		ctx:         ctx,
-		h:           make(http.Header),
-		modeCh:      make(chan int, 1),
-		streamReady: make(chan struct{}),
+		requestContext: handlerContext{Context: ctx},
+		ctx:            ctx,
+		h:              make(http.Header),
+		modeCh:         make(chan int, 1),
+		streamReady:    make(chan struct{}),
 	}
 }
 
@@ -491,6 +559,11 @@ func (c *wrappedConn) Close() (err error) {
 }
 
 func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	// After Flush the server may already be writing the response or
+	// recycling the RequestCtx. Leave the stream and the context alone.
+	if w.pw != nil {
+		return nil, nil, http.ErrNotSupported
+	}
 	if !w.hijacked.CompareAndSwap(false, true) {
 		return nil, nil, http.ErrHijacked
 	}
@@ -515,6 +588,7 @@ func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		}
 	}
 
+	w.requestContext.detach(w.ctx)
 	select {
 	case w.modeCh <- modeHijacked:
 	default:
@@ -732,7 +806,11 @@ func (w *writer) SetReadDeadline(deadline time.Time) error {
 	if w.ctx == nil {
 		return fasthttp.ErrNilConnection
 	}
-	return w.ctx.SetReadDeadline(deadline)
+	err := w.ctx.SetReadDeadline(deadline)
+	if err == fasthttp.ErrNilConnection {
+		return http.ErrNotSupported
+	}
+	return err
 }
 
 // SetWriteDeadline sets the write deadline on the underlying connection.
@@ -743,5 +821,9 @@ func (w *writer) SetWriteDeadline(deadline time.Time) error {
 	if w.ctx == nil {
 		return fasthttp.ErrNilConnection
 	}
-	return w.ctx.SetWriteDeadline(deadline)
+	err := w.ctx.SetWriteDeadline(deadline)
+	if err == fasthttp.ErrNilConnection {
+		return http.ErrNotSupported
+	}
+	return err
 }

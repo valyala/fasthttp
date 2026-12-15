@@ -120,3 +120,58 @@ func TestLBClientRemoveClientsCallbackPanic(t *testing.T) {
 		t.Fatalf("unexpected error after panicking RemoveClients: %v", err)
 	}
 }
+
+// AddClient and RemoveClients must see LBClient.Clients even when they are
+// called before the first request, which is when these clients are loaded.
+func TestLBClientAddRemoveBeforeFirstRequest(t *testing.T) {
+	t.Parallel()
+
+	t.Run("RemoveClients", func(t *testing.T) {
+		t.Parallel()
+
+		var req Request
+		var resp Response
+		removed := &mockBalancingClient{err: errors.New("request sent to the removed client")}
+		healthCheckCalls := 0
+		lbc := &LBClient{
+			Clients: []BalancingClient{removed, &mockBalancingClient{}},
+			HealthCheck: func(hcReq *Request, hcResp *Response, err error) bool {
+				healthCheckCalls++
+				if hcReq != &req || hcResp != &resp || err != nil {
+					t.Errorf("unexpected HealthCheck args: req=%p resp=%p err=%v", hcReq, hcResp, err)
+				}
+				return err == nil
+			},
+		}
+
+		if n := lbc.RemoveClients(func(c BalancingClient) bool { return c == removed }); n != 1 {
+			t.Errorf("unexpected client count after removal: %d. Expecting 1", n)
+		}
+
+		if err := lbc.DoDeadline(&req, &resp, time.Now().Add(time.Second)); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if healthCheckCalls != 1 {
+			t.Fatalf("unexpected HealthCheck call count: %d. Expecting 1", healthCheckCalls)
+		}
+	})
+
+	t.Run("AddClient", func(t *testing.T) {
+		t.Parallel()
+
+		lbc := &LBClient{Clients: []BalancingClient{&mockBalancingClient{}}}
+
+		if n := lbc.AddClient(&mockBalancingClient{}); n != 2 {
+			t.Errorf("unexpected client count after adding: %d. Expecting 2", n)
+		}
+		if n := lbc.RemoveClients(func(BalancingClient) bool { return true }); n != 0 {
+			t.Errorf("unexpected client count after removal: %d. Expecting 0", n)
+		}
+
+		var req Request
+		var resp Response
+		if err := lbc.DoDeadline(&req, &resp, time.Now().Add(time.Second)); !errors.Is(err, ErrNoAvailableClients) {
+			t.Fatalf("unexpected error: %v. Expecting %v", err, ErrNoAvailableClients)
+		}
+	})
+}

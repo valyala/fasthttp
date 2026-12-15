@@ -19,8 +19,11 @@ import (
 // The caller must clean up any previous multipart form files before reusing r.
 // forServer should be set to true when the http.Request is going to be passed to a http.Handler.
 //
-// The http.Request must not be used after the fasthttp handler has returned!
-// Memory in use by the http.Request will be reused after your handler has returned!
+// Request strings are copied so net/http can retain them after the handler
+// returns, for example in the HTTP/2 header compression table. Retaining one
+// string may keep the other request strings alive too.
+//
+// r.Body still refers to ctx and must not be read after the handler returns.
 //
 // Note: ConvertRequest consumes the full request body via ctx.PostBody(),
 // buffering it into r.Body even when StreamRequestBody is enabled. As a result,
@@ -28,11 +31,27 @@ import (
 // control the upload timeout for the incoming request body.
 func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) error {
 	body := ctx.PostBody()
-	strRequestURI := b2s(ctx.RequestURI())
+	// Share one allocation for the strings that would otherwise refer to
+	// buffers reused by ctx on the next request.
+	uri := ctx.RequestURI()
+	n := len(uri) + len(ctx.Method()) + len(ctx.Request.Header.Protocol()) + len(ctx.Request.Header.Host())
+	for k, v := range ctx.Request.Header.All() {
+		n += len(k) + len(v)
+	}
+	var buf strings.Builder
+	buf.Grow(n)
+	copyString := func(b []byte) string {
+		start := buf.Len()
+		buf.Write(b)
+		return buf.String()[start:]
+	}
+
+	strRequestURI := copyString(uri)
 
 	// A raw fragment ends the path or query in fasthttp. ParseRequestURI
 	// would treat it as part of the resource passed to the handler.
 	target, _, _ := strings.Cut(strRequestURI, "#")
+	authorityForm := false
 	switch {
 	case strings.HasPrefix(target, "//") && len(ctx.Request.Header.Host()) == 0:
 		// Without a Host header fasthttp resolves a network-path reference.
@@ -43,6 +62,11 @@ func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) e
 		path, _, _ := strings.Cut(target, "?")
 		if strings.Contains(path, "/") {
 			target = "/" + target
+		} else {
+			// An authority-form target ("example.com:443") is not a URL.
+			// Like net/http, parse it as the authority of one.
+			authorityForm = true
+			target = "http://" + target
 		}
 	}
 
@@ -50,14 +74,17 @@ func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) e
 	if err != nil {
 		return err
 	}
+	if authorityForm {
+		rURL.Scheme = ""
+	}
 
 	// Reuse the header map and transfer encoding storage, but discard parsed
 	// forms, routing state and other data from the previous request.
 	fresh := http.Request{Header: r.Header, TransferEncoding: r.TransferEncoding[:0]}
 	*r = *fresh.WithContext(r.Context())
-	r.Method = b2s(ctx.Method())
+	r.Method = copyString(ctx.Method())
 	// net/http spells the HTTP/2 version "HTTP/2.0", and its minor version is 0.
-	switch r.Proto = b2s(ctx.Request.Header.Protocol()); r.Proto {
+	switch r.Proto = copyString(ctx.Request.Header.Protocol()); r.Proto {
 	case "HTTP/1.1":
 		r.ProtoMajor, r.ProtoMinor = 1, 1
 	case "HTTP/1.0":
@@ -71,8 +98,14 @@ func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) e
 		}
 	}
 	r.ContentLength = int64(len(body))
+	r.Close = ctx.Request.ConnectionClose()
 	r.RemoteAddr = ctx.RemoteAddr().String()
-	r.Host = b2s(ctx.Host())
+	if authorityForm && rURL.Host != "" {
+		// Like net/http, take the host of a CONNECT tunnel from its target.
+		r.Host = rURL.Host
+	} else {
+		r.Host = copyString(ctx.Host())
+	}
 	r.TLS = ctx.TLSConnectionState()
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.URL = rURL
@@ -90,8 +123,8 @@ func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) e
 	}
 
 	for k, v := range ctx.Request.Header.All() {
-		sk := b2s(k)
-		sv := b2s(v)
+		sk := copyString(k)
+		sv := copyString(v)
 
 		switch sk {
 		case "Transfer-Encoding":
@@ -99,9 +132,6 @@ func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) e
 		case fasthttp.HeaderTrailer:
 			// The announcement lives in r.Trailer, not in the header map.
 		default:
-			if sk == fasthttp.HeaderCookie {
-				sv = strings.Clone(sv)
-			}
 			r.Header.Add(sk, sv)
 		}
 	}

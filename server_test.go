@@ -462,6 +462,34 @@ func TestRequestCtxString(t *testing.T) {
 	}
 }
 
+func TestServerBodyTooLargeStatus(t *testing.T) {
+	t.Parallel()
+
+	for name, req := range map[string]string{
+		"content-length": "POST / HTTP/1.1\r\nHost: a.com\r\nContent-Length: 11\r\n\r\nhello world",
+		"chunked":        "POST / HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\nb\r\nhello world\r\n0\r\n\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			s := &Server{
+				Handler: func(ctx *RequestCtx) {
+					t.Error("handler must not be called")
+				},
+				MaxRequestBodySize: 5,
+			}
+
+			rw := &readWriter{}
+			rw.r.WriteString(req)
+			if err := s.ServeConn(rw); !errors.Is(err, ErrBodyTooLarge) {
+				t.Fatalf("ServeConn error = %v; want %v", err, ErrBodyTooLarge)
+			}
+
+			verifyResponse(t, bufio.NewReader(&rw.w), StatusRequestEntityTooLarge, string(defaultContentType), "Request Entity Too Large")
+		})
+	}
+}
+
 func TestServerErrSmallBuffer(t *testing.T) {
 	t.Parallel()
 
@@ -3796,6 +3824,36 @@ func TestServerExpect100Continue(t *testing.T) {
 	}
 }
 
+func TestServerExpect100ContinueBodyTooLarge(t *testing.T) {
+	t.Parallel()
+
+	s := &Server{
+		Handler: func(ctx *RequestCtx) {
+			t.Errorf("unexpected handler call")
+		},
+		MaxRequestBodySize: 4,
+	}
+
+	rw := &readWriter{}
+	rw.r.WriteString("POST /foo HTTP/1.1\r\nHost: gle.com\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+
+	if err := s.ServeConn(rw); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("unexpected error from serveConn: %v. Expecting %v", err, ErrBodyTooLarge)
+	}
+
+	// Response.Read skips 1xx responses, so check the first header directly.
+	var h ResponseHeader
+	if err := h.Read(bufio.NewReader(&rw.w)); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if h.StatusCode() == StatusContinue {
+		t.Fatalf("unexpected 100 Continue for a body over MaxRequestBodySize")
+	}
+	if !h.ConnectionClose() {
+		t.Fatalf("expecting Connection: close")
+	}
+}
+
 func TestServerExpect100ContinueHTTP10(t *testing.T) {
 	t.Parallel()
 
@@ -5635,6 +5693,43 @@ func TestRequestCtxNoHijackNoResponse(t *testing.T) {
 	resp.Read(bf) //nolint:errcheck
 	if got := string(resp.Body()); got != "test" {
 		t.Errorf(`expected "test", got %q`, got)
+	}
+}
+
+// UnsafeConn returns a hijacked connection's connection as the server holds
+// it, and UnsafeRawConn the same without the server's wrapper for
+// MaxConnsPerIP, which is the only one it skips.
+func TestHijackConnUnsafeConn(t *testing.T) {
+	t.Parallel()
+
+	inner, peer := net.Pipe()
+	defer inner.Close()
+	defer peer.Close()
+	tlsInner := tls.Server(inner, &tls.Config{})
+	callers := &fakeIPConn{Conn: inner}
+	s := &Server{}
+	wrap := func(c net.Conn) net.Conn {
+		return newPerIPConn(c, perIPKey{}, &s.perIPConnCounter)
+	}
+	for _, tt := range []struct {
+		name string
+		c    net.Conn
+		raw  net.Conn
+	}{
+		{name: "plain", c: inner, raw: inner},
+		{name: "TLS", c: tlsInner, raw: tlsInner},
+		{name: "caller's wrapper", c: callers, raw: callers},
+		{name: "counted", c: wrap(inner), raw: inner},
+		{name: "counted TLS", c: wrap(tlsInner), raw: tlsInner},
+		{name: "counted caller's wrapper", c: wrap(callers), raw: callers},
+	} {
+		hjc := &hijackConn{Conn: tt.c, s: s}
+		if got := hjc.UnsafeConn(); got != tt.c {
+			t.Errorf("%s: UnsafeConn returned %T, want %T", tt.name, got, tt.c)
+		}
+		if got := hjc.UnsafeRawConn(); got != tt.raw {
+			t.Errorf("%s: UnsafeRawConn returned %T, want %T", tt.name, got, tt.raw)
+		}
 	}
 }
 
@@ -9813,6 +9908,17 @@ func TestRequestCtxDeadlines(t *testing.T) {
 	}
 	if err := ctx.SetWriteDeadline(d); !errors.Is(err, ErrNilConnection) {
 		t.Fatalf("expected ErrNilConnection, got %v", err)
+	}
+
+	ctx.Init(&Request{}, nil, nil)
+	if err := ctx.Conn().SetDeadline(d); !errors.Is(err, ErrNilConnection) {
+		t.Fatalf("SetDeadline after Init: got %v, want ErrNilConnection", err)
+	}
+	if err := ctx.SetReadDeadline(d); !errors.Is(err, ErrNilConnection) {
+		t.Fatalf("SetReadDeadline after Init: got %v, want ErrNilConnection", err)
+	}
+	if err := ctx.SetWriteDeadline(d); !errors.Is(err, ErrNilConnection) {
+		t.Fatalf("SetWriteDeadline after Init: got %v, want ErrNilConnection", err)
 	}
 
 	// When connection is present
