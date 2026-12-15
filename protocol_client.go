@@ -1,6 +1,7 @@
 package fasthttp
 
 import (
+	"bytes"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -263,6 +264,17 @@ type ProtocolClientConn struct {
 // Conn returns the physical connection.
 func (c *ProtocolClientConn) Conn() net.Conn {
 	return c.conn
+}
+
+// SetResponseProtocol records in h the protocol its response was received
+// over, as the HTTP/1 response parser records the version it reads: Protocol
+// returns the name, and IsHTTP11 reports whether it is HTTP/1.1.
+// ResponseHeader.SetProtocol sets the name alone. An HTTP/1 serialization of
+// the response is written as HTTP/1.1 all the same. Like ParseTrailer, this
+// reads no connection state.
+func (c *ProtocolClientConn) SetResponseProtocol(h *ResponseHeader, protocol []byte) {
+	h.SetProtocol(protocol)
+	h.noHTTP11 = !bytes.Equal(protocol, strHTTP11)
 }
 
 // ParseTrailer records the names of a received Trailer field as the HTTP/1

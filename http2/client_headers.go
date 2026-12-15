@@ -69,7 +69,7 @@ func populateResponse(
 	// HTTP/2 has no reason phrase; the standard text stands in for the one
 	// an HTTP/1 response carries.
 	resp.Header.SetStatusMessage(statusMessageBytes(statusCode))
-	resp.Header.SetProtocol([]byte(protocolName))
+	lease.SetResponseProtocol(&resp.Header, []byte(protocolName))
 	return contentLength, nil
 }
 

@@ -3935,7 +3935,8 @@ func TestServerRelaysTrailersOfMultiplexedResponseByClientVersion(t *testing.T) 
 			t.Parallel()
 			s := &Server{Handler: func(ctx *RequestCtx) {
 				// As a response an HTTP/2 client filled in arrives.
-				ctx.Response.Header.SetProtocol([]byte("HTTP/2"))
+				var upstream ProtocolClientConn
+				upstream.SetResponseProtocol(&ctx.Response.Header, []byte("HTTP/2"))
 				_ = ctx.Response.Header.AddTrailer("X-Sum")
 				ctx.Response.Header.Set("X-Sum", "abc")
 				if streamed {

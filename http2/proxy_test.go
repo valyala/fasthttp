@@ -227,3 +227,30 @@ func TestMessageReceivedWithTrailersIsWrittenWithThemAsHTTP1(t *testing.T) {
 		})
 	}
 }
+
+// A response received over HTTP/2 says so by both of its accessors, as a
+// request the server received does.
+func TestClientResponseReportsItsProtocol(t *testing.T) {
+	type version struct {
+		protocol string
+		isHTTP11 bool
+	}
+	requests := make(chan version, 1)
+	testServer := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		requests <- version{string(ctx.Request.Header.Protocol()), ctx.Request.Header.IsHTTP11()}
+		ctx.SetBodyString("ok")
+	}}, ServerConfig{})
+	client := newPriorKnowledgeHostClient(t, testServer.listener.Addr().String())
+	var req fasthttp.Request
+	var resp fasthttp.Response
+	req.SetRequestURI(testServer.URL("/"))
+	if err := client.DoTimeout(&req, &resp, 3*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-requests; got != (version{protocol: "HTTP/2"}) {
+		t.Errorf("the request has Protocol() = %q with IsHTTP11() = %v, want HTTP/2 and false", got.protocol, got.isHTTP11)
+	}
+	if got := string(resp.Header.Protocol()); got != "HTTP/2" || resp.Header.IsHTTP11() {
+		t.Errorf("the response has Protocol() = %q with IsHTTP11() = %v, want HTTP/2 and false", got, resp.Header.IsHTTP11())
+	}
+}

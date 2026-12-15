@@ -933,3 +933,28 @@ func TestProtocolDialSharesTheRequestTimeAmongAddrs(t *testing.T) {
 		})
 	}
 }
+
+// SetResponseProtocol records the protocol a response was received over as
+// the parser records the version it reads: the name, and whether it is
+// HTTP/1.1. The response is written as HTTP/1.1 whichever it was.
+func TestProtocolClientConnSetResponseProtocol(t *testing.T) {
+	t.Parallel()
+	var conn ProtocolClientConn
+	var h ResponseHeader
+	conn.SetResponseProtocol(&h, []byte("HTTP/2"))
+	if got := string(h.Protocol()); got != "HTTP/2" || h.IsHTTP11() {
+		t.Fatalf("Protocol() = %q with IsHTTP11() = %v, want HTTP/2 and false", got, h.IsHTTP11())
+	}
+	if got := h.String(); !strings.HasPrefix(got, "HTTP/1.1 200 OK\r\n") {
+		t.Fatalf("the header is written as %q, want an HTTP/1.1 status line", got)
+	}
+	var copied ResponseHeader
+	h.CopyTo(&copied)
+	if got := string(copied.Protocol()); got != "HTTP/2" || copied.IsHTTP11() {
+		t.Fatalf("a copy has Protocol() = %q with IsHTTP11() = %v, want HTTP/2 and false", got, copied.IsHTTP11())
+	}
+	conn.SetResponseProtocol(&h, []byte("HTTP/1.1"))
+	if got := string(h.Protocol()); got != "HTTP/1.1" || !h.IsHTTP11() {
+		t.Fatalf("Protocol() = %q with IsHTTP11() = %v, want HTTP/1.1 and true", got, h.IsHTTP11())
+	}
+}
