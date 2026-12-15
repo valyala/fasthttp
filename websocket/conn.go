@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math/bits"
 	"net"
@@ -36,10 +37,11 @@ const (
 )
 
 var (
-	errBadMessageType = errors.New("websocket: invalid message type")
-	errBadCloseCode   = errors.New("websocket: invalid close code or reason")
-	errWriterClosed   = errors.New("websocket: writer is closed")
-	errReaderStale    = errors.New("websocket: reader invalidated by a later Read or Reader")
+	errBadMessageType   = errors.New("websocket: invalid message type")
+	errBadCloseCode     = errors.New("websocket: invalid close code or reason")
+	errWriterClosed     = errors.New("websocket: writer is closed")
+	errReaderStale      = errors.New("websocket: reader invalidated by a later Read or Reader")
+	errCallbackPanicked = fmt.Errorf("websocket: a ping or pong callback panicked or exited: %w", net.ErrClosed)
 
 	aLongTimeAgo = time.Unix(1, 0)
 )
@@ -87,6 +89,8 @@ func putBuf(b *buffer) {
 }
 
 type connConfig struct {
+	onPing         func(ctx context.Context, payload []byte)
+	onPong         func(ctx context.Context, payload []byte)
 	maxMessageSize int
 	readTimeout    time.Duration
 	writeTimeout   time.Duration
@@ -368,18 +372,24 @@ func (c *Conn) CloseRead(ctx context.Context) {
 // readUntilClose handles control frames until the connection ends, discarding
 // or refusing data messages, and closes the connection with the result.
 func (c *Conn) readUntilClose(ctx context.Context, discard bool) {
-	err := c.acquire(ctx, c.readMu, time.Time{})
-	if err == nil {
-		err = c.startRead(ctx, time.Time{})
-		for err == nil {
-			if _, err = c.beginMessage(ctx); err == nil && !discard {
-				err = c.fail(ctx, StatusPolicyViolation, "unexpected data message")
-			}
-		}
-		c.rdWatch.end()
-		c.readMu.release()
+	_ = c.fatal(ctx, c.readUntilError(ctx, discard))
+}
+
+// readUntilError is the loop of readUntilClose. Its releases are deferred as in
+// Read, so that a callback panicking in Close leaves shutdown nothing to wait for.
+func (c *Conn) readUntilError(ctx context.Context, discard bool) error {
+	if err := c.acquire(ctx, c.readMu, time.Time{}); err != nil {
+		return err
 	}
-	_ = c.fatal(ctx, err)
+	defer c.readMu.release()
+	err := c.startRead(ctx, time.Time{})
+	defer c.rdWatch.end()
+	for err == nil {
+		if _, err = c.beginMessage(ctx); err == nil && !discard {
+			err = c.fail(ctx, StatusPolicyViolation, "unexpected data message")
+		}
+	}
+	return err
 }
 
 // Ping sends a ping and waits for the matching pong. Pongs are only seen while

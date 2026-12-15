@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -765,5 +766,62 @@ func TestDeflateResponseSyntax(t *testing.T) {
 			}
 			_ = c.CloseNow()
 		}
+	}
+}
+
+// Control frames between the fragments of a compressed message reach the
+// callback with the context of the call that reads them: Read, Reader, or a
+// later Read discarding the message.
+func TestDeflateControlCallbacks(t *testing.T) {
+	type ctxKey struct{}
+	var calls []string
+	c, peer := newRawServer(t, connConfig{deflate: newDeflateConfig(true, true, 0, 0), onPing: func(ctx context.Context, p []byte) {
+		name, _ := ctx.Value(ctxKey{}).(string)
+		calls = append(calls, string(p)+" in "+name)
+	}})
+	callCtx := func(name string) context.Context { return context.WithValue(t.Context(), ctxKey{}, name) }
+	def := newTestDeflater()
+	fragmented := func(op byte, msg []byte, ping string) []byte {
+		z := def.message(t, msg)
+		return bytes.Join([][]byte{frame(op|rsv1, false, z[:len(z)/2]), frame(opPing, true, []byte(ping)), frame(opContinuation, true, z[len(z)/2:])}, nil)
+	}
+	expectPong := func(want string) {
+		t.Helper()
+		if h, p := peer.recv(); h != 0x80|opPong || string(p) != want {
+			t.Fatalf("got frame %#x %q, want pong %q", h, p, want)
+		}
+	}
+	text := []byte(strings.Repeat("compressed ", 500))
+	peer.send(fragmented(opText, text, "read"))
+	if _, p, err := c.Read(callCtx("Read")); err != nil || !bytes.Equal(p, text) {
+		t.Fatalf("read: %d bytes, %v", len(p), err)
+	}
+	expectPong("read")
+	peer.send(fragmented(opBinary, text, "reader"))
+	_, r, err := c.Reader(callCtx("Reader"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(r); err != nil || !bytes.Equal(got, text) {
+		t.Fatalf("stream: %d bytes, %v", len(got), err)
+	}
+	expectPong("reader")
+	// Incompressible data keeps the ping past what the inflater reads ahead for the first byte.
+	incompressible := make([]byte, 256<<10)
+	noise(incompressible)
+	peer.send(fragmented(opBinary, incompressible, "discarded"), frame(opText|rsv1, true, def.message(t, []byte("next"))))
+	if _, r, err = c.Reader(callCtx("abandoned Reader")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, p, err := c.Read(callCtx("next Read")); err != nil || string(p) != "next" {
+		t.Fatalf("read after abandoned reader: %q %v", p, err)
+	}
+	expectPong("discarded")
+	want := []string{"read in Read", "reader in Reader", "discarded in next Read"}
+	if !slices.Equal(calls, want) {
+		t.Fatalf("callbacks: %q, want %q", calls, want)
 	}
 }

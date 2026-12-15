@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"os"
 	"time"
 	"unicode/utf8"
 )
@@ -372,10 +373,16 @@ func (c *Conn) nextFrame(ctx context.Context) error {
 			}
 			switch op {
 			case opPing:
+				if err := c.notify(ctx, c.cfg.onPing, p); err != nil {
+					return err
+				}
 				if err := c.reply(ctx, opPong, p); err != nil {
 					return err
 				}
 			case opPong:
+				if err := c.notify(ctx, c.cfg.onPong, p); err != nil {
+					return err
+				}
 				c.gotPong(p)
 			default:
 				return c.handleClose(ctx, p)
@@ -384,6 +391,31 @@ func (c *Conn) nextFrame(ctx context.Context) error {
 			return c.fail(ctx, StatusProtocolError, "reserved opcode")
 		}
 	}
+}
+
+// notify passes a control frame's payload to f, if set. A panic or Goexit in f
+// closes the connection, since the read it left cannot resume. Once f returns, the read
+// stops if f closed the connection or outlasted the read's context or
+// deadline, as the transport would have stopped it.
+func (c *Conn) notify(ctx context.Context, f func(context.Context, []byte), p []byte) error {
+	if f == nil {
+		return nil
+	}
+	returned := false
+	defer func() {
+		if !returned {
+			c.closeWith(errCallbackPanicked)
+		}
+	}()
+	f(ctx, p)
+	returned = true
+	if err := c.waitErr(ctx); err != nil {
+		return err
+	}
+	if d := c.rd.deadline; !d.IsZero() && !time.Now().Before(d) {
+		return os.ErrDeadlineExceeded
+	}
+	return nil
 }
 
 // readFrameInto reads len(p) bytes of the current frame's payload.

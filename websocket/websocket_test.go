@@ -148,6 +148,17 @@ func readErr(t *testing.T, c *Conn) error {
 	return err
 }
 
+// receive returns the next value from ch, failing the test after five seconds.
+func receive[T any](t *testing.T, ch <-chan T, what string) (v T) {
+	t.Helper()
+	select {
+	case v = <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no %s within five seconds", what)
+	}
+	return v
+}
+
 func tcpPair(t *testing.T) (srv, cli net.Conn) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
