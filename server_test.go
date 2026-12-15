@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net"
 	"os"
+	"os/exec"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -5838,6 +5839,147 @@ func (cv *slowCloserValue) Close() error {
 	<-cv.unblock
 	(*cv.closeCalls)++
 	return nil
+}
+
+// countingCloser is a user value the server closes with its request.
+type countingCloser struct{ closes *atomic.Int32 }
+
+func (c countingCloser) Close() error {
+	c.closes.Add(1)
+	return nil
+}
+
+// panicOnCloseReader is a body stream whose Close panics.
+type panicOnCloseReader struct{ io.Reader }
+
+func (panicOnCloseReader) Close() error { panic("close boom") }
+
+// A body stream's Close that panics while its response is written fails that
+// response, with ErrBodyStreamWritePanic. The response of a handler that
+// timed out is never written, and its body stream is closed when the handler
+// is done with its context: a panic there is recovered and logged as well,
+// and the rest of what the context holds is still released. The request is
+// served in a child process, which a panic nothing recovers ends.
+func TestServerTimeoutHandlerCleanupRecoversClosePanic(t *testing.T) {
+	const child = "FASTHTTP_TEST_TIMEOUT_CLEANUP_CHILD"
+	if os.Getenv(child) != "1" {
+		t.Parallel()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=30s")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("in a child process: %v\n%s", err, output)
+		}
+		return
+	}
+	logger := &testLogger{}
+	release := make(chan struct{})
+	var closes atomic.Int32
+	s := Server{Logger: logger, Concurrency: 2}
+	s.Handler = TimeoutHandler(func(ctx *RequestCtx) {
+		ctx.SetUserValue("closer", countingCloser{closes: &closes})
+		ctx.SetBodyStream(panicOnCloseReader{strings.NewReader("late")}, -1)
+		<-release
+	}, time.Millisecond, "timeout")
+	rw := &readWriter{}
+	rw.r.WriteString("GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n")
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatal(err)
+	}
+	verifyResponse(t, bufio.NewReader(&rw.w), StatusRequestTimeout, string(defaultContentType), "timeout")
+	close(release)
+	logged := func() int {
+		logger.lock.Lock()
+		defer logger.lock.Unlock()
+		return strings.Count(logger.out, "panic while writing body stream: close boom")
+	}
+	for deadline := time.Now().Add(testTimeout(5 * time.Second)); logged() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the panic of the body stream's Close wasn't logged")
+		}
+	}
+	if logged() != 1 || closes.Load() != 1 {
+		t.Fatalf("the panic was logged %d times and %d user values were closed, want one of each", logged(), closes.Load())
+	}
+}
+
+// stalledBody is a body stream whose second Read waits to be released and
+// then ends, or panics with what panics says. It counts its Closes.
+type stalledBody struct {
+	reading chan struct{}
+	release chan struct{}
+	panics  string
+	closes  atomic.Int32
+	read    bool
+}
+
+func newStalledBody(panics string) *stalledBody {
+	return &stalledBody{reading: make(chan struct{}), release: make(chan struct{}), panics: panics}
+}
+
+func (b *stalledBody) Read(p []byte) (int, error) {
+	if !b.read {
+		b.read = true
+		return copy(p, "a chunk for the compressor"), nil
+	}
+	close(b.reading)
+	<-b.release
+	if b.panics != "" {
+		panic(b.panics)
+	}
+	return 0, io.EOF
+}
+
+func (b *stalledBody) Close() error {
+	b.closes.Add(1)
+	return nil
+}
+
+// What a timed-out handler's context holds is released when nothing reads
+// its response any more. A handler that read from its compressed response
+// started the compressor, which reads the handler's body stream on a
+// goroutine of its own, and that stream may use what the request's user
+// values hold: they are closed after the compressor has returned.
+func TestServerTimeoutHandlerCleanupWaitsForCompressor(t *testing.T) {
+	t.Parallel()
+
+	body := newStalledBody("")
+	finishBody := sync.OnceFunc(func() { close(body.release) })
+	defer finishBody()
+	release := make(chan struct{})
+	var closes atomic.Int32
+	s := Server{Concurrency: 2}
+	s.Handler = TimeoutHandler(func(ctx *RequestCtx) {
+		ctx.SetUserValue("resource", countingCloser{closes: &closes})
+		ctx.SetContentType("text/plain")
+		ctx.SetBodyStream(body, -1)
+		ctx.Response.gzipBody(CompressDefaultCompression)
+		// Compression starts with the first read.
+		_, _ = ctx.Response.BodyStream().Read(nil)
+		<-release
+	}, time.Millisecond, "timeout")
+	rw := &readWriter{}
+	rw.r.WriteString("GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n")
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatal(err)
+	}
+	verifyResponse(t, bufio.NewReader(&rw.w), StatusRequestTimeout, string(defaultContentType), "timeout")
+	select {
+	case <-body.reading:
+	case <-time.After(testTimeout(5 * time.Second)):
+		t.Fatal("the compressor isn't reading the body stream")
+	}
+	close(release)
+	// The handler is back: the cleanup runs, up to the compressor.
+	time.Sleep(50 * time.Millisecond)
+	if closes.Load() != 0 {
+		t.Fatal("a user value was closed with the compressor in a Read of the body stream")
+	}
+	finishBody()
+	for deadline := time.Now().Add(testTimeout(5 * time.Second)); closes.Load() != 1; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d user values were closed after the compressor returned, want 1", closes.Load())
+		}
+	}
 }
 
 func TestTimeoutHandlerSuccess(t *testing.T) {

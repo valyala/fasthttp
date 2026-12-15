@@ -1962,10 +1962,53 @@ func (ctx *RequestCtx) dropTimeoutHandlerRef() bool {
 	return ctx.timeoutHandlers.Add(-1) == -1 && !ctx.timeoutRetained.Load()
 }
 
+// releaseTimeoutResources releases what the context of a handler that timed
+// out holds, once nothing uses it. Its response is never written.
 func (ctx *RequestCtx) releaseTimeoutResources() {
+	// A handler that read from its compressed response started the
+	// compressor, which reads the handler's body stream on a goroutine of
+	// its own. It is done with that stream first: the stream is code that
+	// may use what is released below.
+	if done := startedCompressor(ctx.Response.bodyStream); done != nil {
+		ctx.closeUnsentResponseBody()
+		<-done
+	}
 	ctx.Request.ResetUserValues()
 	ctx.Request.RemoveMultipartFormFiles()
 	_ = ctx.Request.CloseBodyStream()
+	ctx.closeUnsentResponseBody()
+}
+
+// startedCompressor returns the channel that is closed when bodyStream's
+// compressor has returned, if bodyStream is a compressed body whose
+// compressor was started, by a first Read of the compressed body.
+func startedCompressor(bodyStream io.Reader) <-chan struct{} {
+	switch bodyStream := bodyStream.(type) {
+	case *compressedBodyStream:
+		if bodyStream.r != nil {
+			return bodyStream.done
+		}
+	case *boundedCompressedBodyStream:
+		if bodyStream.r != nil {
+			return bodyStream.done
+		}
+	}
+	return nil
+}
+
+// closeUnsentResponseBody closes the body stream of a response that is never
+// written. A panic of its Close is the stream's failure, as it is while a
+// response is written: recovered, logged as *ErrBodyStreamWritePanic, and not
+// tried again.
+func (ctx *RequestCtx) closeUnsentResponseBody() {
+	defer func() {
+		if r := recover(); r != nil {
+			ctx.Response.bodyStream = nil
+			ctx.s.logger().Printf("error when releasing the response of a timed out handler: %v", &ErrBodyStreamWritePanic{
+				error: fmt.Errorf("panic while writing body stream: %+v", r),
+			})
+		}
+	}()
 	_ = ctx.Response.CloseBodyStream()
 }
 
