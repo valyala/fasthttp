@@ -459,3 +459,48 @@ func TestHeaderListLimitCountsTheAuthoritySent(t *testing.T) {
 		t.Fatalf("wire header list fits exactly in %d bytes; rejected for bytes not sent: %v", size, err)
 	}
 }
+
+// The hints of a 103 are the Link fields of the header section. A Link that
+// is announced as a trailer and filed there goes out with the trailers, after
+// the response, and not ahead of it.
+func TestEarlyHintsCarryTheHeaderSectionsLinks(t *testing.T) {
+	const late = "</late.css>; rel=preload"
+	report := make(chan error, 1)
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		header := &ctx.Response.Header
+		if err := header.AddTrailer("Link"); err != nil {
+			report <- err
+			return
+		}
+		header.Set("Link", late)
+		report <- ctx.EarlyHints()
+		ctx.SetBodyString("ok")
+	}}
+	host := newTestServer(t, server, ServerConfig{})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	peer.request(1, "/", true)
+	var earlyLink, finalLink, trailerLink string
+	peer.readHeaders(1, func(frame xhttp2.Frame) bool {
+		if headers, ok := frame.(*xhttp2.MetaHeadersFrame); ok && headers.StreamID == 1 {
+			for _, field := range headers.Fields {
+				if field.Name == "link" {
+					switch headers.PseudoValue("status") {
+					case "103":
+						earlyLink = field.Value
+					case "200":
+						finalLink = field.Value
+					case "":
+						trailerLink = field.Value
+					}
+				}
+			}
+		}
+		return isStreamEnd(1)(frame)
+	})
+	if err := <-report; err != nil {
+		t.Fatal(err)
+	}
+	if earlyLink != "" || finalLink != "" || trailerLink != late {
+		t.Fatalf("trailer-only Link: 103=%q, 200=%q, trailers=%q", earlyLink, finalLink, trailerLink)
+	}
+}

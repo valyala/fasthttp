@@ -146,8 +146,11 @@ type StreamConn interface {
 type StreamHandler func(StreamConn)
 
 // protocolEarlyHints is EarlyHints for a request a protocol stream serves.
+// The hints are the Link fields of the header section: one that is announced
+// as a trailer and filed there goes out with the trailers, not ahead of the
+// response.
 func (ctx *RequestCtx) protocolEarlyHints() error {
-	links := ctx.Response.Header.PeekAll(b2s(strLink))
+	links := peekAllArgBytesToDst(nil, ctx.Response.Header.h, strLink)
 	if len(links) == 0 {
 		return nil
 	}

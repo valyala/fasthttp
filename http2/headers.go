@@ -45,8 +45,9 @@ const (
 // informational one.
 type statusHeaderOptions struct {
 	serverDate []byte
-	// defaultServer goes out when the header section has no Server value.
-	defaultServer     string
+	// defaultServer is the Server whose default name goes out when the
+	// header section has no Server value; nil for none.
+	defaultServer     *fasthttp.Server
 	skipContentLength bool
 	// skipContentType leaves out the Content-Type that the header yields:
 	// the default one, where ResponseHeader.AppendBytes wouldn't write it.
@@ -275,7 +276,7 @@ func (h *headerEncoder) encodeResponseHeaders(
 	defaultContentType := writesDefaultContentType(statusCode, response.Header.ContentLength())
 	return h.encodeStatusHeaders(statusCodeString(statusCode), &response.Header, statusHeaderOptions{
 		serverDate:        serverDate,
-		defaultServer:     defaultServerName(server),
+		defaultServer:     server,
 		skipContentLength: statusCode < 200 || statusCode == fasthttp.StatusNoContent,
 		// Without the default, only a Content-Type the response has of its
 		// own goes out.
@@ -345,7 +346,7 @@ func (h *headerEncoder) encodeStatusHeaders(
 	opts statusHeaderOptions,
 ) ([]byte, error) {
 	encoder, buffer, stringsCache, scratch := h.encoder, &h.buffer, &h.strings, &h.fields
-	serverDate, defaultServer := opts.serverDate, strings.Trim(opts.defaultServer, " \t")
+	serverDate, defaultServerOf := opts.serverDate, opts.defaultServer
 	skipContentLength, skipContentType := opts.skipContentLength, opts.skipContentType
 	maxHeaderListSize := opts.maxHeaderListSize
 	headerSize := uint64(len(":status") + len(status) + 32)
@@ -380,7 +381,7 @@ func (h *headerEncoder) encodeStatusHeaders(
 			// The header section has one, as in HTTP/1: no default. A value
 			// filed as a trailer, where Server is announced as one, isn't
 			// one of the header section's.
-			defaultServer = ""
+			defaultServerOf = nil
 		}
 		field, err := newWireField(stringsCache, name, value)
 		if err != nil {
@@ -398,6 +399,11 @@ func (h *headerEncoder) encodeStatusHeaders(
 	*scratch = fields
 	if validateErr != nil {
 		return nil, validateErr
+	}
+	// The default name is made only where it goes out.
+	var defaultServer string
+	if defaultServerOf != nil {
+		defaultServer = strings.Trim(defaultServerName(defaultServerOf), " \t")
 	}
 	if defaultServer != "" {
 		if !validWireFieldValue(defaultServer) {

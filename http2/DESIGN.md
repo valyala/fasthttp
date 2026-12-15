@@ -447,6 +447,8 @@ the connection iterates that and asks the header for nothing that reads a
 trailer's value or uses the header's scratch. So the default `Server` goes
 out unless the header section has one; a value filed as a trailer, where
 `Server` is announced as one, doesn't stand in for it as it does over HTTP/1.
+The same goes for the hints of a 103: they are the header section's `Link`
+fields, and one filed as a trailer goes out with the trailers.
 
 Closing the reader of a body writer tells the writer to stop, and doesn't
 say that it has: one that already runs, because the handler read from its
