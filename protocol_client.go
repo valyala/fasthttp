@@ -527,6 +527,22 @@ func mergeNextProtos(preferred, existing []string) []string {
 // OpenStream opens a bidirectional request stream using the configured
 // transport. resp must be non-nil and remains owned by the caller for the
 // stream lifetime.
+//
+// It needs a protocol transport that implements StreamRoundTripper, and
+// returns ErrProtocolNotSupported without one, or where the transport or
+// the server doesn't offer what the request asks for. The http2 package's
+// transport opens an extended CONNECT (RFC 8441): the request is a CONNECT
+// whose protocol Header.SetConnectProtocol names, without a body, and both
+// ClientConfig.EnableExtendedConnect and the server's SETTINGS have to
+// allow it.
+//
+// OpenStream returns when the response's header has arrived. With a 2xx the
+// stream is open: resp holds the header, and the returned StreamConn reads
+// and writes the stream's bytes until its Close, which the caller owes it.
+// Any other response is an error, with what the server answered in resp. The
+// request's timeout, and the HostClient's ReadTimeout and WriteTimeout,
+// bound the opening only; an open stream has the deadlines its StreamConn is
+// given.
 func (c *HostClient) OpenStream(req *Request, resp *Response) (StreamConn, error) {
 	if resp == nil {
 		return nil, errors.New("fasthttp: OpenStream response cannot be nil")
