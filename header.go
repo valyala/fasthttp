@@ -1716,10 +1716,16 @@ func (h *RequestHeader) EnableSpecialHeader() bool {
 	orig := h.disableSpecialHeader
 	h.disableSpecialHeader = false
 	if orig && h.cookiesCollected {
-		// Cookie fields set since special headers were disabled join the
-		// cookies collected before that.
+		// Cookie fields set since special headers were disabled are
+		// collected like those of a header that was read, with the next use
+		// of its cookies. Until then they stay fields, which they still
+		// are when special headers are disabled again. Only next to cookies
+		// collected before that do they join those at once: the two would
+		// be written as two Cookie headers.
 		h.cookiesCollected = false
-		h.collectCookies()
+		if len(h.cookies) > 0 {
+			h.collectCookies()
+		}
 	}
 	return orig
 }
@@ -2608,6 +2614,10 @@ func (h *RequestHeader) SetCookie(key, value string) {
 	h.bufK = removeSemicolons(initHeaderValueString(h.bufK, key))
 	h.bufV = removeSemicolons(initHeaderValueString(h.bufV, value))
 	if h.disableSpecialHeader {
+		// One of that name set before special headers were disabled is
+		// replaced too: it would be back next to this one when they are
+		// enabled again.
+		h.cookies = delAllArgs(h.cookies, b2s(h.bufK))
 		// A name is read from the field without the space around it.
 		h.setFieldCookie(trimCookieArgNoCopy(h.bufK, false), h.bufV)
 		return

@@ -977,11 +977,52 @@ func TestRequestHeaderDisableSpecialHeaderCookieSwitch(t *testing.T) {
 		t.Errorf("enabled with a cookie and a field: Cookies() = %q", got)
 	}
 
+	// A cookie set again while they are disabled replaces the one set before
+	// that, which isn't back next to it when they are enabled again.
+	h.Reset()
+	h.SetCookie("sid", "old")
+	h.DisableSpecialHeader()
+	h.SetCookie("sid", "new")
+	check("set again while disabled", &h, "sid=new")
+	h.EnableSpecialHeader()
+	check("enabled after a set and a set again", &h, "sid=new")
+	if got := cookiesOf(&h); got != "sid=new" {
+		t.Errorf("enabled after a set and a set again: Cookies() = %q", got)
+	}
+
+	// A Cookie field stays one when special headers are switched on and off
+	// again, whether the header's cookies were looked at before or not.
+	for _, looked := range []bool{false, true} {
+		h.Reset()
+		if looked {
+			_ = h.Len()
+		}
+		h.DisableSpecialHeader()
+		h.Set(HeaderCookie, "n=2")
+		h.EnableSpecialHeader()
+		h.DisableSpecialHeader()
+		check(fmt.Sprintf("switched on and off again, looked at before: %v", looked), &h, "n=2")
+		h.EnableSpecialHeader()
+		check(fmt.Sprintf("and on again, looked at before: %v", looked), &h, "n=2")
+		if got := h.Cookie("n"); string(got) != "2" {
+			t.Errorf("and on again, looked at before: %v: Cookie(n) = %q, want %q", looked, got, "2")
+		}
+	}
+
 	// Cookies that were looked up before aren't the last word either.
 	h.Reset()
 	_ = h.Cookie("none")
 	h.DisableSpecialHeader()
 	h.SetCookie("sid", "1")
+	// A copy made here has the field, and its cookie methods work on it.
+	var dst RequestHeader
+	h.CopyTo(&dst)
+	check("a copy made while disabled", &dst, "sid=1")
+	if got := dst.Cookie("sid"); string(got) != "1" {
+		t.Errorf("a copy made while disabled: Cookie(sid) = %q, want %q", got, "1")
+	}
+	dst.DelCookie("sid")
+	check("the copy after DelCookie", &dst, "")
 	h.EnableSpecialHeader()
 	check("enabled after a lookup and a set", &h, "sid=1")
 	if got := h.Cookie("sid"); string(got) != "1" {
