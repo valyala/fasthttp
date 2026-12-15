@@ -598,6 +598,32 @@ func (req *Request) bodyBuffer() *bytebufferpool.ByteBuffer {
 	return req.body
 }
 
+// bufferBodyRaw copies the body set with SetBodyRaw into the body buffer,
+// reserving space for extra bytes to be appended so the buffer does not
+// immediately grow and copy bodyRaw a second time.
+func (resp *Response) bufferBodyRaw(extra int) {
+	bodyRaw := resp.bodyRaw
+	copyBodyRaw(resp.bodyBuffer(), bodyRaw, extra)
+}
+
+// bufferBodyRaw copies the body set with SetBodyRaw into the body buffer,
+// reserving space for extra bytes to be appended so the buffer does not
+// immediately grow and copy bodyRaw a second time.
+func (req *Request) bufferBodyRaw(extra int) {
+	bodyRaw := req.bodyRaw
+	copyBodyRaw(req.bodyBuffer(), bodyRaw, extra)
+}
+
+func copyBodyRaw(bb *bytebufferpool.ByteBuffer, bodyRaw []byte, extra int) {
+	n := len(bodyRaw) + extra
+	if cap(bb.B) < n {
+		bb.B = make([]byte, len(bodyRaw), n)
+		copy(bb.B, bodyRaw)
+		return
+	}
+	bb.B = append(bb.B[:0], bodyRaw...)
+}
+
 var (
 	responseBodyPool bytebufferpool.Pool
 	requestBodyPool  bytebufferpool.Pool
@@ -919,12 +945,18 @@ func (resp *Response) BodyWriteTo(w io.Writer) error {
 //
 // It is safe re-using p after the function returns.
 func (resp *Response) AppendBody(p []byte) {
+	if resp.bodyRaw != nil {
+		resp.bufferBodyRaw(len(p))
+	}
 	resp.closeBodyStream(nil)  //nolint:errcheck
 	resp.bodyBuffer().Write(p) //nolint:errcheck
 }
 
 // AppendBodyString appends s to response body.
 func (resp *Response) AppendBodyString(s string) {
+	if resp.bodyRaw != nil {
+		resp.bufferBodyRaw(len(s))
+	}
 	resp.closeBodyStream(nil)        //nolint:errcheck
 	resp.bodyBuffer().WriteString(s) //nolint:errcheck
 }
@@ -1019,6 +1051,9 @@ func (req *Request) ReleaseBody(size int) {
 // It is forbidden to use the body passed to SwapBody after
 // the function returns.
 func (resp *Response) SwapBody(body []byte) []byte {
+	if resp.bodyRaw != nil {
+		resp.bufferBodyRaw(0)
+	}
 	bb := resp.bodyBuffer()
 
 	if resp.bodyStream != nil {
@@ -1044,6 +1079,9 @@ func (resp *Response) SwapBody(body []byte) []byte {
 // It is forbidden to use the body passed to SwapBody after
 // the function returns.
 func (req *Request) SwapBody(body []byte) []byte {
+	if req.bodyRaw != nil {
+		req.bufferBodyRaw(0)
+	}
 	bb := req.bodyBuffer()
 
 	if req.bodyStream != nil {
@@ -1093,6 +1131,9 @@ func (req *Request) Body() []byte {
 // It is safe re-using p after the function returns.
 func (req *Request) AppendBody(p []byte) {
 	req.RemoveMultipartFormFiles()
+	if req.bodyRaw != nil {
+		req.bufferBodyRaw(len(p))
+	}
 	req.closeBodyStream()     //nolint:errcheck
 	req.bodyBuffer().Write(p) //nolint:errcheck
 }
@@ -1100,6 +1141,9 @@ func (req *Request) AppendBody(p []byte) {
 // AppendBodyString appends s to request body.
 func (req *Request) AppendBodyString(s string) {
 	req.RemoveMultipartFormFiles()
+	if req.bodyRaw != nil {
+		req.bufferBodyRaw(len(s))
+	}
 	req.closeBodyStream()           //nolint:errcheck
 	req.bodyBuffer().WriteString(s) //nolint:errcheck
 }

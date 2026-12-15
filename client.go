@@ -1351,7 +1351,7 @@ func doRequestFollowRedirects(
 	}
 
 	redirectsCount := 0
-	initialHost := hostnameFromURLString(url)
+	var initialHost []byte
 	// Writing the request consumes a body stream, so remember it here: by the
 	// time a redirect arrives req.IsBodyStream() is already false.
 	hasBodyStream := req.IsBodyStream()
@@ -1403,6 +1403,11 @@ func doRequestFollowRedirects(
 			if req.parsedURI {
 				requestURI = req.requestURIFromURI()
 			}
+		}
+		if redirectsCount == 1 {
+			// Only a redirect needs the initial host, and unescaping its
+			// zone allocates, so get it here, before url is replaced.
+			initialHost = hostnameFromURLString(url)
 		}
 		url, err = getRedirectURL(url, requestURI, location, req.DisableRedirectPathNormalizing, redirectURI)
 		if err != nil {
@@ -1589,6 +1594,14 @@ func hostnameFromURLString(url string) []byte {
 	_, host, _ := splitHostURI(nil, s2b(url))
 	if n := bytes.LastIndexByte(host, '@'); n >= 0 {
 		host = host[n+1:]
+	}
+	// Unescape the host as Parse does, so that the zone of an IPv6 literal,
+	// written as "%25en0", matches the "%en0" in the redirect URI's Host().
+	// parseHost unescapes in place, so it gets a copy of the url's bytes.
+	if bytes.IndexByte(host, '%') >= 0 {
+		if h, err := parseHost(append([]byte(nil), host...)); err == nil {
+			host = h
+		}
 	}
 	return hostnameFromHostPortBytes(host)
 }

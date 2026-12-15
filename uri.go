@@ -1101,7 +1101,35 @@ func (u *URI) AppendBytes(dst []byte) []byte {
 func (u *URI) appendSchemeHost(dst []byte) []byte {
 	dst = append(dst, u.Scheme()...)
 	dst = append(dst, strColonSlashSlash...)
-	return append(dst, u.Host()...)
+	host := u.Host()
+	if len(host) == 0 || host[0] != '[' {
+		return append(dst, host...)
+	}
+	return appendHost(dst, host)
+}
+
+// appendHost appends host to dst as Parse reads it back. Host holds the zone
+// of an IPv6 literal unescaped, e.g. "[fe80::1%en0]:8080", because that is
+// the address to dial. Parse expects the '%' written as "%25", as net/url's
+// URL.String writes it, and rejects a raw '%' as an invalid escape. A space,
+// which Windows interface names can have, is the other byte Parse unescapes
+// in a zone but rejects raw, so it is written as "%20". host must be an
+// IPv6 literal in brackets; appendSchemeHost appends other hosts directly.
+func appendHost(dst, host []byte) []byte {
+	if bytes.IndexByte(host, '%') < 0 {
+		return append(dst, host...)
+	}
+	for _, c := range host {
+		switch c {
+		case '%':
+			dst = append(dst, "%25"...)
+		case ' ':
+			dst = append(dst, "%20"...)
+		default:
+			dst = append(dst, c)
+		}
+	}
+	return dst
 }
 
 // WriteTo writes full uri to w.

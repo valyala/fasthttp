@@ -157,6 +157,34 @@ func TestRequestCopyTo(t *testing.T) {
 	testRequestCopyTo(t, &req)
 }
 
+// A request with special headers disabled is written from its fields alone,
+// and so is its copy: nothing is added for Host, Content-Type and
+// Content-Length next to the fields that are set.
+func TestRequestCopyToDisableSpecialHeader(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	req.Header.DisableSpecialHeader()
+	req.Header.SetMethod(MethodPost)
+	req.SetRequestURI("http://example.com/path")
+	req.Header.Set(HeaderHost, "origin.example")
+	req.Header.Set(HeaderContentType, "text/plain")
+	req.Header.Set(HeaderContentLength, "2")
+	req.SetBodyString("hi")
+
+	var dst Request
+	req.CopyTo(&dst)
+	if got, want := dst.String(), req.String(); got != want {
+		t.Fatalf("the copy is written as %q, want %q", got, want)
+	}
+	if got, want := dst.Header.Host(), req.Header.Host(); !bytes.Equal(got, want) {
+		t.Fatalf("the copy has the host %q, want %q", got, want)
+	}
+	if !dst.Header.EnableSpecialHeader() {
+		t.Fatal("RequestHeader.CopyTo must copy the DisableSpecialHeader setting")
+	}
+}
+
 func TestRequestCopyToMultipartForm(t *testing.T) {
 	t.Parallel()
 
@@ -1425,6 +1453,39 @@ func TestRequestHostFromHeader(t *testing.T) {
 	h := req.Host()
 	if string(h) != hExpected {
 		t.Fatalf("unexpected host set: %q. Expecting %q", h, hExpected)
+	}
+}
+
+func TestRequestWriteHostWithoutIPv6Zone(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ uri, host, uriHost string }{
+		{"http://[fe80::1%25en0]/foo", "[fe80::1]", "[fe80::1%en0]"},
+		{"http://[fe80::1%25en0]:8080/foo", "[fe80::1]:8080", "[fe80::1%en0]:8080"},
+		{"http://[fe80::1%25%5Den0]:8080/foo", "[fe80::1]:8080", "[fe80::1%]en0]:8080"},
+		{"http://[2001:db8::1]:8080/foo", "[2001:db8::1]:8080", "[2001:db8::1]:8080"},
+		{"http://example.com/foo", "example.com", "example.com"},
+	} {
+		var req Request
+		req.SetRequestURI(tc.uri)
+		s := req.String()
+		if !strings.Contains(s, "\r\nHost: "+tc.host+"\r\n") {
+			t.Fatalf("unexpected request for %q. Expecting Host %q:\n%s", tc.uri, tc.host, s)
+		}
+		// The zone stays in the uri and in the header, only the written
+		// Host line leaves it out.
+		if got := string(req.URI().Host()); got != tc.uriHost {
+			t.Fatalf("unexpected uri host %q for %q. Expecting %q", got, tc.uri, tc.uriHost)
+		}
+		if got := string(req.Header.Host()); got != tc.uriHost {
+			t.Fatalf("unexpected Host header %q for %q. Expecting %q", got, tc.uri, tc.uriHost)
+		}
+	}
+
+	var h RequestHeader
+	h.SetHost("[fe80::1%en0]:8080")
+	if s := h.String(); !strings.Contains(s, "\r\nHost: [fe80::1]:8080\r\n") {
+		t.Fatalf("unexpected header for SetHost with a zone:\n%s", s)
 	}
 }
 
@@ -4388,6 +4449,159 @@ func TestRequestRawBodyReset(t *testing.T) {
 	r.ResetBody()
 
 	testBodyWriteTo(t, &r, "", true)
+}
+
+// A body set with SetBodyRaw is the body that AppendBody and its relatives
+// add to and that SwapBody returns. The raw bytes themselves stay unchanged.
+func TestResponseRawBodyAppend(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		append func(resp *Response)
+	}{
+		{"AppendBody", func(resp *Response) { resp.AppendBody([]byte("+more")) }},
+		{"AppendBodyString", func(resp *Response) { resp.AppendBodyString("+more") }},
+		{"BodyWriter", func(resp *Response) { resp.BodyWriter().Write([]byte("+more")) }}, //nolint:errcheck
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw := []byte("raw-----")
+			var resp Response
+			resp.SetBodyRaw(raw[:3])
+			tc.append(&resp)
+
+			testBodyWriteTo(t, &resp, "raw+more", true)
+			if string(raw) != "raw-----" {
+				t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw-----")
+			}
+		})
+	}
+}
+
+func TestRequestRawBodyAppend(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		append func(req *Request)
+	}{
+		{"AppendBody", func(req *Request) { req.AppendBody([]byte("+more")) }},
+		{"AppendBodyString", func(req *Request) { req.AppendBodyString("+more") }},
+		{"BodyWriter", func(req *Request) { req.BodyWriter().Write([]byte("+more")) }}, //nolint:errcheck
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw := []byte("raw-----")
+			var req Request
+			req.SetBodyRaw(raw[:3])
+			tc.append(&req)
+
+			testBodyWriteTo(t, &req, "raw+more", true)
+			if string(raw) != "raw-----" {
+				t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw-----")
+			}
+		})
+	}
+}
+
+func TestResponseRawBodySwap(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte("raw")
+	var resp Response
+	resp.SetBodyRaw(raw)
+
+	old := resp.SwapBody([]byte("new"))
+	if string(old) != "raw" {
+		t.Fatalf("unexpected body returned: %q. Expecting %q", old, "raw")
+	}
+	testBodyWriteTo(t, &resp, "new", true)
+
+	// The caller owns the returned body, the raw one must not be changed.
+	old[0] = 'R'
+	if string(raw) != "raw" {
+		t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw")
+	}
+}
+
+func TestRequestRawBodySwap(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte("raw")
+	var req Request
+	req.SetBodyRaw(raw)
+
+	old := req.SwapBody([]byte("new"))
+	if string(old) != "raw" {
+		t.Fatalf("unexpected body returned: %q. Expecting %q", old, "raw")
+	}
+	testBodyWriteTo(t, &req, "new", true)
+
+	// The caller owns the returned body, the raw one must not be changed.
+	old[0] = 'R'
+	if string(raw) != "raw" {
+		t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw")
+	}
+}
+
+func BenchmarkRawBodyAppend(b *testing.B) {
+	raw := make([]byte, 1<<20)
+	suffix := []byte("!")
+
+	b.Run("Response/AppendBody", func(b *testing.B) {
+		var resp Response
+		resp.KeepBodyBuffer = true
+		resp.body = &bytebufferpool.ByteBuffer{}
+
+		b.ReportAllocs()
+		for b.Loop() {
+			resp.body.B = nil
+			resp.SetBodyRaw(raw)
+			resp.AppendBody(suffix)
+		}
+	})
+
+	b.Run("Response/AppendBodyString", func(b *testing.B) {
+		var resp Response
+		resp.KeepBodyBuffer = true
+		resp.body = &bytebufferpool.ByteBuffer{}
+
+		b.ReportAllocs()
+		for b.Loop() {
+			resp.body.B = nil
+			resp.SetBodyRaw(raw)
+			resp.AppendBodyString("!")
+		}
+	})
+
+	b.Run("Request/AppendBody", func(b *testing.B) {
+		var req Request
+		req.KeepBodyBuffer = true
+		req.body = &bytebufferpool.ByteBuffer{}
+
+		b.ReportAllocs()
+		for b.Loop() {
+			req.body.B = nil
+			req.SetBodyRaw(raw)
+			req.AppendBody(suffix)
+		}
+	})
+
+	b.Run("Request/AppendBodyString", func(b *testing.B) {
+		var req Request
+		req.KeepBodyBuffer = true
+		req.body = &bytebufferpool.ByteBuffer{}
+
+		b.ReportAllocs()
+		for b.Loop() {
+			req.body.B = nil
+			req.SetBodyRaw(raw)
+			req.AppendBodyString("!")
+		}
+	})
 }
 
 func TestResponseKeepBodyBuffer(t *testing.T) {
