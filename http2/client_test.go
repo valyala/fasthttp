@@ -1697,11 +1697,11 @@ func TestReserveStreamHonorsConfiguredConcurrencyCap(t *testing.T) {
 	defer fasthttp.ReleaseRequest(req)
 	defer fasthttp.ReleaseResponse(resp)
 
-	if stream := conn.reserveStream(req, resp, false, time.Time{}, time.Now()); stream != nil {
+	if stream := conn.reserveStream(req, resp, false, time.Time{}, time.Now(), nil); stream != nil {
 		t.Fatal("reserveStream() exceeded ClientConfig.MaxConcurrentStreams")
 	}
 	conn.activeStreams = 0
-	stream := conn.reserveStream(req, resp, false, time.Time{}, time.Now())
+	stream := conn.reserveStream(req, resp, false, time.Time{}, time.Now(), nil)
 	if stream == nil {
 		t.Fatal("reserveStream() refused a stream under the configured cap")
 	}
@@ -1763,7 +1763,7 @@ func TestPoolWaiterWakeups(t *testing.T) {
 // A wait for the pool ends at the nearer bound with that bound's error: the
 // request deadline's ErrTimeout, which also wins a tie, or MaxConnWaitTimeout's
 // ErrNoFreeConns.
-func TestClientEventWaitPicksNearerBound(t *testing.T) {
+func TestPoolWaiterPicksNearerBound(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		remaining   time.Duration
@@ -1779,9 +1779,20 @@ func TestClientEventWaitPicksNearerBound(t *testing.T) {
 		{"no bound", 0, false, 0, 0, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			wait, err := clientEventWait(tc.remaining, tc.hasDeadline, tc.maxWait)
-			if wait != tc.wantWait || !errors.Is(err, tc.wantErr) {
-				t.Fatalf("clientEventWait() = %v, %v; want %v, %v", wait, err, tc.wantWait, tc.wantErr)
+			var waiter poolWaiter
+			now := time.Now()
+			if tc.hasDeadline {
+				waiter.limit(now.Add(tc.remaining), fasthttp.ErrTimeout)
+			}
+			if tc.maxWait > 0 {
+				waiter.limit(now.Add(tc.maxWait), fasthttp.ErrNoFreeConns)
+			}
+			var wait time.Duration
+			if !waiter.deadline.IsZero() {
+				wait = waiter.deadline.Sub(now)
+			}
+			if wait != tc.wantWait || !errors.Is(waiter.expiry, tc.wantErr) {
+				t.Fatalf("wait bound = %v, %v; want %v, %v", wait, waiter.expiry, tc.wantWait, tc.wantErr)
 			}
 		})
 	}
@@ -4423,6 +4434,202 @@ func TestMaxConnWaitTimeoutOutlastsALateRescan(t *testing.T) {
 	}
 }
 
+// A stream becoming free wakes just one waiter. If its wait has expired
+// by the time it gets the pool lock, the next waiter can use that stream.
+// The first bound to expire determines the error, even if both are past.
+func TestExpiredWaiterPassesOnTheFreedStream(t *testing.T) {
+	const budget = 200 * time.Millisecond
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		want    error
+	}{
+		{"capacity", 0, fasthttp.ErrNoFreeConns},
+		{"earlier request deadline", budget / 2, fasthttp.ErrTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln := listenPeer(t)
+			hc, tr := newPeerClient(t, ln, &ClientConfig{MaxConcurrentStreams: 1})
+			hc.MaxConns, hc.MaxConnWaitTimeout = 1, budget
+			held := doAsync(hc, "GET", "/held", nil, nil)
+			peer := acceptPeer(t, ln)
+			id := peer.nextHeaders().streamID
+			pool := clientPoolFor(t, tr, hc)
+			done := make(chan error, 1)
+			go func() {
+				var req fasthttp.Request
+				req.SetRequestURI("http://" + hc.Addr + "/waiting")
+				req.SetTimeout(tc.timeout)
+				done <- hc.Do(&req, nil)
+			}()
+			waitUntil(t, "the first waiter is queued", func() bool { return pool.waiters.Load() == 1 })
+			next := &poolWaiter{ready: make(chan struct{}, 1)}
+			pool.startWaiting(next)
+			defer pool.stopWaiting(next)
+
+			// The stream wakes the first waiter under the connection lock.
+			// Hold only the pool lock to delay its rescan.
+			pool.mu.Lock()
+			unlock := sync.OnceFunc(pool.mu.Unlock)
+			defer unlock()
+			peer.writeHeaders(id, true, ":status", "200")
+			if err := waitResultOf(t, held); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(budget + 20*time.Millisecond)
+			unlock()
+			if err := waitResultOf(t, done); !errors.Is(err, tc.want) {
+				t.Errorf("wait error = %v, want %v", err, tc.want)
+			}
+			select {
+			case <-next.ready:
+			default:
+				t.Error("the connection is idle but the next waiter was not woken")
+			}
+		})
+	}
+}
+
+// A rescan that began in time can still wait for the connection's lock.
+// The limit it finds when it gets there doesn't extend the wait.
+func TestMaxConnWaitTimeoutIncludesTheConnectionLock(t *testing.T) {
+	const budget = 150 * time.Millisecond
+	ln := listenPeer(t)
+	hc, tr := newPeerClient(t, ln, &ClientConfig{})
+	hc.MaxConns, hc.MaxConnWaitTimeout = 1, budget
+	held := doAsync(hc, "GET", "/held", nil, nil)
+	peer := acceptPeer(t, ln, xhttp2.Setting{ID: xhttp2.SettingMaxConcurrentStreams, Val: 1})
+	id := peer.nextHeaders().streamID
+	peer.sync()
+	pool := clientPoolFor(t, tr, hc)
+	c := poolConns(tr, hc)[0]
+	waiting := doAsync(hc, "GET", "/waiting", nil, nil)
+	waitUntil(t, "the request is queued", func() bool { return pool.waiters.Load() == 1 })
+
+	// As in processSettings, wake the waiter while holding the lock of
+	// the connection that now has room.
+	c.mu.Lock()
+	unlock := sync.OnceFunc(c.mu.Unlock)
+	defer unlock()
+	c.peerMaxConcurrentStreams = 2
+	pool.capacityChanged()
+	waitUntil(t, "the rescan took the pool lock", func() bool {
+		if pool.mu.TryLock() {
+			pool.mu.Unlock()
+			return false
+		}
+		return true
+	})
+	time.Sleep(budget + 20*time.Millisecond)
+	unlock()
+	select {
+	case f := <-peer.frames:
+		t.Fatalf("the peer got %v on stream %d after the wait expired", f.typ, f.streamID)
+	case err := <-waiting:
+		if !errors.Is(err, fasthttp.ErrNoFreeConns) {
+			t.Fatalf("wait error = %v, want ErrNoFreeConns", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the wait did not end")
+	}
+	peer.writeHeaders(id, true, ":status", "200")
+	if err := waitResultOf(t, held); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The first scan finds the pool full. Registering in the queue and
+// rescanning it are already part of that wait, even if the limit goes up
+// before the second scan.
+func TestMaxConnWaitTimeoutStartsAtTheFullPool(t *testing.T) {
+	const budget = 150 * time.Millisecond
+	local, peer := net.Pipe()
+	defer peer.Close()
+	var dials atomic.Int32
+	extraDial := errors.New("dialed after MaxConnWaitTimeout")
+	hc := &fasthttp.HostClient{
+		Addr: "test.local:80", MaxConns: 1, MaxConnWaitTimeout: budget, MaxIdemponentCallAttempts: 1,
+		Dial: func(string) (net.Conn, error) {
+			if dials.Add(1) == 1 {
+				return local, nil
+			}
+			return nil, extraDial
+		},
+	}
+	tr := NewTransport(ClientConfig{Mode: PriorKnowledge, MaxConcurrentStreams: 1})
+	if err := hc.RegisterProtocolTransport(tr); err != nil {
+		t.Fatal(err)
+	}
+	defer hc.CloseIdleConnections()
+	held := doAsync(hc, "GET", "/held", nil, nil)
+	waitUntil(t, "the connection is busy", func() bool { return len(poolConns(tr, hc)) == 1 })
+	pool := clientPoolFor(t, tr, hc)
+	pool.wakeMu.Lock()
+	unlock := sync.OnceFunc(pool.wakeMu.Unlock)
+	defer unlock()
+	waiting := doAsync(hc, "GET", "/waiting", nil, nil)
+	waitUntil(t, "the request is entering the queue", func() bool {
+		if pool.mu.TryLock() {
+			pool.mu.Unlock()
+			return false
+		}
+		return true
+	})
+	time.Sleep(budget + 20*time.Millisecond)
+	hc.SetMaxConns(2)
+	unlock()
+	if err := waitResultOf(t, waiting); !errors.Is(err, fasthttp.ErrNoFreeConns) || dials.Load() != 1 {
+		t.Errorf("wait error = %v, dials = %d; want ErrNoFreeConns with no new dial", err, dials.Load())
+	}
+	_ = peer.Close()
+	_ = waitResultOf(t, held)
+}
+
+// After a connection fails, retired wakes the waiters and can unregister
+// their empty pool before they get its lock. Another request may already
+// be dialing in the replacement pool. That dial has only the remainder of
+// a wait that began at MaxConns in the old one.
+func TestMaxConnWaitTimeoutSurvivesPoolReplacement(t *testing.T) {
+	const budget = 200 * time.Millisecond
+	ln := listenPeer(t)
+	hc, tr := newPeerClient(t, ln, &ClientConfig{MaxConcurrentStreams: 1})
+	hc.MaxConns, hc.MaxConnWaitTimeout = 1, budget
+	held := doAsync(hc, "GET", "/held", nil, nil)
+	peer := acceptPeer(t, ln)
+	id := peer.nextHeaders().streamID
+	pool := clientPoolFor(t, tr, hc)
+	waiting := doAsync(hc, "GET", "/waiting", nil, nil)
+	waitUntil(t, "the request is queued", func() bool { return pool.waiters.Load() == 1 })
+
+	// Put the rescan between the unregistration and the next dial's
+	// completion. The old connection remains ours to finish below.
+	next := &clientPool{hc: hc, transport: tr, config: pool.config, dialing: true}
+	pool.mu.Lock()
+	pool.capacityChanged()
+	pool.closed = true
+	tr.pools.Store(hc, next)
+	pool.mu.Unlock()
+	waitUntil(t, "the waiter followed the pool change", func() bool { return next.waiters.Load() == 1 })
+	select {
+	case err := <-waiting:
+		if !errors.Is(err, fasthttp.ErrNoFreeConns) {
+			t.Errorf("wait error = %v, want ErrNoFreeConns", err)
+		}
+	case <-time.After(2 * budget):
+		t.Error("the waiter lost its deadline in the replacement pool")
+		next.mu.Lock()
+		next.dialing = false
+		next.mu.Unlock()
+		next.capacityChanged()
+		_ = waitResultOf(t, waiting)
+	}
+	peer.writeHeaders(id, true, ":status", "200")
+	if err := waitResultOf(t, held); err != nil {
+		t.Fatal(err)
+	}
+	pool.closeIdle()
+}
+
 // Requests waiting under MaxConns take capacity a peer's SETTINGS frame adds.
 func TestMaxConnsWaitersWakeWhenPeerRaisesStreamLimit(t *testing.T) {
 	ln := listenPeer(t)
@@ -4481,7 +4688,7 @@ func TestClientRefusesReservedStreamPastLoweredStreamLimit(t *testing.T) {
 	defer fasthttp.ReleaseRequest(req)
 	defer fasthttp.ReleaseResponse(resp)
 	req.SetRequestURI("http://" + hc.Addr + "/")
-	stream := conn.reserveStream(req, resp, false, time.Time{}, time.Now())
+	stream := conn.reserveStream(req, resp, false, time.Time{}, time.Now(), nil)
 	if stream == nil {
 		t.Fatal("reserveStream() refused a stream on an idle connection")
 	}

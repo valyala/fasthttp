@@ -717,8 +717,7 @@ const (
 	controlEndStream
 )
 
-// controlFrame is a frame the read loop owes the peer, written by
-// sendControl in the order it was queued.
+// controlFrame is a frame owed to the peer, written in queue order.
 type controlFrame struct {
 	kind     controlKind
 	streamID uint32
@@ -730,8 +729,8 @@ type controlFrame struct {
 	tableSize          uint32
 }
 
-// maxQueuedControlFrames bounds the control frames queued for sendControl,
-// the sender's detached batch included (x/net's server constant).
+// maxQueuedControlFrames bounds the control queue including the batch
+// held by the writer (x/net's server constant).
 const maxQueuedControlFrames = 10000
 
 // queueControlLocked queues frame for sendControl; c.mu must be held. Past the
@@ -766,6 +765,27 @@ func (c *clientConn) queueReset(streamID uint32, code xhttp2.ErrCode) {
 	c.queueControl(controlFrame{kind: controlReset, streamID: streamID, code: code})
 }
 
+// takeControlsLocked detaches one batch under mu and the write slot.
+// Swap both arrays here: while the slot's holder writes the batch, the
+// read loop can append to the other array. unlockWrite ends the charge.
+func (c *clientConn) takeControlsLocked() []controlFrame {
+	batch := c.controls
+	if len(batch) != 0 {
+		c.controls, c.controlBuf = c.controlBuf, batch[:0]
+		c.controlsInFlight = len(batch)
+	}
+	return batch
+}
+
+func (c *clientConn) writeControls(batch []controlFrame) error {
+	for i := range batch {
+		if err := c.writeControlFrame(&batch[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *clientConn) writeControlFrame(frame *controlFrame) error {
 	switch frame.kind {
 	case controlPingAck:
@@ -796,7 +816,6 @@ func (c *clientConn) sendControl() {
 	defer close(c.senderDone)
 	defer c.writeGoAwayOnExit()
 	var pending []streamCredit
-	var controls []controlFrame
 	for {
 		select {
 		case <-c.senderSignal:
@@ -818,8 +837,7 @@ func (c *clientConn) sendControl() {
 			}
 		}
 		clear(c.creditStreams)
-		controls, c.controls = c.controls, controls[:0]
-		c.controlsInFlight += len(controls)
+		controls := c.takeControlsLocked()
 		c.mu.Unlock()
 		var err error
 		if connIncrement != 0 {
@@ -831,19 +849,11 @@ func (c *clientConn) sendControl() {
 			}
 			err = c.framer.WriteWindowUpdate(pending[i].id, uint32(pending[i].increment)) // #nosec G115
 		}
-		for i := range controls {
-			if err != nil {
-				break
-			}
-			err = c.writeControlFrame(&controls[i])
+		if err == nil {
+			err = c.writeControls(controls)
 		}
 		if err == nil && (connIncrement != 0 || len(pending) != 0 || len(controls) != 0) {
 			err = c.bufferedWriter.Flush()
-		}
-		if len(controls) != 0 {
-			c.mu.Lock()
-			c.controlsInFlight -= len(controls)
-			c.mu.Unlock()
 		}
 		transportErr := err
 		if err = c.unlockWrite(err); err != nil {

@@ -8,7 +8,9 @@ package http2
 // fails is the connection's failure.
 
 import (
+	"bytes"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -138,7 +140,7 @@ func openRequestBehindControls(t *testing.T, c *clientConn, controls int, deadli
 		c.controls[i].kind = controlPingAck
 	}
 	c.mu.Unlock()
-	s := c.reserveStream(req, &fasthttp.Response{StreamBody: true}, false, deadline, time.Now())
+	s := c.reserveStream(req, &fasthttp.Response{StreamBody: true}, false, deadline, time.Now(), nil)
 	if s == nil {
 		t.Fatal("stream not reserved")
 	}
@@ -223,5 +225,133 @@ func TestGoAwayBehindControlsRefusesTheRequest(t *testing.T) {
 	frames := finish()
 	if !errors.Is(err, ErrConnectionDraining) || len(frames) != 0 {
 		t.Fatalf("after GOAWAY before HPACK, err=%v, HEADERS/reset frames=%d, nextID=%d", err, len(frames), c.nextStreamID)
+	}
+}
+
+// A SETTINGS frame can arrive while the writer waits for the controls to
+// go out. The request hasn't been encoded yet, so the peer's new limit
+// applies to the block it is about to make.
+func TestRequestBehindControlsUsesTheNewHeaderListLimit(t *testing.T) {
+	c, open, finish := newGatedClientConn(t)
+	count := c.writer.batchSize/17 + 1
+	s, done := openRequestBehindControls(t, c, count, time.Time{})
+	waitUntil(t, "opening writer blocked on control frame", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.controlsInFlight == count && s.id == 0
+	})
+	var wire bytes.Buffer
+	if err := xhttp2.NewFramer(&wire, nil).WriteSettings(xhttp2.Setting{ID: xhttp2.SettingMaxHeaderListSize, Val: 0}); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := xhttp2.NewFramer(nil, &wire).ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.processFrame(frame); err != nil {
+		t.Fatal(err)
+	}
+	open()
+	err = waitResultOf(t, done)
+	frames := finish()
+	if err == nil || !strings.Contains(err.Error(), "exceeds peer limit") || len(frames) != 0 || c.nextStreamID != 1 {
+		t.Fatalf("request after the limit fell to zero: error %v, frames %v, next ID %d; want a local refusal without an ID", err, frames, c.nextStreamID)
+	}
+}
+
+// When the combined flush fails, failing the connection may have to wait
+// for the pool. The next writer can already take the write slot then. It
+// must find the previous batch released, including its reusable storage.
+func TestFailedHeaderFlushReleasesControlsBeforeTheWriteSlot(t *testing.T) {
+	c, open, _ := newGatedClientConn(t)
+	s, done := openRequestBehindControls(t, c, 1, time.Time{})
+	waitUntil(t, "the combined flush is blocked", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.streams[1] == s
+	})
+	c.pool.mu.Lock()
+	// As in TestClientDetachedControlBatchIsCounted, the connection is
+	// already closed when the blocked writer reports its error.
+	c.mu.Lock()
+	c.closeLocked()
+	c.mu.Unlock()
+	failure := errors.New("flush failed")
+	c.writer.fail(failure)
+	open()
+	if err := c.lockWrite(time.Now().Add(time.Second), nil); err != nil {
+		c.pool.mu.Unlock()
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	inFlight := c.controlsInFlight
+	c.mu.Unlock()
+	_ = c.unlockWrite(nil)
+	c.pool.mu.Unlock()
+	if err := waitResultOf(t, done); !errors.Is(err, failure) {
+		t.Fatalf("flush error = %v, want %v", err, failure)
+	}
+	if inFlight != 0 {
+		t.Fatalf("the next writer found %d controls still charged to the previous one", inFlight)
+	}
+}
+
+// The request has already failed when its writer flushes the controls
+// alone. A deadline that expires in that flush mustn't replace the failure.
+func TestRequestRefusalStandsThroughControlFlush(t *testing.T) {
+	c, open, finish := newGatedClientConn(t)
+	open()
+	gate := &pauseAfterFlush{flushWriter: c.bufferedWriter, queued: make(chan struct{}), resume: make(chan struct{})}
+	resume := sync.OnceFunc(func() { close(gate.resume) })
+	defer resume()
+	c.bufferedWriter = gate
+	var req fasthttp.Request
+	req.SetRequestURI("http://example.org/")
+	req.Header.SetMethod("BAD METHOD")
+	c.activeStreams = 1 // keep the test connection from arming its idle timer
+	c.controls = []controlFrame{{kind: controlPingAck}}
+	s := c.reserveStream(&req, &fasthttp.Response{StreamBody: true}, false, time.Time{}, time.Now(), nil)
+	done := make(chan error, 1)
+	go func() {
+		err := c.writeRequestHeaders(s, true, &req, wireOnlyFields{}, time.Time{})
+		c.finishRequestSend(s, err)
+		done <- c.waitResult(s, time.Time{}, failureLocal).err
+	}()
+	select {
+	case <-gate.queued:
+	case <-time.After(time.Second):
+		t.Fatal("control flush didn't start")
+	}
+	c.expireRequestDeadline(s)
+	resume()
+	err := waitResultOf(t, done)
+	frames := finish()
+	if !errors.Is(err, errInvalidRequestHeaders) || len(frames) != 0 {
+		t.Fatalf("request failed with %v, frames %v; want the original method error and no HEADERS", err, frames)
+	}
+}
+
+// A buffered request has no timer of its own. It may take the write slot
+// in time and still be waiting for the connection lock at its deadline.
+func TestRequestExpiresBeforeHeaderAdmission(t *testing.T) {
+	c, open, finish := newGatedClientConn(t)
+	open()
+	var req fasthttp.Request
+	req.SetRequestURI("http://example.org/")
+	c.activeStreams = 1
+	s := c.reserveStream(&req, &fasthttp.Response{}, false, time.Time{}, time.Now(), nil)
+	deadline := time.Now().Add(100 * time.Millisecond)
+	c.mu.Lock()
+	unlock := sync.OnceFunc(c.mu.Unlock)
+	defer unlock()
+	done := make(chan error, 1)
+	go func() { done <- c.writeRequestHeaders(s, true, &req, wireOnlyFields{}, deadline) }()
+	waitUntil(t, "the request took the write slot", func() bool { return len(c.writeSem) == 1 })
+	time.Sleep(time.Until(deadline))
+	unlock()
+	err := waitResultOf(t, done)
+	frames := finish()
+	if !errors.Is(err, fasthttp.ErrTimeout) || len(frames) != 0 {
+		t.Fatalf("deadline before admission: error %v, frames %v; want timeout without HEADERS", err, frames)
 	}
 }

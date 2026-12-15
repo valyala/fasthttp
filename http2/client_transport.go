@@ -43,6 +43,21 @@ type clientPool struct {
 
 type poolWaiter struct {
 	ready chan struct{}
+	// The request owns its deadline. The queue only touches ready.
+	deadline time.Time
+	expiry   error
+}
+
+// limit keeps the first bound on the wait. The request deadline is set
+// first and wins a tie. Rescanning the pool never renews either bound.
+func (w *poolWaiter) limit(deadline time.Time, expiry error) {
+	if !deadline.IsZero() && (w.deadline.IsZero() || deadline.Before(w.deadline)) {
+		w.deadline, w.expiry = deadline, expiry
+	}
+}
+
+func (w *poolWaiter) expired() bool {
+	return w != nil && w.expiry != nil && !time.Now().Before(w.deadline)
 }
 
 // Transport is a native fasthttp HTTP/2 client transport. A Transport may be
@@ -174,26 +189,17 @@ func (t *Transport) RoundTripWithContext(
 		}
 		return ctx.RoundTripHTTP1(req, resp)
 	}
-	for {
-		pool, err := t.poolFor(hc)
-		if err != nil {
-			return false, err
-		}
-		stream, fallback, err := pool.acquireStream(ctx, req, resp, false)
-		if errors.Is(err, errClientPoolClosed) {
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-		if fallback != nil {
-			return fallback.RoundTripHTTP1(req, resp)
-		}
-		if stream == nil {
-			return ctx.RoundTripHTTP1(req, resp)
-		}
-		return stream.conn.roundTrip(ctx, stream)
+	stream, fallback, err := t.acquireStream(ctx, hc, req, resp, false)
+	if err != nil {
+		return false, err
 	}
+	if fallback != nil {
+		return fallback.RoundTripHTTP1(req, resp)
+	}
+	if stream == nil {
+		return ctx.RoundTripHTTP1(req, resp)
+	}
+	return stream.conn.roundTrip(ctx, stream)
 }
 
 // OpenStreamWithContext implements fasthttp.StreamRoundTripper.
@@ -209,28 +215,19 @@ func (t *Transport) OpenStreamWithContext(
 		}
 		return nil, fasthttp.ErrProtocolNotSupported
 	}
-	for {
-		pool, err := t.poolFor(hc)
-		if err != nil {
-			return nil, err
-		}
-		stream, fallback, err := pool.acquireStream(ctx, req, resp, true)
-		if errors.Is(err, errClientPoolClosed) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if fallback != nil {
-			_ = fallback.Close()
-			return nil, fasthttp.ErrProtocolNotSupported
-		}
-		if stream == nil {
-			return nil, fasthttp.ErrProtocolNotSupported
-		}
-		result := stream.conn.openStream(ctx, stream)
-		return result.streamConn, result.err
+	stream, fallback, err := t.acquireStream(ctx, hc, req, resp, true)
+	if err != nil {
+		return nil, err
 	}
+	if fallback != nil {
+		_ = fallback.Close()
+		return nil, fasthttp.ErrProtocolNotSupported
+	}
+	if stream == nil {
+		return nil, fasthttp.ErrProtocolNotSupported
+	}
+	result := stream.conn.openStream(ctx, stream)
+	return result.streamConn, result.err
 }
 
 // MinTLSVersion returns the minimum TLS version RFC 9113, Section 9.2
@@ -291,12 +288,17 @@ func (t *Transport) removePoolIfEmpty(hc *fasthttp.HostClient, pool *clientPool,
 	}
 }
 
-func (p *clientPool) acquireStream(
+func (t *Transport) acquireStream(
 	ctx *fasthttp.ProtocolClientContext,
+	hc *fasthttp.HostClient,
 	req *fasthttp.Request,
 	resp *fasthttp.Response,
 	isOpenStream bool,
 ) (*clientStream, *fasthttp.ProtocolClientConn, error) {
+	p, err := t.poolFor(hc)
+	if err != nil {
+		return nil, nil, err
+	}
 	deadline, _ := ctx.Deadline()
 	var waiter *poolWaiter
 	queued := false
@@ -305,7 +307,6 @@ func (p *clientPool) acquireStream(
 			p.stopWaiting(waiter)
 		}
 	}()
-	var connWaitDeadline time.Time
 	for {
 		// Taken before the limit is read: a SetMaxConns in between closes
 		// the channel the wait below has.
@@ -314,25 +315,34 @@ func (p *clientPool) acquireStream(
 			limitGrown = ctx.MaxConnsGrown()
 		}
 		p.mu.Lock()
+		if waiter.expired() {
+			p.mu.Unlock()
+			break
+		}
 		if p.closed {
 			p.mu.Unlock()
-			return nil, nil, errClientPoolClosed
+			// The last connection can retire and unregister the pool
+			// before a woken request gets here. Keep its wait budget
+			// when following it to the new pool.
+			if queued {
+				p.stopWaiting(waiter)
+				queued = false
+			}
+			p, err = t.poolFor(hc)
+			if err != nil {
+				return nil, nil, err
+			}
+			continue
 		}
 		if p.h1Only {
 			p.mu.Unlock()
 			return nil, nil, nil
 		}
 		now := time.Now()
-		// A wait for capacity that is over is over for a connection that
-		// has room only now as well as for a dial.
-		if !connWaitDeadline.IsZero() && !now.Before(connWaitDeadline) {
-			p.mu.Unlock()
-			return nil, nil, fasthttp.ErrNoFreeConns
-		}
 		var expired []*clientConn
 		if len(p.conns) == 1 {
 			conn := p.conns[0]
-			if stream := conn.reserveStream(req, resp, isOpenStream, deadline, now); stream != nil {
+			if stream := conn.reserveStream(req, resp, isOpenStream, deadline, now, waiter); stream != nil {
 				p.mu.Unlock()
 				return stream, nil, nil
 			}
@@ -343,7 +353,7 @@ func (p *clientPool) acquireStream(
 			var chosen *clientConn
 			chosen, expired = p.pickConnLocked(now)
 			if chosen != nil {
-				stream := chosen.reserveStream(req, resp, isOpenStream, deadline, now)
+				stream := chosen.reserveStream(req, resp, isOpenStream, deadline, now, waiter)
 				p.mu.Unlock()
 				if stream != nil {
 					return stream, nil, nil
@@ -364,6 +374,12 @@ func (p *clientPool) acquireStream(
 		}
 
 		atLimit := !p.dialing && p.hc.ConnsCount() >= ctx.MaxConns()
+		if waiter.expired() {
+			// A connection lock or the limit check took the rest of
+			// the wait. Don't start a dial now.
+			p.mu.Unlock()
+			break
+		}
 		if atLimit && len(p.conns) == 0 && p.retiring == 0 && p.config.mode == PreferHTTP2 {
 			// Every slot is an HTTP/1 connection: the request is HTTP/1's.
 			p.mu.Unlock()
@@ -390,7 +406,7 @@ func (p *clientPool) acquireStream(
 				// Reserved before the pool is unlocked: the new connection
 				// is never seen idle. At its creation time, so that it serves
 				// the request that dialed it whatever MaxConnDuration is.
-				stream = conn.reserveStream(req, resp, isOpenStream, deadline, conn.created)
+				stream = conn.reserveStream(req, resp, isOpenStream, deadline, conn.created, nil)
 			}
 			p.mu.Unlock()
 			p.capacityChanged()
@@ -414,12 +430,18 @@ func (p *clientPool) acquireStream(
 			p.mu.Unlock()
 			return nil, nil, fasthttp.ErrNoFreeConns
 		}
+		if waiter == nil {
+			waiter = &poolWaiter{ready: make(chan struct{}, 1)}
+			waiter.limit(deadline, fasthttp.ErrTimeout)
+		}
+		if waitForSlot {
+			// The wait starts when the pool is full, before joining
+			// the queue. A later dial or retirement has what is left.
+			waiter.limit(now.Add(p.hc.MaxConnWaitTimeout), fasthttp.ErrNoFreeConns)
+		}
 		if !queued {
 			// Queued before the state is checked again, so a change in
 			// between can't be missed.
-			if waiter == nil {
-				waiter = &poolWaiter{ready: make(chan struct{}, 1)}
-			}
 			p.startWaiting(waiter)
 			queued = true
 			p.mu.Unlock()
@@ -427,19 +449,7 @@ func (p *clientPool) acquireStream(
 		}
 		p.mu.Unlock()
 
-		maxWait := time.Duration(0) // a dial or a retirement always finishes
-		if waitForSlot && connWaitDeadline.IsZero() {
-			connWaitDeadline = now.Add(p.hc.MaxConnWaitTimeout)
-		}
-		// The wait for capacity is one wait from where it began, whatever
-		// the request waits for later: a dial that a raised limit allowed
-		// another request, or a retirement, has what is left of it.
-		if !connWaitDeadline.IsZero() {
-			if maxWait = time.Until(connWaitDeadline); maxWait <= 0 {
-				return nil, nil, fasthttp.ErrNoFreeConns
-			}
-		}
-		dequeued, err := waitForClientEvent(waiter.ready, limitGrown, deadline, maxWait)
+		dequeued, err := waiter.wait(limitGrown)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -450,6 +460,12 @@ func (p *clientPool) acquireStream(
 			queued = false
 		}
 	}
+	if !queued {
+		// The wakeup was taken, but the stream wasn't. A waiter still
+		// in the queue passes its wakeup on in stopWaiting.
+		p.streamFreed()
+	}
+	return nil, nil, waiter.expiry
 }
 
 // pickConnLocked chooses the connection to reserve on as HTTP/1's idle list
@@ -614,46 +630,26 @@ func (p *clientPool) closeIdle() {
 	}
 }
 
-// waitForClientEvent waits for notify, the waiter's wakeup, which it reports
-// as true, or for limitGrown, HostClient's connection limit being raised. The
-// request deadline ends the wait with ErrTimeout, a positive maxWait with
-// ErrNoFreeConns.
-func waitForClientEvent(notify, limitGrown <-chan struct{}, deadline time.Time, maxWait time.Duration) (bool, error) {
-	wait, expiry := clientEventWait(time.Until(deadline), !deadline.IsZero(), maxWait)
-	if expiry != nil && wait <= 0 {
-		return false, expiry
-	}
-	if expiry == nil {
-		select {
-		case <-notify:
-			return true, nil
-		case <-limitGrown:
-			return false, nil
+// wait reports whether a wakeup dequeued the waiter. A raised limit
+// wakes it too, but leaves it in the queue.
+func (w *poolWaiter) wait(limitGrown <-chan struct{}) (bool, error) {
+	var expired <-chan time.Time
+	if w.expiry != nil {
+		wait := time.Until(w.deadline)
+		if wait <= 0 {
+			return false, w.expiry
 		}
+		timer := fasthttp.AcquireTimer(wait)
+		defer fasthttp.ReleaseTimer(timer)
+		expired = timer.C
 	}
-	timer := fasthttp.AcquireTimer(wait)
-	defer fasthttp.ReleaseTimer(timer)
 	select {
-	case <-notify:
+	case <-w.ready:
 		return true, nil
 	case <-limitGrown:
 		return false, nil
-	case <-timer.C:
-		return false, expiry
-	}
-}
-
-// clientEventWait picks the bound that ends a wait first, the request
-// deadline's remaining time or maxWait, and the error it ends with; a nil
-// error is no bound.
-func clientEventWait(remaining time.Duration, hasDeadline bool, maxWait time.Duration) (time.Duration, error) {
-	switch {
-	case hasDeadline && (maxWait <= 0 || remaining <= maxWait):
-		return remaining, fasthttp.ErrTimeout
-	case maxWait > 0:
-		return maxWait, fasthttp.ErrNoFreeConns
-	default:
-		return 0, nil
+	case <-expired:
+		return false, w.expiry
 	}
 }
 

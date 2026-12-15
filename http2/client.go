@@ -32,7 +32,6 @@ var (
 var (
 	errClientConnClosed   = errors.New("http2: client connection closed")
 	errPingTimeout        = errors.New("http2: health check PING timed out")
-	errClientPoolClosed   = errors.New("http2: client connection pool closed")
 	errClientStreamClosed = errors.New("http2: client stream closed")
 	// errTooManyControlFrames fails a connection whose peer keeps sending
 	// frames that need answers while the transport is stalled.
@@ -321,22 +320,17 @@ type clientConn struct {
 	// only then does a smaller HPACK table apply (RFC 9113, Section 6.5.3).
 	settingsAcked bool
 
-	// Frames owed to the peer, recorded under mu and framed by sendControl,
-	// so neither a body reader nor the read loop waits for the write slot:
-	// flow-control credit, and the control frames the read loop answers
-	// with, in FIFO order.
+	// The read loop queues frames and credit under mu without waiting
+	// for the write slot. Either sendControl or an opening request can
+	// take the control queue. Only sendControl grants credit.
 	creditConn    int64
 	creditStreams map[uint32]int64
 	controls      []controlFrame
-	// controlsInFlight counts the batches that were detached and aren't
-	// flushed yet: sendControl's, and the one a request's HEADERS write
-	// ahead of themselves. controlOverflow marks a connection that exceeded
-	// maxQueuedControlFrames and is failing.
+	// Only the write slot's holder changes controlsInFlight, under mu
+	// so queueControlLocked can count the batch until its flush ends.
 	controlsInFlight int
-	// openingControls is the storage of the queue a request's HEADERS took
-	// to write ahead of themselves; the write slot's holder has it.
-	openingControls []controlFrame
-	controlOverflow bool
+	controlBuf       []controlFrame // the write slot's spare queue
+	controlOverflow  bool
 	// maxControls and closeGrace replace maxQueuedControlFrames and
 	// openStreamCloseGrace when nonzero.
 	maxControls  int
@@ -451,9 +445,15 @@ func (c *clientConn) reserveStream(
 	isOpenStream bool,
 	deadline time.Time,
 	now time.Time,
+	waiter *poolWaiter,
 ) *clientStream {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// The pool scan may have begun in time and waited here for a
+	// connection that only has room after the wait expired.
+	if waiter.expired() {
+		return nil
+	}
 	if _, ok := c.reservableLocked(now); !ok {
 		return nil
 	}
@@ -594,6 +594,15 @@ func (c *clientConn) sendRequest(
 	return c.writeRequest(stream, body, wire, reader, false, deadline)
 }
 
+// A phase timeout can be retried. The caller's own deadline and local
+// errors, including a failure to prepare the request, end the call.
+func (s *clientStream) sendFailureKind(err error) failureKind {
+	if !s.callerWriteDeadline && !s.isOpenStream && errors.Is(err, fasthttp.ErrTimeout) {
+		return failureWriteTimeout
+	}
+	return failureLocal
+}
+
 // finishRequestSend settles a send error before closing the producer. A
 // complete response stops an unfinished upload, but a body sent in full
 // still has to close successfully before its response can be handed out.
@@ -603,11 +612,7 @@ func (c *clientConn) finishRequestSend(stream *clientStream, sendErr error) {
 		if stream.remoteClosed && stream.err == nil {
 			c.abandonRequestBodyAndUnlock(stream)
 		} else {
-			kind := failureLocal
-			if errors.Is(sendErr, fasthttp.ErrTimeout) && !stream.callerWriteDeadline {
-				kind = failureWriteTimeout
-			}
-			c.cancelStreamAndUnlock(stream, xhttp2.ErrCodeCancel, sendErr, kind)
+			c.cancelStreamAndUnlock(stream, xhttp2.ErrCodeCancel, sendErr, stream.sendFailureKind(sendErr))
 		}
 	}
 	if !stream.uploadPending {

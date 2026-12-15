@@ -144,92 +144,56 @@ func (c *clientConn) writeRequestHeaders(
 		return err
 	}
 	c.mu.Lock()
-	if err := c.refuseHeadersLocked(stream); err != nil {
+	if err := c.refuseHeadersLocked(stream, deadline); err != nil {
 		c.mu.Unlock()
 		_ = c.unlockWrite(nil)
 		return err
 	}
-	maxHeaderListSize := c.peerMaxHeaderListSize
-	// A frame that closes a stream on the wire, a queued reset or
-	// END_STREAM, goes out before the frame that opens another: the stream
-	// it closes gave this one its place among the peer's concurrent
-	// streams, and the peer counts it until that frame has arrived. The
-	// queue is written in its order, under the slot the control sender
-	// writes it under, and before the block is encoded, as a SETTINGS ACK
-	// that changes the encoder's table has to be.
-	var controls []controlFrame
-	if len(c.controls) != 0 {
-		controls, c.controls = c.controls, c.openingControls[:0]
-		c.controlsInFlight += len(controls)
-	}
-	c.mu.Unlock()
-	// The batch stays counted until it is flushed or the connection has
-	// failed, as the control sender's is; settle ends that on every way out.
-	settle := func() {
-		if len(controls) != 0 {
-			c.mu.Lock()
-			c.controlsInFlight -= len(controls)
-			c.openingControls = controls[:0]
-			c.mu.Unlock()
-		}
-	}
-	// giveUp leaves without the request: the controls that were written go
-	// out all the same, since nothing else would flush them.
-	giveUp := func(cause error) error {
-		var flushErr error
-		if len(controls) != 0 {
-			flushErr = c.bufferedWriter.Flush()
-		}
-		settle()
-		_ = c.finishWrite(flushErr)
-		return cause
-	}
-	if len(controls) != 0 {
-		var err error
-		for i := 0; i < len(controls) && err == nil; i++ {
-			err = c.writeControlFrame(&controls[i])
-		}
-		if err != nil {
-			settle()
-			// The connection fails with the write, and the request, which
-			// has sent nothing and isn't registered yet, with the
-			// connection: it may go to another.
+	// A queued reset or END_STREAM may be what frees this request's
+	// place at the peer. Write the queue in order, before encoding:
+	// a SETTINGS ACK can change the encoder's table.
+	if controls := c.takeControlsLocked(); len(controls) != 0 {
+		c.mu.Unlock()
+		if err := c.writeControls(controls); err != nil {
+			// fail only visits registered streams. This request hasn't
+			// sent anything yet and may be retried on another connection.
 			c.mu.Lock()
 			c.failStreamLocked(stream, err, failureConnection)
 			c.mu.Unlock()
 			return c.finishWrite(err)
 		}
-		// The writes may have waited for the peer. What has changed since
-		// is looked at again before the encoder sees the request: nothing
-		// of it is owed to the peer yet.
+		// Writing the controls may have waited for the peer. Check
+		// admission and take the current limits before touching HPACK.
 		c.mu.Lock()
-		err = c.refuseHeadersLocked(stream)
-		c.mu.Unlock()
-		if err == nil && !deadline.IsZero() && !time.Now().Before(deadline) {
-			err = fasthttp.ErrTimeout
-		}
-		if err != nil {
-			return giveUp(err)
+		if err := c.refuseHeadersLocked(stream, deadline); err != nil {
+			c.mu.Unlock()
+			return c.giveUpHeaders(err)
 		}
 	}
+	maxHeaderListSize := c.peerMaxHeaderListSize
+	c.mu.Unlock()
 
 	// Encoding fails only before it changes the encoder's state.
-	block, err := c.encodeRequestHeaders(
-		req,
-		wire,
-		maxHeaderListSize,
-		c.config.enableExtendedConnect,
-	)
+	block, err := c.encodeRequestHeaders(req, wire, maxHeaderListSize, c.config.enableExtendedConnect)
 	if err != nil {
-		_ = giveUp(err)
 		c.mu.Lock()
 		c.failStreamLocked(stream, err, failureLocal)
 		c.mu.Unlock()
-		return err
+		return c.giveUpHeaders(err)
 	}
-	err = c.commitRequestHeaders(stream, endStream, block)
-	settle()
-	return err
+	return c.commitRequestHeaders(stream, endStream, block)
+}
+
+// giveUpHeaders flushes what the request took from the control sender.
+// The stream already has its error: a deadline or a transport failure in
+// this flush mustn't replace it.
+func (c *clientConn) giveUpHeaders(cause error) error {
+	var err error
+	if c.controlsInFlight != 0 {
+		err = c.bufferedWriter.Flush()
+	}
+	_ = c.finishWrite(err)
+	return cause
 }
 
 // commitRequestHeaders writes block and releases the write slot. An encoded
@@ -239,7 +203,7 @@ func (c *clientConn) commitRequestHeaders(stream *clientStream, endStream bool, 
 	c.mu.Lock()
 	if c.closed {
 		// The encoder goes with the connection: the block can be dropped.
-		err := c.refuseHeadersLocked(stream)
+		err := c.refuseHeadersLocked(stream, time.Time{})
 		c.mu.Unlock()
 		_ = c.unlockWrite(nil)
 		return err
@@ -295,13 +259,16 @@ func (c *clientConn) commitRequestHeaders(stream *clientStream, endStream bool, 
 
 // refuseHeadersLocked fails stream and returns the error when its HEADERS
 // can't be sent on c.
-func (c *clientConn) refuseHeadersLocked(stream *clientStream) error {
+func (c *clientConn) refuseHeadersLocked(stream *clientStream, deadline time.Time) error {
 	switch {
 	case stream.err != nil:
 		return stream.err
 	case c.closed:
 		c.failStreamLocked(stream, errClientConnClosed, failureConnection)
 		return errClientConnClosed
+	case !deadline.IsZero() && !time.Now().Before(deadline):
+		c.failStreamLocked(stream, fasthttp.ErrTimeout, stream.sendFailureKind(fasthttp.ErrTimeout))
+		return fasthttp.ErrTimeout
 	case c.goAway || c.nextStreamID > math.MaxInt32:
 		// Retried on a fresh connection, like the streams a GOAWAY refuses.
 		if !c.goAway {
@@ -631,6 +598,13 @@ func (c *clientConn) lockWrite(requestDeadline time.Time, cut <-chan struct{}) e
 }
 
 func (c *clientConn) unlockWrite(writeErr error) error {
+	// The next writer can take another batch as soon as the slot is
+	// free, even while this one is still reporting a failed flush.
+	if c.controlsInFlight != 0 {
+		c.mu.Lock()
+		c.controlsInFlight = 0
+		c.mu.Unlock()
+	}
 	c.writer.setDeadline(time.Time{})
 	c.releaseWrite()
 	if writeErr != nil && isTimeout(writeErr) {
