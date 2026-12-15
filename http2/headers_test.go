@@ -814,3 +814,49 @@ func TestRepeatedPriorityFieldsAreJoinedInLinearWork(t *testing.T) {
 		t.Fatalf("350 priority fields: %d bytes, 1400: %d bytes, %.1fx allocation for 4x fields", small, large, float64(large)/float64(small))
 	}
 }
+
+// The default Server goes out when the header section has none, which is
+// all the header block is made of. A value filed as a trailer, where Server
+// is announced as one, belongs to the trailer section, and a body writer may
+// still be setting it when the block is encoded.
+func TestDefaultServerGoesByTheHeaderSection(t *testing.T) {
+	server := &fasthttp.Server{Name: "default-name"}
+	for _, scenario := range []struct {
+		name    string
+		prepare func(h *fasthttp.ResponseHeader)
+		want    string
+	}{
+		{"none", func(*fasthttp.ResponseHeader) {}, "default-name"},
+		{"header", func(h *fasthttp.ResponseHeader) { h.SetServer("own") }, "own"},
+		{"trailer", func(h *fasthttp.ResponseHeader) {
+			if err := h.AddTrailer("Server"); err != nil {
+				t.Fatal(err)
+			}
+			h.SetServer("late")
+		}, "default-name"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var enc headerEncoder
+			enc.initHeaderEncoder(defaultHeaderTableSize)
+			var response fasthttp.Response
+			scenario.prepare(&response.Header)
+			block, err := enc.encodeResponseHeaders(server, &response, 1<<20, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fields, err := hpack.NewDecoder(defaultHeaderTableSize, nil).DecodeFull(block)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, field := range fields {
+				if field.Name == "server" {
+					got = append(got, field.Value)
+				}
+			}
+			if len(got) != 1 || got[0] != scenario.want {
+				t.Fatalf("server fields of the header block = %q, want one, %q", got, scenario.want)
+			}
+		})
+	}
+}

@@ -324,6 +324,15 @@ func (ctx *ProtocolServerContext) ResponseBodyReader(resp *Response) io.Reader {
 	return sizedBodyStream(resp.bodyStream, resp.Header.ContentLength())
 }
 
+// HasContentType reports whether h has a Content-Type of its own, where
+// ResponseHeader.ContentType returns the default in the place of one that is
+// missing. A protocol that leaves the default out of a response without a
+// body asks here, and reads nothing else of the header for it: a body
+// writer that already runs may be setting a trailer.
+func (ctx *ProtocolServerContext) HasContentType(h *ResponseHeader) bool {
+	return len(h.contentType) != 0
+}
+
 // TakeResponseBodyStream takes resp's body stream from it and returns the
 // function that closes the stream, nil when resp has no stream. It is for a
 // stream no Read of the caller's is in progress on, read to its end or not at

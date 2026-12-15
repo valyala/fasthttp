@@ -1901,3 +1901,143 @@ func TestAcceptedExpectBodyCloseLeavesConnectionServing(t *testing.T) {
 		})
 	}
 }
+
+// A body writer that already runs when its handler returns, started by a
+// Read of the handler's, may set a trailer it declared while the connection
+// prepares the response: that is the writer's part of the header, and the
+// header block is made of the rest and asks for nothing else. That holds where
+// the response has no body, where the default Server depends on the header's
+// own, and where the default Content-Type is left out. The race detector
+// checks it.
+func TestStartedBodyWriterSetsTrailerWhileResponseIsPrepared(t *testing.T) {
+	for _, mode := range []string{"204", "200", "server-trailer", "zero-length"} {
+		t.Run(mode, func(t *testing.T) {
+			status, trailer := "200", "Grpc-Status"
+			switch mode {
+			case "204":
+				status = "204"
+			case "server-trailer":
+				trailer = "Server"
+			}
+			primed := make(chan error, 1)
+			finished := make(chan struct{})
+			server := &fasthttp.Server{NoDefaultServerHeader: mode == "server-trailer"}
+			server.Handler = func(ctx *fasthttp.RequestCtx) {
+				if status == "204" {
+					ctx.SetStatusCode(fasthttp.StatusNoContent)
+				}
+				header := &ctx.Response.Header
+				if err := header.AddTrailer(trailer); err != nil {
+					primed <- err
+					return
+				}
+				returning := make(chan struct{})
+				defer close(returning)
+				ctx.Response.SetBodyStreamWriter(func(writer *bufio.Writer) {
+					defer close(finished)
+					if _, err := writer.WriteString("x"); err != nil || writer.Flush() != nil {
+						return
+					}
+					<-returning
+					if mode == "server-trailer" || mode == "zero-length" {
+						header.SetCanonical([]byte(trailer), []byte("0"))
+					} else {
+						header.Set(trailer, "0")
+					}
+				})
+				if mode == "zero-length" {
+					header.SetContentLength(0)
+				}
+				_, err := ctx.Response.BodyStream().Read(make([]byte, 1))
+				primed <- err
+			}
+			host := newTestServer(t, server, ServerConfig{})
+			peer := dialRawPeer(t, host.listener.Addr().String())
+			peer.request(1, "/", true)
+			select {
+			case err := <-primed:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("could not prime the writer")
+			}
+			if got := peer.readHeaders(1, isStreamEnd(1)); len(got) == 0 || got[0] != status {
+				t.Fatalf("statuses %q, want %s", got, status)
+			}
+			select {
+			case <-finished:
+			case <-time.After(2 * time.Second):
+				t.Fatal("writer still running")
+			}
+		})
+	}
+}
+
+// A response without a body drops its body stream and waits for a writer
+// of it that already runs. That writer may be in a Read of the upload, which
+// the peer needn't finish before it has the response: the upload is ended for
+// its reader first, so that the writer returns and the response goes out.
+func TestBodylessResponseEndsUploadForItsBodyWriter(t *testing.T) {
+	reading := make(chan struct{})
+	primed := make(chan error, 1)
+	readDone := make(chan error, 1)
+	server := &fasthttp.Server{
+		StreamRequestBody: true,
+		Handler: func(ctx *fasthttp.RequestCtx) {
+			input := ctx.RequestBodyStream()
+			ctx.SetStatusCode(fasthttp.StatusNoContent)
+			ctx.Response.SetBodyStreamWriter(func(writer *bufio.Writer) {
+				if _, err := writer.WriteString("message"); err != nil || writer.Flush() != nil {
+					return
+				}
+				close(reading)
+				_, err := io.Copy(writer, input)
+				readDone <- err
+			})
+			_, err := ctx.Response.BodyStream().Read(make([]byte, 1))
+			primed <- err
+		},
+	}
+	host, conns := newOwnedTestServer(t, server, ServerConfig{MaxConcurrentStreams: 1})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	conn := <-conns
+	peer.writeHeaders(1, false, [2]string{":method", "POST"}, [2]string{":scheme", "http"},
+		[2]string{":authority", "example.com"}, [2]string{":path", "/"})
+	select {
+	case err := <-primed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("could not prime the writer")
+	}
+	select {
+	case <-reading:
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer did not reach the request reader")
+	}
+	select {
+	case <-readDone:
+	case <-time.After(time.Second):
+		var dropping, sent bool
+		inspectOwner(t, conn, func(owner *serverConn) {
+			if stream := owner.streams[1]; stream != nil {
+				dropping = stream.bodyClosing != 0
+				sent = stream.responseHeaderSent
+			}
+		})
+		if err := peer.framer.WriteData(1, true, nil); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-readDone:
+			t.Errorf("writer's upload Read needed peer END_STREAM: closing=%v, response sent=%v", dropping, sent)
+		case <-time.After(time.Second):
+			t.Fatal("writer still waiting after peer END_STREAM")
+		}
+	}
+	if got, reset := streamOutcome(peer, 1); got != "204" || reset != nil {
+		t.Fatalf("got %q reset %v, want 204", got, reset)
+	}
+}

@@ -440,13 +440,23 @@ and logged there too. A context that a body writer still runs with is
 released by that writer when it returns, and like any other: it is reset
 then, callback included.
 
+A body writer that already runs when its handler returns may be setting a
+trailer while the response is prepared. The trailer section is the writer's
+until it returns, and the header block is made of the header section alone:
+the connection iterates that and asks the header for nothing that reads a
+trailer's value or uses the header's scratch. So the default `Server` goes
+out unless the header section has one; a value filed as a trailer, where
+`Server` is announced as one, doesn't stand in for it as it does over HTTP/1.
+
 Closing the reader of a body writer tells the writer to stop, and doesn't
 say that it has: one that already runs, because the handler read from its
 own response, finds its writes failing and may still set a trailer for
 that. Whoever closes the body of a response that goes on, a 204 the
 handler's status made of it, waits for such a writer as for a compressor,
-and has the response to itself afterwards. One that never started isn't
-started there; it runs when its context is released.
+and has the response to itself afterwards. The writer may be in a `Read` of
+the upload, which closing its output doesn't end: the upload is ended for
+its reader first. One that never started isn't started there; it runs when
+its context is released.
 
 The 501 of a rejected hijack has a context of its own, as a timeout's
 response has. The handler's response isn't sent, and its context is released

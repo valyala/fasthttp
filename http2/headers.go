@@ -44,13 +44,15 @@ const (
 // statusHeaderOptions carries what varies between a final response and an
 // informational one.
 type statusHeaderOptions struct {
-	serverDate        []byte
+	serverDate []byte
+	// defaultServer goes out when the header section has no Server value.
 	defaultServer     string
 	skipContentLength bool
-	// defaultContentType is ResponseHeader.AppendBytes' condition for the
-	// default Content-Type; an explicitly set one is always written.
-	defaultContentType bool
-	maxHeaderListSize  uint64
+	// skipContentType leaves out the Content-Type that the header yields:
+	// the default one, where ResponseHeader.AppendBytes wouldn't write it.
+	// One the header has of its own is always written.
+	skipContentType   bool
+	maxHeaderListSize uint64
 }
 
 // headerEncoder is the per-connection HPACK encode state: the encoder and its
@@ -62,8 +64,6 @@ type headerEncoder struct {
 	fields  []hpack.HeaderField
 	// date interns the Date value, which changes once a second.
 	date string
-	// scratchHeader holds the copy explicitContentType inspects.
-	scratchHeader fasthttp.ResponseHeader
 	// authority checks the authority of the requests the connection
 	// encodes: a client's, and those a server promises. It is made with the
 	// first of them.
@@ -246,7 +246,6 @@ regularFields:
 	if validateErr != nil {
 		return nil, validateErr
 	}
-
 	buffer.Reset()
 	for _, field := range pseudoFields[:pseudoCount] {
 		if err := encoder.WriteField(field); err != nil {
@@ -267,26 +266,27 @@ func (h *headerEncoder) encodeResponseHeaders(
 	maxHeaderListSize uint64,
 	serverDate []byte,
 ) ([]byte, error) {
-	// A response left with no Server value gets the default upfront, as in
-	// HTTP/1; SetServer would file it as a trailer once Server is announced.
-	var defaultServer string
-	if len(response.Header.Server()) == 0 {
-		defaultServer = defaultServerName(server)
-	}
 	if server.NoDefaultDate {
 		serverDate = nil
 	}
 	// RFC 9110, Section 8.6 forbids Content-Length on a 1xx or 204; a 304 keeps
 	// one, as ResponseHeader.mustSkipContentLengthOnWire has it.
 	statusCode := response.StatusCode()
+	defaultContentType := writesDefaultContentType(statusCode, response.Header.ContentLength())
 	return h.encodeStatusHeaders(statusCodeString(statusCode), &response.Header, statusHeaderOptions{
-		serverDate:         serverDate,
-		defaultServer:      defaultServer,
-		skipContentLength:  statusCode < 200 || statusCode == fasthttp.StatusNoContent,
-		defaultContentType: writesDefaultContentType(statusCode, response.Header.ContentLength()),
-		maxHeaderListSize:  maxHeaderListSize,
+		serverDate:        serverDate,
+		defaultServer:     defaultServerName(server),
+		skipContentLength: statusCode < 200 || statusCode == fasthttp.StatusNoContent,
+		// Without the default, only a Content-Type the response has of its
+		// own goes out.
+		skipContentType:   !defaultContentType && !messageHooks.HasContentType(&response.Header),
+		maxHeaderListSize: maxHeaderListSize,
 	})
 }
+
+// messageHooks reaches the root package's hooks that look at a message and
+// at nothing of a connection, for the encoder, which has none.
+var messageHooks fasthttp.ProtocolServerContext
 
 // writesDefaultContentType is ResponseHeader.AppendBytes' condition for the
 // default Content-Type: a body of nonzero or unknown length on a status that
@@ -298,14 +298,6 @@ func writesDefaultContentType(statusCode, contentLength int) bool {
 	bodyless := statusCode >= 100 && statusCode < 200 ||
 		statusCode == fasthttp.StatusNoContent || statusCode == fasthttp.StatusNotModified
 	return !bodyless
-}
-
-// explicitContentType reports whether header carries a Content-Type of its
-// own rather than the default. The header is copied, not mutated.
-func (h *headerEncoder) explicitContentType(header *fasthttp.ResponseHeader) bool {
-	header.CopyTo(&h.scratchHeader)
-	h.scratchHeader.SetNoDefaultContentType(true)
-	return len(h.scratchHeader.ContentType()) != 0
 }
 
 // defaultServerName is the Server value HTTP/1 falls back to, newlines
@@ -337,10 +329,11 @@ func (h *headerEncoder) encodeInformationalHeaders(
 	header *fasthttp.ResponseHeader,
 	maxHeaderListSize uint64,
 ) ([]byte, error) {
+	defaultContentType := writesDefaultContentType(statusCode, header.ContentLength())
 	return h.encodeStatusHeaders(statusCodeString(statusCode), header, statusHeaderOptions{
-		skipContentLength:  true,
-		defaultContentType: writesDefaultContentType(statusCode, header.ContentLength()),
-		maxHeaderListSize:  maxHeaderListSize,
+		skipContentLength: true,
+		skipContentType:   !defaultContentType && !messageHooks.HasContentType(header),
+		maxHeaderListSize: maxHeaderListSize,
 	})
 }
 
@@ -353,23 +346,20 @@ func (h *headerEncoder) encodeStatusHeaders(
 ) ([]byte, error) {
 	encoder, buffer, stringsCache, scratch := h.encoder, &h.buffer, &h.strings, &h.fields
 	serverDate, defaultServer := opts.serverDate, strings.Trim(opts.defaultServer, " \t")
-	skipContentLength, defaultContentType := opts.skipContentLength, opts.defaultContentType
+	skipContentLength, skipContentType := opts.skipContentLength, opts.skipContentType
 	maxHeaderListSize := opts.maxHeaderListSize
-	if !validWireFieldValue(defaultServer) {
-		return nil, errors.New("http2: invalid default server header value")
-	}
 	headerSize := uint64(len(":status") + len(status) + 32)
 	if len(serverDate) != 0 {
 		headerSize += uint64(len(fasthttp.HeaderDate) + len(serverDate) + 32)
-	}
-	if defaultServer != "" {
-		headerSize += uint64(len(fasthttp.HeaderServer) + len(defaultServer) + 32)
 	}
 	if headerSize > maxHeaderListSize {
 		return nil, errResponseHeaderTooLarge
 	}
 	fields := (*scratch)[:0]
 	var validateErr error
+	// What the block is made of is the header section, which this iteration
+	// yields and nothing else is asked for: a body writer that already runs,
+	// started by a Read of the handler's, may be setting a trailer.
 	for key, value := range header.All() {
 		name := stringsCache.name(key)
 		// RFC 9113, Section 8.2.2: connection-specific fields don't go out;
@@ -383,8 +373,14 @@ func (h *headerEncoder) encodeStatusHeaders(
 		if len(serverDate) != 0 && name == "date" {
 			continue
 		}
-		if name == "content-type" && !defaultContentType && !h.explicitContentType(header) {
+		if skipContentType && name == "content-type" {
 			continue
+		}
+		if name == "server" {
+			// The header section has one, as in HTTP/1: no default. A value
+			// filed as a trailer, where Server is announced as one, isn't
+			// one of the header section's.
+			defaultServer = ""
 		}
 		field, err := newWireField(stringsCache, name, value)
 		if err != nil {
@@ -402,6 +398,14 @@ func (h *headerEncoder) encodeStatusHeaders(
 	*scratch = fields
 	if validateErr != nil {
 		return nil, validateErr
+	}
+	if defaultServer != "" {
+		if !validWireFieldValue(defaultServer) {
+			return nil, errors.New("http2: invalid default server header value")
+		}
+		if headerSize += uint64(len(fasthttp.HeaderServer) + len(defaultServer) + 32); headerSize > maxHeaderListSize {
+			return nil, errResponseHeaderTooLarge
+		}
 	}
 
 	buffer.Reset()

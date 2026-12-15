@@ -2608,6 +2608,12 @@ func (c *serverConn) replaceRejectedHijack(stream *serverStream, requestCtx *fas
 	return replacement
 }
 
+// headerContentLength is the name to ask a response's header for with
+// PeekCanonical, which leaves the header's scratch alone, where Peek
+// normalizes the name into it: a body writer that already runs, started by a
+// Read of the handler's, may be setting a trailer, which uses the scratch.
+var headerContentLength = []byte(fasthttp.HeaderContentLength)
+
 // sendResponse frames requestCtx's response for stream: the header block
 // now, the body through the flush queue or the pump.
 func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.RequestCtx) error {
@@ -2616,7 +2622,7 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 	if statusCode >= 100 && statusCode < 200 {
 		return c.abortStream(stream.id, xhttp2.ErrCodeInternal, errors.New("http2: final response cannot be informational"))
 	}
-	hasContentLength := len(response.Header.Peek(fasthttp.HeaderContentLength)) != 0
+	hasContentLength := len(response.Header.PeekCanonical(headerContentLength)) != 0
 	// DATA on an established tunnel is tunnel bytes, not a body to measure.
 	establishesTunnel := stream.connectRequest && statusCode >= 200 && statusCode < 300
 	if establishesTunnel && hasContentLength {
@@ -2653,7 +2659,7 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 		// reads it.
 		if size, ok := limitedReaderSize(response.BodyStream()); ok {
 			response.Header.SetContentLength(size)
-			hasContentLength = len(response.Header.Peek(fasthttp.HeaderContentLength)) != 0
+			hasContentLength = len(response.Header.PeekCanonical(headerContentLength)) != 0
 		}
 	}
 	if mustNotHaveBody && response.IsBodyStream() {
@@ -2661,6 +2667,15 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 		// and runs off the event loop, and the response waits for it:
 		// nothing of it is encoded yet, so the Close's failure is the
 		// stream's. handleBodyClosed comes back here.
+		//
+		// That Close waits for a body writer that already runs. The
+		// writer may be in a Read of the upload, which closing its output
+		// doesn't end and which the peer may not finish before it has the
+		// response: the exchange is over for it, and the upload is ended
+		// for its reader first.
+		if stream.body != nil && !stream.remoteClosed {
+			_ = stream.body.Close()
+		}
 		stream.discarding = requestCtx
 		c.closeBodyOffLoop(stream, requestCtx, false)
 		return nil
@@ -2672,7 +2687,7 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 		// the setter is a no-op on a 204 or 304, which keep theirs.
 		if !establishesTunnel && (!mustNotHaveBody || len(bufferedBody) != 0) {
 			response.Header.SetContentLength(len(bufferedBody))
-			hasContentLength = len(response.Header.Peek(fasthttp.HeaderContentLength)) != 0
+			hasContentLength = len(response.Header.PeekCanonical(headerContentLength)) != 0
 		}
 	}
 	expectedResponse := int64(-1)

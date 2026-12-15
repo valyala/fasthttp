@@ -3542,6 +3542,27 @@ func TestProtocolReleaseAfterBodyWriterRunsCompletionCallback(t *testing.T) {
 	}
 }
 
+// HasContentType tells a Content-Type the header has of its own from the
+// default that ContentType returns in the place of a missing one, also when
+// the two are the same value.
+func TestProtocolHasContentType(t *testing.T) {
+	t.Parallel()
+	var protocol ProtocolServerContext
+	var h ResponseHeader
+	if protocol.HasContentType(&h) {
+		t.Fatalf("a header with the default Content-Type %q has one of its own", h.ContentType())
+	}
+	h.SetContentTypeBytes(h.ContentType())
+	if !protocol.HasContentType(&h) {
+		t.Fatal("a Content-Type that was set, to the default's value, isn't the header's own")
+	}
+	h.Reset()
+	h.SetNoDefaultContentType(true)
+	if protocol.HasContentType(&h) || len(h.ContentType()) != 0 {
+		t.Fatal("a header without a default has a Content-Type")
+	}
+}
+
 // RequestBodyClosesDuringRead says the same of a request's body stream.
 func TestProtocolRequestBodyClosesDuringRead(t *testing.T) {
 	t.Parallel()
