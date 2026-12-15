@@ -504,7 +504,14 @@ func (c *handlerContext) detach(ctx *fasthttp.RequestCtx) {
 	defer c.mu.Unlock()
 
 	values := new(fasthttp.RequestCtx)
-	ctx.VisitUserValuesAll(values.SetUserValue)
+	ctx.VisitUserValuesAll(func(key, value any) {
+		// A []byte can be a part of the request, whose storage goes with
+		// the RequestCtx: the handler keeps a copy, as after Flush.
+		if b, ok := value.([]byte); ok {
+			value = bytes.Clone(b)
+		}
+		values.SetUserValue(key, value)
+	})
 	// Remove from the original only after visiting it: removal reorders entries.
 	values.VisitUserValuesAll(func(key, value any) {
 		if _, ok := value.(io.Closer); ok {
