@@ -135,6 +135,94 @@ func TestClientRequestResponse(t *testing.T) {
 	}
 }
 
+func TestTransportSkipsUnusedPool(t *testing.T) {
+	t.Run("HTTP/1", func(t *testing.T) {
+		server := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+			ctx.SetBody(ctx.Request.Header.Protocol())
+		}}, ServerConfig{})
+		hc := &fasthttp.HostClient{Addr: server.listener.Addr().String()}
+		transport := NewTransport(ClientConfig{})
+		if err := hc.RegisterProtocolTransport(transport); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(hc.CloseIdleConnections)
+		var req fasthttp.Request
+		var resp fasthttp.Response
+		req.SetRequestURI(server.URL("/"))
+		if err := hc.Do(&req, &resp); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(resp.Body()); got != "HTTP/1.1" {
+			t.Fatalf("protocol = %q, want HTTP/1.1", got)
+		}
+		if transport.loadPool(hc) != nil {
+			t.Fatal("registered a pool for an HTTP/1 request")
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		config ClientConfig
+	}{
+		{"cleartext", ClientConfig{EnableExtendedConnect: true}},
+		{"disabled", ClientConfig{Mode: PriorKnowledge}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hc := &fasthttp.HostClient{Addr: "example.com:80"}
+			transport := NewTransport(tc.config)
+			if err := hc.RegisterProtocolTransport(transport); err != nil {
+				t.Fatal(err)
+			}
+			var req fasthttp.Request
+			var resp fasthttp.Response
+			req.SetRequestURI("http://example.com/")
+			req.Header.SetMethod(fasthttp.MethodConnect)
+			req.Header.SetConnectProtocol("websocket")
+			if _, err := hc.OpenStream(&req, &resp); !errors.Is(err, fasthttp.ErrProtocolNotSupported) {
+				t.Fatalf("OpenStream() error = %v, want protocol not supported", err)
+			}
+			if transport.loadPool(hc) != nil {
+				t.Fatal("registered a pool for an unsupported OpenStream")
+			}
+		})
+	}
+}
+
+func TestTransportValidatesBeforeSkippingPool(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		config         ClientConfig
+		readBufferSize int
+	}{
+		{"transport", ClientConfig{WriteByteTimeout: -1}, 0},
+		{"mode", ClientConfig{Mode: RequireHTTP2}, 0},
+		{"host", ClientConfig{}, maxConfiguredHeaderListSize + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hc := &fasthttp.HostClient{
+				Addr:           "example.com:80",
+				ReadBufferSize: tc.readBufferSize,
+				Dial:           func(string) (net.Conn, error) { return nil, errors.New("unexpected dial") },
+			}
+			want := ConfigureHostClient(hc, tc.config)
+			if want == nil {
+				t.Fatal("ConfigureHostClient accepted invalid settings")
+			}
+			if err := hc.RegisterProtocolTransport(NewTransport(tc.config)); err != nil {
+				t.Fatal(err)
+			}
+			var req fasthttp.Request
+			var resp fasthttp.Response
+			req.SetRequestURI("http://example.com/")
+			if err := hc.Do(&req, &resp); err == nil || err.Error() != want.Error() {
+				t.Fatalf("Do() error = %v, want %v", err, want)
+			}
+			if _, err := hc.OpenStream(&req, &resp); err == nil || err.Error() != want.Error() {
+				t.Fatalf("OpenStream() error = %v, want %v", err, want)
+			}
+		})
+	}
+}
+
 func TestTransportCloseIdleConnectionsRemovesEmptyPool(t *testing.T) {
 	transport := NewTransport(ClientConfig{})
 	hostClient := &fasthttp.HostClient{}

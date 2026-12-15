@@ -77,9 +77,6 @@ func ConfigureHostClient(hc *fasthttp.HostClient, config ClientConfig) error {
 		return errors.New("http2: host client is nil")
 	}
 	transport := NewTransport(config)
-	if transport.configError != nil {
-		return transport.configError
-	}
 	return configureHostClientTransport(hc, transport)
 }
 
@@ -117,13 +114,22 @@ func validateClientMode(hc *fasthttp.HostClient, mode ClientMode) error {
 }
 
 func configureHostClientTransport(hc *fasthttp.HostClient, transport *Transport) error {
-	if err := validateClientMode(hc, transport.config.Mode); err != nil {
-		return err
-	}
-	if _, err := normalizeClientConfig(hc, &transport.config); err != nil {
+	if _, err := transport.configFor(hc); err != nil {
 		return err
 	}
 	return hc.RegisterProtocolTransport(transport)
+}
+
+// A Transport registered directly must make the same checks as
+// ConfigureHostClient, even for a call that won't need a pool.
+func (t *Transport) configFor(hc *fasthttp.HostClient) (clientConfig, error) {
+	if t.configError != nil {
+		return clientConfig{}, t.configError
+	}
+	if err := validateClientMode(hc, t.config.Mode); err != nil {
+		return clientConfig{}, err
+	}
+	return normalizeClientConfig(hc, &t.config)
 }
 
 // loadPool returns the pool registered for hc, or nil.
@@ -134,9 +140,6 @@ func (t *Transport) loadPool(hc *fasthttp.HostClient) *clientPool {
 }
 
 func (t *Transport) poolFor(hc *fasthttp.HostClient) (*clientPool, error) {
-	if t.configError != nil {
-		return nil, t.configError
-	}
 	if pool := t.loadPool(hc); pool != nil {
 		return pool, nil
 	}
@@ -145,10 +148,7 @@ func (t *Transport) poolFor(hc *fasthttp.HostClient) (*clientPool, error) {
 	if pool := t.loadPool(hc); pool != nil {
 		return pool, nil
 	}
-	if err := validateClientMode(hc, t.config.Mode); err != nil {
-		return nil, err
-	}
-	config, err := normalizeClientConfig(hc, &t.config)
+	config, err := t.configFor(hc)
 	if err != nil {
 		return nil, err
 	}
@@ -168,13 +168,16 @@ func (t *Transport) RoundTripWithContext(
 	req *fasthttp.Request,
 	resp *fasthttp.Response,
 ) (bool, error) {
+	if !hc.IsTLS && t.config.Mode != PriorKnowledge {
+		if _, err := t.configFor(hc); err != nil {
+			return false, err
+		}
+		return ctx.RoundTripHTTP1(req, resp)
+	}
 	for {
 		pool, err := t.poolFor(hc)
 		if err != nil {
 			return false, err
-		}
-		if !hc.IsTLS && pool.config.mode != PriorKnowledge {
-			return ctx.RoundTripHTTP1(req, resp)
 		}
 		stream, fallback, err := pool.acquireStream(ctx, req, resp, false)
 		if errors.Is(err, errClientPoolClosed) {
@@ -200,16 +203,16 @@ func (t *Transport) OpenStreamWithContext(
 	req *fasthttp.Request,
 	resp *fasthttp.Response,
 ) (fasthttp.StreamConn, error) {
+	if !t.config.EnableExtendedConnect || !hc.IsTLS && t.config.Mode != PriorKnowledge {
+		if _, err := t.configFor(hc); err != nil {
+			return nil, err
+		}
+		return nil, fasthttp.ErrProtocolNotSupported
+	}
 	for {
 		pool, err := t.poolFor(hc)
 		if err != nil {
 			return nil, err
-		}
-		if !pool.config.enableExtendedConnect {
-			return nil, fasthttp.ErrProtocolNotSupported
-		}
-		if !hc.IsTLS && pool.config.mode != PriorKnowledge {
-			return nil, fasthttp.ErrProtocolNotSupported
 		}
 		stream, fallback, err := pool.acquireStream(ctx, req, resp, true)
 		if errors.Is(err, errClientPoolClosed) {
