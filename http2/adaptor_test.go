@@ -52,7 +52,9 @@ func TestAdaptorHijackOverHTTP2(t *testing.T) {
 // before it returns: a response without a body ends with its header block,
 // and a reset ends any. The RequestCtx then serves the connection's next
 // request while the first handler still reads its own: the body, and the
-// values of its context.
+// values of its context, of which one that is a part of the request reads as
+// it did at the Flush. What the request no longer owns isn't returned: the
+// RequestCtx itself is nil under RequestCtxKey.
 func TestAdaptedRequestOutlivesItsStream(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -65,11 +67,13 @@ func TestAdaptedRequestOutlivesItsStream(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			flushed := make(chan struct{})
 			streamOver := make(chan struct{})
+			writeFailed := make(chan struct{})
 			secondRunning := make(chan struct{})
 			firstDone := make(chan struct{})
 			type seen struct {
-				body  string
-				value any
+				body, borrowed string
+				value          any
+				requestCtx     any
 			}
 			first := make(chan seen, 1)
 			adapted := fasthttpadaptor.NewFastHTTPHandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
@@ -86,22 +90,31 @@ func TestAdaptedRequestOutlivesItsStream(t *testing.T) {
 					// The pump sees the reset once a Read of it returns, and
 					// closes the body then: the write that follows fails.
 					<-streamOver
-					for range 1000 {
+					for range 5000 {
 						if _, err := w.Write([]byte("more")); err != nil {
+							close(writeFailed)
 							break
 						}
 						time.Sleep(time.Millisecond)
 					}
 				}
 				<-secondRunning
+				ctx := r.Context()
 				body, _ := io.ReadAll(r.Body)
-				first <- seen{body: string(body), value: r.Context().Value("path")}
+				borrowed, _ := ctx.Value("body").([]byte)
+				first <- seen{
+					body: string(body), borrowed: string(borrowed),
+					value: ctx.Value("path"), requestCtx: ctx.Value(fasthttpadaptor.RequestCtxKey),
+				}
 			})
-			testServer := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+			testServer, conns := newOwnedTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
 				ctx.SetUserValue("path", string(ctx.Path()))
+				// A part of the request, whose storage is the RequestCtx's.
+				ctx.SetUserValue("body", ctx.PostBody())
 				adapted(ctx)
 			}}, ServerConfig{})
 			peer := dialRawPeer(t, testServer.listener.Addr().String())
+			conn := <-conns
 			post := func(id uint32, path, body string) {
 				peer.writeHeaders(id, false,
 					[2]string{":method", "POST"}, [2]string{":scheme", "http"},
@@ -122,26 +135,30 @@ func TestAdaptedRequestOutlivesItsStream(t *testing.T) {
 					t.Fatal(err)
 				}
 				close(streamOver)
-				// The server is done with the stream once its handler's
-				// writes fail and it has answered a PING after that.
+				// The pump has closed the body once the handler's write
+				// fails.
 				select {
-				case <-firstDone:
-					t.Fatal("the first handler returned early")
-				case <-time.After(50 * time.Millisecond):
+				case <-writeFailed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the handler's writes to the reset stream didn't fail")
 				}
-				if err := peer.framer.WritePing(false, [8]byte{1}); err != nil {
-					t.Fatal(err)
-				}
-				peer.readHeaders(0, isPingAck)
 			} else if status, reset := streamOutcome(peer, 1); status != "204" || reset != nil {
 				t.Fatalf("first stream: status %q, reset %v", status, reset)
+			}
+			// The connection is done with the request, and its RequestCtx is
+			// released, once nothing runs for it any more.
+			waitUntil(t, "the first request's release", func() bool { return runningJobsOf(t, conn) == 0 })
+			select {
+			case <-firstDone:
+				t.Fatal("the first handler returned early")
+			default:
 			}
 			post(3, "/second", "two")
 			select {
 			case got := <-first:
-				if got.body != "one" || got.value != "/first" {
-					t.Fatalf("with the next request being served, the first handler read the body %q and the context value %v; want its own: \"one\" and \"/first\"",
-						got.body, got.value)
+				if got.body != "one" || got.borrowed != "one" || got.value != "/first" || got.requestCtx != nil {
+					t.Fatalf("with the next request being served, the first handler read the body %q, the context values %q and %v, and RequestCtxKey %v; want its own: \"one\", \"one\", \"/first\", and no RequestCtx",
+						got.body, got.borrowed, got.value, got.requestCtx)
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("the first handler didn't read its request")
