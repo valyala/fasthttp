@@ -885,3 +885,51 @@ func TestProtocolContextParseTrailer(t *testing.T) {
 		t.Fatalf("HTTP/1 trailer keys = %d, want 3", got)
 	}
 }
+
+// The time a request has for its dial is what the attempts at all the
+// client's addresses have together: each gets what is left of it, and none
+// is made once it is used up, with a protocol transport as without one.
+func TestProtocolDialSharesTheRequestTimeAmongAddrs(t *testing.T) {
+	t.Parallel()
+	const (
+		budget = 300 * time.Millisecond
+		first  = 60 * time.Millisecond
+	)
+	errDial := errors.New("dial failed")
+	dialers := map[string]func(*HostClient, time.Duration) error{
+		"HTTP/1": func(c *HostClient, timeout time.Duration) error {
+			_, err := c.dialHostHard(timeout)
+			return err
+		},
+		"protocol transport": func(c *HostClient, timeout time.Duration) error {
+			_, _, err := c.dialHostHardWithALPN(timeout, nil)
+			return err
+		},
+	}
+	for name, dial := range dialers {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var timeouts []time.Duration
+			c := &HostClient{Addr: "first,second", DialTimeout: func(_ string, timeout time.Duration) (net.Conn, error) {
+				timeouts = append(timeouts, timeout)
+				if len(timeouts) == 1 {
+					time.Sleep(first)
+				}
+				return nil, errDial
+			}}
+			// The address list is made at its first use.
+			c.nextAddr()
+			err := dial(c, budget)
+			if len(timeouts) != 2 || timeouts[1] > budget-first || !errors.Is(err, errDial) {
+				t.Fatalf("dial attempts got %v of %v with the first taking %v, and the dial returned %v; want the second to get what the first left",
+					timeouts, budget, first, err)
+			}
+
+			timeouts = timeouts[:0]
+			if err := dial(c, first/2); len(timeouts) != 1 || !errors.Is(err, ErrTimeout) {
+				t.Fatalf("with %v for the dial and a first attempt of %v: %d attempts and %v, want one attempt and ErrTimeout",
+					first/2, first, len(timeouts), err)
+			}
+		})
+	}
+}

@@ -2589,7 +2589,27 @@ func (c *HostClient) dialHostHard(dialTimeout time.Duration) (conn net.Conn, err
 	// use dialTimeout to control the timeout of each dial. It does not work if dialTimeout is 0 or if
 	// c.DialTimeout has not been set and c.Dial has been set.
 	// attempt to dial all the available hosts before giving up.
+	return c.dialEachAddr(dialTimeout, func(
+		addr string, tlsConfig *tls.Config, dialTimeout time.Duration, _ time.Time,
+	) (net.Conn, error) {
+		return dialAddr(addr, c.Dial, c.DialTimeout, c.DialDualStack, c.IsTLS, tlsConfig, dialTimeout, c.WriteTimeout)
+	})
+}
 
+// dialEachAddr makes attempt for the client's addresses in turn, once each,
+// until one succeeds. It keeps the time of every dial the client makes:
+// a positive dialTimeout is what all the attempts have together, so each
+// gets what is left of it and none starts once it is used up, and no other
+// address is tried after ReadTimeout+WriteTimeout, DefaultDialTimeout
+// without them, whatever dialTimeout is.
+//
+// attempt gets the address, its TLS configuration (nil without TLS), the
+// time left of dialTimeout (zero without one) and deadline, the earlier end
+// of the two bounds, for what it does with the connection once it is dialed.
+func (c *HostClient) dialEachAddr(
+	dialTimeout time.Duration,
+	attempt func(addr string, tlsConfig *tls.Config, dialTimeout time.Duration, deadline time.Time) (net.Conn, error),
+) (conn net.Conn, err error) {
 	c.addrsLock.Lock()
 	n := len(c.addrs)
 	c.addrsLock.Unlock()
@@ -2605,9 +2625,13 @@ func (c *HostClient) dialHostHard(dialTimeout time.Duration) (conn net.Conn, err
 	}
 	now := time.Now()
 	deadline := now.Add(timeout)
+	attemptDeadline := deadline
 	var requestDeadline time.Time
 	if dialTimeout > 0 {
 		requestDeadline = now.Add(dialTimeout)
+		if requestDeadline.Before(attemptDeadline) {
+			attemptDeadline = requestDeadline
+		}
 	}
 	for n > 0 {
 		addr := c.nextAddr()
@@ -2625,7 +2649,7 @@ func (c *HostClient) dialHostHard(dialTimeout time.Duration) (conn net.Conn, err
 				return nil, ErrTimeout
 			}
 		}
-		conn, err = dialAddr(addr, c.Dial, c.DialTimeout, c.DialDualStack, c.IsTLS, tlsConfig, dialTimeout, c.WriteTimeout)
+		conn, err = attempt(addr, tlsConfig, dialTimeout, attemptDeadline)
 		if err == nil {
 			return conn, nil
 		}

@@ -430,75 +430,38 @@ func (c *HostClient) protocolIdleConnsCount() int {
 	return n
 }
 
+// dialHostHardWithALPN is dialHostHard for a protocol transport: the TLS
+// configuration of an address offers nextProtos ahead of its own protocols
+// and has the transport's minimum version, and the handshake is completed
+// here, within the time the dial has, for the protocol it negotiates. The
+// addresses and the time are dialEachAddr's, as they are for dialHostHard.
 func (c *HostClient) dialHostHardWithALPN(
 	dialTimeout time.Duration,
 	nextProtos []string,
 ) (net.Conn, string, error) {
-	c.addrsLock.Lock()
-	n := len(c.addrs)
-	c.addrsLock.Unlock()
-	if n == 0 {
-		n = 1
-	}
-
-	timeout := c.ReadTimeout + c.WriteTimeout
-	if timeout <= 0 {
-		timeout = DefaultDialTimeout
-	}
-	if dialTimeout > 0 {
-		timeout = min(timeout, dialTimeout)
-	}
-	deadline := time.Now().Add(timeout)
-
-	var lastErr error
-	for range n {
-		addr := c.nextAddr()
-		var tlsConfig *tls.Config
+	var negotiated string
+	conn, err := c.dialEachAddr(dialTimeout, func(
+		addr string, tlsConfig *tls.Config, dialTimeout time.Duration, deadline time.Time,
+	) (net.Conn, error) {
 		if c.IsTLS {
-			baseConfig, err := c.cachedTLSConfig(addr)
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			tlsConfig = baseConfig.Clone()
+			tlsConfig = tlsConfig.Clone()
 			tlsConfig.NextProtos = mergeNextProtos(nextProtos, tlsConfig.NextProtos)
 			if minVersion := protocolMinTLSVersion(c.protocolTransport); tlsConfig.MinVersion < minVersion {
 				tlsConfig.MinVersion = minVersion
 			}
 		}
-
-		conn, err := dialAddr(
-			addr,
-			c.Dial,
-			c.DialTimeout,
-			c.DialDualStack,
-			c.IsTLS,
-			tlsConfig,
-			dialTimeout,
-			c.WriteTimeout,
-		)
-		if err != nil {
-			lastErr = err
-			if time.Now().After(deadline) {
-				break
-			}
-			continue
+		conn, err := dialAddr(addr, c.Dial, c.DialTimeout, c.DialDualStack, c.IsTLS, tlsConfig, dialTimeout, c.WriteTimeout)
+		if err != nil || !c.IsTLS {
+			return conn, err
 		}
-		if !c.IsTLS {
-			return conn, "", nil
-		}
-
-		negotiated, err := finishTLSHandshake(conn, deadline)
-		if err != nil {
+		if negotiated, err = finishTLSHandshake(conn, deadline); err != nil {
 			_ = conn.Close()
-			lastErr = err
-			continue
+			return nil, err
 		}
-		return conn, negotiated, nil
-	}
-
+		return conn, nil
+	})
 	// Unwrapped, as dialHostHard returns it: callers compare with ==.
-	return nil, "", lastErr
+	return conn, negotiated, err
 }
 
 // finishTLSHandshake completes the handshake on an already-dialed TLS
