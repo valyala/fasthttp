@@ -1715,17 +1715,14 @@ func (h *RequestHeader) DisableSpecialHeader() bool {
 func (h *RequestHeader) EnableSpecialHeader() bool {
 	orig := h.disableSpecialHeader
 	h.disableSpecialHeader = false
-	if orig && h.cookiesCollected {
+	if orig {
 		// Cookie fields set since special headers were disabled are
 		// collected like those of a header that was read, with the next use
-		// of its cookies. Until then they stay fields, which they still
-		// are when special headers are disabled again. Only next to cookies
-		// collected before that do they join those at once: the two would
-		// be written as two Cookie headers.
+		// of its cookies. The switch moves none of them: they stay fields,
+		// which they still are when special headers are disabled again, and
+		// until they are collected appendCookies has them behind the cookies
+		// collected before, so that the two make one Cookie header.
 		h.cookiesCollected = false
-		if len(h.cookies) > 0 {
-			h.collectCookies()
-		}
 	}
 	return orig
 }
@@ -2614,12 +2611,13 @@ func (h *RequestHeader) SetCookie(key, value string) {
 	h.bufK = removeSemicolons(initHeaderValueString(h.bufK, key))
 	h.bufV = removeSemicolons(initHeaderValueString(h.bufV, value))
 	if h.disableSpecialHeader {
+		// A name is read from the field without the space around it.
+		name := trimCookieArgNoCopy(h.bufK, false)
 		// One of that name set before special headers were disabled is
 		// replaced too: it would be back next to this one when they are
 		// enabled again.
-		h.cookies = delAllArgs(h.cookies, b2s(h.bufK))
-		// A name is read from the field without the space around it.
-		h.setFieldCookie(trimCookieArgNoCopy(h.bufK, false), h.bufV)
+		h.cookies = delCookieArgs(h.cookies, name)
+		h.setFieldCookie(name, h.bufV)
 		return
 	}
 	h.cookies = setArgBytes(h.cookies, h.bufK, h.bufV, argsHasValue)
@@ -2694,12 +2692,17 @@ func (h *ResponseHeader) DelCookieBytes(key []byte) {
 // DelCookie removes cookie under the given key.
 func (h *RequestHeader) DelCookie(key string) {
 	h.collectCookies()
-	h.cookies = delAllArgs(h.cookies, key)
 	if h.disableSpecialHeader {
 		// The key may be a part of the field it is removed from.
 		h.bufK = append(h.bufK[:0], key...)
-		h.delFieldCookie(trimCookieArgNoCopy(h.bufK, false), false)
+		name := trimCookieArgNoCopy(h.bufK, false)
+		// The cookie goes by the name it has in a field, from the ones
+		// collected before special headers were disabled as well.
+		h.cookies = delCookieArgs(h.cookies, name)
+		h.delFieldCookie(name, false)
+		return
 	}
+	h.cookies = delAllArgs(h.cookies, key)
 }
 
 // DelCookieBytes removes cookie under the given key.
@@ -2972,8 +2975,8 @@ func (h *RequestHeader) peek(key []byte) []byte {
 	case HeaderContentLength:
 		return h.contentLengthBytes
 	case HeaderCookie:
-		if h.cookiesCollected && !h.disableSpecialHeader {
-			return appendRequestCookieBytes(nil, h.cookies)
+		if !h.disableSpecialHeader && (h.cookiesCollected || len(h.cookies) > 0) {
+			return h.appendCookies(nil)
 		}
 		return peekArgBytes(h.h, key)
 	case HeaderTrailer:
@@ -3025,9 +3028,9 @@ func (h *RequestHeader) peekAll(key []byte) [][]byte {
 			h.mulHeader = append(h.mulHeader, h.contentLengthBytes)
 		}
 	case HeaderCookie:
-		if h.cookiesCollected && !h.disableSpecialHeader {
+		if !h.disableSpecialHeader && (h.cookiesCollected || len(h.cookies) > 0) {
 			if len(h.cookies) > 0 {
-				h.mulHeader = append(h.mulHeader, appendRequestCookieBytes(nil, h.cookies))
+				h.mulHeader = append(h.mulHeader, h.appendCookies(nil))
 			}
 		} else {
 			h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.h, key)
@@ -3829,8 +3832,17 @@ func (h *RequestHeader) AppendBytes(dst []byte) []byte {
 		dst = appendHeaderLine(dst, strContentLength, h.contentLengthBytes)
 	}
 
+	// Cookies that aren't collected yet are all located in h.h and written
+	// from there, without h.collectCookies(). Only behind collected ones,
+	// which a header has after special headers were disabled and enabled
+	// again, do they go into the Cookie header written for those.
+	cookies := len(h.cookies) > 0 && !h.disableSpecialHeader
+	cookieFields := cookies && !h.cookiesCollected
 	for i, n := 0, len(h.h); i < n; i++ {
 		kv := &h.h[i]
+		if cookieFields && caseInsensitiveCompare(kv.key, strCookie) {
+			continue
+		}
 		dst = appendHeaderLine(dst, kv.key, kv.value)
 	}
 
@@ -3838,13 +3850,10 @@ func (h *RequestHeader) AppendBytes(dst []byte) []byte {
 		dst = appendHeaderLine(dst, strTrailer, appendTrailerBytes(nil, h.trailer, strCommaSpace))
 	}
 
-	// there is no need in h.collectCookies() here, since if cookies aren't collected yet,
-	// they all are located in h.h.
-	n := len(h.cookies)
-	if n > 0 && !h.disableSpecialHeader {
+	if cookies {
 		dst = append(dst, strCookie...)
 		dst = append(dst, ':', ' ')
-		dst = appendRequestCookieBytes(dst, h.cookies)
+		dst = h.appendCookies(dst)
 		dst = append(dst, '\r', '\n')
 	}
 
@@ -4584,6 +4593,44 @@ func (h *RequestHeader) fieldCookies(yield func(key, value []byte) bool) {
 			}
 		}
 	}
+}
+
+// appendCookies appends the value of the Cookie header that special headers
+// make of h's cookies: the collected ones and, behind them, those of the
+// Cookie fields that aren't collected yet, as collectCookies would add them.
+func (h *RequestHeader) appendCookies(dst []byte) []byte {
+	dst = appendRequestCookieBytes(dst, h.cookies)
+	if h.cookiesCollected {
+		return dst
+	}
+	first := len(h.cookies) == 0
+	h.fieldCookies(func(key, value []byte) bool {
+		if !first {
+			dst = append(dst, ';', ' ')
+		}
+		first = false
+		cookie := [1]argsKV{{key: key, value: value}}
+		dst = appendRequestCookieBytes(dst, cookie[:])
+		return true
+	})
+	return dst
+}
+
+// delCookieArgs removes the collected cookies a Cookie field would have
+// under name, which is a name without the space around it.
+func delCookieArgs(cookies []argsKV, name []byte) []argsKV {
+	n := 0
+	for i := range cookies {
+		if bytes.Equal(trimCookieArgNoCopy(cookies[i].key, false), name) {
+			continue
+		}
+		if n != i {
+			// Keep the removed entries' buffers available for reuse.
+			cookies[n], cookies[i] = cookies[i], cookies[n]
+		}
+		n++
+	}
+	return cookies[:n]
 }
 
 // setFieldCookie sets the cookie in the Cookie fields: it replaces the ones

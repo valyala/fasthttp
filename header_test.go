@@ -704,51 +704,55 @@ func TestRequestHeaderDisableSpecialHeaderKeepsCookieField(t *testing.T) {
 	if got := newHeader().String(); got != want {
 		t.Fatalf("header = %q, want %q", got, want)
 	}
-	for name, read := range map[string]func(h *RequestHeader){
-		"All": func(h *RequestHeader) {
+	for name, read := range map[string]func(t *testing.T, h *RequestHeader){
+		"All": func(t *testing.T, h *RequestHeader) {
 			fields := 0
 			for range h.All() {
 				fields++
 			}
 			if fields != 3 {
-				t.Errorf("All() yielded %d fields, want 3", fields)
+				t.Fatalf("All() yielded %d fields, want 3", fields)
 			}
 		},
-		"VisitAll": func(h *RequestHeader) { h.VisitAll(func(_, _ []byte) {}) },
-		"Len":      func(h *RequestHeader) { _ = h.Len() },
-		"Cookie": func(h *RequestHeader) {
+		"VisitAll": func(_ *testing.T, h *RequestHeader) { h.VisitAll(func(_, _ []byte) {}) },
+		"Len":      func(_ *testing.T, h *RequestHeader) { _ = h.Len() },
+		"Cookie": func(t *testing.T, h *RequestHeader) {
 			if got := h.Cookie("c"); string(got) != "d" {
-				t.Errorf("Cookie(c) = %q, want %q", got, "d")
+				t.Fatalf("Cookie(c) = %q, want %q", got, "d")
 			}
 		},
-		"CookieBytes": func(h *RequestHeader) {
+		"CookieBytes": func(t *testing.T, h *RequestHeader) {
 			if got := h.CookieBytes([]byte("a")); string(got) != "b" {
-				t.Errorf("CookieBytes(a) = %q, want %q", got, "b")
+				t.Fatalf("CookieBytes(a) = %q, want %q", got, "b")
 			}
 		},
-		"VisitAllCookie": func(h *RequestHeader) { h.VisitAllCookie(func(_, _ []byte) {}) },
-		"Cookies": func(h *RequestHeader) {
+		"VisitAllCookie": func(_ *testing.T, h *RequestHeader) { h.VisitAllCookie(func(_, _ []byte) {}) },
+		"Cookies": func(_ *testing.T, h *RequestHeader) {
 			for k := range h.Cookies() {
 				_ = k
 			}
 		},
 		// A cookie is a part of the field, with the rest of it after.
-		"appending to a cookie": func(h *RequestHeader) {
+		"appending to a cookie": func(t *testing.T, h *RequestHeader) {
 			appended := append([]byte(nil), append(h.Cookie("a"), '1')...)
 			for k, v := range h.Cookies() {
 				appended = append(appended, append(k, '2')...)
 				appended = append(appended, append(v, '3')...)
 			}
 			if string(appended) != "b1a2b3c2d3" {
-				t.Errorf("appending to the cookies made %q", appended)
+				t.Fatalf("appending to the cookies made %q", appended)
 			}
 		},
 	} {
-		h := newHeader()
-		read(h)
-		if got := h.String(); got != want {
-			t.Errorf("after %s the header is %q, want %q", name, got, want)
-		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHeader()
+			read(t, h)
+			if got := h.String(); got != want {
+				t.Fatalf("after %s the header is %q, want %q", name, got, want)
+			}
+		})
 	}
 }
 
@@ -768,32 +772,26 @@ func TestRequestHeaderDisableSpecialHeaderCookieMethods(t *testing.T) {
 	t.Parallel()
 
 	const requestLine = "GET / HTTP/1.1\r\nHost: example.com\r\n"
-	read := func(h *RequestHeader, fields string) {
-		t.Helper()
-		if err := h.Read(bufio.NewReader(strings.NewReader(requestLine + fields + "\r\n"))); err != nil {
-			t.Fatalf("unexpected error reading %q: %v", fields, err)
-		}
-	}
 
 	for _, tc := range []struct {
 		name   string
 		fields string
-		do     func(h *RequestHeader)
+		do     func(t *testing.T, h *RequestHeader)
 		want   string
 	}{
 		{
 			name:   "Cookie reads the fields as they are",
 			fields: "Cookie: a=1; q=\" x \"; bad=a\\b; a=2\r\nX-A: 1\r\nCookie: e=5\r\n",
-			do: func(h *RequestHeader) {
+			do: func(t *testing.T, h *RequestHeader) {
 				a, q, e := h.Cookie("a"), h.Cookie("q"), h.CookieBytes([]byte("e"))
 				if string(a) != "1" || string(q) != " x " || string(e) != "5" {
-					t.Errorf("Cookie(a) = %q, Cookie(q) = %q, CookieBytes(e) = %q", a, q, e)
+					t.Fatalf("Cookie(a) = %q, Cookie(q) = %q, CookieBytes(e) = %q", a, q, e)
 				}
 				if bad, none := h.Cookie("bad"), h.Cookie("none"); bad != nil || none != nil {
-					t.Errorf("Cookie(bad) = %q, Cookie(none) = %q, want neither", bad, none)
+					t.Fatalf("Cookie(bad) = %q, Cookie(none) = %q, want neither", bad, none)
 				}
 				if got := cookiesOf(h); got != "a=1|q= x |a=2|e=5" {
-					t.Errorf("Cookies() = %q", got)
+					t.Fatalf("Cookies() = %q", got)
 				}
 			},
 			want: "Cookie: a=1; q=\" x \"; bad=a\\b; a=2\r\nX-A: 1\r\nCookie: e=5\r\n",
@@ -801,11 +799,11 @@ func TestRequestHeaderDisableSpecialHeaderCookieMethods(t *testing.T) {
 		{
 			name:   "Cookie reads what is set later",
 			fields: "Cookie: a=1\r\nX-A: 1\r\n",
-			do: func(h *RequestHeader) {
+			do: func(t *testing.T, h *RequestHeader) {
 				_ = h.Cookie("a")
 				h.Set(HeaderCookie, "n=2")
 				if a, n := h.Cookie("a"), h.Cookie("n"); a != nil || string(n) != "2" {
-					t.Errorf("Cookie(a) = %q, Cookie(n) = %q", a, n)
+					t.Fatalf("Cookie(a) = %q, Cookie(n) = %q", a, n)
 				}
 			},
 			want: "Cookie: n=2\r\nX-A: 1\r\n",
@@ -813,37 +811,37 @@ func TestRequestHeaderDisableSpecialHeaderCookieMethods(t *testing.T) {
 		{
 			name:   "SetCookie replaces a cookie where it is",
 			fields: "Cookie: sid=old\r\nX-A: 1\r\n",
-			do:     func(h *RequestHeader) { h.SetCookie("sid", "new") },
+			do:     func(_ *testing.T, h *RequestHeader) { h.SetCookie("sid", "new") },
 			want:   "Cookie: sid=new\r\nX-A: 1\r\n",
 		},
 		{
 			name:   "SetCookie replaces a cookie of every field",
 			fields: "Cookie: a=1; sid=x\r\nCookie: sid=y\r\nX-A: 1\r\nCookie: sid=z; c=3\r\n",
-			do:     func(h *RequestHeader) { h.SetCookie("sid", "new") },
+			do:     func(_ *testing.T, h *RequestHeader) { h.SetCookie("sid", "new") },
 			want:   "Cookie: a=1\r\nX-A: 1\r\nCookie: c=3; sid=new\r\n",
 		},
 		{
 			name:   "SetCookie adds to the last field",
 			fields: "Cookie: a=1\r\nX-A: 1\r\nCookie: b=2\r\nX-B: 2\r\n",
-			do:     func(h *RequestHeader) { h.SetCookieBytesKV([]byte("c"), []byte(" 3")) },
+			do:     func(_ *testing.T, h *RequestHeader) { h.SetCookieBytesKV([]byte("c"), []byte(" 3")) },
 			want:   "Cookie: a=1\r\nX-A: 1\r\nCookie: b=2; c=\" 3\"\r\nX-B: 2\r\n",
 		},
 		{
 			name:   "SetCookie adds a field",
 			fields: "X-A: 1\r\n",
-			do:     func(h *RequestHeader) { h.SetCookie("a", "1") },
+			do:     func(_ *testing.T, h *RequestHeader) { h.SetCookie("a", "1") },
 			want:   "X-A: 1\r\nCookie: a=1\r\n",
 		},
 		{
 			name:   "SetCookieBytesK with a key from the field",
 			fields: "Cookie: a=1; b=2\r\n",
-			do:     func(h *RequestHeader) { h.SetCookieBytesK(h.Peek(HeaderCookie)[:1], "9") },
+			do:     func(_ *testing.T, h *RequestHeader) { h.SetCookieBytesK(h.Peek(HeaderCookie)[:1], "9") },
 			want:   "Cookie: b=2; a=9\r\n",
 		},
 		{
 			name:   "SetCookieBytesKV with a key and a value from the field",
 			fields: "Cookie: a=1; b=2\r\n",
-			do: func(h *RequestHeader) {
+			do: func(_ *testing.T, h *RequestHeader) {
 				field := h.Peek(HeaderCookie)
 				h.SetCookieBytesKV(field[:1], field[len(field)-1:])
 			},
@@ -852,7 +850,7 @@ func TestRequestHeaderDisableSpecialHeaderCookieMethods(t *testing.T) {
 		{
 			name:   "SetCookie with space around the name",
 			fields: "Cookie: sid=old; a=1\r\n",
-			do: func(h *RequestHeader) {
+			do: func(_ *testing.T, h *RequestHeader) {
 				h.SetCookie("sid ", "new")
 				h.SetCookie(" sid", "newer")
 			},
@@ -861,175 +859,252 @@ func TestRequestHeaderDisableSpecialHeaderCookieMethods(t *testing.T) {
 		{
 			name:   "DelCookie leaves the other cookies as they are",
 			fields: "Cookie: q=\"x\ty\"; a=1; bad=a\\b;c=3\r\nX-A: 1\r\n",
-			do:     func(h *RequestHeader) { h.DelCookie("a") },
+			do:     func(_ *testing.T, h *RequestHeader) { h.DelCookie("a") },
 			want:   "Cookie: q=\"x\ty\"; bad=a\\b;c=3\r\nX-A: 1\r\n",
 		},
 		{
 			name:   "DelCookie of the last cookie of a field",
 			fields: "Cookie: a=1; b=2\r\nX-A: 1\r\n",
-			do:     func(h *RequestHeader) { h.DelCookie("b") },
+			do:     func(_ *testing.T, h *RequestHeader) { h.DelCookie("b") },
 			want:   "Cookie: a=1\r\nX-A: 1\r\n",
 		},
 		{
 			name:   "DelCookie of the only cookie of a field",
 			fields: "Cookie: a=1; b=2\r\nX-A: 1\r\nCookie: e=5\r\n",
-			do:     func(h *RequestHeader) { h.DelCookie("e") },
+			do:     func(_ *testing.T, h *RequestHeader) { h.DelCookie("e") },
 			want:   "Cookie: a=1; b=2\r\nX-A: 1\r\n",
 		},
 		{
 			name:   "DelCookie of a cookie of every field",
 			fields: "Cookie: a=1; b=2; b=3\r\nCookie: b=4\r\nCookie: b=5; c=6\r\n",
-			do:     func(h *RequestHeader) { h.DelCookie("b") },
+			do:     func(_ *testing.T, h *RequestHeader) { h.DelCookie("b") },
 			want:   "Cookie: a=1\r\nCookie: c=6\r\n",
 		},
 		{
 			name:   "DelCookieBytes with a key from the field",
 			fields: "Cookie: a=1; b=2\r\nCookie: b=3; c=4\r\n",
-			do:     func(h *RequestHeader) { h.DelCookieBytes(h.Peek(HeaderCookie)[:1]) },
+			do:     func(_ *testing.T, h *RequestHeader) { h.DelCookieBytes(h.Peek(HeaderCookie)[:1]) },
 			want:   "Cookie: b=2\r\nCookie: b=3; c=4\r\n",
 		},
 		{
 			name:   "DelCookie of a cookie that isn't set",
 			fields: "Cookie: ; ;\r\nCookie: a=1;b=2\r\nX-A: 1\r\n",
-			do:     func(h *RequestHeader) { h.DelCookie("none") },
+			do:     func(_ *testing.T, h *RequestHeader) { h.DelCookie("none") },
 			want:   "Cookie: ; ;\r\nCookie: a=1;b=2\r\nX-A: 1\r\n",
 		},
 		{
 			name:   "DelCookie next to a cookie without a name and one with = in its value",
 			fields: "Cookie: flag; a=1; c=x=y; a = 2\r\n",
-			do:     func(h *RequestHeader) { h.DelCookie(" a") },
+			do:     func(_ *testing.T, h *RequestHeader) { h.DelCookie(" a") },
 			want:   "Cookie: flag; c=x=y\r\n",
 		},
 		{
 			name:   "DelAllCookies",
 			fields: "Cookie: a=1; b=2\r\nX-A: 1\r\nCookie: e=5\r\n",
-			do:     func(h *RequestHeader) { h.DelAllCookies() },
+			do:     func(_ *testing.T, h *RequestHeader) { h.DelAllCookies() },
 			want:   "X-A: 1\r\n",
 		},
 	} {
-		var h RequestHeader
-		h.DisableSpecialHeader()
-		read(&h, tc.fields)
-		tc.do(&h)
-		if got, want := h.String(), requestLine+tc.want+"\r\n"; got != want {
-			t.Errorf("%s: the header is %q, want %q", tc.name, got, want)
-		}
-		// The cookies of the header are the ones its reader gets.
-		var peer RequestHeader
-		if err := peer.Read(bufio.NewReader(strings.NewReader(h.String()))); err != nil {
-			t.Fatalf("%s: unexpected error reading the header back: %v", tc.name, err)
-		}
-		if got, want := cookiesOf(&h), cookiesOf(&peer); got != want {
-			t.Errorf("%s: Cookies() = %q, a reader of the header has %q", tc.name, got, want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var h RequestHeader
+			h.DisableSpecialHeader()
+			if err := h.Read(bufio.NewReader(strings.NewReader(requestLine + tc.fields + "\r\n"))); err != nil {
+				t.Fatalf("unexpected error reading %q: %v", tc.fields, err)
+			}
+			tc.do(t, &h)
+			if got, want := h.String(), requestLine+tc.want+"\r\n"; got != want {
+				t.Fatalf("the header is %q, want %q", got, want)
+			}
+			// The cookies of the header are the ones its reader gets.
+			var peer RequestHeader
+			if err := peer.Read(bufio.NewReader(strings.NewReader(h.String()))); err != nil {
+				t.Fatalf("unexpected error reading the header back: %v", err)
+			}
+			if got, want := cookiesOf(&h), cookiesOf(&peer); got != want {
+				t.Fatalf("Cookies() = %q, a reader of the header has %q", got, want)
+			}
+		})
 	}
 }
 
-// Special headers can be switched on and off for a header that has cookies:
-// Peek reads the ones that are written.
+// Special headers can be switched on and off for a header that has cookies.
+// The switch moves none of them: what the header is written with in one mode
+// is what it is written with when it is back in that mode, and Peek reads the
+// Cookie header that is written.
 func TestRequestHeaderDisableSpecialHeaderCookieSwitch(t *testing.T) {
 	t.Parallel()
 
-	check := func(when string, h *RequestHeader, want string) {
+	// check fails unless h is written with the one Cookie header want, or
+	// with none when want is empty, and Peek and PeekAll return it.
+	check := func(t *testing.T, when string, h *RequestHeader, want string) {
 		t.Helper()
-		var peek, all, wire string
+		var written []string
+		for line := range strings.SplitSeq(h.String(), "\r\n") {
+			if value, ok := strings.CutPrefix(line, "Cookie: "); ok {
+				written = append(written, value)
+			}
+		}
+		var all []string
 		if want != "" {
-			peek, all, wire = want, "["+want+"]", "\r\nCookie: "+want+"\r\n"
-		} else {
-			all = "[]"
+			all = []string{want}
 		}
-		if got := string(h.Peek(HeaderCookie)); got != peek {
-			t.Errorf("%s: Peek(Cookie) = %q, want %q", when, got, peek)
-		}
-		if got := fmt.Sprintf("%s", h.PeekAll(HeaderCookie)); got != all {
-			t.Errorf("%s: PeekAll(Cookie) = %s, want %s", when, got, all)
-		}
-		if got := h.String(); strings.Count(got, "Cookie:") != strings.Count(wire, "Cookie:") || !strings.Contains(got, wire) {
-			t.Errorf("%s: the header is %q, want %q in it", when, got, strings.TrimSpace(wire))
+		peek, peekAll := string(h.Peek(HeaderCookie)), fmt.Sprintf("%q", h.PeekAll(HeaderCookie))
+		if peek != want || peekAll != fmt.Sprintf("%q", all) || fmt.Sprintf("%q", written) != fmt.Sprintf("%q", all) {
+			t.Fatalf("%s: the header is written with the Cookie headers %q, Peek returns %q and PeekAll %s; want %q",
+				when, written, peek, peekAll, all)
 		}
 	}
 
-	var h RequestHeader
-	h.DisableSpecialHeader()
-	h.SetCookie("sid", "1")
-	check("set while disabled", &h, "sid=1")
-	h.EnableSpecialHeader()
-	check("enabled after that", &h, "sid=1")
-	if got := h.Cookie("sid"); string(got) != "1" {
-		t.Errorf("enabled after that: Cookie(sid) = %q, want %q", got, "1")
-	}
+	t.Run("a cookie set while disabled", func(t *testing.T) {
+		t.Parallel()
+
+		var h RequestHeader
+		h.DisableSpecialHeader()
+		h.SetCookie("sid", "1")
+		check(t, "disabled", &h, "sid=1")
+		h.EnableSpecialHeader()
+		check(t, "enabled after that", &h, "sid=1")
+		if got := h.Cookie("sid"); string(got) != "1" {
+			t.Fatalf("enabled after that: Cookie(sid) = %q, want %q", got, "1")
+		}
+	})
 
 	// A cookie set with special headers enabled isn't written without them,
 	// as a host set with SetHost isn't.
-	h.Reset()
-	h.SetCookie("sid", "1")
-	h.DisableSpecialHeader()
-	check("disabled after a set", &h, "")
-	if cookies, fields := cookiesOf(&h), h.Len(); cookies != "" || fields != 0 {
-		t.Errorf("disabled after a set: Cookies() = %q in a header of %d fields, want neither", cookies, fields)
-	}
-	h.Set(HeaderCookie, "n=2")
-	check("set as a field after that", &h, "n=2")
-	// Enabled again, the header has both.
-	h.EnableSpecialHeader()
-	check("enabled with a cookie and a field", &h, "sid=1; n=2")
-	if got := cookiesOf(&h); got != "sid=1|n=2" {
-		t.Errorf("enabled with a cookie and a field: Cookies() = %q", got)
-	}
+	t.Run("a cookie set while enabled, a field while disabled", func(t *testing.T) {
+		t.Parallel()
+
+		var h RequestHeader
+		h.SetCookie("sid", "1")
+		h.DisableSpecialHeader()
+		check(t, "disabled after a set", &h, "")
+		if cookies, fields := cookiesOf(&h), h.Len(); cookies != "" || fields != 0 {
+			t.Fatalf("disabled after a set: Cookies() = %q in a header of %d fields, want neither", cookies, fields)
+		}
+		h.Set(HeaderCookie, "n=2")
+		check(t, "with a field set after that", &h, "n=2")
+		// Enabled again, the header has both, in one Cookie header.
+		h.EnableSpecialHeader()
+		check(t, "enabled with a cookie and a field", &h, "sid=1; n=2")
+		if got := cookiesOf(&h); got != "sid=1|n=2" {
+			t.Fatalf("enabled with a cookie and a field: Cookies() = %q", got)
+		}
+		check(t, "with the two collected", &h, "sid=1; n=2")
+	})
 
 	// A cookie set again while they are disabled replaces the one set before
-	// that, which isn't back next to it when they are enabled again.
-	h.Reset()
-	h.SetCookie("sid", "old")
-	h.DisableSpecialHeader()
-	h.SetCookie("sid", "new")
-	check("set again while disabled", &h, "sid=new")
-	h.EnableSpecialHeader()
-	check("enabled after a set and a set again", &h, "sid=new")
-	if got := cookiesOf(&h); got != "sid=new" {
-		t.Errorf("enabled after a set and a set again: Cookies() = %q", got)
+	// that, which isn't back next to it when they are enabled again. It goes
+	// by the name it has in a field, without the space around it.
+	for _, tc := range []struct{ name, before, again string }{
+		{"a cookie set again while disabled", "sid", "sid"},
+		{"set again with space around the name", "sid", " sid\t"},
+		{"set again, the first with space around the name", " sid ", "sid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var h RequestHeader
+			h.SetCookie("a", "1")
+			h.SetCookie(tc.before, "old")
+			h.DisableSpecialHeader()
+			h.SetCookie(tc.again, "new")
+			check(t, "disabled", &h, "sid=new")
+			h.EnableSpecialHeader()
+			check(t, "enabled after that", &h, "a=1; sid=new")
+			if got := cookiesOf(&h); got != "a=1|sid=new" {
+				t.Fatalf("enabled after that: Cookies() = %q", got)
+			}
+		})
+		t.Run(strings.Replace(tc.name, "set again", "removed", 1), func(t *testing.T) {
+			t.Parallel()
+
+			var h RequestHeader
+			h.SetCookie("a", "1")
+			h.SetCookie(tc.before, "old")
+			h.DisableSpecialHeader()
+			h.DelCookie(tc.again)
+			h.EnableSpecialHeader()
+			check(t, "enabled after that", &h, "a=1")
+		})
 	}
 
 	// A Cookie field stays one when special headers are switched on and off
-	// again, whether the header's cookies were looked at before or not.
-	for _, looked := range []bool{false, true} {
-		h.Reset()
-		if looked {
+	// again, whatever was done with the header's cookies before they were
+	// disabled.
+	for _, tc := range []struct {
+		name   string
+		before func(h *RequestHeader)
+		// The cookies the header has from before, which are back when
+		// special headers are enabled.
+		collected string
+	}{
+		{name: "a field kept through a switch", before: func(*RequestHeader) {}},
+		{name: "a field kept through a switch, the fields counted before", before: func(h *RequestHeader) { _ = h.Len() }},
+		{name: "a field kept through a switch, a cookie looked up before", before: func(h *RequestHeader) { _ = h.Cookie("none") }},
+		{name: "a field kept through a switch, a cookie set before", before: func(h *RequestHeader) { h.SetCookie("sid", "old") }, collected: "sid=old; "},
+		{name: "a field kept through a switch, a cookie read and counted before", before: func(h *RequestHeader) {
+			h.Set(HeaderCookie, "sid=old")
 			_ = h.Len()
-		}
-		h.DisableSpecialHeader()
-		h.Set(HeaderCookie, "n=2")
-		h.EnableSpecialHeader()
-		h.DisableSpecialHeader()
-		check(fmt.Sprintf("switched on and off again, looked at before: %v", looked), &h, "n=2")
-		h.EnableSpecialHeader()
-		check(fmt.Sprintf("and on again, looked at before: %v", looked), &h, "n=2")
-		if got := h.Cookie("n"); string(got) != "2" {
-			t.Errorf("and on again, looked at before: %v: Cookie(n) = %q, want %q", looked, got, "2")
-		}
+		}, collected: "sid=old; "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var h RequestHeader
+			tc.before(&h)
+			h.DisableSpecialHeader()
+			h.Set(HeaderCookie, "n=2")
+			check(t, "disabled", &h, "n=2")
+			h.EnableSpecialHeader()
+			h.DisableSpecialHeader()
+			check(t, "switched on and off again", &h, "n=2")
+			// Neither does writing the header or peeking at it in between
+			// take the field.
+			h.EnableSpecialHeader()
+			check(t, "switched on", &h, tc.collected+"n=2")
+			h.DisableSpecialHeader()
+			check(t, "written and switched off again", &h, "n=2")
+			// A copy made here has the field, and keeps it as well.
+			var dst RequestHeader
+			h.CopyTo(&dst)
+			dst.EnableSpecialHeader()
+			dst.DisableSpecialHeader()
+			check(t, "a copy switched on and off again", &dst, "n=2")
+			h.EnableSpecialHeader()
+			if got := h.Cookie("n"); string(got) != "2" {
+				t.Fatalf("switched on again: Cookie(n) = %q, want %q", got, "2")
+			}
+			check(t, "switched on again, the cookie looked up", &h, tc.collected+"n=2")
+		})
 	}
 
 	// Cookies that were looked up before aren't the last word either.
-	h.Reset()
-	_ = h.Cookie("none")
-	h.DisableSpecialHeader()
-	h.SetCookie("sid", "1")
-	// A copy made here has the field, and its cookie methods work on it.
-	var dst RequestHeader
-	h.CopyTo(&dst)
-	check("a copy made while disabled", &dst, "sid=1")
-	if got := dst.Cookie("sid"); string(got) != "1" {
-		t.Errorf("a copy made while disabled: Cookie(sid) = %q, want %q", got, "1")
-	}
-	dst.DelCookie("sid")
-	check("the copy after DelCookie", &dst, "")
-	h.EnableSpecialHeader()
-	check("enabled after a lookup and a set", &h, "sid=1")
-	if got := h.Cookie("sid"); string(got) != "1" {
-		t.Errorf("enabled after a lookup and a set: Cookie(sid) = %q, want %q", got, "1")
-	}
-	h.DelAllCookies()
-	check("after DelAllCookies", &h, "")
+	t.Run("a copy made while disabled", func(t *testing.T) {
+		t.Parallel()
+
+		var h RequestHeader
+		_ = h.Cookie("none")
+		h.DisableSpecialHeader()
+		h.SetCookie("sid", "1")
+		// A copy made here has the field, and its cookie methods work on it.
+		var dst RequestHeader
+		h.CopyTo(&dst)
+		check(t, "the copy", &dst, "sid=1")
+		if got := dst.Cookie("sid"); string(got) != "1" {
+			t.Fatalf("the copy: Cookie(sid) = %q, want %q", got, "1")
+		}
+		dst.DelCookie("sid")
+		check(t, "the copy after DelCookie", &dst, "")
+		h.EnableSpecialHeader()
+		check(t, "enabled after a lookup and a set", &h, "sid=1")
+		if got := h.Cookie("sid"); string(got) != "1" {
+			t.Fatalf("enabled after a lookup and a set: Cookie(sid) = %q, want %q", got, "1")
+		}
+		h.DelAllCookies()
+		check(t, "after DelAllCookies", &h, "")
+	})
 }
 
 func TestRequestDisableSpecialHeaders(t *testing.T) {
