@@ -1028,6 +1028,13 @@ func (w *writer) SetWriteDeadline(deadline time.Time) error {
 // deadlineError is what http.ResponseController reports for err: the
 // RequestCtx's ways of saying that there is no connection to set a deadline
 // on are net/http's http.ErrNotSupported.
+//
+// A writer the server has released is another case, and keeps its error:
+// once the server is done with a response, also with one whose handler
+// still runs after Flush (a response without a body, a stream that was
+// reset), the deadline methods return fasthttp.ErrNilConnection whatever the
+// protocol. There is no response left that a deadline could apply to, which
+// isn't the same as a connection that takes none.
 func deadlineError(err error) error {
 	if err == fasthttp.ErrNilConnection || err == fasthttp.ErrProtocolNotSupported {
 		return http.ErrNotSupported
