@@ -2434,6 +2434,12 @@ func (c *serverConn) processCommand(command *serverCommand) error {
 			command.result <- err
 			return c.abortStream(stream.id, xhttp2.ErrCodeInternal, err)
 		}
+		// The body's producer is done, and the trailer section is as it
+		// left it: one it declared while it ran, which the header block
+		// didn't know of, ends the stream too, as it follows the last
+		// chunk over HTTP/1. An adapted net/http handler's TrailerPrefix
+		// fields are declared this late.
+		stream.responseHasTrailers = len(stream.request.Response.Header.PeekTrailerKeys()) != 0
 		stream.responseEOF = true
 		c.queueFlush(stream)
 		c.streamedOutput(stream)

@@ -238,7 +238,9 @@ gRPC works without dedicated API:
   wrote while the connection was busy goes out together, and gRPC's own
   message framing is what delimits messages.
   Trailers are encoded after the stream writer returns, so the writer may
-  still set trailer values. The writer runs after the handler returned: once
+  still set trailer values, and declare a trailer the header block didn't
+  know of: what the trailer section holds when the body ends is what
+  follows it, as over HTTP/1. The writer runs after the handler returned: once
   the pump reads the body, after the response headers went out, so values it
   sets never race with header encoding; or, when the body is never read (a
   bodyless or replaced response, a stream reset first), once the stream is

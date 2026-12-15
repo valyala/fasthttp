@@ -1,6 +1,7 @@
 package http2
 
 import (
+	"bufio"
 	"errors"
 	"io"
 	stdhttp "net/http"
@@ -149,5 +150,76 @@ func TestAdaptedRequestOutlivesItsStream(t *testing.T) {
 				t.Fatalf("second stream: status %q, reset %v", status, reset)
 			}
 		})
+	}
+}
+
+// A net/http handler's TrailerPrefix fields become trailers when the handler
+// returns, which the adaptor learns at the end of the body: later than the
+// header block, which has no Trailer field for them. They still end the
+// stream, as they follow the last chunk over HTTP/1. A Trailer announcement
+// is known with the header block.
+func TestAdaptedTrailerPrefixFieldsEndTheStream(t *testing.T) {
+	for _, variant := range []string{"announced", "prefix set before Flush", "prefix set after Flush", "prefix on a body that isn't flushed"} {
+		t.Run(variant, func(t *testing.T) {
+			handler := fasthttpadaptor.NewFastHTTPHandlerFunc(func(w stdhttp.ResponseWriter, _ *stdhttp.Request) {
+				switch variant {
+				case "announced":
+					w.Header().Set("Trailer", "X-Result")
+				case "prefix set before Flush", "prefix on a body that isn't flushed":
+					w.Header().Set(stdhttp.TrailerPrefix+"X-Result", "complete")
+				}
+				_, _ = io.WriteString(w, "o")
+				if variant != "prefix on a body that isn't flushed" {
+					w.(stdhttp.Flusher).Flush() //nolint:forcetypeassert
+				}
+				_, _ = io.WriteString(w, "k")
+				switch variant {
+				case "announced":
+					w.Header().Set("X-Result", "complete")
+				case "prefix set after Flush":
+					w.Header().Set(stdhttp.TrailerPrefix+"X-Result", "complete")
+				}
+			})
+			testServer := newTestServer(t, &fasthttp.Server{Handler: handler}, ServerConfig{})
+			resp, err := testServer.client.Get(testServer.URL("/"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil || string(body) != "ok" {
+				t.Fatalf("body = %q, %v", body, err)
+			}
+			if got := resp.Trailer.Get("X-Result"); got != "complete" {
+				t.Fatalf("trailer X-Result = %q, want the handler's: \"complete\"", got)
+			}
+		})
+	}
+}
+
+// The same goes for a body writer of fasthttp's own that declares a trailer
+// while it runs.
+func TestTrailerDeclaredByTheBodyWriterEndsTheStream(t *testing.T) {
+	testServer := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetBodyStreamWriter(func(w *bufio.Writer) {
+			_, _ = w.WriteString("ok")
+			_ = w.Flush()
+			if err := ctx.Response.Header.AddTrailer("X-Result"); err != nil {
+				t.Error(err)
+			}
+			ctx.Response.Header.Set("X-Result", "complete")
+		})
+	}}, ServerConfig{})
+	resp, err := testServer.client.Get(testServer.URL("/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || string(body) != "ok" {
+		t.Fatalf("body = %q, %v", body, err)
+	}
+	if got := resp.Trailer.Get("X-Result"); got != "complete" {
+		t.Fatalf("trailer X-Result = %q, want the writer's: \"complete\"", got)
 	}
 }
