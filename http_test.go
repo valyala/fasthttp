@@ -6065,29 +6065,39 @@ func TestResponseCompressedBodyStreamCloseKeepsWriteError(t *testing.T) {
 // A panic of the body stream is the stream's failure for a compressed body
 // too, whose stream is read and closed on the compressor's goroutine: the
 // write fails with *ErrBodyStreamWritePanic, as it does for a body that
-// isn't compressed. The responses are written in a child process, which a
-// panic nothing recovers ends.
+// isn't compressed. Each response is written in a child process of its own,
+// which a panic nothing recovers ends.
 func TestResponseCompressedBodyStreamPanic(t *testing.T) {
-	if !inChildProcess(t) {
-		return
-	}
-	var closes atomic.Int32
-	for name, bodyStream := range map[string]io.Reader{
-		"Read":  panicBodyReader{},
-		"Close": panicBodyCloser{strings.NewReader(strings.Repeat("body", 1024)), &closes},
-	} {
-		var resp Response
-		resp.Header.SetContentType("text/plain")
-		resp.SetBodyStream(bodyStream, -1)
-		resp.gzipBody(CompressDefaultCompression)
-		err := resp.Write(bufio.NewWriter(io.Discard))
-		if _, ok := errors.AsType[*ErrBodyStreamWritePanic](err); !ok {
-			t.Errorf("a body stream whose %s panics: Write returned %v, want *ErrBodyStreamWritePanic", name, err)
+	for _, panics := range []string{"Read", "Close"} {
+		for _, method := range []string{"Write", "BodyWriteTo"} {
+			t.Run(panics+"In"+method, func(t *testing.T) {
+				if !inChildProcess(t) {
+					return
+				}
+				var closes atomic.Int32
+				var bodyStream io.Reader = panicBodyReader{}
+				if panics == "Close" {
+					bodyStream = panicBodyCloser{strings.NewReader(strings.Repeat("body", 1024)), &closes}
+				}
+				var resp Response
+				resp.Header.SetContentType("text/plain")
+				resp.SetBodyStream(bodyStream, -1)
+				resp.gzipBody(CompressDefaultCompression)
+				var err error
+				if method == "Write" {
+					err = resp.Write(bufio.NewWriter(io.Discard))
+				} else {
+					err = resp.BodyWriteTo(io.Discard)
+				}
+				if _, ok := errors.AsType[*ErrBodyStreamWritePanic](err); !ok {
+					t.Errorf("a body stream whose %s panics: %s returned %v, want *ErrBodyStreamWritePanic", panics, method, err)
+				}
+				// A Close that panicked isn't tried again.
+				if panics == "Close" && closes.Load() != 1 {
+					t.Errorf("the body stream was closed %d times, want once", closes.Load())
+				}
+			})
 		}
-	}
-	// A Close that panicked isn't tried again.
-	if closes.Load() != 1 {
-		t.Errorf("the body stream was closed %d times, want once", closes.Load())
 	}
 }
 
@@ -6107,7 +6117,7 @@ func (c panicBodyCloser) Close() error {
 	panic("close boom")
 }
 
-// inChildProcess runs the calling top-level test once more in a child
+// inChildProcess runs the calling test or subtest once more in a child
 // process and reports whether this is that process. A panic nothing recovers
 // ends the child, and fails the test in the parent with the child's output.
 func inChildProcess(t *testing.T) bool {
@@ -6116,7 +6126,9 @@ func inChildProcess(t *testing.T) bool {
 	if os.Getenv(env) == t.Name() {
 		return true
 	}
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=30s")
+	// Each element of the name is matched on its own.
+	pattern := "^" + strings.ReplaceAll(t.Name(), "/", "$/^") + "$"
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run="+pattern, "-test.timeout=30s")
 	cmd.Env = append(os.Environ(), env+"="+t.Name())
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("in a child process: %v\n%s", err, output)
