@@ -545,6 +545,73 @@ func TestHTTPProxyDialPreservesBufferedTunnelBytes(t *testing.T) {
 			t.Fatalf("expected original net.Conn without wrapper when no bytes are buffered, got %T", conn)
 		}
 	})
+
+	t.Run("concurrent reads of buffered bytes", func(t *testing.T) {
+		t.Parallel()
+
+		for range 50 {
+			clientConn, serverConn := net.Pipe()
+			errCh := make(chan error, 1)
+			go func() {
+				defer close(errCh)
+				req := fasthttp.AcquireRequest()
+				defer fasthttp.ReleaseRequest(req)
+				if err := req.Read(bufio.NewReader(serverConn)); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := serverConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\nAB")); err != nil {
+					errCh <- err
+				}
+			}()
+
+			conn, err := httpProxyDial(DialerFunc(func(_, _ string) (net.Conn, error) {
+				return clientConn, nil
+			}), "tcp4", "target.example:443", "127.0.0.1:8080", "")
+			if err != nil {
+				_ = serverConn.Close()
+				t.Fatal(err)
+			}
+
+			start := make(chan struct{})
+			var results [2]byte
+			var readCounts [2]int
+			var readErrs [2]error
+			var wg sync.WaitGroup
+			for i := range 2 {
+				wg.Go(func() {
+					<-start
+					var b [1]byte
+					n, readErr := conn.Read(b[:])
+					readCounts[i] = n
+					readErrs[i] = readErr
+					if n == 1 {
+						results[i] = b[0]
+					}
+				})
+			}
+			close(start)
+			wg.Wait()
+
+			_ = conn.Close()
+			_ = serverConn.Close()
+			if err := <-errCh; err != nil {
+				t.Fatal(err)
+			}
+			for i := range 2 {
+				if readErrs[i] != nil {
+					t.Fatalf("goroutine %d Read error: %v", i, readErrs[i])
+				}
+				if readCounts[i] != 1 {
+					t.Fatalf("goroutine %d read %d bytes, want 1", i, readCounts[i])
+				}
+			}
+			got := string(results[:])
+			if got != "AB" && got != "BA" {
+				t.Fatalf("concurrent reads got %q, want %q or %q", got, "AB", "BA")
+			}
+		}
+	})
 }
 
 func TestHTTPProxyDialRejectsTargetAddrContainingNewlines(t *testing.T) {

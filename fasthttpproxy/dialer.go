@@ -2,7 +2,6 @@ package fasthttpproxy
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -299,7 +298,7 @@ func httpProxyDial(dialer proxy.Dialer, network, addr, proxyAddr, auth string) (
 			_ = conn.Close()
 			return nil, peekErr
 		}
-		return &bufferedConn{Conn: conn, buf: bytes.Clone(buf)}, nil
+		return &bufferedConn{Conn: conn, buf: buf}, nil
 	}
 	return conn, nil
 }
@@ -309,18 +308,22 @@ func httpProxyDial(dialer proxy.Dialer, network, addr, proxyAddr, auth string) (
 type bufferedConn struct {
 	net.Conn
 
+	mu  sync.Mutex
 	buf []byte
 }
 
 func (c *bufferedConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
 	if len(c.buf) > 0 {
 		n := copy(p, c.buf)
 		c.buf = c.buf[n:]
 		if len(c.buf) == 0 {
 			c.buf = nil
 		}
+		c.mu.Unlock()
 		return n, nil
 	}
+	c.mu.Unlock()
 	return c.Conn.Read(p)
 }
 
