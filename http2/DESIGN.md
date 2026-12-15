@@ -326,7 +326,7 @@ is empty, and so refuses the smallest size followed by the final one that RFC
 block's leading updates itself and closes the decoder after each, so each is
 taken as a block's first. The other side of that check is left as it is: an
 update after a field is accepted while the table is empty, where it should
-fail the connection.
+fail the connection. Both are reported as golang/go#84073.
 
 A request header block over `MaxHeaderListSize` is answered on its stream,
 through `ErrorHandler` with `*fasthttp.ErrSmallBuffer` (431 by default), and
