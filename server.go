@@ -2074,22 +2074,22 @@ func (ctx *RequestCtx) releaseTimeoutResources() {
 // A compressor the handler started reads the response's body stream on a
 // goroutine of its own, and that stream is code that may use what the
 // context holds. So the compressed body is ended first. Where the stream
-// ends a Read with its Close, the compressor is done with it before anything
-// else is released. Any other stream returns from its Read when it does,
-// and what ends that Read may be among the user values, a pipe's writer for
-// one: nothing waits for it before they are closed. A protocol's context
-// isn't released before the compressor has returned, as its request stays
-// charged until then and a body writer the compressor reads from may be
-// using the context. Over HTTP/1 nobody waits, as nobody did: the compressor
-// closes the stream when it gets there.
+// ends a Read with its Close, and that Close didn't fail, the compressor is
+// done with it before anything else is released. Any other stream returns
+// from its Read when it does, and what ends that Read may be among the user
+// values, a pipe's writer for one: it isn't closed under the Read, and
+// nothing waits for it before they are closed. A protocol's context isn't
+// released before the compressor has returned, as its request stays charged
+// until then and a body writer the compressor reads from may be using the
+// context. Over HTTP/1 nobody waits, as nobody did: the compressor closes
+// the stream when it gets there.
 func (ctx *RequestCtx) releaseResources() {
 	compressor := startedCompressor(ctx.Response.bodyStream)
 	if compressor != nil {
-		if closesDuringRead(compressor.bodyStream) {
+		compressor.end()
+		if compressor.interrupted {
 			ctx.discardResponseBodyStream()
 			compressor = nil
-		} else {
-			compressor.end()
 		}
 	}
 	ctx.Request.ResetUserValues()
@@ -2097,6 +2097,10 @@ func (ctx *RequestCtx) releaseResources() {
 	_ = ctx.Request.CloseBodyStream()
 	if compressor != nil && ctx.protocolStream == nil {
 		ctx.Response.bodyStream = nil
+		// What ending it recovered is still the stream's failure.
+		if err, ok := errors.AsType[*ErrBodyStreamWritePanic](compressor.closeReadErr); ok {
+			ctx.s.logger().Printf("error when releasing a response that wasn't sent: %v", err)
+		}
 	}
 	ctx.discardResponseBodyStream()
 	ctx.reportProtocolRelease()

@@ -2393,14 +2393,6 @@ func TestProtocolReleaseReportsLateRetention(t *testing.T) {
 	}
 }
 
-// countingCloser is a user value the server closes with its request.
-type countingCloser struct{ closes *atomic.Int32 }
-
-func (c countingCloser) Close() error {
-	c.closes.Add(1)
-	return nil
-}
-
 // A protocol stream's SetBodyStreamWriter writer starts when its body is
 // read, so after the handler. One whose body is never read runs when the
 // RequestCtx is released, its writes failing. While a writer runs it may use
@@ -3369,44 +3361,6 @@ func TestProtocolReleaseEndsStartedBodyWriter(t *testing.T) {
 	}
 }
 
-// stalledConn is a body stream that allows a Close under its Read, as a
-// net.Conn does: its second Read waits for the Close, which ends it.
-type stalledConn struct {
-	net.Conn
-
-	reading  chan struct{}
-	closed   chan struct{}
-	closes   atomic.Int32
-	returned atomic.Bool
-	read     bool
-}
-
-func (c *stalledConn) Read(p []byte) (int, error) {
-	if !c.read {
-		c.read = true
-		return copy(p, "a chunk for the compressor"), nil
-	}
-	close(c.reading)
-	<-c.closed
-	c.returned.Store(true)
-	return 0, io.ErrClosedPipe
-}
-
-func (c *stalledConn) Close() error {
-	if c.closes.Add(1) == 1 {
-		close(c.closed)
-	}
-	return nil
-}
-
-// closerFunc is a user value whose Close is the function.
-type closerFunc func()
-
-func (f closerFunc) Close() error {
-	f()
-	return nil
-}
-
 // A compressor that the handler started is in the application's stream,
 // which may use what the request's user values hold. Where that stream ends
 // a Read with its Close, the compressor has returned before they are closed.
@@ -3549,22 +3503,6 @@ func TestProtocolReleaseClosesTheUserValueACompressorWaitsFor(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
-}
-
-// readSignal says when its reader is first read.
-type readSignal struct {
-	io.Reader
-
-	reading chan struct{}
-}
-
-func (r readSignal) Read(p []byte) (int, error) {
-	select {
-	case <-r.reading:
-	default:
-		close(r.reading)
-	}
-	return r.Reader.Read(p)
 }
 
 // gatedCloser is a Close that says it was entered and waits.

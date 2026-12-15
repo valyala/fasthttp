@@ -2844,6 +2844,10 @@ type compressedBodyStream struct {
 	startOnce     sync.Once
 	closeReadOnce sync.Once
 	closeReadErr  error
+	// interrupted says that the stream was closed under the compressor, by
+	// a Close that didn't fail, and is one that ends a Read with its Close:
+	// the compressor is on its way out of it.
+	interrupted bool
 
 	originalLock   sync.Mutex
 	originalClosed bool
@@ -2900,10 +2904,20 @@ func (s *compressedBodyStream) Close() error {
 			return
 		}
 		s.closeReadErr = s.r.Close()
-		if err := s.closeOriginalForDiscard(); s.closeReadErr == nil {
+		err := s.closeOriginalForDiscard()
+		if s.closeReadErr == nil {
 			s.closeReadErr = err
 		}
+		s.interrupted = err == nil && closesDuringRead(s.bodyStream)
 	})
+	if s.interrupted {
+		// The compressor is waited for, so that nothing reads the
+		// application's stream any more once Close has returned. No other
+		// stream is known to end a Read with its Close, and a Close that
+		// failed may not have: the compressor is done with those when it
+		// gets there.
+		<-s.done
+	}
 	err := s.closeReadErr
 	select {
 	case <-s.done:
@@ -2946,9 +2960,11 @@ func (s *compressedBodyStream) end() {
 		}
 		s.closeReadErr = s.r.Close()
 		if closesDuringRead(s.bodyStream) {
-			if err := s.closeOriginalForDiscard(); s.closeReadErr == nil {
+			err := s.closeOriginalForDiscard()
+			if s.closeReadErr == nil {
 				s.closeReadErr = err
 			}
+			s.interrupted = err == nil
 		}
 	})
 }

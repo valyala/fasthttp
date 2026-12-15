@@ -9,6 +9,7 @@ import (
 	"math"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
@@ -7389,5 +7390,70 @@ func TestSizedBodyReaderFollowsFixedSizeRules(t *testing.T) {
 	wire, err := chunked(f, 3)
 	if err != nil || wire != "3\r\nabc\r\n0\r\n" {
 		t.Fatalf("grown file: wire %q err %v", wire, err)
+	}
+}
+
+// lingeringConn is a body stream that ends a Read with its Close, as a
+// net.Conn does, and takes its time to return from that Read: it says when
+// the Close has reached it, and returns when it is let go.
+type lingeringConn struct {
+	net.Conn
+
+	reading     chan struct{}
+	closed      chan struct{}
+	interrupted chan struct{}
+	resume      chan struct{}
+	closeOnce   sync.Once
+}
+
+func (c *lingeringConn) Read([]byte) (int, error) {
+	close(c.reading)
+	<-c.closed
+	close(c.interrupted)
+	<-c.resume
+	return 0, io.ErrClosedPipe
+}
+
+func (c *lingeringConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return nil
+}
+
+// The Close of a compressed body whose compressor is in a Read of the
+// application's stream closes that stream, where its Close ends the Read,
+// and returns when the compressor has returned from it: nothing reads the
+// stream any more once the response has given it up.
+func TestResponseCompressedBodyCloseWaitsForTheCompressorItInterrupts(t *testing.T) {
+	t.Parallel()
+
+	body := &lingeringConn{
+		reading: make(chan struct{}), closed: make(chan struct{}),
+		interrupted: make(chan struct{}), resume: make(chan struct{}),
+	}
+	resume := sync.OnceFunc(func() { close(body.resume) })
+	defer resume()
+	var resp Response
+	resp.SetBodyStream(body, -1)
+	resp.gzipBody(CompressDefaultCompression)
+	// Compression starts with the first read.
+	_, _ = resp.BodyStream().Read(nil)
+	<-body.reading
+	closed := make(chan error, 1)
+	go func() { closed <- resp.CloseBodyStream() }()
+	select {
+	case <-body.interrupted:
+	case <-time.After(testTimeout(5 * time.Second)):
+		t.Fatal("the body stream wasn't closed under the compressor's Read")
+	}
+	select {
+	case err := <-closed:
+		t.Fatalf("CloseBodyStream returned %v with the compressor in a Read of the body stream", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	resume()
+	select {
+	case <-closed:
+	case <-time.After(testTimeout(5 * time.Second)):
+		t.Fatal("CloseBodyStream didn't return once the compressor had")
 	}
 }
