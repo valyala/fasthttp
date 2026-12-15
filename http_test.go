@@ -3252,6 +3252,53 @@ func TestRequestWriteConnectTargetAfterURIAccess(t *testing.T) {
 	}
 }
 
+func TestRequestWriteOptionsAsteriskMatchesNetHTTP(t *testing.T) {
+	t.Parallel()
+
+	for _, target := range []string{"*", "/", "/foo?bar=baz"} {
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+
+			s := "OPTIONS " + target + " HTTP/1.1\r\nHost: example.com\r\n\r\n"
+
+			hreq, err := http.ReadRequest(bufio.NewReader(strings.NewReader(s)))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var hw bytes.Buffer
+			if err := hreq.Write(&hw); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			want, _, _ := strings.Cut(hw.String(), "\r\n")
+
+			var req Request
+			if err := req.Read(bufio.NewReader(strings.NewReader(s))); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			// Accessing the URI makes RequestURI and Write rebuild the
+			// target from the parsed URI, as a proxy calling ctx.Path()
+			// before forwarding the request does.
+			req.URI()
+			if got := string(req.RequestURI()); got != hreq.RequestURI {
+				t.Fatalf("unexpected request uri %q. net/http has %q", got, hreq.RequestURI)
+			}
+
+			var w bytes.Buffer
+			bw := bufio.NewWriter(&w)
+			if err := req.Write(bw); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if err := bw.Flush(); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got, _, _ := strings.Cut(w.String(), "\r\n"); got != want {
+				t.Fatalf("unexpected request line %q. net/http writes %q", got, want)
+			}
+		})
+	}
+}
+
 func TestSetRequestBodyStreamFixedSize(t *testing.T) {
 	t.Parallel()
 

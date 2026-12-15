@@ -251,8 +251,14 @@ func (req *Request) RequestURI() []byte {
 // than a path (RFC 9112, Section 3.2.3), so it is rebuilt without path
 // normalization, which would turn the authority-form "example.com:443" into
 // the origin-form "/example.com:443".
+//
+// The asterisk-form "*" of a server-wide OPTIONS request (RFC 9112,
+// Section 3.2.4) isn't a path either. It's kept as is, like net/http does,
+// instead of becoming "/%2A".
 func (req *Request) requestURIFromURI() []byte {
-	return req.uri.requestURIBytes(req.uri.DisablePathNormalizing || req.Header.IsConnect())
+	disablePathNormalizing := req.uri.DisablePathNormalizing || req.Header.IsConnect() ||
+		(req.Header.IsOptions() && string(req.uri.PathOriginal()) == "*")
+	return req.uri.requestURIBytes(disablePathNormalizing)
 }
 
 // StatusCode returns response status code.
