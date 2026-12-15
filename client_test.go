@@ -5901,6 +5901,55 @@ func TestClientRedirectSameSchemeRelative(t *testing.T) {
 	}
 }
 
+func TestClientRedirectIPv6Zone(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ location, target string }{
+		{"/bar", "/bar"},
+		{"baz", "/foo/baz"},
+		{"?q=1", "/foo/bar?q=1"},
+	} {
+		var hosts, requested, auth, cookies []string
+		transport := &TransportMock{wrapperFunc: func(_ *HostClient, req *Request, resp *Response) (bool, error) {
+			hosts = append(hosts, string(req.URI().Host()))
+			requested = append(requested, string(req.URI().RequestURI()))
+			auth = append(auth, string(req.Header.Peek(HeaderAuthorization)))
+			cookies = append(cookies, string(req.Header.Cookie("session")))
+			if len(requested) == 1 {
+				resp.Header.SetStatusCode(StatusFound)
+				resp.Header.Set(HeaderLocation, tc.location)
+			} else {
+				resp.Header.SetStatusCode(StatusOK)
+			}
+			return false, nil
+		}}
+		c := &Client{Transport: transport}
+
+		req := AcquireRequest()
+		resp := AcquireResponse()
+		req.SetRequestURI("http://[fe80::1%25en0]:8080/foo/bar")
+		req.Header.Set(HeaderAuthorization, "Bearer token")
+		req.Header.SetCookie("session", "abc")
+		if err := c.DoRedirects(req, resp, 1); err != nil {
+			t.Fatalf("unexpected error for location %q: %v", tc.location, err)
+		}
+		if len(requested) != 2 || requested[1] != tc.target {
+			t.Fatalf("unexpected requests %q for location %q. Expecting a redirect to %q", requested, tc.location, tc.target)
+		}
+		// The zone stays in the address the redirect is sent to.
+		if hosts[1] != "[fe80::1%en0]:8080" {
+			t.Fatalf("unexpected host %q for location %q. Expecting %q", hosts[1], tc.location, "[fe80::1%en0]:8080")
+		}
+		// The host is the same, so the credentials go along.
+		if auth[1] != "Bearer token" || cookies[1] != "abc" {
+			t.Fatalf("unexpected Authorization %q and Cookie session=%q after the redirect to %q. Expecting both kept",
+				auth[1], cookies[1], tc.location)
+		}
+		ReleaseRequest(req)
+		ReleaseResponse(resp)
+	}
+}
+
 func TestClientRedirectInvalidLocation(t *testing.T) {
 	t.Parallel()
 
@@ -6233,6 +6282,18 @@ func TestShouldStripSensitiveHeadersOnRedirect(t *testing.T) {
 			name:        "unrelated host strips headers",
 			initialURL:  "http://example.com/foo",
 			redirectURL: "http://example.net/bar",
+			expected:    true,
+		},
+		{
+			name:        "same IPv6 host with a zone keeps headers",
+			initialURL:  "http://[fe80::1%25en0]:8080/foo",
+			redirectURL: "http://[fe80::1%25en0]:8080/bar",
+			expected:    false,
+		},
+		{
+			name:        "IPv6 host with another zone strips headers",
+			initialURL:  "http://[fe80::1%25en0]/foo",
+			redirectURL: "http://[fe80::1%25en1]/bar",
 			expected:    true,
 		},
 	}
