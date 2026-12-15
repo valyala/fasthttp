@@ -7085,3 +7085,64 @@ func TestResponseHeaderReadDateIsWrittenOnce(t *testing.T) {
 		t.Fatalf("header with NoDefaultDate = %q, want the date it was read with", s)
 	}
 }
+
+// A Date that returns to the header section when its trailer announcement is
+// dropped is added there as Add adds a Date: the header keeps one, the last
+// that came back.
+func TestResponseHeaderDateReturnsFromTrailerOnce(t *testing.T) {
+	t.Parallel()
+
+	const first, last = "Sun, 01 Nov 2026 10:00:00 GMT", "Mon, 02 Nov 2026 11:00:00 GMT"
+	for _, tc := range []struct {
+		name  string
+		build func(h *ResponseHeader) error
+	}{
+		{"both added under the announcement", func(h *ResponseHeader) error {
+			err := h.AddTrailer(HeaderDate)
+			h.Add(HeaderDate, first)
+			h.Add(HeaderDate, last)
+			return err
+		}},
+		{"one set before the announcement", func(h *ResponseHeader) error {
+			h.Set(HeaderDate, first)
+			err := h.AddTrailer(HeaderDate)
+			h.Add(HeaderDate, last)
+			return err
+		}},
+		{"one of another spelling in the header section", func(h *ResponseHeader) error {
+			h.DisableNormalizing()
+			h.Set("date", first)
+			err := h.AddTrailer(HeaderDate)
+			h.Set(HeaderDate, last)
+			return err
+		}},
+	} {
+		for _, drop := range []struct {
+			name string
+			do   func(h *ResponseHeader) error
+		}{
+			{"Del", func(h *ResponseHeader) error { h.Del(HeaderTrailer); return nil }},
+			{"SetTrailer", func(h *ResponseHeader) error { return h.SetTrailer("X-Other") }},
+		} {
+			t.Run(tc.name+"/"+drop.name, func(t *testing.T) {
+				t.Parallel()
+
+				var h ResponseHeader
+				h.noDefaultDate = true
+				if err := tc.build(&h); err != nil {
+					t.Fatal(err)
+				}
+				if err := drop.do(&h); err != nil {
+					t.Fatal(err)
+				}
+				if s := h.String(); strings.Count(strings.ToLower(s), "\r\ndate:") != 1 || !strings.Contains(s, "\r\nDate: "+last+"\r\n") {
+					t.Fatalf("header = %q, want the one Date that came back last", s)
+				}
+				h.noDefaultDate = false
+				if s := h.String(); strings.Count(strings.ToLower(s), "\r\ndate:") != 1 || strings.Contains(s, last) {
+					t.Fatalf("header = %q, want the default Date alone", s)
+				}
+			})
+		}
+	}
+}

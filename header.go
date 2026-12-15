@@ -769,7 +769,10 @@ func (h *ResponseHeader) SetTrailerBytes(trailer []byte) error {
 	// The default line keeps its place in the header section: no trailer
 	// value returns over it.
 	h.upfrontServer()
-	return h.setTrailerBytes(trailer, h.dedicatedServer())
+	dates := h.dateFields()
+	err := h.setTrailerBytes(trailer, h.dedicatedServer())
+	h.setReturnedDate(dates)
+	return err
 }
 
 func (h *ResponseHeader) dedicatedServer() dedicated {
@@ -2216,7 +2219,9 @@ func (h *ResponseHeader) del(key []byte) {
 	case HeaderTrailer:
 		h.upfrontServer()
 		h.restoreTrailer(h.dedicatedServer())
+		dates := h.dateFields()
 		h.unannounceTrailers()
+		h.setReturnedDate(dates)
 	}
 	h.h = delAllArgs(h.h, b2s(key))
 	h.trailerH = delAllArgs(h.trailerH, b2s(key))
@@ -2277,12 +2282,44 @@ func (h *ResponseHeader) setDateField(key, value []byte) {
 			kv.value = append(kv.value[:0], value...)
 			kv.noValue = false
 		}
-		h.h[n], h.h[i] = h.h[i], h.h[n]
+		if n != i {
+			h.h[n], h.h[i] = h.h[i], h.h[n]
+		}
 		n++
 	}
 	h.h = h.h[:n]
 	if !found {
 		h.h = appendArgBytes(h.h, key, value, argsHasValue)
+	}
+}
+
+// dateFields returns the number of Date fields in the header section.
+func (h *ResponseHeader) dateFields() int {
+	n := 0
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strDate) {
+			n++
+		}
+	}
+	return n
+}
+
+// setReturnedDate sets the Date that came back from the trailer section when
+// its announcement was dropped, given the number of Date fields the header
+// section held before. Values come back behind the fields that were there, as
+// Add would have put them, and Add replaces the Date: the last one that came
+// back is the header's Date.
+func (h *ResponseHeader) setReturnedDate(before int) {
+	n, last := 0, -1
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strDate) {
+			n++
+			last = i
+		}
+	}
+	if n > before && n > 1 {
+		// The field that is rewritten is in front of the one it is given.
+		h.setDateField(h.h[last].key, h.h[last].value)
 	}
 }
 
