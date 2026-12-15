@@ -1080,6 +1080,47 @@ func TestRequestHeaderDisableSpecialHeaderCookieSwitch(t *testing.T) {
 		})
 	}
 
+	// With names that aren't normalized a Cookie field can be spelled another
+	// way. Enabled again it is a part of the one Cookie header that is
+	// written, and not a header of its own under its spelling: a lookup and a
+	// deletion by that spelling find nothing, deleting the Cookie header
+	// takes it along, and none of that depends on whether the cookies were
+	// collected in between, which a use of them does.
+	for _, tc := range []struct {
+		name string
+		use  func(h *RequestHeader)
+	}{
+		{name: "a field of another spelling", use: func(*RequestHeader) {}},
+		{name: "a field of another spelling, the fields counted", use: func(h *RequestHeader) { _ = h.Len() }},
+		{name: "a field of another spelling, a cookie looked up", use: func(h *RequestHeader) { _ = h.Cookie("a") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var h RequestHeader
+			h.DisableNormalizing()
+			h.SetCookie("a", "1")
+			h.DisableSpecialHeader()
+			h.Set("cookie", "b=2")
+			check(t, "disabled", &h, "")
+			if got := string(h.Peek("cookie")); got != "b=2" {
+				t.Fatalf("disabled: Peek(cookie) = %q, want the field %q", got, "b=2")
+			}
+			h.EnableSpecialHeader()
+			tc.use(&h)
+			check(t, "enabled", &h, "a=1; b=2")
+			if peek, all := h.Peek("cookie"), h.PeekAll("cookie"); len(peek) != 0 || len(all) != 0 {
+				t.Fatalf("enabled: Peek(cookie) = %q and PeekAll(cookie) = %q for a field that is written in the Cookie header", peek, all)
+			}
+			h.Del("cookie")
+			check(t, "after Del(cookie)", &h, "a=1; b=2")
+			h.Del(HeaderCookie)
+			if wire := h.String(); strings.Contains(strings.ToLower(wire), "cookie") {
+				t.Fatalf("after Del(Cookie): the header is written as %q, want no cookie left", wire)
+			}
+		})
+	}
+
 	// Cookies that were looked up before aren't the last word either.
 	t.Run("a copy made while disabled", func(t *testing.T) {
 		t.Parallel()

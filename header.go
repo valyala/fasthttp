@@ -2260,6 +2260,11 @@ func (h *RequestHeader) del(key []byte) {
 		h.userAgent = h.userAgent[:0]
 		h.userAgentSet = false
 	case HeaderCookie:
+		if h.mergesCookieFields() {
+			// The Cookie header is the collected cookies and the Cookie
+			// fields behind them, in whichever case those are spelled.
+			h.h = delCookieFields(h.h)
+		}
 		h.cookies = h.cookies[:0]
 	case HeaderContentLength:
 		h.contentLength = 0
@@ -2272,7 +2277,9 @@ func (h *RequestHeader) del(key []byte) {
 		}
 		h.unannounceTrailers()
 	}
-	h.h = delAllArgs(h.h, b2s(key))
+	if !h.isMergedCookieField(key) {
+		h.h = delAllArgs(h.h, b2s(key))
+	}
 	h.trailerH = delAllArgs(h.trailerH, b2s(key))
 }
 
@@ -2982,6 +2989,9 @@ func (h *RequestHeader) peek(key []byte) []byte {
 	case HeaderTrailer:
 		return appendTrailerBytes(nil, h.trailer, strCommaSpace)
 	default:
+		if h.isMergedCookieField(key) {
+			return h.peekHeaderTrailer(key)
+		}
 		return h.peekSections(key)
 	}
 }
@@ -3040,7 +3050,9 @@ func (h *RequestHeader) peekAll(key []byte) [][]byte {
 			h.mulHeader = append(h.mulHeader, appendTrailerBytes(nil, h.trailer, strCommaSpace))
 		}
 	default:
-		h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.h, key)
+		if !h.isMergedCookieField(key) {
+			h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.h, key)
+		}
 		h.appendLocalTrailers(key)
 	}
 	return h.mulHeader
@@ -4614,6 +4626,39 @@ func (h *RequestHeader) appendCookies(dst []byte) []byte {
 		return true
 	})
 	return dst
+}
+
+// mergesCookieFields reports whether special headers make one Cookie header
+// of the collected cookies and the Cookie fields that aren't collected yet,
+// as appendCookies writes it. Those fields are parts of that header then,
+// and none of them is a header of its own under the spelling it has.
+func (h *RequestHeader) mergesCookieFields() bool {
+	return len(h.cookies) > 0 && !h.cookiesCollected && !h.disableSpecialHeader
+}
+
+// isMergedCookieField reports whether key, which isn't spelled as the Cookie
+// header is, names a Cookie field that is part of that header: a lookup or a
+// deletion by the name doesn't find it, as it doesn't once the field is
+// collected.
+func (h *RequestHeader) isMergedCookieField(key []byte) bool {
+	return h.mergesCookieFields() && string(key) != HeaderCookie && caseInsensitiveCompare(key, strCookie)
+}
+
+// delCookieFields removes the Cookie fields, in whichever case their names
+// are spelled.
+func delCookieFields(args []argsKV) []argsKV {
+	n := 0
+	for i := range args {
+		if caseInsensitiveCompare(args[i].key, strCookie) {
+			continue
+		}
+		if n != i {
+			// Keep the removed entries' buffers available for reuse.
+			args[n], args[i] = args[i], args[n]
+		}
+		n++
+	}
+	return args[:n]
 }
 
 // delCookieArgs removes the collected cookies a Cookie field would have
