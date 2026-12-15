@@ -3392,7 +3392,35 @@ type hijackConn struct {
 	s *Server
 }
 
+// UnsafeConn returns the connection under the hijacked one as the server
+// holds it: inside the server's wrapper for MaxConnsPerIP, if the connection
+// is counted for that limit.
+//
+// Use it to close the connection: closing the returned connection closes the
+// wrapper, which gives the connection's place under MaxConnsPerIP back. To
+// reach the connection's own type, use UnsafeRawConn.
 func (c *hijackConn) UnsafeConn() net.Conn {
+	return c.Conn
+}
+
+// UnsafeRawConn returns the connection UnsafeConn returns without the
+// server's wrapper for MaxConnsPerIP, and the same connection if it has no
+// such wrapper. Only that wrapper is skipped: a TLS connection and a wrapper
+// of the caller's are returned as they are.
+//
+// Use it to reach the connection's own type, as *net.TCPConn for a write
+// with writev. Closing the returned connection does not close the wrapper:
+// the connection keeps its place under MaxConnsPerIP until the wrapper is
+// closed as well. The server closes it when the handler returns. With
+// KeepHijackedConns it doesn't, and closing only the raw connection leaves
+// the place taken: close the hijacked connection too.
+func (c *hijackConn) UnsafeRawConn() net.Conn {
+	switch w := c.Conn.(type) {
+	case *perIPConn:
+		return w.Conn
+	case *perIPTLSConn:
+		return w.Conn
+	}
 	return c.Conn
 }
 
