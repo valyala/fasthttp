@@ -2120,7 +2120,9 @@ func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 				return
 			}
 		}
-		if h.ConnectionClose() && !hasConnectionValue(h.h, strClose) && !yield(strConnection, strClose) {
+		// A Connection that isn't a field is written for no request
+		// whose special headers are disabled.
+		if !h.disableSpecialHeader && h.ConnectionClose() && !hasConnectionValue(h.h, strClose) && !yield(strConnection, strClose) {
 			return
 		}
 	}

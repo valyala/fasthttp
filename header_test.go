@@ -683,30 +683,6 @@ func TestRequestRawHeaders(t *testing.T) {
 	})
 }
 
-// With special headers disabled, Host, Content-Type and Content-Length are
-// ordinary fields: All yields each once, as AppendBytes writes it.
-func TestRequestHeaderAllRawSpecialHeadersOnce(t *testing.T) {
-	t.Parallel()
-
-	var h RequestHeader
-	h.DisableSpecialHeader()
-	h.Set(HeaderHost, "example.com")
-	h.Set(HeaderContentType, "text/plain")
-	h.Set(HeaderContentLength, "5")
-	h.Set("X-Custom", "1")
-	// The length SetContentLength stores isn't a field, and isn't written.
-	h.SetContentLength(5)
-	seen := map[string]int{}
-	for key := range h.All() {
-		seen[strings.ToLower(string(key))]++
-	}
-	for _, name := range []string{"host", "content-type", "content-length", "x-custom"} {
-		if seen[name] != 1 {
-			t.Fatalf("All() yielded %s %d times with special headers disabled: %v", name, seen[name], seen)
-		}
-	}
-}
-
 func TestRequestDisableSpecialHeaders(t *testing.T) {
 	t.Parallel()
 
@@ -6537,6 +6513,59 @@ func TestRequestHeaderAllSkipsUserAgentInRawMode(t *testing.T) {
 		if string(k) == HeaderUserAgent {
 			t.Fatal("All() yielded the User-Agent field that raw-header mode hides")
 		}
+	}
+}
+
+// With special headers disabled, Host, Content-Type, Content-Length,
+// User-Agent and Connection are ordinary fields, and what was stored for them
+// isn't written: All yields the fields AppendBytes writes, each once.
+func TestRequestHeaderAllRawSpecialHeadersOnce(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		fields [][2]string
+	}{
+		{name: "nothing but what is stored"},
+		{name: "fields next to what is stored", fields: [][2]string{
+			{HeaderHost, "example.com"},
+			{HeaderContentType, "text/plain"},
+			{HeaderContentLength, "5"},
+			{HeaderUserAgent, "field"},
+			{HeaderConnection, "keep-alive"},
+			{"X-Custom", "1"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var h RequestHeader
+			h.SetUserAgent("stored")
+			h.SetConnectionClose()
+			h.DisableSpecialHeader()
+			want := map[string]int{}
+			for _, f := range tc.fields {
+				h.Set(f[0], f[1])
+				want[f[0]+": "+f[1]]++
+			}
+			// The length SetContentLength stores isn't a field either.
+			h.SetContentLength(7)
+
+			written := map[string]int{}
+			for _, line := range strings.Split(strings.TrimSuffix(h.String(), "\r\n\r\n"), "\r\n")[1:] {
+				written[line]++
+			}
+			if !reflect.DeepEqual(written, want) {
+				t.Fatalf("the header is written with the fields %v, want the ones that were set: %v", written, want)
+			}
+			got := map[string]int{}
+			for key, value := range h.All() {
+				got[string(key)+": "+string(value)]++
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("All() yielded %v with special headers disabled, want the fields that are written: %v", got, want)
+			}
+		})
 	}
 }
 
