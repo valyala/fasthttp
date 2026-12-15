@@ -5869,6 +5869,46 @@ func TestHasNonHTTPSchemeWithoutAuthority(t *testing.T) {
 	}
 }
 
+func TestClientIPv6ZoneHost(t *testing.T) {
+	t.Parallel()
+
+	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
+	s := &Server{
+		Handler: func(ctx *RequestCtx) {
+			ctx.Write(ctx.Host()) //nolint:errcheck
+		},
+	}
+	go s.Serve(ln) //nolint:errcheck
+
+	var dialed []string
+	c := &Client{
+		Dial: func(addr string) (net.Conn, error) {
+			dialed = append(dialed, addr)
+			return ln.Dial()
+		},
+	}
+	req, resp := AcquireRequest(), AcquireResponse()
+	defer func() {
+		ReleaseRequest(req)
+		ReleaseResponse(resp)
+	}()
+	req.SetRequestURI("http://[fe80::1%25en0]:8080/foo")
+	req.SetConnectionClose()
+	// The second request checks that the address to dial keeps the zone.
+	for i := range 2 {
+		if err := c.Do(req, resp); err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		if resp.StatusCode() != StatusOK || string(resp.Body()) != "[fe80::1]:8080" {
+			t.Fatalf("request %d: unexpected response %d %q. Expecting 200 %q", i, resp.StatusCode(), resp.Body(), "[fe80::1]:8080")
+		}
+	}
+	if len(dialed) != 2 || dialed[0] != "[fe80::1%en0]:8080" || dialed[1] != dialed[0] {
+		t.Fatalf("unexpected dialed addresses %q. Expecting %q twice", dialed, "[fe80::1%en0]:8080")
+	}
+}
+
 func TestClientRedirectSameSchemeRelative(t *testing.T) {
 	t.Parallel()
 
