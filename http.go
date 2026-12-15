@@ -2791,9 +2791,31 @@ func (s *compressedBodyStream) Close() error {
 }
 
 func (s *compressedBodyStream) write(sw *bufio.Writer) {
-	s.compressErr = s.compress(sw, s.bodyStream, s.level)
-	s.closeErr = s.closeOriginal(s.compressErr)
-	close(s.done)
+	// done is closed however the compressor ends. A Read or a Close of the
+	// body stream that panics is the stream's failure, as it is for a body
+	// that isn't compressed: on this goroutine nothing else would recover
+	// it.
+	defer close(s.done)
+	s.compressErr = s.recoverCompress(sw)
+	s.closeErr = s.recoverCloseOriginal(s.compressErr)
+}
+
+func (s *compressedBodyStream) recoverCompress(sw *bufio.Writer) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = newBodyStreamWritePanic(recovered)
+		}
+	}()
+	return s.compress(sw, s.bodyStream, s.level)
+}
+
+func (s *compressedBodyStream) recoverCloseOriginal(wErr error) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = newBodyStreamWritePanic(recovered)
+		}
+	}()
+	return s.closeOriginal(wErr)
 }
 
 func (s *compressedBodyStream) closeOriginal(wErr error) error {
@@ -2802,10 +2824,11 @@ func (s *compressedBodyStream) closeOriginal(wErr error) error {
 
 	var err error
 	if !s.originalClosed {
+		// Before the call: a Close that panicked isn't tried again.
+		s.originalClosed = true
 		if bsc, ok := s.bodyStream.(io.Closer); ok {
 			err = bsc.Close()
 		}
-		s.originalClosed = true
 	}
 	if bsc, ok := s.bodyStream.(ReadCloserWithError); ok {
 		if errc := bsc.CloseWithError(wErr); err == nil {
@@ -3083,14 +3106,18 @@ type ErrBodyStreamWritePanic struct {
 	error
 }
 
+func newBodyStreamWritePanic(recovered any) *ErrBodyStreamWritePanic {
+	return &ErrBodyStreamWritePanic{
+		error: fmt.Errorf("panic while writing body stream: %+v", recovered),
+	}
+}
+
 func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error) {
 	resp.Header.written = true
 	defer func() {
 		resp.Header.written = false
 		if r := recover(); r != nil {
-			err = &ErrBodyStreamWritePanic{
-				error: fmt.Errorf("panic while writing body stream: %+v", r),
-			}
+			err = newBodyStreamWritePanic(r)
 		}
 	}()
 
