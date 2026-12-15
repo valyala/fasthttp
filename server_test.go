@@ -3852,6 +3852,59 @@ func TestServerExpect103EarlyHints(t *testing.T) {
 	}
 }
 
+// The hints of a 103 are the Link fields the response writes in its header.
+// A Link that is announced as a trailer is written after the body, with the
+// trailers, whenever it was set: it isn't sent ahead of the response.
+func TestServerEarlyHintsSkipsTrailerLinks(t *testing.T) {
+	t.Parallel()
+
+	const early, late = "</early.css>; rel=preload", "</late.css>; rel=preload"
+	for _, tt := range []struct {
+		name      string
+		withEarly bool
+		trailers  string
+	}{
+		{name: "set after the announcement", trailers: "Link: " + late + "\r\n\r\n"},
+		{name: "added before and after it", withEarly: true, trailers: "Link: " + early + "\r\nLink: " + late + "\r\n\r\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Server{
+				Handler: func(ctx *RequestCtx) {
+					h := &ctx.Response.Header
+					if tt.withEarly {
+						h.Add("Link", early)
+					}
+					if err := h.AddTrailer("Link"); err != nil {
+						t.Errorf("unexpected error from AddTrailer: %v", err)
+					}
+					h.Add("Link", late)
+					if err := ctx.EarlyHints(); err != nil {
+						t.Errorf("unexpected error from EarlyHints: %v", err)
+					}
+					ctx.WriteString("body") //nolint:errcheck
+				},
+			}
+			rw := &readWriter{}
+			rw.r.WriteString("GET /foo HTTP/1.1\r\nHost: example.com\r\n\r\n")
+			if err := s.ServeConn(rw); err != nil {
+				t.Fatalf("Unexpected error from serveConn: %v", err)
+			}
+
+			out := rw.w.String()
+			if strings.HasPrefix(out, "HTTP/1.1 103 ") {
+				t.Fatalf("a 103 was sent for a Link that is a trailer: %q", out)
+			}
+			header, _, _ := strings.Cut(out, "\r\n\r\n")
+			if !strings.HasPrefix(header, "HTTP/1.1 200 OK\r\n") || strings.Contains(header, "\r\nLink: ") {
+				t.Fatalf("unexpected response header: %q", header)
+			}
+			if !strings.HasSuffix(out, "\r\n0\r\n"+tt.trailers) {
+				t.Fatalf("the Link fields aren't sent with the trailers: %q", out)
+			}
+		})
+	}
+}
+
 func TestServerEarlyHintsHTTP10(t *testing.T) {
 	t.Parallel()
 
