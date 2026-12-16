@@ -2772,9 +2772,6 @@ type compressedBodyStream struct {
 	startOnce     sync.Once
 	closeReadOnce sync.Once
 	closeReadErr  error
-	// interrupted says that Close closed a stream that ends a Read with its
-	// Close, under the compressor.
-	interrupted bool
 
 	originalLock   sync.Mutex
 	originalClosed bool
@@ -2822,22 +2819,10 @@ func (s *compressedBodyStream) Close() error {
 			return
 		}
 		s.closeReadErr = s.r.Close()
-		err := s.closeOriginalForDiscard()
-		if s.closeReadErr == nil {
+		if err := s.closeOriginalForDiscard(); s.closeReadErr == nil {
 			s.closeReadErr = err
 		}
-		// A stream that ends a Read with its Close has made the compressor
-		// return from the Read it was in.
-		s.interrupted = err == nil && closesDuringRead(s.bodyStream)
 	})
-	if s.interrupted {
-		// The compressor is waited for, so that nothing reads the
-		// application's stream any more once Close has returned. No other
-		// stream is known to end a Read with its Close, and a Close that
-		// failed may not have: the compressor is done with those when it
-		// gets there.
-		<-s.done
-	}
 	err := s.closeReadErr
 	select {
 	case <-s.done:
@@ -2897,18 +2882,6 @@ func (s *compressedBodyStream) closeOriginalForDiscard() error {
 	}
 	s.originalClosed = true
 	return bsc.Close()
-}
-
-// closesDuringRead reports whether bodyStream's Close may be called while a
-// Read of it is in progress, and ends that Read: a net.Conn, as
-// SetBodyStreamWriter's pipe is, an io.PipeReader, and the reader
-// NewBoundedStreamReader returns. For any other reader io.Closer doesn't say.
-func closesDuringRead(bodyStream io.Reader) bool {
-	switch bodyStream.(type) {
-	case net.Conn, *io.PipeReader, *streamPipe:
-		return true
-	}
-	return false
 }
 
 type compressBodyStream func(sw *bufio.Writer, bodyStream io.Reader, level int) error

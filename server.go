@@ -1965,43 +1965,17 @@ func (ctx *RequestCtx) dropTimeoutHandlerRef() bool {
 // releaseTimeoutResources releases what the context of a handler that timed
 // out holds, once nothing uses it. Its response is never written.
 func (ctx *RequestCtx) releaseTimeoutResources() {
-	// A handler that read from its compressed response started the
-	// compressor, which reads the handler's body stream on a goroutine of
-	// its own, and that stream is code that may use what is released below.
-	// Where the stream ends a Read with its Close, closing the compressed
-	// body waits for the compressor, and that comes first. Any other stream
-	// returns from its Read when it does, and what ends that Read, or lets
-	// its Close return, may be among the user values, a pipe's writer for
-	// one: its response is closed last, as it always was, and nothing waits
-	// for it.
-	if compressorClosesDuringRead(ctx.Response.bodyStream) {
-		ctx.closeUnsentResponseBody()
-	}
 	ctx.Request.ResetUserValues()
 	ctx.Request.RemoveMultipartFormFiles()
 	_ = ctx.Request.CloseBodyStream()
 	ctx.closeUnsentResponseBody()
 }
 
-// compressorClosesDuringRead reports whether bodyStream is a compressed body
-// whose compressor was started, by a first Read of the compressed body, and
-// reads a stream that ends a Read with its Close.
-func compressorClosesDuringRead(bodyStream io.Reader) bool {
-	var compressed *compressedBodyStream
-	switch bodyStream := bodyStream.(type) {
-	case *compressedBodyStream:
-		compressed = bodyStream
-	case *boundedCompressedBodyStream:
-		compressed = &bodyStream.compressedBodyStream
-	}
-	return compressed != nil && compressed.r != nil && closesDuringRead(compressed.bodyStream)
-}
-
 // closeUnsentResponseBody closes the body stream of a response that is never
 // written. A panic of its Close is the stream's failure, as it is while a
 // response is written: recovered, logged as *ErrBodyStreamWritePanic, and not
-// tried again. One that the compressor's goroutine recovered from the
-// stream, and the compressed body's Close returns, is logged too.
+// tried again. On the goroutine of a handler that timed out nothing else
+// would recover it.
 func (ctx *RequestCtx) closeUnsentResponseBody() {
 	defer func() {
 		if r := recover(); r != nil {
@@ -2011,9 +1985,7 @@ func (ctx *RequestCtx) closeUnsentResponseBody() {
 			})
 		}
 	}()
-	if err, ok := errors.AsType[*ErrBodyStreamWritePanic](ctx.Response.CloseBodyStream()); ok {
-		ctx.s.logger().Printf("error when releasing the response of a timed out handler: %v", err)
-	}
+	_ = ctx.Response.CloseBodyStream()
 }
 
 // NextProto adds nph to be processed when key is negotiated when TLS
