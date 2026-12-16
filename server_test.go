@@ -6192,6 +6192,7 @@ func TestServerTimeoutHandlerCleanupClosesTheUserValueACompressorWaitsFor(t *tes
 // in the compressor's CloseWithError, or in WriteTo instead of Read.
 type heldConn struct {
 	net.Conn
+
 	entered, released chan struct{}
 }
 

@@ -1598,6 +1598,7 @@ func (f closeFunc) Close() error {
 // Close interrupts a net.Conn Read, but the compressor calls WriteTo here.
 type writerToConn struct {
 	net.Conn
+
 	write func()
 }
 
