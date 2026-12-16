@@ -572,11 +572,14 @@ func (c *Client) Do(req *Request, resp *Response) error {
 		return err
 	}
 
-	atomic.AddInt32(&hc.pendingClientRequests, 1)
 	defer atomic.AddInt32(&hc.pendingClientRequests, -1)
 	return hc.Do(req, resp)
 }
 
+// hostClient returns the HostClient for host and increments its
+// pendingClientRequests while holding c.mLock so mCleaner cannot evict it
+// before Client.Do begins. Callers must decrement pendingClientRequests once
+// the request completes.
 func (c *Client) hostClient(host []byte, isTLS bool) (*HostClient, error) {
 	mp := &c.m
 	if isTLS {
@@ -585,6 +588,9 @@ func (c *Client) hostClient(host []byte, isTLS bool) (*HostClient, error) {
 
 	c.mLock.RLock()
 	hc, exist := (*mp)[string(host)]
+	if exist {
+		atomic.AddInt32(&hc.pendingClientRequests, 1)
+	}
 	c.mLock.RUnlock()
 	if exist {
 		return hc, nil
@@ -599,6 +605,7 @@ func (c *Client) hostClient(host []byte, isTLS bool) (*HostClient, error) {
 	m := *mp
 	hc, exist = m[string(host)]
 	if exist {
+		atomic.AddInt32(&hc.pendingClientRequests, 1)
 		return hc, nil
 	}
 	hc = &HostClient{
@@ -638,6 +645,7 @@ func (c *Client) hostClient(host []byte, isTLS bool) (*HostClient, error) {
 		}
 	}
 
+	hc.pendingClientRequests = 1
 	m[string(host)] = hc
 	if len(m) == 1 {
 		go c.mCleaner(m)
