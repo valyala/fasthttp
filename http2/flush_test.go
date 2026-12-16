@@ -107,6 +107,20 @@ func (b *busyConn) checkArrival(held int32) int32 {
 // in it: half of what the batch's cap would let through.
 const heldBackLimit = maxCoalescedEvents / 2
 
+// testFlushWait is the flush's wait in these tests, long next to the time
+// heldBackLimit requests take to arrive: a response that waits for it where
+// it mustn't is told from one that doesn't.
+const testFlushWait = 20 * time.Millisecond
+
+// newFlushTestServer starts a server whose flushes wait for testFlushWait.
+func newFlushTestServer(t *testing.T, server *fasthttp.Server) *testServer {
+	t.Helper()
+	testServer, _ := newTunedTestServer(t, server, ServerConfig{}, func(h *ownedServerHandler) {
+		h.config.flushWait = testFlushWait
+	})
+	return testServer
+}
+
 func isResponseHeaders(streamID uint32) func(xhttp2.Frame) bool {
 	return func(frame xhttp2.Frame) bool {
 		headers, ok := frame.(*xhttp2.MetaHeadersFrame)
@@ -129,7 +143,7 @@ func TestSlowHandlerResponseDoesNotWaitForNewerHandlers(t *testing.T) {
 		}
 		<-hold
 	}}
-	testServer := newTestServer(t, server, ServerConfig{})
+	testServer := newFlushTestServer(t, server)
 	defer close(hold)
 	busy := newBusyConn(t, testServer.listener.Addr().String(), started)
 
@@ -140,7 +154,7 @@ func TestSlowHandlerResponseDoesNotWaitForNewerHandlers(t *testing.T) {
 		t.Fatal("the handler didn't start")
 	}
 	// The flush gives up on the handler.
-	time.Sleep(20 * flushCoalesceTimeout)
+	time.Sleep(10 * testFlushWait)
 
 	arrived := busy.arrival(isResponseHeaders(slow))
 	// A batch is under way that waits for a handler of its own.
@@ -152,7 +166,7 @@ func TestSlowHandlerResponseDoesNotWaitForNewerHandlers(t *testing.T) {
 }
 
 // A finished response waits for the handlers started in its batch no longer
-// than flushCoalesceTimeout. Requests that keep arriving meanwhile don't
+// than its timeout. Requests that keep arriving meanwhile don't
 // extend the wait.
 func TestFlushWaitIsNotExtendedByTraffic(t *testing.T) {
 	started := make(chan struct{}, 4*maxCoalescedEvents)
@@ -164,7 +178,7 @@ func TestFlushWaitIsNotExtendedByTraffic(t *testing.T) {
 		started <- struct{}{}
 		<-hold
 	}}
-	testServer := newTestServer(t, server, ServerConfig{})
+	testServer := newFlushTestServer(t, server)
 	defer close(hold)
 	busy := newBusyConn(t, testServer.listener.Addr().String(), started)
 
@@ -173,9 +187,9 @@ func TestFlushWaitIsNotExtendedByTraffic(t *testing.T) {
 	busy.hold()
 	arrived := busy.arrival(isResponseHeaders(busy.nextID))
 	busy.request("/fast")
-	// A fifth of the timeout apart, the requests leave no silence in which
-	// the wait could end, and fewer than heldBackLimit of them fit in it.
-	if held := busy.holdUntil(arrived, flushCoalesceTimeout/5); held >= heldBackLimit {
+	// A fifth of the wait apart, the requests leave no silence in which it
+	// could end, and fewer than heldBackLimit of them fit in it.
+	if held := busy.holdUntil(arrived, testFlushWait/5); held >= heldBackLimit {
 		t.Fatalf("the response was held back while %d requests arrived", held)
 	}
 }
@@ -238,15 +252,16 @@ func TestStreamedChunkDoesNotWaitForNewerHandlers(t *testing.T) {
 		started <- struct{}{}
 		<-hold
 	}}
-	testServer := newTestServer(t, server, ServerConfig{})
+	testServer := newFlushTestServer(t, server)
 	defer close(hold)
 	busy := newBusyConn(t, testServer.listener.Addr().String(), started)
 
 	stream := busy.request("/stream")
 	busy.peer.readHeaders(stream, isResponseHeaders(stream))
-	// A handler the flush gives up on ends the batch the stream started in.
+	// The stream's batch is over, and so is a later one, on a handler the
+	// flush gave up on.
 	busy.hold()
-	time.Sleep(20 * flushCoalesceTimeout)
+	time.Sleep(10 * testFlushWait)
 
 	arrived := busy.arrival(func(frame xhttp2.Frame) bool {
 		data, ok := frame.(*xhttp2.DataFrame)

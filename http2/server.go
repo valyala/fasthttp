@@ -463,7 +463,11 @@ func (c *serverConn) eventLoop() error {
 		defer idleTimer.Stop()
 	}
 	idleArmed := idleTimer != nil
-	// Not pooled: a 1ms timer released mid-expiry trips the pool's check.
+	// One timer bounds the flush waits of the connection's lifetime.
+	flushWait := flushCoalesceTimeout
+	if c.config.flushWait != 0 {
+		flushWait = c.config.flushWait
+	}
 	var coalesceTimer *time.Timer
 	coalesceArmed := false
 	defer func() {
@@ -567,9 +571,9 @@ func (c *serverConn) eventLoop() error {
 			}
 			if !coalesceArmed {
 				if coalesceTimer == nil {
-					coalesceTimer = time.NewTimer(flushCoalesceTimeout)
+					coalesceTimer = time.NewTimer(flushWait)
 				} else {
-					coalesceTimer.Reset(flushCoalesceTimeout)
+					coalesceTimer.Reset(flushWait)
 				}
 				coalesceArmed = true
 			}

@@ -44,9 +44,10 @@ const defaultPingTimeout = 15 * time.Second
 // server's read and idle timeouts are zero.
 const defaultPrefaceTimeout = 10 * time.Second
 
-// flushCoalesceTimeout bounds a flush's wait for the handlers started in its
-// batch, and with it the time a finished response is held back.
-const flushCoalesceTimeout = time.Millisecond
+// flushCoalesceTimeout limits a flush's wait for the handlers started in its
+// batch. A short wait lets fast handlers share a write; a long one is latency
+// to a finished response whose batch has a slower handler in it.
+const flushCoalesceTimeout = 100 * time.Microsecond
 
 // ClientMode selects how an HTTP/2 transport negotiates a connection.
 type ClientMode uint8
@@ -399,7 +400,9 @@ type serverConfig struct {
 	pingTimeout             time.Duration
 	writeByteTimeout        time.Duration
 	// workerIdleLimit replaces maxIdleStreamWorkerDuration when nonzero.
-	workerIdleLimit       time.Duration
+	workerIdleLimit time.Duration
+	// flushWait replaces flushCoalesceTimeout when nonzero.
+	flushWait             time.Duration
 	enablePush            bool
 	enableExtendedConnect bool
 }

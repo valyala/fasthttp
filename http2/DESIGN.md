@@ -51,10 +51,11 @@ outgoing burst.
 - The reader uses a buffered reader and marks each event if the next frame is
   already in the buffer, so the owner knows more input is coming.
 - The owner counts started handlers and delays the flush until they have
-  reported back, for 1ms at most. The wait is for a burst of fast handlers:
-  what the connection receives meanwhile doesn't extend it, so a finished
-  response is never held longer than that. The handlers still running at the
-  deadline are written off, tagged by a generation counter.
+  reported back, with a deadline of 100µs. The wait is for a burst of fast
+  handlers: what the connection receives meanwhile doesn't move the deadline,
+  so a finished response is held for about that long at most, as far as the
+  runtime's timers and the batch's cap on events allow. The handlers still
+  running at the deadline are written off, tagged by a generation counter.
 - A written-off handler's response goes out when the handler returns, without
   waiting for the handlers started since; those are written off with it. The
   same goes for a chunk or the end of a streamed response, and for an
