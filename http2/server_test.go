@@ -8342,7 +8342,9 @@ func stalledResponseConn(t *testing.T, writeTimeout time.Duration) (*serverConn,
 // Flush passes that make no progress don't postpone the response deadline.
 func TestResponseWriteTimeoutIsNotPostponedByFlushes(t *testing.T) {
 	conn, stream := stalledResponseConn(t, 20*time.Millisecond)
-	deadline := time.Now().Add(300 * time.Millisecond)
+	// Long after the deadline, which a busy machine's timer may be late
+	// for: flushes that postponed it would go on postponing it.
+	deadline := time.Now().Add(5 * time.Second)
 	for len(conn.commands) == 0 && time.Now().Before(deadline) {
 		if err := conn.flushResponses(); err != nil {
 			t.Fatalf("flushResponses() error: %v", err)
