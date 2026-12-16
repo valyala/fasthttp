@@ -1090,6 +1090,84 @@ func TestServerMaxConnsPerIPLimit(t *testing.T) {
 	}
 }
 
+// A hijack handler that closes its connection gives the connection's place
+// under MaxConnsPerIP back, although it has not returned.
+func TestServerMaxConnsPerIPHijackClose(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	defer close(release)
+	closed := make(chan struct{})
+	s := &Server{
+		Handler: func(ctx *RequestCtx) {
+			if string(ctx.Path()) != "/hijack" {
+				ctx.WriteString("OK") //nolint:errcheck
+				return
+			}
+			ctx.Hijack(func(c net.Conn) {
+				c.Close()
+				close(closed)
+				<-release
+			})
+		},
+		MaxConnsPerIP: 1,
+		Logger:        &testLogger{},
+	}
+
+	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
+	go s.Serve(&fakeIPListener{Listener: ln}) //nolint:errcheck
+
+	// The client's reads and writes have a deadline, so a server that keeps
+	// the connection open or its place taken fails the test.
+	dial := func() net.Conn {
+		t.Helper()
+		c, err := ln.Dial()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if err = c.SetDeadline(time.Now().Add(testTimeout(time.Second))); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		return c
+	}
+
+	c1 := dial()
+	defer c1.Close()
+	if _, err := c1.Write([]byte("GET /hijack HTTP/1.1\r\nHost: aa\r\n\r\n")); err != nil {
+		t.Fatalf("unexpected error when writing to the first connection: %v", err)
+	}
+	br := bufio.NewReader(c1)
+	var resp Response
+	if err := resp.Read(br); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// The connection is closed while its handler is still running.
+	if _, err := br.ReadByte(); err != io.EOF {
+		t.Fatalf("unexpected error on the hijacked connection: %v. Expecting %v", err, io.EOF)
+	}
+	// The place is given back by the time Close returns, which is after the
+	// client sees the connection closed.
+	select {
+	case <-closed:
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("timeout")
+	}
+
+	c2 := dial()
+	defer c2.Close()
+	if _, err := c2.Write([]byte("GET / HTTP/1.1\r\nHost: aa\r\n\r\n")); err != nil {
+		t.Fatalf("unexpected error when writing to the second connection: %v", err)
+	}
+	if err := resp.Read(bufio.NewReader(c2)); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp.StatusCode() != StatusOK {
+		t.Fatalf("unexpected status code for the second connection: %d. Expecting %d",
+			resp.StatusCode(), StatusOK)
+	}
+}
+
 func TestServerMaxConnsPerIPLimitIPv6(t *testing.T) {
 	t.Parallel()
 
