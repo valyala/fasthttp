@@ -1487,6 +1487,75 @@ func TestHandlerRequestBodyAfterHijack(t *testing.T) {
 	}
 }
 
+// A copy of a body that has nothing left to read writes nothing, as a copy
+// from a bytes.Reader does: a Write of no bytes would commit the response's
+// header, and what the handler does with the header afterwards would be lost.
+func TestHandlerRequestBodyWriteToOfNothingWritesNothing(t *testing.T) {
+	t.Parallel()
+
+	for _, body := range []string{"", "read before the copy"} {
+		var ctx fasthttp.RequestCtx
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI("http://example.com/")
+		ctx.Request.SetBodyString(body)
+		NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, err := io.ReadAll(r.Body); err != nil {
+				t.Error(err)
+			}
+			if n, err := io.Copy(w, r.Body); n != 0 || err != nil {
+				t.Errorf("io.Copy returned (%d, %v), want (0, nil)", n, err)
+			}
+			// Turned off before the header is committed, no type is sent.
+			w.Header()["Content-Type"] = nil
+			_, _ = w.Write([]byte("hello"))
+		})(&ctx)
+		if got := ctx.Response.Header.ContentType(); len(got) != 0 {
+			t.Fatalf("body %q: the response has the Content-Type %q: the copy of nothing committed its header", body, got)
+		}
+	}
+}
+
+// A destination may hijack the connection as it takes the last of the body.
+// The copy has written all of it, and succeeds.
+func TestHandlerRequestBodyWriteToWithHijackInTheLastWrite(t *testing.T) {
+	t.Parallel()
+
+	var ctx fasthttp.RequestCtx
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	ctx.Init2(conn, nil, true)
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	ctx.Request.SetRequestURI("http://example.com/")
+	ctx.Request.SetBodyString("abcdef")
+	done := make(chan struct{})
+	NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		var got bytes.Buffer
+		n, err := io.Copy(writerFunc(func(p []byte) (int, error) {
+			hijacked, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				return 0, err
+			}
+			defer hijacked.Close()
+			return got.Write(p)
+		}), r.Body)
+		if n != 6 || got.String() != "abcdef" || err != nil {
+			t.Errorf("io.Copy returned (%d, %v) and wrote %q, want (6, nil) and the body", n, err, got.String())
+		}
+	})(&ctx)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler didn't return")
+	}
+}
+
+// writerFunc is a destination whose Write is the function.
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
 // partialWriter takes the first byte it is given and fails.
 type partialWriter struct{}
 

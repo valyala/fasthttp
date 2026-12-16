@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -77,16 +78,16 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 // on the handler has what it reads of its request to itself. After Flush the
 // rest of the request body is a copy. After Hijack the body mustn't be read,
 // as http.Hijacker says, and reading it fails with http.ErrBodyReadAfterClose.
-// After Flush, Value answers from the user values the RequestCtx had at the
-// Flush, and not from the RequestCtx:
+// After Flush, Value answers for the user values the RequestCtx had at the
+// Flush:
 //
 //   - a []byte value is a copy, since it may be a part of the request, whose
 //     storage goes with the RequestCtx. Any other value is the one that was
 //     set: what it refers to is the application's to keep valid;
 //   - a value that implements io.Closer stays the RequestCtx's, which closes
-//     it when the request is over, or when it is removed before that. Value
-//     returns what the RequestCtx has under its key until the server is done
-//     with the response, and nil after that;
+//     it when the request is over, or when its user values are reset before
+//     that. Value returns what the RequestCtx has under its key until the
+//     server is done with the response, and nil after that;
 //   - RequestCtxKey likewise returns the RequestCtx until the server is done
 //     with the response, and nil after that.
 //
@@ -432,8 +433,8 @@ type handlerContext struct {
 type contextValue struct {
 	key, value any
 	// closer says that the value implements io.Closer: the RequestCtx owns
-	// it and closes it with the request, or when it is removed. Value reads
-	// it from the RequestCtx, and value isn't kept.
+	// it and closes it with the request, or when its user values are reset.
+	// Value reads it from the RequestCtx, and value isn't kept.
 	closer bool
 }
 
@@ -471,9 +472,8 @@ func (c *handlerContext) Value(key any) any {
 			return nil
 		}
 		// The RequestCtx is still the request's, and the value is its own:
-		// it is returned for as long as the RequestCtx has it. Once it is
-		// removed there it is closed, by a middleware that resets the user
-		// values behind the handler for one.
+		// it is returned for as long as the RequestCtx has it. A middleware
+		// that resets the user values behind the handler has closed it.
 		return c.Context.Value(key)
 	}
 	return nil
@@ -598,12 +598,20 @@ func (b *requestBody) WriteTo(w io.Writer) (int64, error) {
 			}
 			chunk = (*buf)[:copy(*buf, chunk)]
 		}
+		last := len(chunk) == len(b.data)
 		b.mu.Unlock()
 		if len(chunk) == 0 {
 			return written, nil
 		}
 		n, err := w.Write(chunk)
-		n = max(0, min(n, len(chunk)))
+		if n < 0 || n > len(chunk) {
+			// Not a count of what was written: nothing is taken as
+			// written, and the copy fails as io.Copy has it fail.
+			n = 0
+			if err == nil {
+				err = errInvalidWrite
+			}
+		}
 		written += int64(n)
 		b.mu.Lock()
 		// A Flush in that Write has replaced data with a copy of it, and a
@@ -616,8 +624,17 @@ func (b *requestBody) WriteTo(w io.Writer) (int64, error) {
 		if n != len(chunk) {
 			return written, io.ErrShortWrite
 		}
+		if last {
+			// All of it is written, whatever that Write did to the body:
+			// the copy of a destination that hijacks the connection as it
+			// takes the last of the body has succeeded.
+			return written, nil
+		}
 	}
 }
+
+// errInvalidWrite is returned for a Write that returned an impossible count.
+var errInvalidWrite = errors.New("invalid write result")
 
 // writeToResponse writes the bytes that are still the RequestCtx's to the
 // response writer of their request, from where they are and in one Write, so
@@ -629,6 +646,10 @@ func (b *requestBody) writeToResponse(dst *writer) (written int64, done bool, er
 	defer b.mu.Unlock()
 	if b.own || b.hijacked {
 		return 0, false, nil
+	}
+	if len(b.data) == 0 {
+		// No Write: one of nothing commits the response's header.
+		return 0, true, nil
 	}
 	n, err := dst.Write(b.data)
 	b.data = b.data[n:]
