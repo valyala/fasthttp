@@ -6101,6 +6101,36 @@ func TestResponseCompressedBodyStreamPanic(t *testing.T) {
 	}
 }
 
+// A body stream's Close may return what an earlier write of the application
+// failed with, an *ErrBodyStreamWritePanic among it. That is a Close error
+// like any other, which doesn't fail BodyWriteTo: only a panic of this
+// write's does.
+func TestResponseBodyWriteToIgnoresPanicErrorFromClose(t *testing.T) {
+	t.Parallel()
+
+	earlier := fmt.Errorf("an earlier write: %w", &ErrBodyStreamWritePanic{error: errors.New("boom")})
+	for _, compressed := range []bool{false, true} {
+		var resp Response
+		resp.Header.SetContentType("text/plain")
+		resp.SetBodyStream(errorCloser{strings.NewReader(strings.Repeat("body", 1024)), earlier}, -1)
+		if compressed {
+			resp.gzipBody(CompressDefaultCompression)
+		}
+		if err := resp.BodyWriteTo(io.Discard); err != nil {
+			t.Fatalf("compressed=%v: BodyWriteTo returned %v for a body it wrote, want nil", compressed, err)
+		}
+	}
+}
+
+// errorCloser is a body stream whose Close returns err.
+type errorCloser struct {
+	io.Reader
+
+	err error
+}
+
+func (c errorCloser) Close() error { return c.err }
+
 type panicBodyReader struct{}
 
 func (panicBodyReader) Read([]byte) (int, error) { panic("read boom") }
