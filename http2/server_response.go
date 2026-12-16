@@ -145,6 +145,7 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 		if stream.body != nil && !stream.remoteClosed {
 			_ = stream.body.Close()
 		}
+		c.protocolContext.StartUserValueCleanup(requestCtx)
 		stream.discarding = requestCtx
 		c.closeBodyOffLoop(stream, requestCtx, false)
 		return nil
@@ -448,6 +449,9 @@ func (c *serverConn) cancelResponsePump(stream *serverStream) {
 		return
 	}
 	stream.pumpState = pumpStopping
+	// Even if the pump has taken the Close already, or its Read can't
+	// be interrupted, it may need a user value closed before it returns.
+	c.protocolContext.StartUserValueCleanup(stream.request)
 	stream.pumpMu.Lock()
 	if !stream.pumpClosedReader && c.closeBodyOffLoop(stream, stream.request, true) {
 		stream.pumpCloseOwned = true

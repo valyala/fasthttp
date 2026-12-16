@@ -353,16 +353,33 @@ func (ctx *ProtocolServerContext) ResponseHeaderWritten(resp *Response) {
 	resp.Header.written = true
 }
 
+// StartUserValueCleanup lets user values unblock a response body the
+// protocol has stopped reading. Call it after the handler has returned,
+// before waiting for a pump, writer or Close of a discarded body. Never
+// call it on the original context of a timeout, whose handler may still
+// be running. ReleaseRequestCtx waits for the cleanup before pooling the
+// context, after starting any deferred body writers it might depend on.
+func (ctx *ProtocolServerContext) StartUserValueCleanup(requestCtx *RequestCtx) {
+	if requestCtx.userValuesDone != nil || !requestCtx.Request.userValues.hasCloser() {
+		return
+	}
+	done := make(chan struct{})
+	requestCtx.userValuesDone = done
+	go func() {
+		requestCtx.ResetUserValues()
+		close(done)
+	}()
+}
+
 // TakeResponseBodyStream takes resp's body stream from it and returns the
 // function that closes the stream, nil when resp has no stream. It is for a
 // stream no Read of the caller's is in progress on, read to its end or not at
 // all. The close is the caller's from then on: resp won't close the stream
 // when it is reset, whether the function has run or not, failed or panicked.
 //
-// The function may wait, and is called from a goroutine that can: the
-// stream fasthttp compresses a body with ends as InterruptResponseBodyStream
-// ends it, with the compressor waited for, which a Read by the application
-// may have started.
+// Run the function off the connection loop. It waits for any compressor
+// and any body writer already using the response. When dropping a body,
+// call StartUserValueCleanup first so either can depend on a user value.
 func (ctx *ProtocolServerContext) TakeResponseBodyStream(resp *Response) func() error {
 	bodyStream := resp.bodyStream
 	if bodyStream == nil {
@@ -372,24 +389,17 @@ func (ctx *ProtocolServerContext) TakeResponseBodyStream(resp *Response) func() 
 	return func() error { return discardBodyStream(bodyStream) }
 }
 
-// InterruptResponseBodyStream is for a protocol that stops sending resp's
-// body while another goroutine may be in a Read of its stream. It reports
-// false, and leaves resp as it is, for a stream whose type doesn't allow a
-// Close during a Read: that one is closed by whoever reads it, once the Read
-// returns. Otherwise it takes the stream from resp like
-// TakeResponseBodyStream and returns interrupt, which ends the Read and
-// closes the stream, to be called from a goroutine that may wait.
+// InterruptResponseBodyStream takes resp's stream if it permits Close
+// during Read. Otherwise it returns false and leaves the stream for the
+// reader to close. StartUserValueCleanup must be able to run independently
+// of both the reader and the returned function. Call the latter off the
+// connection loop, without holding any lock the reader needs.
 //
-// A net.Conn, as SetBodyStreamWriter's pipe is, an io.PipeReader and the
-// reader of NewBoundedStreamReader allow it. So does the stream fasthttp
-// compresses a body with, which has a reader of fasthttp's own in the
-// application's stream, the compressor: interrupt ends the Read of the
-// compressed bytes at once, and closes the application's stream under the
-// compressor only if that is of one of those types. Otherwise the compressor
-// closes it when its own Read returns. Either way interrupt returns only
-// when the compressor has let go of the application's stream, and returns a
-// panic of that stream which the compressor recovered, as
-// *ErrBodyStreamWritePanic.
+// For a compressed body, interrupt closes the output pipe and interrupts
+// the original Read where possible. It waits for the compressor to finish
+// using the source, including any WriteTo and CloseWithError, and reports
+// recovered panics as *ErrBodyStreamWritePanic. No Close can guarantee
+// that arbitrary application code will return.
 func (ctx *ProtocolServerContext) InterruptResponseBodyStream(resp *Response) (interrupt func() error, ok bool) {
 	switch bodyStream := resp.bodyStream.(type) {
 	case *compressedBodyStream:
@@ -408,10 +418,11 @@ func (ctx *ProtocolServerContext) InterruptResponseBodyStream(resp *Response) (i
 }
 
 // closesDuringRead reports whether bodyStream's Close may be called while a
-// Read of it is in progress, and ends that Read: a net.Conn, as
+// Read of it is in progress to interrupt that Read. A net.Conn, as
 // SetBodyStreamWriter's pipe is, an io.PipeReader, and the reader
-// NewBoundedStreamReader returns. For any other reader io.Closer doesn't say,
-// and its Close is left to whoever reads it.
+// NewBoundedStreamReader returns allow this. It says nothing about WriteTo
+// or how long Close itself takes. For other readers io.Closer alone gives
+// no such guarantee.
 func closesDuringRead(bodyStream io.Reader) bool {
 	switch bodyStream.(type) {
 	case net.Conn, *io.PipeReader, *streamPipe:
@@ -504,7 +515,7 @@ func (ctx *ProtocolServerContext) acquireStreamRequestCtx(c net.Conn, stream Pro
 	requestCtx.connRequestNum = connRequestNum
 	requestCtx.protocolStream = stream
 	requestCtx.protocolOwner = ctx
-	requestCtx.Response.lazyStreamWriter = true
+	requestCtx.Response.protocolStream = true
 
 	ctx.stateMu.Lock()
 	ctx.active++
@@ -544,26 +555,19 @@ const (
 // the Server, once its handler has returned, and reports what became of it.
 // A context that isn't pooled keeps referring to its stream.
 //
-// A context whose handler timed out is released as the server releases an
-// HTTP/1 request's: what it holds, its user values, multipart files and body
-// streams, by whichever of the server and that handler is done with it last.
-// The caller must not read its response, which the handler may still be
-// setting. One the handler kept with TimeoutErrorWithResponse is the
-// application's from then on.
+// A timed-out handler can still be changing its response. The caller
+// must leave it alone. The last of the handler and the server starts
+// cleanup unless the application kept the context with TimeoutErrorWithResponse.
 //
-// A SetBodyStreamWriter writer whose body was never read runs now, its writes
-// failing. One that is still running, which a reset of its stream doesn't
-// end, may go on using the context: the context is released when the writer
-// returns, on its goroutine.
+// The server closes each deferred writer's pipe and starts unread writers
+// with failing writes. Writers and compressors can outlive user values.
+// Cleanup waits for them off the caller's goroutine before reporting
+// release or resetting a reusable context and running its callback.
+// A producer must not wait for that callback or its own release.
 //
-// A context with a user value to close, with a response that has a
-// completion callback, or with a body stream left to close is released on a
-// goroutine of its own. A response the caller replaces without sending it,
-// and so without taking its body stream, is disposed of there: the stream is
-// closed with whatever reads it waited for. Those are the application's code, which may take its
-// time, or wait for something the caller's connection has yet to deliver.
-// The caller takes the request body stream of its own off the request
-// first, with Request.CloseBodyStream: one that is left is the handler's.
+// The caller first removes its own request body stream with
+// Request.CloseBodyStream. Any stream left on the request or response is
+// closed off the connection loop, as are the request's user values.
 //
 // released, if not nil, is called with the context's stream when a context
 // reported as RequestCtxReleasing has been released, on the goroutine that
@@ -590,20 +594,8 @@ func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, rele
 		// connection.
 		go requestCtx.releaseTimeoutResources()
 		return RequestCtxReleasing
-	case len(requestCtx.Response.streamWriters) != 0:
-		// Released by the last writer, on its goroutine, unless none of
-		// them is still running. The context is nobody's then, and is reset
-		// like any other: that is what runs the completion callback of its
-		// response.
-		stream := requestCtx.protocolStream
-		if requestCtx.Response.releaseStreamWriters(func() { ctx.recycleAndReport(requestCtx, stream, released) }) {
-			return RequestCtxReleasing
-		}
-		if !requestCtx.resetRunsApplicationCode() {
-			break
-		}
-		fallthrough
-	case requestCtx.resetRunsApplicationCode():
+	case len(requestCtx.Response.bodyProducers) != 0 && requestCtx.Response.releaseStreamWriters(),
+		requestCtx.resetRunsApplicationCode():
 		go ctx.recycleAndReport(requestCtx, requestCtx.protocolStream, released)
 		return RequestCtxReleasing
 	}
@@ -611,16 +603,41 @@ func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, rele
 	return RequestCtxPooled
 }
 
-// recycleAndReport resets requestCtx, which stream no longer uses, on the
-// goroutine of whoever used it last, and reports its release. A body stream
-// its response still has was never sent to its end: it is disposed of
-// first, with whatever reads it waited for.
+// recycleAndReport releases the resources a producer can be waiting for
+// before waiting for it. Reset (including the completion callback) and the
+// release notification must still follow the last use of the response.
 func (ctx *ProtocolServerContext) recycleAndReport(requestCtx *RequestCtx, stream ProtocolStream, released func(ProtocolStream)) {
-	requestCtx.discardResponseBodyStream()
+	requestCtx.releaseProtocolResources()
 	ctx.recycleRequestCtx(requestCtx)
 	if released != nil {
 		released(stream)
 	}
+}
+
+// releaseProtocolResources runs off the connection loop after every
+// deferred writer has been signalled. A user value can unblock the body
+// stream, or need that stream closed itself. Start both before waiting for
+// either. The context and its charges stay with this goroutine throughout.
+func (ctx *RequestCtx) releaseProtocolResources() {
+	if ctx.Response.bodyStream != nil {
+		ctx.Response.discardBodyAsync()
+	}
+	if ctx.userValuesDone != nil {
+		<-ctx.userValuesDone
+		ctx.userValuesDone = nil
+	} else {
+		ctx.Request.ResetUserValues()
+	}
+	ctx.Request.RemoveMultipartFormFiles()
+	_ = ctx.Request.CloseBodyStream()
+	for _, p := range ctx.Response.bodyProducers {
+		if p.writer != nil {
+			p.writer.wait()
+		} else {
+			ctx.logBodyStreamPanic(<-p.closed)
+		}
+	}
+	ctx.Response.bodyProducers = nil
 }
 
 // resetRunsApplicationCode reports whether resetting ctx calls into the
@@ -630,7 +647,7 @@ func (ctx *ProtocolServerContext) recycleAndReport(requestCtx *RequestCtx, strea
 // it releases the context: one that is left is the handler's. The reader of
 // a body writer is fasthttp's own, and its Close is the closing of a pipe.
 func (ctx *RequestCtx) resetRunsApplicationCode() bool {
-	if ctx.Request.userValues.hasCloser() || ctx.Response.completionCallback != nil {
+	if ctx.userValuesDone != nil || ctx.Request.userValues.hasCloser() || ctx.Response.completionCallback != nil {
 		return true
 	}
 	if bodyStream := ctx.Response.bodyStream; bodyStream != nil {
@@ -651,7 +668,7 @@ func (ctx *ProtocolServerContext) detachRequestCtx(requestCtx *RequestCtx) {
 
 func (ctx *ProtocolServerContext) recycleRequestCtx(requestCtx *RequestCtx) {
 	requestCtx.reset()
-	requestCtx.Response.lazyStreamWriter = false
+	requestCtx.Response.protocolStream = false
 	retainedBytes := requestCtxRetainedBytes(requestCtx)
 	ctx.requestMu.Lock()
 	cacheBytes := ctx.requestCtxCacheBytes()
@@ -1601,24 +1618,18 @@ func (h *header) chunksStreamForTrailers() bool {
 }
 
 // lazyStreamReader is NewStreamReader for a protocol stream's response body:
-// sw starts on the first Read, or in release when the body is never read, so
-// it runs after the handler and never while the header block is encoded. It
-// stays a net.Conn so Close can end a blocked Read.
+// sw starts on the first Read, or at release if the body is never read.
+// A handler that reads its own response starts sw itself. The server
+// starts it only after the handler and header encoding are done.
+// It stays a net.Conn so Close can end a blocked Read.
 type lazyStreamReader struct {
 	net.Conn
 
 	pw   net.Conn
 	sw   StreamWriter
 	once sync.Once
-	// running is sw while it runs: closing the reader tells it to stop,
-	// and whoever goes on with the response it writes for waits for this.
-	running sync.WaitGroup
-
-	// mu guards done and onDone: sw's return and the release of its context
-	// come in either order.
-	mu     sync.Mutex
-	done   bool
-	onDone func()
+	// Published by start, closed before the reader sees EOF.
+	done chan struct{}
 }
 
 func newLazyStreamReader(sw StreamWriter) *lazyStreamReader {
@@ -1632,7 +1643,7 @@ func (r *lazyStreamReader) Read(p []byte) (int, error) {
 }
 
 func (r *lazyStreamReader) start() {
-	r.running.Add(1)
+	r.done = make(chan struct{})
 	go func() {
 		var bw *bufio.Writer
 		v := streamWriterBufPool.Get()
@@ -1644,20 +1655,10 @@ func (r *lazyStreamReader) start() {
 		}
 
 		r.sw(bw)
-		r.running.Done()
 		bw.Flush()
-		// Before the close that ends the reader's stream.
-		r.mu.Lock()
-		r.done = true
-		onDone := r.onDone
-		r.onDone = nil
-		r.mu.Unlock()
+		close(r.done)
 		r.pw.Close()
-
 		streamWriterBufPool.Put(bw)
-		if onDone != nil {
-			onDone()
-		}
 	}()
 }
 
@@ -1667,50 +1668,83 @@ func (r *lazyStreamReader) start() {
 // runs when its context is released.
 func (r *lazyStreamReader) stop() error {
 	err := r.Close()
-	r.running.Wait()
+	r.wait()
 	return err
 }
 
-// release is for a response nobody reads any more. It closes the reader, so
-// that the writes of a writer that runs fail and it returns, runs a writer
-// whose body was never read, its writes failing from the first, and reports
-// whether sw is still running. onDone is called once it has returned then.
-func (r *lazyStreamReader) release(onDone func()) bool {
-	r.Close()
-	r.once.Do(r.start)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.done {
+// wait is called when nothing can start a Read any more. A writer that
+// hasn't started yet runs only when the context is released.
+func (r *lazyStreamReader) wait() {
+	if r.done != nil {
+		<-r.done
+	}
+}
+
+// A protocol response can have several producers if the handler replaces
+// its body. Each entry is either a writer that may still need starting
+// or the result of an asynchronous body close.
+type bodyProducer struct {
+	writer *lazyStreamReader
+	closed <-chan error
+}
+
+// interruptActiveCompressor hands off the close of a compressed body the
+// handler started reading. Even acquiring the original stream's lock can
+// wait for CloseWithError, which may need the handler to return or its
+// user values to be closed. Keep the result until the request is released.
+func (resp *Response) interruptActiveCompressor() bool {
+	s := asCompressedBodyStream(resp.bodyStream)
+	if s == nil || s.r == nil {
 		return false
 	}
-	r.onDone = onDone
+	select {
+	case <-s.done:
+		return false
+	default:
+	}
+	resp.discardBodyAsync()
 	return true
 }
 
-// releaseStreamWriters ends the deferred writers of a response nobody reads
-// any more: those that run find their writes failing, those whose bodies were
-// never read run with their writes failing. It reports whether one is still
-// running. released is called when the last of those has returned then, on
-// its goroutine.
-func (resp *Response) releaseStreamWriters(released func()) bool {
-	writers := resp.streamWriters
-	resp.streamWriters = nil
-	// One more than the writers that run, until all of them are asked: none
-	// that returns before that is the last.
-	var running atomic.Int32
-	running.Store(1)
-	writerDone := func() {
-		if running.Add(-1) == 0 {
-			released()
+// discardBodyAsync detaches the stream before calling application code.
+// The buffered result lets the closer finish even if cleanup hasn't begun.
+func (resp *Response) discardBodyAsync() {
+	body := resp.bodyStream
+	resp.bodyStream = nil
+	result := make(chan error, 1)
+	resp.bodyProducers = append(resp.bodyProducers, bodyProducer{closed: result})
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				result <- newBodyStreamWritePanic(r)
+			}
+		}()
+		result <- discardBodyStream(body)
+	}()
+}
+
+// releaseStreamWriters closes every pipe and starts even the writers whose
+// bodies were never read. Don't wait here. A writer can need another pipe
+// closed, a user value released, or the response body itself closed.
+func (resp *Response) releaseStreamWriters() (running bool) {
+	for _, p := range resp.bodyProducers {
+		r := p.writer
+		if r == nil {
+			running = true
+			continue
+		}
+		r.Close()
+		r.once.Do(r.start)
+		select {
+		case <-r.done:
+		default:
+			running = true
 		}
 	}
-	for _, sr := range writers {
-		running.Add(1)
-		if !sr.release(writerDone) {
-			running.Add(-1)
-		}
+	if !running {
+		resp.bodyProducers = nil
 	}
-	return running.Add(-1) != 0
+	return running
 }
 
 // sizedBodyStream bounds r to its declared length with writeBodyFixedSize's

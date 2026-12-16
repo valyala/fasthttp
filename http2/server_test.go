@@ -3336,7 +3336,7 @@ func TestResponsePumpState(t *testing.T) {
 			stream.request.SetBodyStream(strings.NewReader("x"), 1)
 			defer conn.workers.Wait()
 			defer stream.cancel(ErrStreamClosed)
-			if !stream.hasUnpumpedBody() || stream.pumpState.active() {
+			if !stream.request.Response.IsBodyStream() || stream.pumpState != pumpIdle {
 				t.Fatal("body already owned by a pump")
 			}
 			if err := conn.sendResponse(stream, stream.request); err != nil {

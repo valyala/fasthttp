@@ -181,17 +181,6 @@ func (s *serverStream) closeOwnRequestBodyOf(requestCtx *fasthttp.RequestCtx) {
 	}
 }
 
-// hasUnpumpedBody reports whether the stream's response has a body stream
-// nothing read: the stream ended before its response started. A handler that
-// timed out may still be setting the response of the context it runs with,
-// and no replacement took its place when the connection ends before that
-// handler's wrapper is heard of. That response isn't looked at: the context
-// is released by its last user.
-func (s *serverStream) hasUnpumpedBody() bool {
-	return s.pumpState == pumpIdle && s.request != nil && s.request.LastTimeoutErrorResponse() == nil &&
-		s.request.Response.IsBodyStream()
-}
-
 // maybeFinalizeStream ends a stream that is closed or reset once nothing of
 // the connection's runs for it, and reports whether it did.
 func (c *serverConn) maybeFinalizeStream(stream *serverStream) bool {
@@ -209,12 +198,6 @@ func (c *serverConn) maybeFinalizeStream(stream *serverStream) bool {
 		return false
 	}
 	if stream.bodyClosing != 0 {
-		return false
-	}
-	if stream.hasUnpumpedBody() {
-		// Closed first, off the event loop, and the stream ends when that
-		// is done. A connection that is over has closed it already.
-		c.closeBodyOffLoop(stream, stream.request, false)
 		return false
 	}
 	c.stopRequestReadTimeout(stream)
@@ -243,8 +226,9 @@ func (c *serverConn) maybeFinalizeStream(stream *serverStream) bool {
 	}
 	stream.cancel(ErrStreamClosed)
 	// What becomes of the context is for the Server to say, by who may
-	// still use it. A body stream the server cut short has no user left once
-	// its pump has returned, unless it is a SetBodyStreamWriter writer's.
+	// still use it. Leave an unpumped body with the context. Its Close
+	// or a compressor started by the handler may need a user value closed
+	// or a deferred writer started by ReleaseRequestCtx.
 	release := fasthttp.RequestCtxPooled
 	if stream.request != nil {
 		stream.closeOwnRequestBody()
@@ -385,10 +369,9 @@ func (c *serverConn) trackClosedClientStream(streamID uint32, resetSent bool) {
 // when its own work is back and in the order that happens in: what runs for
 // one stream, a compressor in a Read of the application's, may wait for
 // something that another stream's end releases, a user value that is closed
-// with its request. No work starts after failPendingStreams. A waiter per
-// stream closes the body a handler left unsent, which may wait for a
-// compressor too, and hands the stream to this goroutine, which alone has
-// the stream table and the requests' charges.
+// with its request. After failPendingStreams no new stream work starts.
+// A waiter per stream hands it to this goroutine, which alone owns the
+// stream table and the requests' charges.
 func (c *serverConn) releaseAllStreams() {
 	clear(c.jobQueue)
 	c.jobQueue = nil
@@ -400,9 +383,6 @@ func (c *serverConn) releaseAllStreams() {
 	for _, stream := range c.streams {
 		go func() {
 			stream.work.Wait()
-			if stream.hasUnpumpedBody() {
-				_ = c.closeBodyStream(stream.request)
-			}
 			ready <- stream
 		}()
 	}

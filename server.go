@@ -594,7 +594,12 @@ func TimeoutWithCodeHandler(h RequestHandler, timeout time.Duration, msg string,
 		go func() {
 			h(ctx)
 			if ctx.dropTimeoutHandlerRef() {
-				ctx.releaseTimeoutResources()
+				if ctx.protocolStream != nil {
+					// Protocol accounting can outlive this handler's place.
+					go ctx.releaseTimeoutResources()
+				} else {
+					ctx.releaseTimeoutResources()
+				}
 			}
 			ch <- struct{}{}
 			<-concurrencyCh
@@ -772,6 +777,9 @@ type RequestCtx struct {
 	// that is released later.
 	protocolReleased func(ProtocolStream)
 	protocolOwner    *ProtocolServerContext
+	// Set by StartUserValueCleanup when a protocol abandons a response
+	// before its pump or body stream has returned.
+	userValuesDone <-chan struct{}
 
 	// Set by NewVHostPathRewriter when it ends the path with a slash that the
 	// client didn't send, so that FS redirects instead of serving the index.
@@ -2063,96 +2071,43 @@ func (ctx *RequestCtx) dropTimeoutHandlerRef() bool {
 	return true
 }
 
-// releaseTimeoutResources releases what a context holds whose handler timed
-// out, once nothing uses it, in three steps. The response is never sent, so
-// what produces its body is told so first: a protocol stream's body writers
-// find their writes failing, those that were never started included, which
-// run all the same. They are waited for, being code that may use what the
-// context holds, and so is the compressor of a compressed body where
-// releaseResources says it can be. Only then is that released.
+// releaseTimeoutResources runs after both the server and the timed-out
+// handler have let go. The response is never sent.
 func (ctx *RequestCtx) releaseTimeoutResources() {
-	if len(ctx.Response.streamWriters) != 0 && ctx.Response.releaseStreamWriters(ctx.releaseResources) {
+	if ctx.protocolStream != nil {
+		ctx.Response.releaseStreamWriters()
+		ctx.releaseProtocolResources()
+		ctx.reportProtocolRelease()
 		return
 	}
-	ctx.releaseResources()
-}
-
-// releaseResources releases what a context that isn't reset holds, and tells
-// the protocol that waits for it. A stream nothing reads is closed last, as
-// it always was.
-//
-// A compressor the handler started reads the response's body stream on a
-// goroutine of its own, and that stream is code that may use what the
-// context holds. So the compressed body is ended first. Where the stream
-// ends a Read with its Close, and that Close didn't fail, the compressor is
-// done with it before anything else is released. Any other stream returns
-// from its Read when it does, and what ends that Read may be among the user
-// values, a pipe's writer for one: it isn't closed under the Read, and
-// nothing waits for it before they are closed. A protocol's context isn't
-// released before the compressor has returned, as its request stays charged
-// until then and a body writer the compressor reads from may be using the
-// context. Over HTTP/1 nobody waits, as nobody did: the compressor closes
-// the stream when it gets there.
-func (ctx *RequestCtx) releaseResources() {
-	compressor := startedCompressor(ctx.Response.bodyStream)
-	if compressor != nil {
-		compressor.end()
-		if compressor.interrupted {
-			ctx.discardResponseBodyStream()
-			compressor = nil
-		}
-	}
+	// Keep HTTP/1's order. Even a net.Conn that unblocks Read on Close
+	// can wait for a user value in Close, CloseWithError or WriteTo.
 	ctx.Request.ResetUserValues()
 	ctx.Request.RemoveMultipartFormFiles()
 	_ = ctx.Request.CloseBodyStream()
-	if compressor != nil && ctx.protocolStream == nil {
-		ctx.Response.bodyStream = nil
-		// What the stream panicked with is still its failure, whether
-		// ending it recovered that here or the compressor's goroutine
-		// does, now or when it gets there: nobody else will look.
-		logger := ctx.s.logger()
-		report := func() {
-			for _, err := range [...]error{compressor.compressErr, compressor.closeReadErr, compressor.closeErr} {
-				if err, ok := errors.AsType[*ErrBodyStreamWritePanic](err); ok {
-					logger.Printf("error when releasing a response that wasn't sent: %v", err)
-				}
-			}
-		}
-		select {
-		case <-compressor.done:
-			report()
-		default:
-			go func() {
-				<-compressor.done
-				report()
-			}()
-		}
-	}
-	ctx.discardResponseBodyStream()
-	ctx.reportProtocolRelease()
+	ctx.closeUnsentResponseBody()
 }
 
-// discardResponseBodyStream closes the body stream of a response that is
-// never written: its handler timed out, or a protocol put another response
-// in its place. What reads the stream is waited for, as discardBodyStream
-// has it. A panic of the application's stream is the stream's failure here
-// too, logged as the *ErrBodyStreamWritePanic the write of a response
-// reports.
-func (ctx *RequestCtx) discardResponseBodyStream() {
-	bodyStream := ctx.Response.bodyStream
-	if bodyStream == nil {
-		return
-	}
-	// A Close that panicked isn't tried again when the response is reset.
-	ctx.Response.bodyStream = nil
-	err := func() (err error) {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				err = newBodyStreamWritePanic(recovered)
-			}
-		}()
-		return discardBodyStream(bodyStream)
+// closeUnsentResponseBody recovers and logs a panic of Close as writing
+// the response would. The ordinary HTTP/1 Close never joins a compressor.
+func (ctx *RequestCtx) closeUnsentResponseBody() {
+	defer func() {
+		if r := recover(); r != nil {
+			ctx.Response.bodyStream = nil
+			ctx.logBodyStreamPanic(newBodyStreamWritePanic(r))
+		}
 	}()
+	compressed := asCompressedBodyStream(ctx.Response.bodyStream)
+	_ = ctx.Response.CloseBodyStream()
+	// A compressor that finished first may have recovered the panic.
+	if compressed != nil {
+		if err := compressed.recoveredClosePanic(); err != nil {
+			ctx.logBodyStreamPanic(err)
+		}
+	}
+}
+
+func (ctx *RequestCtx) logBodyStreamPanic(err error) {
 	if _, ok := errors.AsType[*ErrBodyStreamWritePanic](err); ok {
 		ctx.s.logger().Printf("error when releasing a response that wasn't sent: %v", err)
 	}

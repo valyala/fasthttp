@@ -26,8 +26,8 @@ The other goroutines per connection are:
 
 The application's code runs on the workers and the pumps, and on goroutines
 of its own where it isn't part of either: a `SetBodyStreamWriter` writer;
-what lets go of a request once its stream is over, the closing of its user
-values, the completion callback of its response, the `Close` of a body
+the closing of user values when a body is abandoned or a request is
+released, the completion callback of a response, the `Close` of a body
 stream the handler put on the request; and the `Close` of a response body
 stream the server doesn't read to its end. A body stream that an Expect
 callback put on the request is closed with the callback's job, before the
@@ -420,74 +420,87 @@ returns to the pool only after the handler and the response pump have
 finished and the wire state is terminal; a stream whose job set a timeout
 response and may still be using its RequestCtx stays out of the pool.
 
-The finalizer gives the stream's RequestCtx back through
-`ProtocolServerContext.ReleaseRequestCtx`, which says what became of it, by
-who may still use it:
+The finalizer returns the RequestCtx to the Server through
+`ProtocolServerContext.ReleaseRequestCtx`. The result determines when the
+connection can refund the job slot, buffered request bytes and push work.
 
-- pooled: nobody does, and it was reset. That includes a response body
-  stream the server dropped unread or stopped reading, once its pump and its
-  `Close` have returned.
-- releasing: something the server knows of still uses it and will be done. A
-  handler that timed out and still runs: what the context holds, its user
-  values, multipart files and body streams, is released by whichever of the
-  server and that handler is done with it last, as the server releases an
-  HTTP/1 request's, after body writers that never started have run. The
-  finalizer doesn't look at its response, which the handler may be setting.
-  Or a `SetBodyStreamWriter` writer that hasn't returned, which releases the
-  context when it does and like any other, by resetting it. Or something of
-  the application's to call for that reset, see above: it runs on a
-  goroutine of its own. In each case the Server reports the release once,
-  and the request's charges, which went along with the context, are returned
-  then.
-- retained: the application keeps it, with `TimeoutErrorWithResponse`. It
-  has no end the server could hear of, so the charges are returned at once.
-  A handler that works on with such a context is outside the connection's
-  bounds, as it is over HTTP/1.
+- **Pooled.** The Server reset the context. The connection refunds the
+  charges immediately.
+- **Releasing.** The Server still has work to finish. The connection
+  transfers the charges to the context and refunds them once, on the
+  release notification. A stream with an outstanding reference stays out
+  of the pool.
+- **Retained.** The application kept the context with
+  `TimeoutErrorWithResponse`. The Server cannot observe the end of that
+  use, so the charges come back immediately. If a timed-out handler keeps
+  the context after the protocol was promised a notification, its return
+  still triggers that notification.
 
-A response body stream has one owner of its `Close`. The pump closes it at
-the body's end. The owner takes it from the response when it cuts the pump
-short and the stream allows a `Close` under a `Read`, as a `net.Conn`, an
-`io.PipeReader`, the reader of `NewBoundedStreamReader` and the stream the
-server compresses a body with do; when a response without a body drops it,
-whose header block waits for the `Close` and fails with it; and when the
-stream ends before its response started. Those run on goroutines of their
-own, and the stream isn't finalized before they have returned.
+### Ending a response body
 
-Which streams those are is the root package's to say, for the server
-(`InterruptResponseBodyStream`) and for the client's upload
-(`RequestBodyClosesDuringRead`); `io.Closer` alone doesn't say it. A
-compressed body has a second reader, the compressor, in the application's
-stream. Ending the body before its end stops the compressed output at once
-and closes the application's stream under the compressor only if that
-stream allows it; otherwise the compressor closes it when its `Read`
-returns. Whoever ends the body waits for the compressor, the pump that
-stopped by itself, at a failed write or a length the body overran, as much
-as the owner that cut it short, and the request stays charged until then.
+One caller owns each stream's `Close`. At EOF the pump takes it with
+`TakeResponseBodyStream`. On a reset, the owner and pump decide under
+`pumpMu` which of them will close it. The owner can interrupt a `net.Conn`,
+an `io.PipeReader`, the reader of `NewBoundedStreamReader` or fasthttp's
+compressed output. The pump closes any other stream after its read returns.
+The lock protects the handoff only. Application code runs off the owner.
 
-That the connection started no pump doesn't say that nothing reads the
-body: a `Read` by the application starts the compressor too. So every
-`Close` of a compressed body is that one, `TakeResponseBodyStream`'s for a
-body the connection drops included. A compression that failed is over for
-its reader before the application's stream is closed, as a `Read` that
-failed is reported to the peer before the pump closes its stream: that
-`Close` may take its time.
+A compressor can still be reading the original stream after the output
+pipe stops. `InterruptResponseBodyStream` ends the output, closes the source
+under a read only if its type permits it, and waits for the compressor to
+finish using the source. Otherwise the compressor closes the source itself.
+The same rule applies when a pump stops early, for example on a length
+overrun. A failed compression reports the error to the pump before closing
+the original stream, so the owner can reset the stream even if that close
+blocks. On success the close is part of the result.
 
-Starting a disposal, waiting for it and releasing what it may still use are
-three things. The response of a handler that timed out is never sent, and
-the Server releases what its context holds in that order: body writers find
-their writes failing, those that already run as much as those that never
-started, which run all the same, and they are waited for. A compressor that
-was started has its output ended, and is waited for where the application's
-stream ends a `Read` with its `Close`; then the user values, the multipart
-files and the request's body stream go. Any other stream returns from its
-`Read` when it does, and what ends that `Read` may be one of the user
-values, a pipe's writer for one, so they don't wait for it: the compressor
-is waited for after them, and the release is reported when it has returned.
-(Over HTTP/1, where nobody waits for the context, nobody waits for that
-compressor either, as nobody did.) A panic of the stream's `Close` is
-recovered and logged there too. A context that a body writer still runs with is
-released by that writer when it returns, and like any other: it is reset
-then, callback included.
+Permission to interrupt a read says nothing about when `Close`,
+`CloseWithError` or `WriteTo` returns. Even acquiring the source's close
+lock can wait for one of them. On cancellation, the owner calls
+`StartUserValueCleanup` independently of the pump and its close, including
+when the pump already owns the close. This lets a user value unblock the
+same request's reader or writer. A response that drops its body (HEAD,
+204 or 304) also starts this cleanup before waiting for the body's close.
+Its headers still wait for that close and fail with it. They can go out
+while a user value is closing, so an unread writer can run at release even
+if the user value needs it to run.
+
+### Releasing the context
+
+A timeout response has a separate context. The last of the server and the
+timed-out handler starts cleanup of the original. The connection never
+inspects the abandoned response while the handler can change it. Protocol
+cleanup runs independently of the handler's place under `TimeoutHandler`.
+The original context is never reset, so it has no completion callback.
+A stream reset before a pump starts and the response replaced by a rejected
+hijack's 501 also leave their bodies for context cleanup. Those contexts
+are reset when cleanup finishes.
+
+The Server closes all deferred writers' pipes and starts any unread
+writers with failing writes. It closes any remaining response stream
+independently, so a user value can also wait for the pipe to close. It
+closes user values (or joins their earlier cleanup), removes multipart
+files and closes the request body.
+A panic closing an unsent response is recovered and logged. The Server
+waits for all the writers and interrupted compressors before resetting a
+reusable context, running its completion callback and reporting release.
+A writer signals completion after returning and flushing. A compressor
+signals completion after finishing with the original stream, including
+`CloseWithError`.
+
+Thus a discarded body's producers can outlive the request's user values.
+They must arrange their own lifetime for resources they still need.
+Neither cancellation nor a successful `Close` can force arbitrary
+application code to return. A producer must not wait for its own completion
+callback, return of its own job slot, or reuse of its context. A producer
+that never returns keeps the request charged. There is no timeout that
+makes reusing such a context safe.
+
+HTTP/1 timeout cleanup closes user values, removes multipart files, closes
+the request body and finally closes the unsent response. It recovers and
+logs a panic of that close. Ordinary `Close` can run application code but
+does not join a compressor, and a failed compression finishes closing its
+source before reporting the error to the reader.
 
 A body writer that already runs when its handler returns may be setting a
 trailer while the response is prepared. The trailer section is the writer's
@@ -499,38 +512,24 @@ out unless the header section has one; a value filed as a trailer, where
 The same goes for the hints of a 103: they are the header section's `Link`
 fields, and one filed as a trailer goes out with the trailers.
 
-Closing the reader of a body writer tells the writer to stop, and doesn't
-say that it has: one that already runs, because the handler read from its
-own response, finds its writes failing and may still set a trailer for
-that. Whoever closes the body of a response that goes on, a 204 the
-handler's status made of it, waits for such a writer as for a compressor,
-and has the response to itself afterwards. The writer may be in a `Read` of
-the upload, which closing its output doesn't end: the upload is ended for
-its reader first. One that never started isn't started there; it runs when
-its context is released.
+When a bodyless response drops a writer that already runs, the close
+waits for it before encoding the headers. The writer may still set a
+trailer when its writes fail. The server also ends the upload for its
+reader first, since closing the output cannot interrupt a read of the
+upload. A writer that never started runs at context release.
 
-The 501 of a rejected hijack has a context of its own, as a timeout's
-response has. The handler's response isn't sent, and its context is released
-as a whole, by the Server and off the owner: its body writers end or run,
-its body stream is closed with what reads it waited for, its completion
-callback runs after that. None of it is the 501's to wait for.
+A protocol handler can itself close or replace a response after starting
+compression. If the compressor is still running, the response hands its
+close to a goroutine and records the result alongside its writers. Waiting
+inside the handler could block on the handler's own return. The call cannot
+return an asynchronous close error. Cleanup logs recovered panics and
+waits for the result before reporting release. An explicit `Response.Reset`
+still runs the callback registered at that point in the call itself.
 
-A connection that ends waits for what still runs for its streams, as it
-always did, but stream by stream: each is finalized when its own job, pump
-and `Close` are back, in the order that happens in, and the connection's
-goroutine collects the rest only then. What runs for one stream may wait for
-something that the end of another releases, a user value closed with its
-request, and a wait for all of them before any is released would never end.
-A handler that doesn't return still holds its connection's end up.
-
-The connection answers for the bodies it is handed and for what it replaces
-itself. A response the application replaces, with `ctx.Error`, `SetBody` or
-`Response.Reset` inside its handler, is the `Response`'s to close, as it is
-over HTTP/1: its completion callback runs in that call, and a compressor
-the handler had started by reading its own response has its stream closed
-under it. Where that stream ends a `Read` with its `Close`, the call waits
-for the compressor; any other stream's compressor is not waited for, and is
-the application's goroutine to account for, like one it starts itself.
+On connection shutdown, each stream is finalized when its own job, pump
+and off-loop body close have returned. A global wait before any releases
+could strand a reader waiting on a different stream's user value. A
+handler that never returns still holds up the end of its connection.
 
 An accepted `StreamConn` closes in order on the server: END_STREAM, then
 RST_STREAM(NO_ERROR) once the StreamHandler has returned, for a peer that

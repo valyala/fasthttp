@@ -133,9 +133,9 @@ type Response struct {
 	bodyStream       io.Reader
 	bodyStreamWriter *fixedSizeBodyWriter
 
-	// streamWriters are the readers SetBodyStreamWriter made while
-	// lazyStreamWriter, a protocol stream's setting, deferred their writers.
-	streamWriters []*lazyStreamReader
+	// A protocol request owns its body producers even if the handler
+	// replaces their response before returning.
+	bodyProducers []bodyProducer
 
 	// Remote TCPAddr from concurrently net.Conn.
 	raddr net.Addr
@@ -200,7 +200,7 @@ type Response struct {
 
 	preserveBodyBuffer    bool
 	secureErrorLogMessage bool
-	lazyStreamWriter      bool
+	protocolStream        bool
 
 	// headResponse and connectResponse are set by the clients when the
 	// response answers a HEAD or CONNECT request. Unlike SkipBody they are
@@ -426,10 +426,10 @@ func (req *Request) SetBodyStreamWriter(sw StreamWriter) {
 //
 // See also SetBodyStream.
 func (resp *Response) SetBodyStreamWriter(sw StreamWriter) {
-	if resp.lazyStreamWriter {
+	if resp.protocolStream {
 		sr := newLazyStreamReader(sw)
 		resp.SetBodyStream(sr, -1)
-		resp.streamWriters = append(resp.streamWriters, sr)
+		resp.bodyProducers = append(resp.bodyProducers, bodyProducer{writer: sr})
 		return
 	}
 	sr := NewStreamReader(sw)
@@ -470,6 +470,9 @@ func (resp *Response) BodyStream() io.Reader {
 	return resp.bodyStream
 }
 
+// CloseBodyStream closes the response stream. If a protocol handler
+// abandons a compressed body it has started reading, the server finishes
+// closing it asynchronously. Errors from that close cannot be returned here.
 func (resp *Response) CloseBodyStream() error {
 	return resp.closeBodyStream(nil)
 }
@@ -2683,7 +2686,7 @@ func (resp *Response) brotliBodyInline(level int, inline bool) {
 
 		// Do not care about memory allocations here, since brotli is slow
 		// and allocates a lot of memory by itself.
-		resp.bodyStream = newCompressedBodyStream(resp.bodyStream, level, compressBrotliBodyStream)
+		resp.compressStream(level, compressBrotliBodyStream)
 	} else {
 		bodyBytes := resp.bodyBytes()
 		if len(bodyBytes) < minCompressLen {
@@ -2733,7 +2736,7 @@ func (resp *Response) gzipBodyInline(level int, inline bool) {
 
 		// Do not care about memory allocations here, since gzip is slow
 		// and allocates a lot of memory by itself.
-		resp.bodyStream = newCompressedBodyStream(resp.bodyStream, level, compressGzipBodyStream)
+		resp.compressStream(level, compressGzipBodyStream)
 	} else {
 		bodyBytes := resp.bodyBytes()
 		if len(bodyBytes) < minCompressLen {
@@ -2782,7 +2785,7 @@ func (resp *Response) deflateBodyInline(level int, inline bool) {
 
 		// Do not care about memory allocations here, since flate is slow
 		// and allocates a lot of memory by itself.
-		resp.bodyStream = newCompressedBodyStream(resp.bodyStream, level, compressDeflateBodyStream)
+		resp.compressStream(level, compressDeflateBodyStream)
 	} else {
 		bodyBytes := resp.bodyBytes()
 		if len(bodyBytes) < minCompressLen {
@@ -2822,7 +2825,7 @@ func (resp *Response) zstdBody(level int) {
 
 		// Do not care about memory allocations here, since flate is slow
 		// and allocates a lot of memory by itself.
-		resp.bodyStream = newCompressedBodyStream(resp.bodyStream, level, compressZstdBodyStream)
+		resp.compressStream(level, compressZstdBodyStream)
 	} else {
 		bodyBytes := resp.bodyBytes()
 		if len(bodyBytes) < minCompressLen {
@@ -2841,6 +2844,11 @@ func (resp *Response) zstdBody(level int) {
 	resp.Header.addVaryBytes(strAcceptEncoding)
 }
 
+func (resp *Response) compressStream(level int, compress compressBodyStream) {
+	resp.bodyStream = newCompressedBodyStream(resp.bodyStream, level, compress)
+	asCompressedBodyStream(resp.bodyStream).protocolStream = resp.protocolStream
+}
+
 type compressedBodyStream struct {
 	r io.ReadCloser // compressed output, started by the first Read
 
@@ -2849,19 +2857,16 @@ type compressedBodyStream struct {
 	compress   compressBodyStream
 
 	// done is closed when the compressor has let go of bodyStream, or when
-	// it is settled that none will run. failed says before that, as soon as
-	// it is known, that compression failed with compressErr.
-	done        chan struct{}
-	failed      atomic.Bool
-	compressErr error
+	// it is settled that none will run. Only a protocol pump needs to see
+	// a failure before the original stream's Close has returned.
+	done           chan struct{}
+	protocolStream bool
+	failed         atomic.Bool
+	compressErr    error
 
 	startOnce     sync.Once
 	closeReadOnce sync.Once
 	closeReadErr  error
-	// interrupted says that the stream was closed under the compressor, by
-	// a Close that didn't fail, and is one that ends a Read with its Close:
-	// the compressor is on its way out of it.
-	interrupted bool
 
 	originalLock   sync.Mutex
 	originalClosed bool
@@ -2911,6 +2916,13 @@ func (s *compressedBodyStream) terminalError(err error) error {
 	if s.failed.Load() {
 		return s.compressErr
 	}
+	select {
+	case <-s.done:
+		if s.compressErr != nil {
+			return s.compressErr
+		}
+	default:
+	}
 	return err
 }
 
@@ -2920,20 +2932,10 @@ func (s *compressedBodyStream) Close() error {
 			return
 		}
 		s.closeReadErr = s.r.Close()
-		err := s.closeOriginalForDiscard()
-		if s.closeReadErr == nil {
+		if err := s.closeOriginalForDiscard(); s.closeReadErr == nil {
 			s.closeReadErr = err
 		}
-		s.interrupted = err == nil && closesDuringRead(s.bodyStream)
 	})
-	if s.interrupted {
-		// The compressor is waited for, so that nothing reads the
-		// application's stream any more once Close has returned. No other
-		// stream is known to end a Read with its Close, and a Close that
-		// failed may not have: the compressor is done with those when it
-		// gets there.
-		<-s.done
-	}
 	err := s.closeReadErr
 	select {
 	case <-s.done:
@@ -2960,11 +2962,11 @@ func (s *compressedBodyStream) closeUnread() bool {
 	return true
 }
 
-// end is what interrupt does before it waits: the compressed output ends,
-// and the original stream is closed under the compressor if its type allows
-// a Close during a Read. It is all a caller does that can't wait for the
-// compressor yet.
-func (s *compressedBodyStream) end() {
+// interrupt is the protocol's close, off the connection loop. Stop the
+// output and, where safe, interrupt the original Read. Only the compressor
+// can say when it has really finished, including WriteTo and CloseWithError.
+// Its caller must let request cleanup proceed independently of this wait.
+func (s *compressedBodyStream) interrupt() error {
 	s.closeReadOnce.Do(func() {
 		defer func() {
 			if recovered := recover(); recovered != nil {
@@ -2980,24 +2982,8 @@ func (s *compressedBodyStream) end() {
 			if s.closeReadErr == nil {
 				s.closeReadErr = err
 			}
-			s.interrupted = err == nil
 		}
 	})
-}
-
-// interrupt is Close for a caller that reads no more of the body, at its end
-// or before, while the compressor may be in a Read of the original stream.
-// The compressed output ends at once. The original stream is closed under
-// the compressor only if its type allows a Close during a Read; any other is
-// closed by the compressor, when its Read of it returns. interrupt returns
-// when the compressor has let go of the original stream.
-//
-// A panic of the original stream doesn't get out of it, whether the Close
-// made here panicked or the compressor recovered one from the stream's Read
-// or Close: interrupt returns them as one *ErrBodyStreamWritePanic, and
-// otherwise the Close error.
-func (s *compressedBodyStream) interrupt() error {
-	s.end()
 	<-s.done
 	// In the order they happen in: a Read fails, the interrupter closes the
 	// stream, or else the compressor does.
@@ -3045,48 +3031,33 @@ func discardBodyStream(bodyStream io.Reader) error {
 func (s *compressedBodyStream) discard() error {
 	err := s.interrupt()
 	if writer, ok := s.bodyStream.(*lazyStreamReader); ok {
-		writer.running.Wait()
+		writer.wait()
 	}
 	return err
-}
-
-// startedCompressor returns bodyStream's compressor if bodyStream is one a
-// body is compressed with and the compressor was started, by a first Read of
-// the compressed body: something of fasthttp's reads the application's stream
-// then, or did. Otherwise it returns nil.
-func startedCompressor(bodyStream io.Reader) *compressedBodyStream {
-	var compressed *compressedBodyStream
-	switch bodyStream := bodyStream.(type) {
-	case *compressedBodyStream:
-		compressed = bodyStream
-	case *boundedCompressedBodyStream:
-		compressed = &bodyStream.compressedBodyStream
-	}
-	if compressed == nil || compressed.r == nil {
-		return nil
-	}
-	return compressed
 }
 
 // write compresses the original stream into bw and ends the output, which
 // out closes. A body that compressed to its end is complete only with the
 // Close of the original stream: the output ends after it, and after done, so
-// that whoever reads the end finds the result of that Close. A failure is
-// the reader's to hear of at once, since that Close may take its time.
+// that whoever reads the end finds the result of that Close. A protocol
+// pump needs a failure at once to reset the stream and start user-value
+// cleanup, which that Close may need. HTTP/1 keeps the same order on error
+// as on success.
 //
 // A Read or a Close of the application's stream that panics is the body
 // stream's failure, as it is for a body that isn't compressed: on this
 // goroutine nothing else would recover it.
 func (s *compressedBodyStream) write(bw *bufio.Writer, out io.Closer) {
 	s.compressErr = s.recoverCompress(bw)
-	if s.compressErr != nil {
+	earlyFailure := s.protocolStream && s.compressErr != nil
+	if earlyFailure {
 		s.failed.Store(true)
 		_ = bw.Flush()
 		_ = out.Close()
 	}
 	s.closeErr = s.recoverCloseOriginal(s.compressErr)
 	close(s.done)
-	if s.compressErr == nil {
+	if !earlyFailure {
 		_ = bw.Flush()
 		_ = out.Close()
 	}
@@ -3525,6 +3496,9 @@ func (req *Request) closeBodyStream() error {
 
 func (resp *Response) closeBodyStream(wErr error) error {
 	if resp.bodyStream == nil {
+		return nil
+	}
+	if resp.protocolStream && resp.interruptActiveCompressor() {
 		return nil
 	}
 	err := closeBodyStreamReader(resp.bodyStream, wErr)

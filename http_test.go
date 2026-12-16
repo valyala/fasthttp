@@ -6525,47 +6525,56 @@ func inChildProcess(t *testing.T) bool {
 	return false
 }
 
-// A compressed body whose stream failed in Read is over for its reader at
-// once: the Close of that stream, which the compressor makes, may take its
-// time, and the failure doesn't wait for it.
-func TestResponseCompressedBodyStreamFailsBeforeOriginalClose(t *testing.T) {
-	t.Parallel()
-
-	readErr := errors.New("read failed")
-	closing, release := make(chan struct{}), make(chan struct{})
-	freeClose := sync.OnceFunc(func() { close(release) })
-	defer freeClose()
-	var resp Response
-	resp.Header.SetContentType("text/plain")
-	resp.SetBodyStream(newCloseReaderWithError(iotest.ErrReader(readErr), func(error) error {
-		close(closing)
-		<-release
-		return nil
-	}), -1)
-	resp.gzipBody(CompressDefaultCompression)
-	compressed := resp.BodyStream()
-	read := make(chan error, 1)
-	go func() {
-		_, err := io.Copy(io.Discard, compressed)
-		read <- err
-	}()
-	select {
-	case <-closing:
-	case <-time.After(testTimeout(time.Second)):
-		t.Fatal("the compressor didn't close the stream that failed")
-	}
-	select {
-	case err := <-read:
-		if !errors.Is(err, readErr) {
-			t.Fatalf("the reader of the compressed body got %v, want %v", err, readErr)
-		}
-	case <-time.After(testTimeout(time.Second)):
-		freeClose()
-		t.Fatalf("the reader of the compressed body heard of the failure only after the Close: %v", <-read)
-	}
-	freeClose()
-	if err := resp.CloseBodyStream(); err != nil {
-		t.Fatal(err)
+// A protocol pump needs the Read failure before a potentially blocking
+// Close so it can reset the stream. HTTP/1 keeps the original order.
+func TestResponseCompressedBodyStreamReadFailureOrder(t *testing.T) {
+	for _, protocol := range []bool{false, true} {
+		t.Run(fmt.Sprintf("protocol=%v", protocol), func(t *testing.T) {
+			t.Parallel()
+			readErr := errors.New("read failed")
+			closing, release := make(chan struct{}), make(chan struct{})
+			freeClose := sync.OnceFunc(func() { close(release) })
+			defer freeClose()
+			resp := Response{protocolStream: protocol}
+			resp.Header.SetContentType("text/plain")
+			resp.SetBodyStream(newCloseReaderWithError(iotest.ErrReader(readErr), func(error) error {
+				close(closing)
+				<-release
+				return nil
+			}), -1)
+			resp.gzipBody(CompressDefaultCompression)
+			compressed := resp.BodyStream()
+			read := make(chan error, 1)
+			go func() {
+				_, err := io.Copy(io.Discard, compressed)
+				read <- err
+			}()
+			select {
+			case <-closing:
+			case <-time.After(testTimeout(time.Second)):
+				t.Fatal("the compressor didn't close the stream that failed")
+			}
+			if !protocol {
+				select {
+				case err := <-read:
+					t.Fatalf("HTTP/1 returned %v before the stream was closed", err)
+				case <-time.After(50 * time.Millisecond):
+				}
+				freeClose()
+			}
+			select {
+			case err := <-read:
+				if !errors.Is(err, readErr) {
+					t.Fatalf("the reader of the compressed body got %v, want %v", err, readErr)
+				}
+			case <-time.After(testTimeout(time.Second)):
+				t.Fatal("the compressed stream didn't report the Read failure")
+			}
+			freeClose()
+			if err := resp.CloseBodyStream(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -7605,41 +7614,22 @@ func (c *lingeringConn) Close() error {
 	return nil
 }
 
-// The Close of a compressed body whose compressor is in a Read of the
-// application's stream closes that stream, where its Close ends the Read,
-// and returns when the compressor has returned from it: nothing reads the
-// stream any more once the response has given it up.
-func TestResponseCompressedBodyCloseWaitsForTheCompressorItInterrupts(t *testing.T) {
+// An application can close or replace its own response before it returns.
+// The compressor can still be returning from a Read which waits for that
+// handler to return. Close must not join it.
+func TestResponseCompressedBodyCloseDoesNotWaitForCompressor(t *testing.T) {
 	t.Parallel()
-
 	body := &lingeringConn{
 		reading: make(chan struct{}), closed: make(chan struct{}),
 		interrupted: make(chan struct{}), resume: make(chan struct{}),
 	}
-	resume := sync.OnceFunc(func() { close(body.resume) })
-	defer resume()
-	var resp Response
-	resp.SetBodyStream(body, -1)
-	resp.gzipBody(CompressDefaultCompression)
-	// Compression starts with the first read.
+	defer close(body.resume)
+	resp := gzippedResponse(body)
 	_, _ = resp.BodyStream().Read(nil)
-	<-body.reading
-	closed := make(chan error, 1)
-	go func() { closed <- resp.CloseBodyStream() }()
-	select {
-	case <-body.interrupted:
-	case <-time.After(testTimeout(5 * time.Second)):
-		t.Fatal("the body stream wasn't closed under the compressor's Read")
-	}
-	select {
-	case err := <-closed:
-		t.Fatalf("CloseBodyStream returned %v with the compressor in a Read of the body stream", err)
-	case <-time.After(50 * time.Millisecond):
-	}
-	resume()
-	select {
-	case <-closed:
-	case <-time.After(testTimeout(5 * time.Second)):
-		t.Fatal("CloseBodyStream didn't return once the compressor had")
+	streamAwait(t, body.reading, "compressor Read")
+	closed := closing(resp.CloseBodyStream)
+	streamAwait(t, body.interrupted, "Close under the compressor's Read")
+	if err := awaitClose(t, closed); err != nil {
+		t.Fatal(err)
 	}
 }

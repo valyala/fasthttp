@@ -497,8 +497,8 @@ func TestRequestCleanupLeavesConnectionServing(t *testing.T) {
 
 // A SetBodyStreamWriter writer whose body is never read still runs, its writes
 // failing: what it releases is released. That holds for a handler that timed
-// out as well, whose response nobody sends: its writer runs once the handler
-// has returned, before the context's user values are closed, as over HTTP/1.
+// out as well. Over HTTP/2 its unread writer runs after the handler
+// returns. Either protocol can close the user values while the writer runs.
 func TestTimedOutHandlersBodyWriterStillRuns(t *testing.T) {
 	for _, name := range []string{"HTTP1", "HTTP2"} {
 		t.Run(name, func(t *testing.T) {
@@ -1586,6 +1586,175 @@ func TestTimedOutHandlersCompressorKeepsTheSlotNotTheUserValues(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("the compressor didn't close the body stream")
 	}
+}
+
+type closeFunc func()
+
+func (f closeFunc) Close() error {
+	f()
+	return nil
+}
+
+// Close interrupts a net.Conn Read, but the compressor calls WriteTo here.
+type writerToConn struct {
+	net.Conn
+	write func()
+}
+
+func (c writerToConn) WriteTo(io.Writer) (int64, error) {
+	c.write()
+	return 0, nil
+}
+
+// An abandoned response's producer can wait for a user value of the very
+// same request. Let it see that Close and then hold it a little longer to
+// check the request is still charged, including the buffered upload.
+func TestDiscardedResponseReleasesUserValues(t *testing.T) {
+	for _, path := range []string{"/timeout", "/reset", "/unpumped", "/204", "/501", "/replaced"} {
+		for _, producer := range []string{"writer", "compressor"} {
+			t.Run(path[1:]+"/"+producer, func(t *testing.T) {
+				started, value, finish := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				handler := make(chan struct{})
+				release := sync.OnceFunc(func() { close(value) })
+				unblock := sync.OnceFunc(func() { close(finish) })
+				returnHandler := sync.OnceFunc(func() { close(handler) })
+				defer release()
+				defer unblock()
+				defer returnHandler()
+				body, other := net.Pipe()
+				defer body.Close()
+				defer other.Close()
+				produce := func() {
+					close(started)
+					<-value
+					<-finish
+				}
+				var completed atomic.Int32
+				compress := fasthttp.CompressHandler(func(ctx *fasthttp.RequestCtx) {
+					ctx.SetUserValue("resource", closeFunc(release))
+					ctx.SetContentType("text/plain")
+					if producer == "writer" {
+						ctx.SetBodyStreamWriter(func(*bufio.Writer) { produce() })
+					} else {
+						ctx.SetBodyStream(writerToConn{body, produce}, -1)
+					}
+				})
+				serve := func(ctx *fasthttp.RequestCtx) {
+					compress(ctx)
+					if path != "/reset" && (path != "/replaced" || producer == "compressor") {
+						_, _ = ctx.Response.BodyStream().Read(nil)
+						<-started
+					}
+					if path == "/replaced" {
+						ctx.SetBodyString("ok")
+					}
+					ctx.Response.SetCompletionCallback(func() { completed.Add(1) })
+					switch path {
+					case "/timeout", "/unpumped":
+						<-handler
+					case "/204":
+						ctx.SetStatusCode(204)
+					case "/501":
+						ctx.Hijack(func(net.Conn) {})
+					}
+				}
+				if path == "/timeout" {
+					serve = fasthttp.TimeoutHandler(serve, 30*time.Millisecond, "timeout")
+				}
+				host, conns := newOwnedTestServer(t, &fasthttp.Server{Handler: serve}, ServerConfig{MaxConcurrentStreams: 1})
+				peer := dialRawPeer(t, host.listener.Addr().String())
+				conn := <-conns
+				fields := requestFields(path)
+				fields[0][1] = "POST"
+				peer.writeHeaders(1, false, append(fields, [2]string{"accept-encoding", "gzip"})...)
+				if err := peer.framer.WriteData(1, true, []byte("body")); err != nil {
+					t.Fatal(err)
+				}
+				if path == "/timeout" {
+					if status, reset := streamOutcome(peer, 1); status != "408" || reset != nil {
+						t.Fatalf("timeout status=%q, reset=%v", status, reset)
+					}
+					returnHandler()
+				}
+				select {
+				case <-started:
+				case <-time.After(2 * time.Second):
+					t.Fatal("producer did not start")
+				}
+				if path == "/reset" || path == "/unpumped" {
+					if path == "/reset" {
+						peer.responseFields(1)
+					}
+					if err := peer.framer.WriteRSTStream(1, xhttp2.ErrCodeCancel); err != nil {
+						t.Fatal(err)
+					}
+					if path == "/unpumped" {
+						// Make the reset reach the owner before the handler returns.
+						if err := peer.framer.WritePing(false, [8]byte{1}); err != nil {
+							t.Fatal(err)
+						}
+						peer.readHeaders(1, isPingAck)
+						returnHandler()
+					}
+				}
+				select {
+				case <-value:
+				case <-time.After(time.Second):
+					t.Fatal("producer and user value are waiting for each other")
+				}
+				charges := func() (jobs uint32, buffered int64) {
+					inspectOwner(t, conn, func(c *serverConn) { jobs, buffered = c.runningJobs, c.bufferedRequestBytes })
+					return
+				}
+				if jobs, buffered := charges(); jobs != 1 || buffered != 4 || completed.Load() != 0 {
+					t.Fatalf("while producer runs, jobs=%d buffered=%d callbacks=%d", jobs, buffered, completed.Load())
+				}
+				unblock()
+				waitUntil(t, "the producer returns its charges", func() bool {
+					jobs, buffered := charges()
+					return jobs == 0 && buffered == 0
+				})
+				want := int32(1)
+				if path == "/timeout" {
+					want = 0 // A timed-out context isn't reset.
+				}
+				if completed.Load() != want {
+					t.Fatalf("completion callbacks=%d, want %d", completed.Load(), want)
+				}
+			})
+		}
+	}
+}
+
+// A writer nobody reads runs after the headers. A user value can need that
+// writer to run just as a writer can need a user value closed.
+func TestDroppedBodyWriterUnblocksUserValue(t *testing.T) {
+	started := make(chan struct{})
+	rescue := make(chan struct{})
+	defer close(rescue)
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetStatusCode(204)
+		ctx.SetUserValue("closer", closeFunc(func() {
+			select {
+			case <-started:
+			case <-rescue:
+			}
+		}))
+		ctx.SetBodyStreamWriter(func(*bufio.Writer) { close(started) })
+	}}
+	host, conns := newOwnedTestServer(t, server, ServerConfig{MaxConcurrentStreams: 1})
+	peer := dialRawPeer(t, host.listener.Addr().String())
+	conn := <-conns
+	peer.request(1, "/", true)
+	if status, reset := streamOutcome(peer, 1); status != "204" || reset != nil {
+		t.Fatalf("status=%q, reset=%v", status, reset)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("the user value held up the writer it was waiting for")
+	}
+	waitUntil(t, "the user value returns its slot", func() bool { return runningJobsOf(t, conn) == 0 })
 }
 
 // panicUnderCloseBody is a body stream that allows a Close under its Read,

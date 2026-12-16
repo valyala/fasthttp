@@ -2395,9 +2395,8 @@ func TestProtocolReleaseReportsLateRetention(t *testing.T) {
 
 // A protocol stream's SetBodyStreamWriter writer starts when its body is
 // read, so after the handler. One whose body is never read runs when the
-// RequestCtx is released, its writes failing. While a writer runs it may use
-// its context, which stays out of the pool; what the context holds is
-// released when the writer returns.
+// RequestCtx is released, its writes failing. The context stays out of
+// the pool until the writer returns. The user values can close earlier.
 func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 	const wait = 20 * time.Millisecond
 	server := &Server{Logger: &testLogger{}}
@@ -2459,9 +2458,6 @@ func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 		defer ctx.ReleaseRequestCtx(next, nil)
 		if next == requestCtx {
 			return errors.New("the replaced writer's context was reused")
-		}
-		if closes.Load() != 0 {
-			return errors.New("the context's user value was closed under its writer")
 		}
 		select {
 		case <-reported:
@@ -3361,43 +3357,74 @@ func TestProtocolReleaseEndsStartedBodyWriter(t *testing.T) {
 	}
 }
 
-// A compressor that the handler started is in the application's stream,
-// which may use what the request's user values hold. Where that stream ends
-// a Read with its Close, the compressor has returned before they are closed.
-func TestProtocolReleaseEndsInterruptibleCompressorBeforeUserValues(t *testing.T) {
-	t.Parallel()
-	body := &stalledConn{reading: make(chan struct{}), closed: make(chan struct{})}
-	var readAtClose atomic.Int32
-	proceed := make(chan struct{})
-	reported := timedOutProtocolRequest(t, &Server{}, func(ctx *RequestCtx) {
-		ctx.SetUserValue("resource", closerFunc(func() {
-			readAtClose.Store(1)
-			if body.returned.Load() {
-				readAtClose.Store(2)
-			}
-		}))
-		ctx.SetContentType("text/plain")
-		ctx.SetBodyStream(body, -1)
-		ctx.Response.gzipBody(CompressDefaultCompression)
-		_, _ = ctx.Response.BodyStream().Read(make([]byte, 1))
-		<-proceed
-	})
+// The handler can replace a compressed response while the compressor
+// already holds its lock across CloseWithError. That method can wait for
+// the handler to return, but it must still be accounted for afterwards.
+func TestProtocolReplacementDoesNotJoinCompressorInHandler(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	_ = peer.Close()
+	body := &heldConn{conn, make(chan struct{}), make(chan struct{})}
+	unblock := sync.OnceFunc(func() { close(body.released) })
+	defer unblock()
+	protocol := newTestProtocolServerContext(&Server{}, conn)
+	ctx := protocol.AcquireRequestCtx(conn, &testProtocolStream{Context: context.Background()})
+	ctx.SetContentType("text/plain")
+	ctx.SetBodyStream(body, -1)
+	ctx.Response.gzipBody(CompressDefaultCompression)
+	_, _ = ctx.Response.BodyStream().Read(nil)
+	streamAwait(t, body.entered, "CloseWithError")
+	returned := make(chan struct{})
+	go func() {
+		ctx.SetBodyString("replacement")
+		close(returned)
+	}()
 	select {
-	case <-body.reading:
+	case <-returned:
 	case <-time.After(testTimeout(time.Second)):
-		t.Fatal("the compressor isn't reading the body stream")
+		t.Fatal("replacing the response waited for CloseWithError")
 	}
-	close(proceed)
+	reported := make(chan ProtocolStream, 1)
+	if got := protocol.ReleaseRequestCtx(ctx, func(s ProtocolStream) { reported <- s }); got != RequestCtxReleasing {
+		t.Fatalf("release = %v with CloseWithError still running", got)
+	}
 	select {
 	case <-reported:
-	case <-time.After(testTimeout(time.Second)):
-		t.Fatal("the release wasn't reported")
+		t.Fatal("release reported under CloseWithError")
+	case <-time.After(20 * time.Millisecond):
 	}
-	if got := readAtClose.Load(); got != 2 {
-		t.Fatalf("the user value was closed with the compressor in its Read of the body stream (state %d)", got)
-	}
-	if closes := body.closes.Load(); closes != 1 {
-		t.Fatalf("the body stream was closed %d times, want once", closes)
+	unblock()
+	streamAwait(t, reported, "context release")
+}
+
+// A user value can wait for the response stream's Close as well. Merely
+// reversing the two synchronous calls would leave this direction stuck.
+func TestProtocolTimeoutUserValueCanWaitForBodyClose(t *testing.T) {
+	for _, body := range []string{"plain", "compressed", "compressor running"} {
+		t.Run(body, func(t *testing.T) {
+			reader, peer := net.Pipe()
+			defer reader.Close()
+			defer peer.Close()
+			proceed := make(chan struct{})
+			reported := timedOutProtocolRequest(t, &Server{}, func(ctx *RequestCtx) {
+				ctx.SetUserValue("peer", closerFunc(func() { _, _ = peer.Read(make([]byte, 1)) }))
+				ctx.SetContentType("text/plain")
+				ctx.SetBodyStream(reader, -1)
+				if body != "plain" {
+					ctx.Response.gzipBody(CompressDefaultCompression)
+				}
+				if body == "compressor running" {
+					_, _ = ctx.Response.BodyStream().Read(nil)
+				}
+				<-proceed
+			})
+			close(proceed)
+			select {
+			case <-reported:
+			case <-time.After(testTimeout(time.Second)):
+				t.Fatal("the user value never saw the end of the response pipe")
+			}
+		})
 	}
 }
 
@@ -3590,9 +3617,8 @@ func TestProtocolReleaseRunsApplicationCodeOffTheCaller(t *testing.T) {
 	}
 }
 
-// A context a body writer still runs with is released by that writer, when
-// it returns, and like any other: it is reset, which runs the completion
-// callback of its response, and the release is reported then.
+// The server waits for the last body writer before resetting the context,
+// which runs the response's completion callback, and reporting release.
 func TestProtocolReleaseAfterBodyWriterRunsCompletionCallback(t *testing.T) {
 	t.Parallel()
 	serverConn, clientConn := net.Pipe()
@@ -3954,7 +3980,7 @@ func TestReleaseLogsThePanicACompressorRecovered(t *testing.T) {
 		if _, err := io.Copy(io.Discard, ctx.Response.BodyStream()); err != nil {
 			t.Fatal(err)
 		}
-		compressor := startedCompressor(ctx.Response.bodyStream)
+		compressor := asCompressedBodyStream(ctx.Response.bodyStream)
 		if compressor == nil {
 			t.Fatal("the compressor wasn't started")
 		}
