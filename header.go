@@ -809,10 +809,26 @@ type dedicated struct {
 	set   *bool
 }
 
-// trailerListHas reports whether trailer, a Trailer field value, names key as
-// setTrailerBytes reads the names: the valid ones, normalized. trailer may
-// alias bufV, so only bufK serves as scratch here.
-func (h *header) trailerListHas(trailer, key []byte) bool {
+// dateSpellings is a set of names that spell Date: the case of its four
+// letters tells sixteen apart when names aren't normalized.
+type dateSpellings struct {
+	names [16][len(HeaderDate)]byte
+	n     int
+}
+
+func (d *dateSpellings) has(name []byte) bool {
+	for i := range d.names[:d.n] {
+		if bytes.Equal(d.names[i][:], name) {
+			return true
+		}
+	}
+	return false
+}
+
+// trailerListDates returns the names spelling Date that trailer, a Trailer
+// field value, announces, as setTrailerBytes reads the names: the valid
+// ones, normalized.
+func (h *header) trailerListDates(trailer []byte) (dates dateSpellings) {
 	for list, i := trailer, -1; i+1 < len(list); {
 		list = list[i+1:]
 		i = bytes.IndexByte(list, ',')
@@ -820,16 +836,17 @@ func (h *header) trailerListHas(trailer, key []byte) bool {
 			i = len(list)
 		}
 		name := trim(list[:i])
-		if !isValidTrailerKey(name) || isBadTrailer(name) {
+		if !caseInsensitiveCompare(name, strDate) || !isValidTrailerKey(name) || isBadTrailer(name) {
 			continue
 		}
-		h.bufK = append(h.bufK[:0], name...)
-		normalizeHeaderKeyValidated(h.bufK, h.disableNormalizing)
-		if bytes.Equal(h.bufK, key) {
-			return true
+		spelling := [len(HeaderDate)]byte(name)
+		normalizeHeaderKeyValidated(spelling[:], h.disableNormalizing)
+		if !dates.has(spelling[:]) {
+			dates.names[dates.n] = spelling
+			dates.n++
 		}
 	}
-	return false
+	return dates
 }
 
 // setTrailerBytes replaces the announced set. Local values of dropped names return
@@ -2354,20 +2371,50 @@ const dateValueScratch = 48
 // names. Values come back as Add would have put them into the header
 // section, and Add replaces the Date, so the Date that returns is the last
 // one the trailer section holds under a name that goes, in the order the
-// section holds them, which is the order they were added in. Whoever
-// withdraws the announcements sets it with setDateField once the values are
-// back, whichever order they came back in.
+// section holds them. That is the order they were added or set there in,
+// see setTrailerDateLast, with one exception: a value that was in the header
+// section and moves to the trailer section when its name is announced goes
+// behind the ones that are there. Whoever withdraws the announcements sets
+// the Date with setDateField once the values are back, whichever order they
+// came back in.
 //
 // The field is appended to key and value, since the trailer section is
 // rewritten before it is set. returns is false if no Date comes back, which
 // is known without a look at the header section.
 func (h *ResponseHeader) returningDate(trailer []byte, all bool, key, value []byte) (date, dateValue []byte, returns bool) {
+	// Nothing is looked at unless a name that spells Date is announced, and
+	// the values only if one of those goes. The list is read once, however
+	// many values the section holds.
+	announced := false
+	for _, name := range h.trailer {
+		if caseInsensitiveCompare(name, strDate) {
+			announced = true
+			break
+		}
+	}
+	if !announced {
+		return nil, nil, false
+	}
+	var kept dateSpellings
+	if !all {
+		kept = h.trailerListDates(trailer)
+	}
+	goes := false
+	for _, name := range h.trailer {
+		if caseInsensitiveCompare(name, strDate) && !kept.has(name) {
+			goes = true
+			break
+		}
+	}
+	if !goes {
+		return nil, nil, false
+	}
 	for i := len(h.trailerH) - 1; i >= 0; i-- {
 		kv := &h.trailerH[i]
 		if kv.receivedTrailer || !caseInsensitiveCompare(kv.key, strDate) {
 			continue
 		}
-		if !all && h.trailerListHas(trailer, kv.key) {
+		if kept.has(kv.key) {
 			// Still announced: the value stays where it is.
 			continue
 		}
@@ -2687,6 +2734,34 @@ func (h *ResponseHeader) setCanonical(key, value []byte) {
 		return
 	}
 	h.setNonSpecial(key, h.bufV)
+	if caseInsensitiveCompare(key, strDate) {
+		h.setTrailerDateLast(key)
+	}
+}
+
+// setTrailerDateLast moves the Date of the trailer section that was set
+// under key behind the ones under its other spellings, which names that
+// weren't normalized have: a value that is set takes the place of the first
+// one under its name, and the Date that returns to the header section is the
+// last one of the section, which is to be the one that was set last.
+func (h *ResponseHeader) setTrailerDateLast(key []byte) {
+	at, last := -1, -1
+	for i := range h.trailerH {
+		kv := &h.trailerH[i]
+		if kv.receivedTrailer || !caseInsensitiveCompare(kv.key, strDate) {
+			continue
+		}
+		if at < 0 && bytes.Equal(kv.key, key) {
+			at = i
+		}
+		last = i
+	}
+	if at < 0 || at == last {
+		return
+	}
+	kv := h.trailerH[at]
+	copy(h.trailerH[at:last], h.trailerH[at+1:last+1])
+	h.trailerH[last] = kv
 }
 
 // SetCookie replaces the first response cookie with the given name or appends

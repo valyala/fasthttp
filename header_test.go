@@ -7238,6 +7238,37 @@ func TestResponseHeaderDateReturningFromTrailerIsTheLastAdded(t *testing.T) {
 			}
 		})
 	}
+	// A Date that is set again takes the place of the first one under its
+	// spelling, and is the last one set even so.
+	for _, drop := range []string{"Del", "SetTrailer", "Del with names normalized again", "SetTrailer with names normalized again"} {
+		t.Run("two spellings, one set again, withdrawn by "+drop, func(t *testing.T) {
+			t.Parallel()
+
+			drop, normalized := strings.CutSuffix(drop, " with names normalized again")
+
+			var h ResponseHeader
+			h.DisableNormalizing()
+			h.noDefaultDate = true
+			if err := h.AddTrailer("Date, date"); err != nil {
+				t.Fatal(err)
+			}
+			h.Set("Date", "first")
+			h.Set("date", "second")
+			if normalized {
+				// Names that are in the header keep their spelling.
+				h.EnableNormalizing()
+			}
+			h.Set("Date", "third")
+			if drop == "Del" {
+				h.Del(HeaderTrailer)
+			} else if err := h.SetTrailer("X-Other"); err != nil {
+				t.Fatal(err)
+			}
+			if got := dates(&h); len(got) != 1 || got[0] != "Date: third" {
+				t.Fatalf("the header is written with %q, want the Date that was set last", got)
+			}
+		})
+	}
 	// As many Date fields leave the header section for the trailer section
 	// as return from it.
 	t.Run("an announcement replaced by another spelling", func(t *testing.T) {

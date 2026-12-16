@@ -956,13 +956,14 @@ func (req *Request) BodyWriteTo(w io.Writer) error {
 // BodyWriteTo writes response body to w.
 func (resp *Response) BodyWriteTo(w io.Writer) error {
 	if resp.bodyStream != nil {
+		compressed := asCompressedBodyStream(resp.bodyStream)
 		_, err := copyBodyStream(w, resp.bodyStream)
-		closeErr := resp.closeBodyStream(err)
-		if err == nil {
+		resp.closeBodyStream(err) //nolint:errcheck
+		if err == nil && compressed != nil {
 			// A Close error doesn't fail the write. A panic the compressor's
 			// goroutine recovered from the stream's Close does: it would
 			// have reached this caller from a body that isn't compressed.
-			if panicErr, ok := errors.AsType[*ErrBodyStreamWritePanic](closeErr); ok {
+			if panicErr := compressed.recoveredClosePanic(); panicErr != nil {
 				err = panicErr
 			}
 		}
@@ -2865,6 +2866,8 @@ type compressedBodyStream struct {
 	originalLock   sync.Mutex
 	originalClosed bool
 	closeErr       error
+	// closePanic is the panic recovered from the body stream's Close.
+	closePanic *ErrBodyStreamWritePanic
 }
 
 // Read starts compressing on the first call, so the body stream is read only
@@ -3101,10 +3104,35 @@ func (s *compressedBodyStream) recoverCompress(sw *bufio.Writer) (err error) {
 func (s *compressedBodyStream) recoverCloseOriginal(wErr error) (err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err = newBodyStreamWritePanic(recovered)
+			s.closePanic = newBodyStreamWritePanic(recovered)
+			err = s.closePanic
 		}
 	}()
 	return s.closeOriginal(wErr)
+}
+
+// recoveredClosePanic returns the panic of the body stream's Close that the
+// compressor's goroutine recovered, if it has ended and did. An error the
+// Close returned isn't one, whatever it wraps.
+func (s *compressedBodyStream) recoveredClosePanic() *ErrBodyStreamWritePanic {
+	select {
+	case <-s.done:
+		return s.closePanic
+	default:
+		return nil
+	}
+}
+
+// asCompressedBodyStream returns the compressed body bodyStream is, or
+// nil.
+func asCompressedBodyStream(bodyStream io.Reader) *compressedBodyStream {
+	switch bodyStream := bodyStream.(type) {
+	case *compressedBodyStream:
+		return bodyStream
+	case *boundedCompressedBodyStream:
+		return &bodyStream.compressedBodyStream
+	}
+	return nil
 }
 
 func (s *compressedBodyStream) closeOriginal(wErr error) error {

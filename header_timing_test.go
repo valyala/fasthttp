@@ -417,3 +417,25 @@ func BenchmarkRequestHeaderReadTrailerAnnouncementFields(b *testing.B) {
 		}
 	}
 }
+
+// Replacing the announced trailers with a list that keeps a name leaves the
+// values under that name where they are, however many there are.
+func BenchmarkResponseHeaderSetTrailerKeepsValues(b *testing.B) {
+	trailer := []byte(strings.Repeat("X,", 32) + HeaderDate)
+	var h ResponseHeader
+	if err := h.SetTrailerBytes(trailer); err != nil {
+		b.Fatal(err)
+	}
+	for range 1000 {
+		h.Add(HeaderDate, "Mon, 02 Jan 2006 15:04:05 GMT")
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := h.SetTrailerBytes(trailer); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if got := len(h.PeekAll(HeaderDate)); got != 1000 {
+		b.Fatalf("the header has %d values under the name, want the 1000 it had", got)
+	}
+}
