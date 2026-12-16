@@ -518,6 +518,38 @@ func TestServerIdleWaitReadTimeoutBeforeFirstRequest(t *testing.T) {
 	}
 }
 
+// With ReduceMemoryUsage a connection that never sends its first request is
+// closed without a response, whichever way the server waits for it.
+func TestServerIdleWaitReduceMemoryUsageReadTimeoutBeforeFirstRequest(t *testing.T) {
+	t.Parallel()
+
+	var errorHandlerCalls atomic.Int32
+	s := &Server{
+		ReduceMemoryUsage: true,
+		ReadTimeout:       50 * time.Millisecond,
+		Handler:           idleTestEcho,
+		ErrorHandler: func(_ *RequestCtx, _ error) {
+			errorHandlerCalls.Add(1)
+		},
+	}
+	addr := serveIdleTest(t, s, "tcp4")
+	c := dialIdleTest(t, addr)
+
+	if err := c.SetReadDeadline(time.Now().Add(testTimeout(5 * time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(c)
+	if err != nil {
+		t.Fatalf("unexpected error when waiting for the server to close the connection: %v", err)
+	}
+	if len(data) != 0 {
+		t.Fatalf("unexpected data %q on a connection that sent nothing", data)
+	}
+	if n := errorHandlerCalls.Load(); n != 0 {
+		t.Fatalf("unexpected call of ErrorHandler for a connection that sent nothing: %d", n)
+	}
+}
+
 func TestServerIdleWaitClientClosesConnection(t *testing.T) {
 	t.Parallel()
 
