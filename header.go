@@ -2086,19 +2086,21 @@ func (h *RequestHeader) VisitAllCookie(f func(key, value []byte)) {
 // behavior and can cause panics.
 func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 	return func(yield func([]byte, []byte) bool) {
-		if host := h.Host(); len(host) > 0 && !yield(strHost, host) {
-			return
-		}
-		if len(h.contentLengthBytes) > 0 && !yield(strContentLength, h.contentLengthBytes) {
-			return
-		}
-
-		if contentType := h.ContentType(); len(contentType) > 0 && !yield(strContentType, contentType) {
-			return
-		}
-
-		if !h.disableSpecialHeader && len(h.userAgent) > 0 && !yield(strUserAgent, h.userAgent) {
-			return
+		// With special headers disabled these live in h.h, as AppendBytes
+		// writes them, and nothing is looked up for them here.
+		if !h.disableSpecialHeader {
+			if host := h.Host(); len(host) > 0 && !yield(strHost, host) {
+				return
+			}
+			if len(h.contentLengthBytes) > 0 && !yield(strContentLength, h.contentLengthBytes) {
+				return
+			}
+			if contentType := h.ContentType(); len(contentType) > 0 && !yield(strContentType, contentType) {
+				return
+			}
+			if len(h.userAgent) > 0 && !yield(strUserAgent, h.userAgent) {
+				return
+			}
 		}
 
 		if len(h.trailer) > 0 && !yield(strTrailer, appendTrailerBytes(nil, h.trailer, strCommaSpace)) {
@@ -2119,7 +2121,9 @@ func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 				return
 			}
 		}
-		if h.ConnectionClose() && !hasConnectionValue(h.h, strClose) && !yield(strConnection, strClose) {
+		// A Connection that isn't a field is written for no request
+		// whose special headers are disabled.
+		if !h.disableSpecialHeader && h.ConnectionClose() && !hasConnectionValue(h.h, strClose) && !yield(strConnection, strClose) {
 			return
 		}
 	}
