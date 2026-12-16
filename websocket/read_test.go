@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -899,16 +900,22 @@ func TestControlCallbacksOptions(t *testing.T) {
 	ao.OnPingReceived, ao.OnPongReceived = onPing, onPong
 	cli, onPing, onPong := callbacks()
 	do.OnPingReceived, do.OnPongReceived = onPing, onPong
+	srvGo := make(chan struct{})
 	srvPing := make(chan error, 1)
 	ts := startServer(t, &ao, func(c *Conn) {
 		c.CloseRead(c.Context())
-		srvPing <- c.Ping(c.Context())
+		select {
+		case <-srvGo:
+			srvPing <- c.Ping(c.Context())
+		case <-c.Context().Done():
+		}
 		<-c.Context().Done()
 	})
 	c := ts.dial(t, &do)
 	c.CloseRead(t.Context())
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	// The client pings first, so the server only sees a ping and the client a pong.
 	if err := c.Ping(ctx); err != nil {
 		t.Fatalf("client ping: %v", err)
 	}
@@ -918,36 +925,117 @@ func TestControlCallbacksOptions(t *testing.T) {
 	if p := receive(t, cli.pong, "client pong callback"); !bytes.Equal(p, c.pingPayload[:]) {
 		t.Fatalf("client saw pong %x, sent ping %x", p, c.pingPayload)
 	}
+	if len(srv.pong) != 0 || len(cli.ping) != 0 {
+		t.Fatal("a ping reached a pong callback or a pong a ping callback")
+	}
+	close(srvGo)
 	if err := receive(t, srvPing, "server ping"); err != nil {
 		t.Fatalf("server ping: %v", err)
 	}
 	if p, q := receive(t, cli.ping, "client ping callback"), receive(t, srv.pong, "server pong callback"); len(p) != len(c.pingPayload) || !bytes.Equal(p, q) {
 		t.Fatalf("client saw ping %x, server saw pong %x", p, q)
 	}
+	if len(srv.ping) != 0 || len(cli.pong) != 0 {
+		t.Fatal("a ping reached a pong callback or a pong a ping callback")
+	}
 }
 
-// OnPongReceived runs before Ping is told of the pong.
-func TestPongCallbackRunsBeforePingSeesIt(t *testing.T) {
+// Close records why its read stopped before it releases the read lock, so a
+// Close waiting for that lock handles no frame after a callback cancelled the
+// first one.
+func TestCloseStopsBeforeReleasingRead(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	second := make(chan struct{})
+	closed := make(chan struct{})
 	var c *Conn
-	var peer *rawPeer
-	ran := false
-	c, peer = newRawServer(t, connConfig{onPong: func(context.Context, []byte) {
-		ran = true
-		if len(c.pongCh) != 0 {
-			t.Error("Ping was told of the pong before OnPongReceived ran")
+	var calls atomic.Int32
+	onPing := func(ctx context.Context, _ []byte) {
+		switch calls.Add(1) {
+		case 1:
+			go func() { _ = c.Close(context.WithoutCancel(ctx), StatusNormalClosure, ""); close(closed) }()
+			cancel()
+		case 2:
+			close(second)
 		}
-	}})
-	// A pong matching the payload Ping compares, with no Ping in flight to take it.
-	peer.send(frame(opPong, true, c.pingPayload[:]), frame(opText, true, []byte("m")))
-	if _, p, err := c.Read(t.Context()); err != nil || string(p) != "m" {
-		t.Fatalf("read: %q %v", p, err)
 	}
-	if !ran || len(c.pongCh) != 1 {
-		t.Fatalf("callback ran: %v, pongs for Ping: %d", ran, len(c.pongCh))
+	frames := bytes.Join([][]byte{
+		frame(opPing, true, []byte("a")),
+		frame(opPing, true, []byte("b")),
+		frame(opClose, true, appendClosePayload(nil, StatusNormalClosure, "")),
+	}, nil)
+	c = newConn(&fuzzConn{}, bytes.NewReader(frames), false, "", connConfig{onPing: onPing})
+	t.Cleanup(func() { _ = c.CloseNow() })
+	_ = c.Close(stallingCtx{Context: ctx, until: second}, StatusNormalClosure, "")
+	receive(t, closed, "the second Close")
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("%d callbacks, the waiting Close read on after the cancellation", n)
+	}
+	if cause := context.Cause(c.Context()); !errors.Is(cause, context.Canceled) {
+		t.Fatalf("closed with %v", cause)
 	}
 }
 
-// A message written from a ping callback goes out before the Pong.
+// stallingCtx gives other goroutines a moment each time Err reports the
+// cancellation, unless until is closed.
+type stallingCtx struct {
+	context.Context //nolint:containedctx // Overrides Err only.
+
+	until <-chan struct{}
+}
+
+func (x stallingCtx) Err() error {
+	err := x.Context.Err()
+	if err != nil {
+		select {
+		case <-x.until:
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return err
+}
+
+// The Pong and the match for Ping do not wait for the callback: a slow ping
+// callback does not hold back its Pong, and a pong received before Ping sent
+// its ping does not answer it.
+func TestControlCallbacksDoNotDelayProtocol(t *testing.T) {
+	t.Run("ping", func(t *testing.T) {
+		var peer *rawPeer
+		c, peer := newRawServer(t, connConfig{onPing: func(context.Context, []byte) {
+			if h, p := peer.recv(); h != 0x80|opPong || string(p) != "p" {
+				t.Errorf("got frame %#x %q, want the pong", h, p)
+			}
+		}})
+		peer.send(frame(opPing, true, []byte("p")), frame(opText, true, []byte("m")))
+		if _, p, err := c.Read(t.Context()); err != nil || string(p) != "m" {
+			t.Fatalf("read: %q %v", p, err)
+		}
+	})
+	t.Run("pong", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		pingErr := make(chan error, 1)
+		var c *Conn
+		var peer *rawPeer
+		c, peer = newRawServer(t, connConfig{onPong: func(context.Context, []byte) {
+			go func() { pingErr <- c.Ping(ctx) }()
+			if h, _ := peer.recv(); h != 0x80|opPing {
+				t.Errorf("got frame %#x, want the ping", h)
+			}
+		}})
+		first := []byte{0, 0, 0, 0, 0, 0, 0, 1} // The payload of the first Ping.
+		peer.send(frame(opPong, true, first), frame(opText, true, []byte("m")))
+		if _, p, err := c.Read(t.Context()); err != nil || string(p) != "m" {
+			t.Fatalf("read: %q %v", p, err)
+		}
+		cancel()
+		if err := receive(t, pingErr, "Ping"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ping: %v, want it still waiting for its pong", err)
+		}
+	})
+}
+
+// A ping callback can write a message, which goes out after the Pong.
 func TestControlCallbackWrites(t *testing.T) {
 	var c *Conn
 	var peer *rawPeer
@@ -960,11 +1048,11 @@ func TestControlCallbackWrites(t *testing.T) {
 	if _, p, err := c.Read(t.Context()); err != nil || string(p) != "m" {
 		t.Fatalf("read: %q %v", p, err)
 	}
-	if h, p := peer.recv(); h != 0x80|opText || string(p) != "seen" {
-		t.Fatalf("got frame %#x %q, want the callback's message", h, p)
-	}
 	if h, p := peer.recv(); h != 0x80|opPong || string(p) != "p" {
 		t.Fatalf("got frame %#x %q, want the pong", h, p)
+	}
+	if h, p := peer.recv(); h != 0x80|opText || string(p) != "seen" {
+		t.Fatalf("got frame %#x %q, want the callback's message", h, p)
 	}
 }
 

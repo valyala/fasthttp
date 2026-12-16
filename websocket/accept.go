@@ -56,24 +56,26 @@ type AcceptOptions struct {
 	CompressionThreshold int
 
 	// OnPingReceived and OnPongReceived, when not nil, are called with the
-	// payload of each Ping before its Pong is sent, and of each Pong,
-	// unsolicited ones included, before [Conn.Ping] sees it. Control frames
-	// are only seen while the connection is read: a callback runs on the
-	// goroutine reading it, in [Conn.Read], [Conn.Reader] or its reader,
-	// [Conn.Close], or the one [Conn.CloseRead] starts, with the context given
-	// to that call, which Close bounds by its wait. Nothing interrupts a
-	// callback: the call waits for it, and so does the release of an accepted
-	// connection when its handler returns, so a callback should return once
-	// ctx or [Conn.Context] is done. A call whose context or deadline ended
-	// meanwhile then fails and closes the connection, as one cancelled or
-	// timed out in the transport does. A callback that panics or exits its
-	// goroutine closes the connection; the panic is not recovered, so one on
-	// the goroutine CloseRead starts ends the program. The payload must not
-	// be modified or kept after the callback returns. Calls that wait for the
-	// goroutine running the callback block until their own context or
-	// timeout ends or the connection closes: a call such as Read, Ping or
-	// Close, which then closes the connection, and a write while that
-	// goroutine has a [Conn.Writer] open.
+	// payload of each Ping and each Pong received, unsolicited Pongs included.
+	// They only observe: the package itself answers each Ping and matches each
+	// Pong to [Conn.Ping], before or after the callback. Control frames are
+	// only seen while the connection is read: a callback runs on the goroutine
+	// reading it, in [Conn.Read], [Conn.Reader] or its reader, [Conn.Close], or
+	// the one [Conn.CloseRead] starts, with the context given to that call,
+	// which Close bounds by its wait. Connections sharing these options call
+	// the callbacks concurrently, each connection one call at a time. Nothing
+	// interrupts a callback: the call waits for it, and so does the release of
+	// an accepted connection when its handler returns, so a callback should
+	// return once ctx or [Conn.Context] is done. A call whose context or
+	// deadline ended meanwhile then fails and closes the connection, as one
+	// cancelled or timed out in the transport does. A callback that panics or
+	// exits its goroutine closes the connection; the panic is not recovered, so
+	// one on the goroutine CloseRead starts ends the program. The payload is
+	// read-only and valid only during the call. Calls that wait for the
+	// goroutine running the callback block until their own context or timeout
+	// ends or the connection closes: a call such as Read, Ping or Close, which
+	// then closes the connection, and a write while that goroutine has a
+	// [Conn.Writer] open.
 	OnPingReceived func(ctx context.Context, payload []byte)
 	OnPongReceived func(ctx context.Context, payload []byte)
 }

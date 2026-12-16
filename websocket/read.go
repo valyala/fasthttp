@@ -364,7 +364,7 @@ func (c *Conn) nextFrame(ctx context.Context) error {
 			if !fin || n > maxControlPayload {
 				return c.fail(ctx, StatusProtocolError, "bad control frame")
 			}
-			p := c.ctrlIn[:n]
+			p := c.ctrlIn[:n:n]
 			if _, err := io.ReadFull(c.r, p); err != nil {
 				return err
 			}
@@ -373,17 +373,17 @@ func (c *Conn) nextFrame(ctx context.Context) error {
 			}
 			switch op {
 			case opPing:
-				if err := c.notify(ctx, c.cfg.onPing, p); err != nil {
-					return err
-				}
 				if err := c.reply(ctx, opPong, p); err != nil {
 					return err
 				}
+				if err := c.notify(ctx, c.cfg.onPing, p); err != nil {
+					return err
+				}
 			case opPong:
+				c.gotPong(p)
 				if err := c.notify(ctx, c.cfg.onPong, p); err != nil {
 					return err
 				}
-				c.gotPong(p)
 			default:
 				return c.handleClose(ctx, p)
 			}

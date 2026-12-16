@@ -861,3 +861,20 @@ func TestDeflateCallbackCancelsRead(t *testing.T) {
 		})
 	}
 }
+
+// A compressed message whose source fails ends the read that meets the failure.
+func TestDeflateReaderSourceError(t *testing.T) {
+	msg := make([]byte, 4<<10)
+	noise(msg)
+	z := newTestDeflater().message(t, msg)
+	first := frame(opBinary|rsv1, false, z[:len(z)/2]) // The transport ends before the second fragment.
+	c := newConn(&fuzzConn{}, bytes.NewReader(first), false, "", connConfig{deflate: newDeflateConfig(true, true, 0, 0)})
+	t.Cleanup(func() { _ = c.CloseNow() })
+	_, r, err := c.Reader(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := r.Read(make([]byte, 16)); n != 0 || err == nil {
+		t.Fatalf("read: %d bytes, %v", n, err)
+	}
+}

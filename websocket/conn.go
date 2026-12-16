@@ -322,13 +322,13 @@ func (c *Conn) CloseNow() error {
 }
 
 // Close performs the closing handshake: it sends a Close frame carrying code
-// and reason, waits for the peer's Close frame and closes the connection.
-// The wait ends at the ctx deadline; without one it lasts at most ReadTimeout,
-// or five seconds when that is zero too. Close returns an error only for an
-// invalid code or reason, or when the Close frame could not be sent and the
-// connection is still usable. Otherwise it returns nil once the connection is
-// closed, whether or not the peer answered; context.Cause(c.Context()) tells
-// why.
+// and reason, waits for the peer's Close frame and closes the connection. The
+// wait ends at the ctx deadline; without one it lasts at most ReadTimeout, or
+// five seconds when that is zero too, and a ping or pong callback running then
+// is waited for. Close returns an error only for an invalid code or reason, or
+// when the Close frame could not be sent and the connection is still usable.
+// Otherwise it returns nil once the connection is closed, whether or not the
+// peer answered; context.Cause(c.Context()) tells why.
 func (c *Conn) Close(ctx context.Context, code StatusCode, reason string) error {
 	if !validCloseCode(code) || len(reason) > maxControlPayload-2 || !utf8.ValidString(reason) {
 		return errBadCloseCode
@@ -370,26 +370,21 @@ func (c *Conn) CloseRead(ctx context.Context) {
 }
 
 // readUntilClose handles control frames until the connection ends, discarding
-// or refusing data messages, and closes the connection with the result.
+// or refusing data messages, and closes the connection with the result while
+// it holds the read lock, so that a waiting Close handles no frame before that.
 func (c *Conn) readUntilClose(ctx context.Context, discard bool) {
-	_ = c.fatal(ctx, c.readUntilError(ctx, discard))
-}
-
-// readUntilError is the loop of readUntilClose. Its releases are deferred as in
-// Read, so that a callback panicking in Close leaves shutdown nothing to wait for.
-func (c *Conn) readUntilError(ctx context.Context, discard bool) error {
-	if err := c.acquire(ctx, c.readMu, time.Time{}); err != nil {
-		return err
-	}
-	defer c.readMu.release()
-	err := c.startRead(ctx, time.Time{})
-	defer c.rdWatch.end()
-	for err == nil {
-		if _, err = c.beginMessage(ctx); err == nil && !discard {
-			err = c.fail(ctx, StatusPolicyViolation, "unexpected data message")
+	err := c.acquire(ctx, c.readMu, time.Time{})
+	if err == nil {
+		defer c.readMu.release()
+		err = c.startRead(ctx, time.Time{})
+		defer c.rdWatch.end()
+		for err == nil {
+			if _, err = c.beginMessage(ctx); err == nil && !discard {
+				err = c.fail(ctx, StatusPolicyViolation, "unexpected data message")
+			}
 		}
 	}
-	return err
+	_ = c.fatal(ctx, err)
 }
 
 // Ping sends a ping and waits for the matching pong. Pongs are only seen while

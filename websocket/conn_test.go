@@ -1168,8 +1168,8 @@ func TestDeadlineCacheAgreesWithSocket(t *testing.T) {
 	agree("final write")
 }
 
-// A callback that panics closes the connection, whichever call it ran in, and
-// leaves shutdown nothing to wait for.
+// A callback that panics or exits its goroutine closes the connection,
+// whichever call it ran in, and leaves shutdown nothing to wait for.
 func TestControlCallbackPanicClosesConnection(t *testing.T) {
 	boom := func(context.Context, []byte) { panic("callback") }
 	def := newTestDeflater()
@@ -1222,14 +1222,39 @@ func TestControlCallbackPanicClosesConnection(t *testing.T) {
 		defer cancel()
 		pingErr := make(chan error, 1)
 		go func() { pingErr <- c.Ping(ctx) }()
-		_, payload := peer.recv()
-		peer.send(frame(opPong, true, payload))
+		peer.recv()
+		peer.send(frame(opPong, true, []byte("unsolicited")))
 		func() {
-			defer func() { _ = recover() }()
+			defer func() {
+				if recover() == nil {
+					t.Error("the callback's panic did not reach the caller")
+				}
+			}()
 			_, _, _ = c.Read(ctx)
 		}()
 		if err := receive(t, pingErr, "Ping"); !errors.Is(err, errCallbackPanicked) {
 			t.Fatalf("ping: %v", err)
 		}
+	})
+	t.Run("Goexit", func(t *testing.T) {
+		c, peer := newRawServer(t, connConfig{onPing: func(context.Context, []byte) { runtime.Goexit() }})
+		peer.send(frame(opPing, true, nil), frame(opText, true, []byte("next")))
+		returned := false
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _, _ = c.Read(t.Context())
+			returned = true
+		}()
+		receive(t, done, "the reading goroutine to end")
+		if returned {
+			t.Fatal("Read returned after its callback exited the goroutine")
+		}
+		if err := readErr(t, c); !errors.Is(err, errCallbackPanicked) || !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("next read: %v", err)
+		}
+		done = make(chan struct{})
+		go func() { c.shutdown(); close(done) }()
+		receive(t, done, "shutdown")
 	})
 }
