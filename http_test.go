@@ -6110,15 +6110,19 @@ func TestResponseBodyWriteToIgnoresPanicErrorFromClose(t *testing.T) {
 
 	earlier := fmt.Errorf("an earlier write: %w", &ErrBodyStreamWritePanic{error: errors.New("boom")})
 	for _, compressed := range []bool{false, true} {
-		var resp Response
-		resp.Header.SetContentType("text/plain")
-		resp.SetBodyStream(errorCloser{strings.NewReader(strings.Repeat("body", 1024)), earlier}, -1)
-		if compressed {
-			resp.gzipBody(CompressDefaultCompression)
-		}
-		if err := resp.BodyWriteTo(io.Discard); err != nil {
-			t.Fatalf("compressed=%v: BodyWriteTo returned %v for a body it wrote, want nil", compressed, err)
-		}
+		t.Run(fmt.Sprintf("compressed=%v", compressed), func(t *testing.T) {
+			t.Parallel()
+
+			var resp Response
+			resp.Header.SetContentType("text/plain")
+			resp.SetBodyStream(errorCloser{strings.NewReader(strings.Repeat("body", 1024)), earlier}, -1)
+			if compressed {
+				resp.gzipBody(CompressDefaultCompression)
+			}
+			if err := resp.BodyWriteTo(io.Discard); err != nil {
+				t.Fatalf("BodyWriteTo returned %v for a body it wrote, want nil", err)
+			}
+		})
 	}
 }
 
