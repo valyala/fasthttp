@@ -2780,7 +2780,14 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			// nothing to read, so the ones it returns may be others.
 			ctx, br, bw, err = iw.wait(ctx, br, bw)
 			if err != nil && err != io.EOF {
-				err = ErrNothingRead{error: err}
+				if s.ReduceMemoryUsage {
+					// As acquireByteReader, in whose place this wait is
+					// with ReduceMemoryUsage: a connection that fails
+					// before its first byte is closed without a response.
+					err = io.EOF
+				} else {
+					err = ErrNothingRead{error: err}
+				}
 			}
 		case !s.ReduceMemoryUsage || br != nil:
 			if br == nil {
