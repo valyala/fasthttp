@@ -4733,8 +4733,12 @@ func TestCompressHandlerPartialContent(t *testing.T) {
 					}
 
 					// The whole representation is compressed as usual.
-					if ce := serve(StatusOK).Header.ContentEncoding(); string(ce) != encoding {
+					full := serve(StatusOK)
+					if ce := full.Header.ContentEncoding(); string(ce) != encoding {
 						t.Fatalf("unexpected Content-Encoding of the 200 response: %q. Expecting %q", ce, encoding)
+					}
+					if v := full.Header.Peek(HeaderVary); string(v) != HeaderAcceptEncoding {
+						t.Fatalf("unexpected Vary of the 200 response: %q. Expecting %q", v, HeaderAcceptEncoding)
 					}
 
 					// A range of it is sent as it is, so that Content-Range
@@ -4745,6 +4749,10 @@ func TestCompressHandlerPartialContent(t *testing.T) {
 					}
 					if ce := resp.Header.ContentEncoding(); len(ce) != 0 {
 						t.Fatalf("unexpected Content-Encoding of the 206 response: %q. Expecting none", ce)
+					}
+					// It still varies by Accept-Encoding, as the 200 response does.
+					if v := resp.Header.Peek(HeaderVary); string(v) != HeaderAcceptEncoding {
+						t.Fatalf("unexpected Vary of the 206 response: %q. Expecting %q", v, HeaderAcceptEncoding)
 					}
 					if cr := resp.Header.Peek(HeaderContentRange); string(cr) != "bytes 1000-9999/20000" {
 						t.Fatalf("unexpected Content-Range: %q. Expecting %q", cr, "bytes 1000-9999/20000")

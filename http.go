@@ -2588,14 +2588,16 @@ func (resp *Response) brotliBodyInline(level int, inline bool) {
 		return
 	}
 
-	if resp.Header.StatusCode() == StatusPartialContent {
-		// The body is the range of the uncompressed body that
-		// Content-Range gives. Do not compress it.
+	if !resp.Header.isCompressibleContentType() {
+		// The content-type cannot be compressed.
 		return
 	}
 
-	if !resp.Header.isCompressibleContentType() {
-		// The content-type cannot be compressed.
+	if resp.Header.StatusCode() == StatusPartialContent {
+		// The body is the range of the uncompressed body that
+		// Content-Range gives. Do not compress it, but send the Vary
+		// header a 200 response would have (RFC 9110 section 15.3.7).
+		resp.Header.addVaryBytes(strAcceptEncoding)
 		return
 	}
 
@@ -2644,14 +2646,16 @@ func (resp *Response) gzipBodyInline(level int, inline bool) {
 		return
 	}
 
-	if resp.Header.StatusCode() == StatusPartialContent {
-		// The body is the range of the uncompressed body that
-		// Content-Range gives. Do not compress it.
+	if !resp.Header.isCompressibleContentType() {
+		// The content-type cannot be compressed.
 		return
 	}
 
-	if !resp.Header.isCompressibleContentType() {
-		// The content-type cannot be compressed.
+	if resp.Header.StatusCode() == StatusPartialContent {
+		// The body is the range of the uncompressed body that
+		// Content-Range gives. Do not compress it, but send the Vary
+		// header a 200 response would have (RFC 9110 section 15.3.7).
+		resp.Header.addVaryBytes(strAcceptEncoding)
 		return
 	}
 
@@ -2699,14 +2703,16 @@ func (resp *Response) deflateBodyInline(level int, inline bool) {
 		return
 	}
 
-	if resp.Header.StatusCode() == StatusPartialContent {
-		// The body is the range of the uncompressed body that
-		// Content-Range gives. Do not compress it.
+	if !resp.Header.isCompressibleContentType() {
+		// The content-type cannot be compressed.
 		return
 	}
 
-	if !resp.Header.isCompressibleContentType() {
-		// The content-type cannot be compressed.
+	if resp.Header.StatusCode() == StatusPartialContent {
+		// The body is the range of the uncompressed body that
+		// Content-Range gives. Do not compress it, but send the Vary
+		// header a 200 response would have (RFC 9110 section 15.3.7).
+		resp.Header.addVaryBytes(strAcceptEncoding)
 		return
 	}
 
@@ -2746,11 +2752,12 @@ func (resp *Response) zstdBody(level int) {
 		return
 	}
 
-	if resp.Header.StatusCode() == StatusPartialContent {
+	if !resp.Header.isCompressibleContentType() {
 		return
 	}
 
-	if !resp.Header.isCompressibleContentType() {
+	if resp.Header.StatusCode() == StatusPartialContent {
+		resp.Header.addVaryBytes(strAcceptEncoding)
 		return
 	}
 
