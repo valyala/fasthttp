@@ -563,15 +563,17 @@ func (h *RequestHeader) SetMultipartFormBoundary(boundary string) {
 // where ... is substituted by the given boundary, in quotes if it holds
 // a character that a token can't, such as ':' or '='.
 func (h *RequestHeader) SetMultipartFormBoundaryBytes(boundary []byte) {
-	b := h.bufV[:0]
+	// Not in bufV, which the boundary may be a part of when it is taken from
+	// what Header returned.
+	b := h.bufK[:0]
 	b = append(b, strMultipartFormData...)
 	b = append(b, ';', ' ')
 	b = append(b, strBoundary...)
 	b = append(b, '=')
 	b = appendTokenOrQuotedString(b, boundary)
-	h.bufV = b
+	h.bufK = b
 
-	h.SetContentTypeBytes(h.bufV)
+	h.SetContentTypeBytes(h.bufK)
 }
 
 // parseQuotedString returns the content of a quoted-string, b being its bytes
@@ -2523,8 +2525,9 @@ func (h *ResponseHeader) Set(key, value string) {
 //
 // Use AddBytesK for setting multiple header values under the same key.
 func (h *ResponseHeader) SetBytesK(key []byte, value string) {
-	h.bufV = append(h.bufV[:0], value...)
-	h.SetBytesKV(key, h.bufV)
+	// The key is copied before the value is: it may be a part of what Header
+	// returned, which is the buffer the value goes into.
+	h.SetBytesKV(key, s2b(value))
 }
 
 // SetBytesV sets the given 'key: value' header.
@@ -2566,7 +2569,9 @@ func (h *ResponseHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked response body.
 func (h *ResponseHeader) SetCanonical(key, value []byte) {
-	h.setCanonical(sanitizeCanonicalHeaderKey(&h.bufK, key), value)
+	// The key is copied before the value is, like SetBytesK's.
+	h.bufK = append(h.bufK[:0], key...)
+	h.setCanonical(sanitizeCanonicalHeaderKey(&h.bufK, h.bufK), value)
 }
 
 func (h *ResponseHeader) setCanonical(key, value []byte) {
@@ -2768,8 +2773,9 @@ func (h *RequestHeader) Set(key, value string) {
 //
 // Use AddBytesK for setting multiple header values under the same key.
 func (h *RequestHeader) SetBytesK(key []byte, value string) {
-	h.bufV = append(h.bufV[:0], value...)
-	h.SetBytesKV(key, h.bufV)
+	// The key is copied before the value is: it may be a part of what Header
+	// returned, which is the buffer the value goes into.
+	h.SetBytesKV(key, s2b(value))
 }
 
 // SetBytesV sets the given 'key: value' header.
@@ -2811,7 +2817,9 @@ func (h *RequestHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked request body.
 func (h *RequestHeader) SetCanonical(key, value []byte) {
-	h.setCanonical(sanitizeCanonicalHeaderKey(&h.bufK, key), value)
+	// The key is copied before the value is, like SetBytesK's.
+	h.bufK = append(h.bufK[:0], key...)
+	h.setCanonical(sanitizeCanonicalHeaderKey(&h.bufK, h.bufK), value)
 }
 
 func (h *RequestHeader) setCanonical(key, value []byte) {
