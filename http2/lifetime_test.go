@@ -346,8 +346,15 @@ func TestResetStreamsLeaveBoundedWork(t *testing.T) {
 				peer.request(streamID, "/", true)
 				// The first ones are answered: their work has started. The
 				// rest wait behind it and are reset where they wait.
-				if i < maxStreams && !peer.waitForStreamHeaders(streamID, 5*time.Second) {
-					t.Fatalf("stream %d got no response", streamID)
+				if i < maxStreams {
+					if !peer.waitForStreamHeaders(streamID, 5*time.Second) {
+						t.Fatalf("stream %d got no response", streamID)
+					}
+					// The response's start isn't the work's: a reset that
+					// comes before the work waits lets it return instead.
+					if !eventually(5*time.Second, func() bool { return blocked.Load() == int64(i+1) }) {
+						t.Fatalf("%d are blocked after stream %d was answered, want %d", blocked.Load(), streamID, i+1)
+					}
 				}
 				if err := peer.framer.WriteRSTStream(streamID, xhttp2.ErrCodeCancel); err != nil {
 					t.Fatalf("resetting stream %d: %v", streamID, err)
