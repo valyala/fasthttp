@@ -777,9 +777,6 @@ func (ctx *RequestCtx) EarlyHints() error {
 			return err
 		}
 		for _, l := range links {
-			if len(l) == 0 {
-				continue
-			}
 			_, err = c.Write(strLink)
 			if err != nil {
 				return err
