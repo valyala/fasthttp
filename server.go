@@ -393,6 +393,12 @@ type Server struct {
 	// serving mostly idle keep-alive connections. This may reduce memory
 	// usage by more than 50%.
 	//
+	// On Unix systems a server with 128 connections or more gives back the
+	// buffers of the plain TCP and Unix socket connections that wait for a
+	// request without this option, at no cost in CPU. The option then
+	// still makes it do so with fewer connections, and for connections of
+	// other kinds, TLS ones among them.
+	//
 	// Aggressive memory usage reduction is disabled by default.
 	ReduceMemoryUsage bool
 
@@ -1055,6 +1061,12 @@ func (ctx *RequestCtx) reset() {
 
 	ctx.Request.Reset()
 	ctx.Response.Reset()
+	ctx.resetConn()
+}
+
+// resetConn clears what ties ctx to a connection and to a request on it,
+// short of the request and the response themselves.
+func (ctx *RequestCtx) resetConn() {
 	ctx.fbr.reset()
 
 	ctx.connID = 0
@@ -1064,10 +1076,17 @@ func (ctx *RequestCtx) reset() {
 	ctx.time = zeroTime
 	ctx.deadlineMu.Lock()
 	ctx.c = nil
-	ctx.timedOut.Store(false)
-	ctx.handlerDeadlineSet.Store(false)
+	// These are rarely set, and a load is cheaper than a store.
+	if ctx.timedOut.Load() {
+		ctx.timedOut.Store(false)
+	}
+	if ctx.handlerDeadlineSet.Load() {
+		ctx.handlerDeadlineSet.Store(false)
+	}
 	ctx.handlerReadDeadlineSet = false
-	ctx.handlerWriteDeadlineSet.Store(false)
+	if ctx.handlerWriteDeadlineSet.Load() {
+		ctx.handlerWriteDeadlineSet.Store(false)
+	}
 	ctx.deadlineMu.Unlock()
 
 	// Don't reset ctx.s!
@@ -2716,6 +2735,13 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		reqStream *requestStream
 
 		continueReadingRequest = true
+
+		// Waits for a request without holding br, bw and ctx while there
+		// is none. Nil until the server wants to wait that way, and for
+		// good if the connection or the platform can't, which noIdleWaiter
+		// then says.
+		iw           *idleWaiter
+		noIdleWaiter bool
 	)
 	for {
 		connRequestNum++
@@ -2738,7 +2764,25 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			}
 		}
 
-		if !s.ReduceMemoryUsage || br != nil {
+		// Whether what the connection holds goes back to the pools if it
+		// has to wait for the request.
+		releaseIdle := !noIdleWaiter && (s.ReduceMemoryUsage || s.open.Load() >= idleReleaseMinConns)
+		if releaseIdle && iw == nil {
+			iw = newIdleWaiter(s, c)
+			noIdleWaiter = iw == nil
+			releaseIdle = iw != nil
+		}
+
+		switch {
+		case releaseIdle && (br == nil || br.Buffered() == 0):
+			// The same wait as in the cases below, except that br, bw and
+			// ctx go back to their pools for as long as the connection has
+			// nothing to read, so the ones it returns may be others.
+			ctx, br, bw, err = iw.wait(ctx, br, bw)
+			if err != nil && err != io.EOF {
+				err = ErrNothingRead{error: err}
+			}
+		case !s.ReduceMemoryUsage || br != nil:
 			if br == nil {
 				br = acquireReader(ctx)
 			}
@@ -2755,12 +2799,16 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 					err = ErrNothingRead{error: err}
 				}
 			}
-		} else {
+		default:
 			// On keep-alive connections acquireByteReader will read the first byte
 			// while the idle timeout is active.
 			br, err = acquireByteReader(&ctx)
 		}
 
+		// ctx may be another one than the previous request was served with.
+		ctx.connTime = connTime
+		ctx.connID = connID
+		ctx.connRequestNum = connRequestNum
 		ctx.Request.isTLS = isTLS
 		ctx.Request.logger = s.logger()
 		ctx.Response.Header.noDefaultContentType = s.NoDefaultContentType
@@ -3043,8 +3091,6 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		if serverNameLine != nil {
 			ctx.Response.Header.setServerDefault(serverNameLine)
 		}
-		ctx.connID = connID
-		ctx.connRequestNum = connRequestNum
 		var (
 			reqTime   time.Time
 			reqSecond int64
@@ -3514,6 +3560,19 @@ const (
 	defaultWriteBufferSize = 4096
 )
 
+// idleReleaseMinConns is how many connections a server has to have open for
+// it to give back the buffers and the context of a connection that waits for
+// its next request, where it can (see idleWaiter). With ReduceMemoryUsage it
+// does so whatever their number.
+//
+// Giving them back and taking them again costs a few pool operations for
+// every request that is waited for. That pays once the connections are many:
+// the ones being served then share a few buffers the CPU caches hold, in
+// place of each parsing its requests in buffers of its own, and the ones that
+// wait hold no memory. With few connections their buffers fit the caches
+// anyway and add up to little, so each keeps its own.
+const idleReleaseMinConns = 128
+
 func acquireByteReader(ctxP **RequestCtx) (*bufio.Reader, error) {
 	ctx := *ctxP
 	s := ctx.s
@@ -3549,17 +3608,23 @@ func acquireByteReader(ctxP **RequestCtx) (*bufio.Reader, error) {
 }
 
 func acquireReader(ctx *RequestCtx) *bufio.Reader {
-	v := ctx.s.readerPool.Get()
+	return ctx.s.acquireReaderFrom(ctx.c)
+}
+
+// acquireReaderFrom returns a reader with the server's read buffer size that
+// reads from r.
+func (s *Server) acquireReaderFrom(r io.Reader) *bufio.Reader {
+	v := s.readerPool.Get()
 	if v == nil {
-		n := ctx.s.ReadBufferSize
+		n := s.ReadBufferSize
 		if n <= 0 {
 			n = defaultReadBufferSize
 		}
-		return bufio.NewReaderSize(ctx.c, n)
+		return bufio.NewReaderSize(r, n)
 	}
-	r := v.(*bufio.Reader) //nolint:forcetypeassert
-	r.Reset(ctx.c)
-	return r
+	br := v.(*bufio.Reader) //nolint:forcetypeassert
+	br.Reset(r)
+	return br
 }
 
 func releaseReader(s *Server, r *bufio.Reader) {
