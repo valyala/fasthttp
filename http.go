@@ -254,10 +254,15 @@ func (req *Request) RequestURI() []byte {
 //
 // The asterisk-form "*" of a server-wide OPTIONS request (RFC 9112,
 // Section 3.2.4) isn't a path either. It's kept as is, like net/http does,
-// instead of becoming "/%2A".
+// instead of becoming "/%2A". Only when there's no query to write though,
+// since "*?x=1" isn't a valid target.
 func (req *Request) requestURIFromURI() []byte {
-	disablePathNormalizing := req.uri.DisablePathNormalizing || req.Header.IsConnect() ||
-		(req.Header.IsOptions() && string(req.uri.PathOriginal()) == "*")
+	disablePathNormalizing := req.uri.DisablePathNormalizing || req.Header.IsConnect()
+	if !disablePathNormalizing && req.Header.IsOptions() && string(req.uri.PathOriginal()) == "*" {
+		if requestURI := req.uri.requestURIBytes(true); string(requestURI) == "*" {
+			return requestURI
+		}
+	}
 	return req.uri.requestURIBytes(disablePathNormalizing)
 }
 

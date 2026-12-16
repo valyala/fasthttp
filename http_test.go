@@ -3279,11 +3279,9 @@ func TestRequestWriteOptionsAsteriskMatchesNetHTTP(t *testing.T) {
 			// Accessing the URI makes RequestURI and Write rebuild the
 			// target from the parsed URI, as a proxy calling ctx.Path()
 			// before forwarding the request does.
+			// Write goes first, since RequestURI stores the rebuilt target
+			// in the header and Write would then just send it.
 			req.URI()
-			if got := string(req.RequestURI()); got != hreq.RequestURI {
-				t.Fatalf("unexpected request uri %q. net/http has %q", got, hreq.RequestURI)
-			}
-
 			var w bytes.Buffer
 			bw := bufio.NewWriter(&w)
 			if err := req.Write(bw); err != nil {
@@ -3295,7 +3293,48 @@ func TestRequestWriteOptionsAsteriskMatchesNetHTTP(t *testing.T) {
 			if got, _, _ := strings.Cut(w.String(), "\r\n"); got != want {
 				t.Fatalf("unexpected request line %q. net/http writes %q", got, want)
 			}
+
+			if got := string(req.RequestURI()); got != hreq.RequestURI {
+				t.Fatalf("unexpected request uri %q. net/http has %q", got, hreq.RequestURI)
+			}
 		})
+	}
+}
+
+func TestRequestWriteOptionsAsteriskWithQuery(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	s := "OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n"
+	if err := req.Read(bufio.NewReader(strings.NewReader(s))); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// "*?x=1" isn't a valid request target, so once a query is added the
+	// path goes through normalization like any other.
+	req.URI().QueryArgs().Set("x", "1")
+	var w bytes.Buffer
+	bw := bufio.NewWriter(&w)
+	if err := req.Write(bw); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	firstLine, _, _ := strings.Cut(w.String(), "\r\n")
+	if want := "OPTIONS /%2A?x=1 HTTP/1.1"; firstLine != want {
+		t.Fatalf("unexpected request line %q. Expecting %q", firstLine, want)
+	}
+	if got, want := string(req.RequestURI()), "/%2A?x=1"; got != want {
+		t.Fatalf("unexpected request uri %q. Expecting %q", got, want)
+	}
+
+	if _, err := http.ReadRequest(bufio.NewReader(strings.NewReader(w.String()))); err != nil {
+		t.Fatalf("net/http can't read the written request: %v", err)
+	}
+	var req1 Request
+	if err := req1.Read(bufio.NewReader(strings.NewReader(w.String()))); err != nil {
+		t.Fatalf("can't read the written request: %v", err)
 	}
 }
 
