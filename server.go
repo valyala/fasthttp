@@ -575,8 +575,7 @@ func TimeoutWithCodeHandler(h RequestHandler, timeout time.Duration, msg string,
 		case <-ctx.timeoutTimer.C:
 			// The server releases the context once h returns.
 			resp := &Response{}
-			resp.SetStatusCode(statusCode)
-			resp.SetBodyString(msg)
+			ctx.timeoutMessage(resp, msg, statusCode)
 			ctx.setTimeoutResponse(resp)
 		}
 		stopTimer(ctx.timeoutTimer)
@@ -1928,9 +1927,17 @@ func (ctx *RequestCtx) TimeoutError(msg string) {
 // from pending goroutines instead of using this function.
 func (ctx *RequestCtx) TimeoutErrorWithCode(msg string, statusCode int) {
 	var resp Response
+	ctx.timeoutMessage(&resp, msg, statusCode)
+	ctx.TimeoutErrorWithResponse(&resp)
+}
+
+// timeoutMessage makes resp the response of a timeout whose body is msg. It
+// is the server's own response, and gets no default Content-Type where
+// Server.NoDefaultContentType says so.
+func (ctx *RequestCtx) timeoutMessage(resp *Response, msg string, statusCode int) {
+	resp.Header.SetNoDefaultContentType(ctx.s != nil && ctx.s.NoDefaultContentType)
 	resp.SetStatusCode(statusCode)
 	resp.SetBodyString(msg)
-	ctx.TimeoutErrorWithResponse(&resp)
 }
 
 // TimeoutErrorWithResponse marks the ctx as timed out and sends the given
@@ -3449,6 +3456,13 @@ func (ctx *RequestCtx) LastTimeoutErrorResponse() *Response {
 func writeResponse(ctx *RequestCtx, w *bufio.Writer) error {
 	if ctx.timeoutResponse != nil {
 		return errors.New("cannot write timed out response")
+	}
+	// Server.NoDefaultDate is for every response the server writes. What it
+	// sets on a request's response as the request arrives is gone from one
+	// that was reset since, as Error and NotModified reset it, and was never
+	// on one put in its place, a timeout's or one copied over it.
+	if ctx.s.NoDefaultDate {
+		ctx.Response.Header.noDefaultDate = true
 	}
 	err := ctx.Response.write(ctx.c, w)
 
