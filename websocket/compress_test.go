@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"runtime"
@@ -823,5 +824,40 @@ func TestDeflateControlCallbacks(t *testing.T) {
 	want := []string{"read in Read", "reader in Reader", "discarded in next Read"}
 	if !slices.Equal(calls, want) {
 		t.Fatalf("callbacks: %q, want %q", calls, want)
+	}
+}
+
+// A callback cancelling the read between two fragments ends that read with
+// context.Canceled, without the bytes inflated so far, and closes the connection.
+func TestDeflateCallbackCancelsRead(t *testing.T) {
+	for name, read := range map[string]func(context.Context, *Conn) (int, error){
+		"Read": func(ctx context.Context, c *Conn) (int, error) {
+			_, p, err := c.Read(ctx)
+			return len(p), err
+		},
+		"Reader": func(ctx context.Context, c *Conn) (int, error) {
+			_, r, err := c.Reader(ctx)
+			if err != nil {
+				return 0, err
+			}
+			return r.Read(make([]byte, 64<<10))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c, peer := newRawServer(t, connConfig{deflate: newDeflateConfig(true, true, 0, 0), onPong: func(context.Context, []byte) { cancel() }})
+			// Incompressible data has the first fragment inflate to bytes of its own.
+			msg := make([]byte, 4<<10)
+			noise(msg)
+			z := newTestDeflater().message(t, msg)
+			peer.send(frame(opBinary|rsv1, false, z[:len(z)/2]), frame(opPong, true, nil), frame(opContinuation, true, z[len(z)/2:]))
+			if n, err := read(ctx, c); n != 0 || !errors.Is(err, context.Canceled) {
+				t.Fatalf("read: %d bytes, %v", n, err)
+			}
+			if cause := context.Cause(c.Context()); !errors.Is(cause, context.Canceled) {
+				t.Fatalf("closed with %v, want %v", cause, context.Canceled)
+			}
+		})
 	}
 }
