@@ -9572,3 +9572,186 @@ func TestClientDoKeepBodyBuffer(t *testing.T) {
 		t.Fatalf("expected resp.body to be reused across requests")
 	}
 }
+
+func TestClientHostClientPinsPendingRequests(t *testing.T) {
+	t.Parallel()
+
+	for _, isTLS := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls=%t", isTLS), func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				c := &Client{
+					MaxIdleConnDuration: time.Second,
+				}
+				host := []byte("example.com")
+				hostMap := func() map[string]*HostClient {
+					if isTLS {
+						return c.ms
+					}
+					return c.m
+				}
+
+				// Creation path must pin pendingClientRequests before mCleaner can evict hc.
+				hc1, err := c.hostClient(host, isTLS)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				t.Cleanup(func() {
+					atomic.StoreInt32(&hc1.pendingClientRequests, 0)
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+				})
+				if got := atomic.LoadInt32(&hc1.pendingClientRequests); got != 1 {
+					t.Fatalf("unexpected pendingClientRequests after create: got %d, want 1", got)
+				}
+
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+
+				c.mLock.RLock()
+				pinned := hostMap()[string(host)]
+				c.mLock.RUnlock()
+				if pinned != hc1 {
+					t.Fatalf("mCleaner evicted active HostClient while request was pending")
+				}
+
+				// RLock fast path must also increment pendingClientRequests under mLock.
+				hc2, err := c.hostClient(host, isTLS)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if hc2 != hc1 {
+					t.Fatalf("expected cached HostClient to be reused")
+				}
+				if got := atomic.LoadInt32(&hc1.pendingClientRequests); got != 2 {
+					t.Fatalf("unexpected pendingClientRequests after cache hit: got %d, want 2", got)
+				}
+
+				// Concurrent callers racing on hostClient must all share and pin hc1.
+				const concurrent = 8
+				var wg sync.WaitGroup
+				for range concurrent {
+					wg.Go(func() {
+						hc, err := c.hostClient(host, isTLS)
+						if err != nil {
+							t.Errorf("unexpected error: %v", err)
+							return
+						}
+						if hc != hc1 {
+							t.Errorf("expected shared HostClient")
+						}
+					})
+				}
+				wg.Wait()
+				if got := atomic.LoadInt32(&hc1.pendingClientRequests); got != 2+concurrent {
+					t.Fatalf("unexpected pendingClientRequests after concurrent hits: got %d, want %d", got, 2+concurrent)
+				}
+
+				// Releasing all but one request keeps hc1 pinned; releasing the last lets mCleaner evict and exit.
+				atomic.AddInt32(&hc1.pendingClientRequests, -(1 + concurrent))
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+
+				c.mLock.RLock()
+				stillPinned := hostMap()[string(host)]
+				c.mLock.RUnlock()
+				if stillPinned != hc1 {
+					t.Fatalf("mCleaner evicted HostClient with 1 pending request remaining")
+				}
+
+				atomic.AddInt32(&hc1.pendingClientRequests, -1)
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+
+				c.mLock.RLock()
+				evicted := hostMap()[string(host)]
+				c.mLock.RUnlock()
+				if evicted != nil {
+					t.Fatalf("expected mCleaner to evict idle HostClient once pending requests reached 0")
+				}
+			})
+		})
+	}
+}
+
+func TestClientHostClientConcurrentCreatePinsPendingRequests(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		c := &Client{
+			MaxIdleConnDuration: time.Second,
+		}
+		host := []byte("example.com")
+		const workers = 16
+		start := make(chan struct{})
+		hcs := make([]*HostClient, workers)
+		errs := make([]error, workers)
+
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Go(func() {
+				<-start
+				hcs[i], errs[i] = c.hostClient(host, false)
+			})
+		}
+		close(start)
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("worker %d unexpected error: %v", i, err)
+			}
+			if hcs[i] != hcs[0] {
+				t.Fatalf("worker %d got distinct HostClient", i)
+			}
+		}
+		hc := hcs[0]
+		t.Cleanup(func() {
+			atomic.StoreInt32(&hc.pendingClientRequests, 0)
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+		})
+		if got := atomic.LoadInt32(&hc.pendingClientRequests); got != workers {
+			t.Fatalf("unexpected pendingClientRequests: got %d, want %d", got, workers)
+		}
+
+		// mCleaner must not evict hc while workers hold references.
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		c.mLock.RLock()
+		pinned := c.m[string(host)]
+		c.mLock.RUnlock()
+		if pinned != hc {
+			t.Fatalf("mCleaner evicted active HostClient during concurrent requests")
+		}
+	})
+}
+
+func TestClientHostClientConfigureErrorDoesNotLeak(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		wantErr := errors.New("configure failed")
+		c := &Client{
+			MaxIdleConnDuration: time.Second,
+			ConfigureClient: func(*HostClient) error {
+				return wantErr
+			},
+		}
+
+		hc, err := c.hostClient([]byte("example.com"), false)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("unexpected error: got %v, want %v", err, wantErr)
+		}
+		if hc != nil {
+			t.Fatalf("expected nil HostClient on ConfigureClient error")
+		}
+		c.mLock.RLock()
+		n := len(c.m)
+		c.mLock.RUnlock()
+		if n != 0 {
+			t.Fatalf("expected empty host map on ConfigureClient error, got %d", n)
+		}
+	})
+}

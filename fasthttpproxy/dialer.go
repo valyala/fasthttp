@@ -282,7 +282,8 @@ func httpProxyDial(dialer proxy.Dialer, network, addr, proxyAddr, auth string) (
 	res := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseResponse(res)
 	res.SkipBody = true
-	if err = res.Read(bufio.NewReaderSize(conn, 1024)); err != nil {
+	br := bufio.NewReaderSize(conn, 1024)
+	if err = res.Read(br); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -291,7 +292,39 @@ func httpProxyDial(dialer proxy.Dialer, network, addr, proxyAddr, auth string) (
 		err = fmt.Errorf("could not connect to proxy addr: %s status code: %d", proxyAddr, res.Header.StatusCode())
 		return nil, err
 	}
-	return conn, err
+	if n := br.Buffered(); n > 0 {
+		buf, peekErr := br.Peek(n)
+		if peekErr != nil {
+			_ = conn.Close()
+			return nil, peekErr
+		}
+		return &bufferedConn{Conn: conn, buf: buf}, nil
+	}
+	return conn, nil
+}
+
+// bufferedConn serves bytes already read ahead past the CONNECT response header
+// before delegating subsequent reads to the underlying connection.
+type bufferedConn struct {
+	net.Conn
+
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	if len(c.buf) > 0 {
+		n := copy(p, c.buf)
+		c.buf = c.buf[n:]
+		if len(c.buf) == 0 {
+			c.buf = nil
+		}
+		c.mu.Unlock()
+		return n, nil
+	}
+	c.mu.Unlock()
+	return c.Conn.Read(p)
 }
 
 // Cache authentication information for HTTP proxies.

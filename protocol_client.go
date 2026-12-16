@@ -583,7 +583,6 @@ func (c *Client) OpenStream(req *Request, resp *Response) (StreamConn, error) {
 		return nil, err
 	}
 
-	atomic.AddInt32(&hc.pendingClientRequests, 1)
 	defer atomic.AddInt32(&hc.pendingClientRequests, -1)
 	return hc.OpenStream(req, resp)
 }

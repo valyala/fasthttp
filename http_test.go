@@ -3277,6 +3277,72 @@ func TestRequestWriteURLAuthKeepsAuthorization(t *testing.T) {
 	}
 }
 
+// With header name normalization disabled an Authorization field keeps the
+// case its caller gave it, and is the request's Authorization all the same:
+// the URL's credentials don't add a second field next to it.
+func TestRequestWriteURLAuthWithoutNormalizing(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		fields [][2]string
+		want   []string
+	}{
+		{"a field of another case", [][2]string{{"authorization", "Bearer token"}}, []string{"authorization: Bearer token"}},
+		{"an empty field of another case", [][2]string{{"authorization", ""}}, []string{"authorization: Basic dXNlcjpwYXNz"}},
+		{
+			"an empty field, then one of another case",
+			[][2]string{{"AUTHORIZATION", ""}, {"authorization", "Bearer token"}},
+			[]string{"AUTHORIZATION: Basic dXNlcjpwYXNz"},
+		},
+		{
+			"a field, then one of another case",
+			[][2]string{{"authorization", "Bearer one"}, {"AUTHORIZATION", "Bearer two"}},
+			[]string{"authorization: Bearer one", "AUTHORIZATION: Bearer two"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req Request
+			req.Header.DisableNormalizing()
+			req.SetRequestURI("http://user:pass@example.com/foo")
+			for _, field := range tc.fields {
+				req.Header.Add(field[0], field[1])
+			}
+			// The credentials are in the header for the write alone: it has
+			// the caller's fields again afterwards, and is written the same
+			// a second time.
+			for range 2 {
+				var w bytes.Buffer
+				bw := bufio.NewWriter(&w)
+				if err := req.Write(bw); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if err := bw.Flush(); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				var got []string
+				for line := range strings.SplitSeq(w.String(), "\r\n") {
+					if name, _, ok := strings.Cut(line, ":"); ok && strings.EqualFold(name, HeaderAuthorization) {
+						got = append(got, line)
+					}
+				}
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Fatalf("the request was written with %q, want %q", got, tc.want)
+				}
+				var kept [][2]string
+				for name, value := range req.Header.All() {
+					if strings.EqualFold(string(name), HeaderAuthorization) {
+						kept = append(kept, [2]string{string(name), string(value)})
+					}
+				}
+				if !reflect.DeepEqual(kept, tc.fields) {
+					t.Fatalf("the header has %q after the write, want %q", kept, tc.fields)
+				}
+			}
+		})
+	}
+}
+
 func TestRequestWriteConnectTargetAfterURIAccess(t *testing.T) {
 	t.Parallel()
 
@@ -3312,6 +3378,92 @@ func TestRequestWriteConnectTargetAfterURIAccess(t *testing.T) {
 				t.Fatalf("unexpected request line %q. Expecting %q", firstLine, want)
 			}
 		})
+	}
+}
+
+func TestRequestWriteOptionsAsteriskMatchesNetHTTP(t *testing.T) {
+	t.Parallel()
+
+	for _, target := range []string{"*", "/", "/foo?bar=baz"} {
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+
+			s := "OPTIONS " + target + " HTTP/1.1\r\nHost: example.com\r\n\r\n"
+
+			hreq, err := http.ReadRequest(bufio.NewReader(strings.NewReader(s)))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var hw bytes.Buffer
+			if err := hreq.Write(&hw); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			want, _, _ := strings.Cut(hw.String(), "\r\n")
+
+			var req Request
+			if err := req.Read(bufio.NewReader(strings.NewReader(s))); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			// Accessing the URI makes RequestURI and Write rebuild the
+			// target from the parsed URI, as a proxy calling ctx.Path()
+			// before forwarding the request does.
+			// Write goes first, since RequestURI stores the rebuilt target
+			// in the header and Write would then just send it.
+			req.URI()
+			var w bytes.Buffer
+			bw := bufio.NewWriter(&w)
+			if err := req.Write(bw); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if err := bw.Flush(); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got, _, _ := strings.Cut(w.String(), "\r\n"); got != want {
+				t.Fatalf("unexpected request line %q. net/http writes %q", got, want)
+			}
+
+			if got := string(req.RequestURI()); got != hreq.RequestURI {
+				t.Fatalf("unexpected request uri %q. net/http has %q", got, hreq.RequestURI)
+			}
+		})
+	}
+}
+
+func TestRequestWriteOptionsAsteriskWithQuery(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	s := "OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n"
+	if err := req.Read(bufio.NewReader(strings.NewReader(s))); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// "*?x=1" isn't a valid request target, so once a query is added the
+	// path goes through normalization like any other.
+	req.URI().QueryArgs().Set("x", "1")
+	var w bytes.Buffer
+	bw := bufio.NewWriter(&w)
+	if err := req.Write(bw); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	firstLine, _, _ := strings.Cut(w.String(), "\r\n")
+	if want := "OPTIONS /%2A?x=1 HTTP/1.1"; firstLine != want {
+		t.Fatalf("unexpected request line %q. Expecting %q", firstLine, want)
+	}
+	if got, want := string(req.RequestURI()), "/%2A?x=1"; got != want {
+		t.Fatalf("unexpected request uri %q. Expecting %q", got, want)
+	}
+
+	if _, err := http.ReadRequest(bufio.NewReader(strings.NewReader(w.String()))); err != nil {
+		t.Fatalf("net/http can't read the written request: %v", err)
+	}
+	var req1 Request
+	if err := req1.Read(bufio.NewReader(strings.NewReader(w.String()))); err != nil {
+		t.Fatalf("can't read the written request: %v", err)
 	}
 }
 

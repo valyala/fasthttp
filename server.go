@@ -605,8 +605,7 @@ func TimeoutWithCodeHandler(h RequestHandler, timeout time.Duration, msg string,
 		case <-ctx.timeoutTimer.C:
 			// The server releases the context once h returns.
 			resp := &Response{}
-			resp.SetStatusCode(statusCode)
-			resp.SetBodyString(msg)
+			ctx.timeoutMessage(resp, msg, statusCode)
 			ctx.setTimeoutResponse(resp)
 		}
 		stopTimer(ctx.timeoutTimer)
@@ -858,6 +857,9 @@ func (ctx *RequestCtx) EarlyHints() error {
 //
 // If KeepHijackedConns is disabled, which is by default,
 // the connection c is automatically closed after returning from HijackHandler.
+// Closing c before that has no effect, except on a connection counted for
+// MaxConnsPerIP: it is closed at once, which gives its place under the limit
+// back.
 //
 // The connection c must not be used after returning from the handler, if KeepHijackedConns is disabled.
 //
@@ -2009,9 +2011,17 @@ func (ctx *RequestCtx) TimeoutError(msg string) {
 // from pending goroutines instead of using this function.
 func (ctx *RequestCtx) TimeoutErrorWithCode(msg string, statusCode int) {
 	var resp Response
+	ctx.timeoutMessage(&resp, msg, statusCode)
+	ctx.TimeoutErrorWithResponse(&resp)
+}
+
+// timeoutMessage makes resp the response of a timeout whose body is msg. It
+// is the server's own response, and gets no default Content-Type where
+// Server.NoDefaultContentType says so.
+func (ctx *RequestCtx) timeoutMessage(resp *Response, msg string, statusCode int) {
+	resp.Header.SetNoDefaultContentType(ctx.s != nil && ctx.s.NoDefaultContentType)
 	resp.SetStatusCode(statusCode)
 	resp.SetBodyString(msg)
-	ctx.TimeoutErrorWithResponse(&resp)
 }
 
 // TimeoutErrorWithResponse marks the ctx as timed out and sends the given
@@ -3694,9 +3704,16 @@ func (c *hijackConn) Read(p []byte) (int, error) {
 
 func (c *hijackConn) Close() error {
 	if !c.s.KeepHijackedConns {
-		// when we do not keep hijacked connections,
-		// it is closed in hijackConnHandler.
-		return nil
+		switch c.Conn.(type) {
+		case *perIPConn, *perIPTLSConn:
+			// A connection counted for MaxConnsPerIP gives its place back
+			// when it is closed, so it is closed now. Its Close is
+			// idempotent: the one in hijackConnHandler is a no-op.
+		default:
+			// when we do not keep hijacked connections,
+			// it is closed in hijackConnHandler.
+			return nil
+		}
 	}
 
 	return c.Conn.Close()
@@ -3713,6 +3730,13 @@ func (ctx *RequestCtx) LastTimeoutErrorResponse() *Response {
 func writeResponse(ctx *RequestCtx, w *bufio.Writer) error {
 	if ctx.timeoutResponse.Load() != nil {
 		return errors.New("cannot write timed out response")
+	}
+	// Server.NoDefaultDate is for every response the server writes. What it
+	// sets on a request's response as the request arrives is gone from one
+	// that was reset since, as Error and NotModified reset it, and was never
+	// on one put in its place, a timeout's or one copied over it.
+	if ctx.s.NoDefaultDate {
+		ctx.Response.Header.noDefaultDate = true
 	}
 	err := ctx.Response.write(ctx.c, w)
 
