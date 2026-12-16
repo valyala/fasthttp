@@ -642,7 +642,8 @@ func delRequestCookie(src, key []byte) []byte {
 		s.nextRaw(&k, &v)
 		// The cookie as it is written, with the separator after it.
 		seg = seg[:len(seg)-len(s.b)]
-		if last = bytes.Equal(k, key); last {
+		// A segment without a name and a value is no cookie, and stays.
+		if last = (len(k) != 0 || len(v) != 0) && bytes.Equal(k, key); last {
 			continue
 		}
 		dst = append(dst, seg...)
