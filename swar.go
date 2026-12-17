@@ -13,6 +13,14 @@ const (
 	lowBits uint64 = 0x0101010101010101
 	// highBits has bit 7 of every lane set.
 	highBits uint64 = 0x8080808080808080
+	// caseLanes has the ASCII case bit, which is set in lower case, in every
+	// lane.
+	caseLanes uint64 = 0x20 * lowBits
+	// With the high bits cleared, adding notBelowA to a word sets the high
+	// bit of exactly the lanes that are 'a' or above, and adding aboveZ that
+	// of exactly the lanes past 'z'. Neither sum carries into the next lane.
+	notBelowA uint64 = (0x80 - 'a') * lowBits
+	aboveZ    uint64 = (0x80 - 'z' - 1) * lowBits
 )
 
 func loadWord(b []byte) uint64 {
@@ -75,22 +83,6 @@ func lowercaseWord(w uint64) uint64 {
 	return w | (atLeastA&^pastZ&^w&highBits)>>2
 }
 
-// The kernels below are adapted from github.com/gofiber/utils (MIT License,
-// Copyright (c) 2020-present Fenny and Contributors). Unlike the any* tests
-// above they are exact in every lane: no lane's result depends on another
-// lane, so a mask can be searched lane by lane with bits.TrailingZeros64.
-
-const (
-	// caseLanes has the ASCII case bit, which is set in lower case, in every
-	// lane.
-	caseLanes uint64 = 0x20 * lowBits
-	// With the high bits cleared, adding notBelowA to a word sets the high
-	// bit of exactly the lanes that are 'a' or above, and adding aboveZ that
-	// of exactly the lanes past 'z'. Neither sum carries into the next lane.
-	notBelowA uint64 = (0x80 - 'a') * lowBits
-	aboveZ    uint64 = (0x80 - 'z' - 1) * lowBits
-)
-
 // canonicalHeaderKeyWord returns w with every ASCII letter lane in the case
 // header key normalization gives it: upper case at the start of the key and
 // after a '-', lower case everywhere else. after has bit 7 of lane 0 set when
@@ -99,7 +91,7 @@ const (
 // Shifting w left by two moves each lane's case bit to bit 7, and shifting
 // the '-' lanes up by one lane marks the lanes that follow one: a letter is in
 // the wrong case exactly where those two bits agree, and flipping its case bit
-// corrects it. Adapted from CanonicalHeaderKey.
+// corrects it.
 func canonicalHeaderKeyWord(w, after uint64) uint64 {
 	const hyphens = '-' * lowBits
 	f := (w | caseLanes) &^ highBits
@@ -116,7 +108,7 @@ func canonicalHeaderKeyWord(w, after uint64) uint64 {
 // hold an ASCII control character: below 0x20, or 0x7f (DEL). With the high
 // bits cleared, adding 0x80-0x20 sets a lane's high bit exactly when the lane
 // is at least 0x20, and adding one exactly when it is 0x7f; lanes of 0x80 and
-// above are left out. Adapted from IndexControl.
+// above are left out.
 func controlLanes(w uint64) uint64 {
 	const notBelowSpace = (0x80 - 0x20) * lowBits
 	b := w &^ highBits
@@ -128,7 +120,6 @@ func controlLanes(w uint64) uint64 {
 // case bit, which d<<2 moves to bit 7, and only where x holds a letter: the
 // XOR of the two biased sums has bit 7 set exactly in the lanes that hold a
 // letter once case-folded, and a lane of 0x80 or above has it set in x.
-// Adapted from EqualFold.
 func foldEqualWords(x, y uint64) bool {
 	d := x ^ y
 	if d&^caseLanes != 0 {
