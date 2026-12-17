@@ -122,3 +122,19 @@ func controlLanes(w uint64) uint64 {
 	b := w &^ highBits
 	return (^(b + notBelowSpace) | (b + lowBits)) &^ w & highBits
 }
+
+// foldEqualWords reports whether x and y hold the same bytes lane by lane,
+// with ASCII letters compared regardless of case. Lanes may differ only in the
+// case bit, which d<<2 moves to bit 7, and only where x holds a letter: the
+// XOR of the two biased sums has bit 7 set exactly in the lanes that hold a
+// letter once case-folded, and a lane of 0x80 or above has it set in x.
+// Adapted from EqualFold.
+func foldEqualWords(x, y uint64) bool {
+	d := x ^ y
+	if d&^caseLanes != 0 {
+		return false
+	}
+	f := (x | caseLanes) &^ highBits
+	letter := (f + notBelowA) ^ (f + aboveZ)
+	return d<<2&(^letter|x) == 0
+}
