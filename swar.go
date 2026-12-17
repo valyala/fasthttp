@@ -74,3 +74,40 @@ func lowercaseWord(w uint64) uint64 {
 	pastZ := ascii + (0x80-('Z'+1))*lowBits
 	return w | (atLeastA&^pastZ&^w&highBits)>>2
 }
+
+// The kernels below are adapted from github.com/gofiber/utils (MIT License,
+// Copyright (c) 2020-present Fenny and Contributors). Unlike the any* tests
+// above they are exact in every lane: no lane's result depends on another
+// lane, so a mask can be searched lane by lane with bits.TrailingZeros64.
+
+const (
+	// caseLanes has the ASCII case bit, which is set in lower case, in every
+	// lane.
+	caseLanes uint64 = 0x20 * lowBits
+	// With the high bits cleared, adding notBelowA to a word sets the high
+	// bit of exactly the lanes that are 'a' or above, and adding aboveZ that
+	// of exactly the lanes past 'z'. Neither sum carries into the next lane.
+	notBelowA uint64 = (0x80 - 'a') * lowBits
+	aboveZ    uint64 = (0x80 - 'z' - 1) * lowBits
+)
+
+// canonicalHeaderKeyWord returns w with every ASCII letter lane in the case
+// header key normalization gives it: upper case at the start of the key and
+// after a '-', lower case everywhere else. after has bit 7 of lane 0 set when
+// lane 0 starts the key or follows a '-'. Other lanes are left unchanged.
+//
+// Shifting w left by two moves each lane's case bit to bit 7, and shifting
+// the '-' lanes up by one lane marks the lanes that follow one: a letter is in
+// the wrong case exactly where those two bits agree, and flipping its case bit
+// corrects it. Adapted from CanonicalHeaderKey.
+func canonicalHeaderKeyWord(w, after uint64) uint64 {
+	const hyphens = '-' * lowBits
+	f := (w | caseLanes) &^ highBits
+	letter := (f + notBelowA) &^ (f + aboveZ) &^ w & highBits
+	// Setting each lane's high bit before subtracting keeps a borrow from
+	// crossing lanes: only a lane of x that is zero, a '-' in w, ends up with
+	// its high bit clear.
+	x := w ^ hyphens
+	hyphen := ^((x | highBits) - lowBits | x) & highBits
+	return w ^ (letter&^(w<<2^(hyphen<<8|after)))>>2
+}

@@ -4698,21 +4698,60 @@ func normalizeHeaderKeyValidated(b []byte, disableNormalizing bool) {
 	if disableNormalizing {
 		return
 	}
+	canonicalizeHeaderKey(b, b)
+}
 
-	n := len(b)
-	if n == 0 {
-		return
-	}
-
-	upper := true
-	for i, c := range b {
-		if upper {
-			c = toUpperTable[c]
-		} else {
-			c = toLowerTable[c]
+// canonicalizeHeaderKey writes src to dst in canonical header key form: the
+// first byte and every byte after a '-' upper case, all other bytes lower
+// case. Only ASCII letters change. dst must be at least as long as src, and
+// may be src itself.
+func canonicalizeHeaderKey(dst, src []byte) {
+	n := len(src)
+	dst = dst[:n]
+	switch {
+	case n >= 8:
+		// Eight bytes at a time, and the last eight once more where n isn't
+		// a multiple of eight. That last word is loaded before any store, as
+		// loading bytes that were just stored stalls when dst is src; it
+		// canonicalizes the bytes it shares with the word before it from the
+		// same source bytes, so its store rewrites them unchanged.
+		last := loadWord(src[n-8:])
+		lastAfter := uint64(0)
+		if n == 8 || src[n-9] == '-' {
+			lastAfter = 0x80
 		}
-		upper = c == '-'
-		b[i] = c
+		after := uint64(0x80) // the start of the key upper-cases lane 0
+		for i := 0; i < n-8; i += 8 {
+			w := loadWord(src[i : i+8])
+			storeWord(dst[i:i+8], canonicalHeaderKeyWord(w, after))
+			// Lane 7's byte decides the case of the next word's lane 0.
+			if w>>56 == '-' {
+				after = 0x80
+			} else {
+				after = 0
+			}
+		}
+		storeWord(dst[n-8:], canonicalHeaderKeyWord(last, lastAfter))
+	case n >= 4:
+		// Two 4-byte windows that overlap, side by side in one word whose
+		// lanes past the key are zero and so are left alone.
+		lo := binary.LittleEndian.Uint32(src)
+		hi := binary.LittleEndian.Uint32(src[n-4:])
+		shift := uint(n-4) * 8
+		w := canonicalHeaderKeyWord(uint64(lo)|uint64(hi)<<shift, 0x80)
+		binary.LittleEndian.PutUint32(dst, uint32(w&0xffffffff))
+		binary.LittleEndian.PutUint32(dst[n-4:], uint32(w>>shift&0xffffffff))
+	default:
+		upper := true
+		for i, c := range src {
+			if upper {
+				c = toUpperTable[c]
+			} else {
+				c = toLowerTable[c]
+			}
+			upper = c == '-'
+			dst[i] = c
+		}
 	}
 }
 
