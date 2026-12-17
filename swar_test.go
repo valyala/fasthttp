@@ -2,6 +2,8 @@ package fasthttp
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"math/rand/v2"
 	"testing"
 )
@@ -398,5 +400,215 @@ func FuzzCaseInsensitiveCompare(f *testing.F) {
 			}
 		}
 		checkCaseInsensitiveCompare(t, a, c)
+	})
+}
+
+// nextRef is headerScanner.next as it was before its key scan went a word at
+// a time, kept as the reference for the whole scan.
+func (s *headerScanner) nextRef() bool {
+	if !s.initialized {
+		if bytes.HasPrefix(s.b, strCRLF) {
+			s.r = 2
+			return false
+		}
+		if len(s.b) > 0 && (s.b[0] == ' ' || s.b[0] == '\t') {
+			s.err = errors.New("invalid headers, headers cannot start with space or tab")
+			return false
+		}
+		s.initialized = true
+	}
+
+	// One pass finds the colon, validates the key and tracks folding-relevant
+	// spaces; anything unusual falls back to the line-oriented reader.
+	b := s.b
+	r := s.r
+	if r >= len(b) {
+		s.err = ErrNeedMore
+		return false
+	}
+	switch b[r] {
+	case '\r':
+		if r+1 >= len(b) {
+			s.err = ErrNeedMore
+			return false
+		}
+		if b[r+1] == '\n' {
+			if r >= 2 && b[r-1] == '\n' && b[r-2] == '\r' {
+				s.r = r + 2
+				return false
+			}
+			return s.endMixedLineBlock(r + 2)
+		}
+	case '\n':
+		return s.endMixedLineBlock(r + 1)
+	}
+	i := r
+	seenSpace := false
+	innerSpace := false
+	for {
+		if i >= len(b) {
+			s.err = ErrNeedMore
+			return false
+		}
+		c := b[i]
+		if c == ':' {
+			break
+		}
+		if validHeaderFieldByte(c) {
+			if seenSpace {
+				innerSpace = true
+			}
+			i++
+			continue
+		}
+		if c == ' ' {
+			seenSpace = true
+			i++
+			continue
+		}
+		return s.failLine(r)
+	}
+	if i == r {
+		return s.failLine(r)
+	}
+	colon := i
+	i++
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t') {
+		i++
+	}
+	valStart := i
+	j, valueValid := scanValueLine(b[i:])
+	if j < 0 {
+		s.err = ErrNeedMore
+		return false
+	}
+	lineEnd := i + j
+	valEnd := lineEnd
+	if valEnd > valStart && b[valEnd-1] == '\r' {
+		valEnd--
+	}
+	for valEnd > valStart && (b[valEnd-1] == ' ' || b[valEnd-1] == '\t') {
+		valEnd--
+	}
+	nr := lineEnd + 1
+	if nr >= len(b) {
+		s.err = ErrNeedMore
+		return false
+	}
+	if c := b[nr]; c == ' ' || c == '\t' {
+		return s.nextFolded()
+	}
+	s.r = nr
+	s.key = b[r:colon]
+	s.value = b[valStart:valEnd]
+	s.keyHasSpace = innerSpace
+	s.valueValid = valueValid
+	return true
+}
+
+// checkHeaderScanner runs the scanner and its reference over data and fails
+// at the first step where they differ in anything they report.
+func checkHeaderScanner(t *testing.T, data []byte, request bool) {
+	t.Helper()
+
+	var s, ref headerScanner
+	s.b = bytes.Clone(data) // folding rewrites the buffer
+	ref.b = bytes.Clone(data)
+	s.request, ref.request = request, request
+	var raw, rawRef []byte
+	s.raw, ref.raw = &raw, &rawRef
+	for step := 0; ; step++ {
+		ok, okRef := s.next(), ref.nextRef()
+		if ok != okRef || s.r != ref.r || !bytes.Equal(s.key, ref.key) ||
+			!bytes.Equal(s.value, ref.value) || s.keyHasSpace != ref.keyHasSpace ||
+			s.valueValid != ref.valueValid || fmt.Sprint(s.err) != fmt.Sprint(ref.err) ||
+			s.rawSaved != ref.rawSaved || !bytes.Equal(raw, rawRef) {
+			t.Fatalf("headerScanner differs from its reference at step %d of %q:\n"+
+				"got  %v r=%d key=%q value=%q space=%v valid=%v err=%v\n"+
+				"want %v r=%d key=%q value=%q space=%v valid=%v err=%v",
+				step, data, ok, s.r, s.key, s.value, s.keyHasSpace, s.valueValid, s.err,
+				okRef, ref.r, ref.key, ref.value, ref.keyHasSpace, ref.valueValid, ref.err)
+		}
+		if !ok {
+			return
+		}
+	}
+}
+
+// swarScannerAlphabet weighs the bytes that header scanning treats specially.
+const swarScannerAlphabet = "aZ9-_: \t\r\n\r\n:\x00\x7f\x80\xff"
+
+func TestHeaderScannerMatchesReference(t *testing.T) {
+	t.Parallel()
+
+	rnd := rand.New(rand.NewPCG(5, 6))
+	for range 20000 {
+		var data []byte
+		for range 1 + rnd.IntN(4) {
+			kl := rnd.IntN(20)
+			for range kl {
+				if rnd.IntN(10) == 0 {
+					data = append(data, swarScannerAlphabet[rnd.IntN(len(swarScannerAlphabet))])
+				} else {
+					data = append(data, "abcXYZ019-"[rnd.IntN(10)])
+				}
+			}
+			data = append(data, ':', ' ')
+			for range rnd.IntN(24) {
+				if rnd.IntN(6) == 0 {
+					data = append(data, swarScannerAlphabet[rnd.IntN(len(swarScannerAlphabet))])
+				} else {
+					data = append(data, byte('a'+rnd.IntN(26)))
+				}
+			}
+			data = append(data, "\r\n"...)
+		}
+		if rnd.IntN(4) != 0 {
+			data = append(data, "\r\n"...)
+		}
+		checkHeaderScanner(t, data, rnd.IntN(2) == 0)
+	}
+}
+
+func FuzzHeaderScannerMatchesReference(f *testing.F) {
+	f.Add([]byte("Host: example.com\r\nUser-Agent: Go-http-client/1.1\r\nAccept-Encoding: gzip, deflate\r\n\r\n"), true)
+	f.Add([]byte("Content-Type: text/html\r\nX Y: z\r\nFolded: a\r\n b\r\n\r\n"), false)
+	f.Add([]byte("Accept-Language-Long-Key-Name: v\r\n:bad\r\n\r\n"), true)
+	f.Fuzz(func(t *testing.T, data []byte, request bool) {
+		checkHeaderScanner(t, data, request)
+	})
+}
+
+func TestMatchByteMask(t *testing.T) {
+	t.Parallel()
+
+	for _, e := range []byte{0x00, ':', '-', 0x7f, 0x80, 0xff} {
+		swarTestWords(t, func(word [8]byte, w uint64) {
+			var exp uint64
+			for i, c := range word {
+				if c == e {
+					exp |= 0x80 << (8 * i)
+				}
+			}
+			if got := matchByteMask(w, e); got != exp {
+				t.Fatalf("unexpected matchByteMask(%q, %#x): %#x. Expecting %#x", word[:], e, got, exp)
+			}
+		})
+	}
+}
+
+func TestHeaderKeyLanes(t *testing.T) {
+	t.Parallel()
+
+	swarTestWords(t, func(word [8]byte, w uint64) {
+		var exp uint64
+		for i, c := range word {
+			if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' {
+				exp |= 0x80 << (8 * i)
+			}
+		}
+		if got := headerKeyLanes(w); got != exp {
+			t.Fatalf("unexpected headerKeyLanes(%q): %#x. Expecting %#x", word[:], got, exp)
+		}
 	})
 }

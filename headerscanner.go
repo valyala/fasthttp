@@ -87,6 +87,25 @@ func (s *headerScanner) next() bool {
 	i := r
 	seenSpace := false
 	innerSpace := false
+	// Eight bytes at a time while the key is letters, digits and '-', as
+	// nearly every key is: a word whose lanes before its first colon all
+	// hold those ends the key at that colon, where the loop below then stops
+	// at once. A word with any other byte, a space included, is left to that
+	// loop from its start.
+	for i <= len(b)-8 {
+		w := loadWord(b[i : i+8])
+		key := headerKeyLanes(w)
+		if colon := matchByteMask(w, ':'); colon != 0 {
+			if first := colon & -colon; (first-1)&highBits&^key == 0 {
+				i += bits.TrailingZeros64(first) >> 3
+			}
+			break
+		}
+		if key != highBits {
+			break
+		}
+		i += 8
+	}
 	for {
 		if i >= len(b) {
 			s.err = ErrNeedMore

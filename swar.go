@@ -21,6 +21,9 @@ const (
 	// of exactly the lanes past 'z'. Neither sum carries into the next lane.
 	notBelowA uint64 = (0x80 - 'a') * lowBits
 	aboveZ    uint64 = (0x80 - 'z' - 1) * lowBits
+	// notBelow0 and above9 do the same for the digits.
+	notBelow0 uint64 = (0x80 - '0') * lowBits
+	above9    uint64 = (0x80 - '9' - 1) * lowBits
 )
 
 func loadWord(b []byte) uint64 {
@@ -128,4 +131,26 @@ func foldEqualWords(x, y uint64) bool {
 	f := (x | caseLanes) &^ highBits
 	letter := (f + notBelowA) ^ (f + aboveZ)
 	return d<<2&(^letter|x) == 0
+}
+
+// matchByteMask returns a word with bit 7 set in exactly the lanes of w that
+// equal c. Setting each lane's high bit before subtracting keeps a borrow
+// from crossing into the next lane.
+func matchByteMask(w uint64, c byte) uint64 {
+	x := w ^ repeatByte(c)
+	return ^((x | highBits) - lowBits | x) & highBits
+}
+
+// headerKeyLanes returns a word with bit 7 set in exactly the lanes of w that
+// hold an ASCII letter, a digit or a '-', the bytes nearly every header key
+// is made of.
+func headerKeyLanes(w uint64) uint64 {
+	const hyphens = '-' * lowBits
+	b := w &^ highBits
+	f := b | caseLanes
+	x := w ^ hyphens
+	letter := (f + notBelowA) &^ (f + aboveZ)
+	digit := (b + notBelow0) &^ (b + above9)
+	hyphen := ^((x | highBits) - lowBits | x)
+	return (letter | digit | hyphen) &^ w & highBits
 }
