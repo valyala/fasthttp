@@ -12,35 +12,36 @@ import (
 )
 
 // errWouldBlock is what idleWaiter.Read returns to its bufio.Reader when the
-// connection has nothing to read yet. The reader hands it on to idleWaiter.try
-// and nobody else gets to see it.
+// connection has nothing to read yet. The reader passes it on to
+// idleWaiter.try, and it goes no further.
 var errWouldBlock = errors.New("fasthttp: read would block")
 
 // idleWaiter waits for the next request on a connection without holding the
-// read buffer, the write buffer and the RequestCtx the connection is served
-// with while nothing has arrived.
+// connection's read buffer, write buffer and RequestCtx while nothing has
+// arrived.
 //
-// A blocking Read takes its destination when it is called, so a connection
-// that waits for its next request in bufio.Reader.Peek keeps a read buffer
-// for as long as it is idle, and with it the write buffer and the RequestCtx
-// its goroutine holds. On a server with many keep-alive connections that is
-// most of its memory, and since every connection then parses its requests
-// in buffers of its own, it is also memory the CPU caches hold little of.
+// A blocking Read needs its destination buffer when it is called, so a
+// connection that waits for its next request in bufio.Reader.Peek keeps its
+// read buffer for as long as it is idle, along with the write buffer and the
+// RequestCtx its goroutine holds. On a server with many keep-alive
+// connections that is most of the server's memory. Every connection also
+// parses its requests in buffers of its own, and the CPU caches hold few of
+// those.
 //
-// idleWaiter reads the connection's descriptor itself instead, through
-// syscall.RawConn. The first attempt goes straight into the read buffer, as
-// the one Peek makes does. Only if the kernel reports that nothing is there
-// are the buffers and the RequestCtx returned to their pools, and the
+// idleWaiter reads the connection's descriptor itself, through
+// syscall.RawConn. Its first attempt reads straight into the read buffer,
+// just as Peek's would. Only if the kernel reports that nothing is there
+// does it return the buffers and the RequestCtx to their pools, and the
 // goroutine then parks in the network poller holding none of them. Once the
-// descriptor is readable they are taken from the pools again and the read is
-// repeated. A request that is already there costs the one read it always
-// did, and one that has to be waited for the same two.
+// descriptor is readable, idleWaiter takes them from the pools again and
+// repeats the read. The number of reads doesn't change: one for a request
+// that is already there, two for a request that has to be waited for.
 //
-// A server waits this way once it has idleReleaseMinConns connections, and
-// with ReduceMemoryUsage whatever their number.
+// A server waits this way once it has idleReleaseMinConns open connections,
+// or at any number of connections with ReduceMemoryUsage.
 //
-// idleWaiter is also the io.Reader the connection's bufio.Reader reads from.
-// Outside of wait it passes reads on to the connection.
+// idleWaiter is also the io.Reader that the connection's bufio.Reader reads
+// from. Outside of wait it passes reads through to the connection.
 type idleWaiter struct {
 	s  *Server
 	c  net.Conn
@@ -50,18 +51,19 @@ type idleWaiter struct {
 	// allocate a closure for every request.
 	tryRead func(fd uintptr) bool
 
-	// What the serving goroutine holds for the connection. wait takes them
-	// over and hands them back, possibly as other instances.
+	// ctx, br and bw are what the serving goroutine holds for the
+	// connection. wait takes them over and hands them back, possibly as
+	// different instances.
 	ctx *RequestCtx
 	br  *bufio.Reader
 	bw  *bufio.Writer
 
-	// err is what the attempt that ended wait returned.
+	// err is the result of the read attempt that ended wait.
 	err error
 
-	// fd is the connection's descriptor while a callback of rc.Read runs.
-	// nonblock tells Read to read it directly, once, and wouldBlock is
-	// what Read found if nothing was there.
+	// fd is the connection's descriptor, valid while a callback of rc.Read
+	// runs. nonblock tells Read to read fd directly, once. wouldBlock
+	// reports that this read found nothing.
 	fd         int
 	nonblock   bool
 	wouldBlock bool
@@ -70,9 +72,9 @@ type idleWaiter struct {
 // newIdleWaiter returns an idleWaiter for c, or nil if c isn't a connection
 // whose descriptor can be read directly.
 //
-// Only the stream connections of package net qualify, by their exact type.
-// A type that embeds one of them has a SyscallConn method as well, but may
-// read through a Read of its own, which reading the descriptor would skip.
+// Only package net's own stream connections qualify, and only by their
+// exact type. A type that embeds one of them also has a SyscallConn method,
+// but it may define its own Read, which reading the descriptor would bypass.
 func newIdleWaiter(s *Server, c net.Conn) *idleWaiter {
 	raw := c
 	if pic, ok := c.(*perIPConn); ok {
@@ -84,7 +86,7 @@ func newIdleWaiter(s *Server, c net.Conn) *idleWaiter {
 	case *net.TCPConn:
 		sc = v
 	case *net.UnixConn:
-		// A read of zero bytes means end of file on a stream only.
+		// A zero-byte read means end of file only on a stream socket.
 		if addr, ok := v.LocalAddr().(*net.UnixAddr); !ok || addr == nil || addr.Net != "unix" {
 			return nil
 		}
@@ -103,11 +105,13 @@ func newIdleWaiter(s *Server, c net.Conn) *idleWaiter {
 
 // wait returns once br holds the first byte of the next request, or with the
 // error that kept it from arriving: io.EOF if the client closed the
-// connection, and what Read on the connection would have returned otherwise.
+// connection, otherwise the error that Read on the connection would have
+// returned.
 //
-// br may be nil. ctx, br and bw are released while the connection has
-// nothing to read, and the returned ones replace them. The returned ctx is
-// never nil. The returned br is nil if wait failed while it held none.
+// br may be nil. wait releases ctx, br and bw while the connection has
+// nothing to read, so use the returned ones in their place. The returned ctx
+// is never nil. The returned br is nil if wait failed while it held no
+// reader.
 func (w *idleWaiter) wait(
 	ctx *RequestCtx, br *bufio.Reader, bw *bufio.Writer,
 ) (*RequestCtx, *bufio.Reader, *bufio.Writer, error) {
@@ -115,8 +119,8 @@ func (w *idleWaiter) wait(
 		if br.Buffered() > 0 {
 			return ctx, br, bw, nil
 		}
-		// br is empty, so this only makes it read through w, whatever
-		// it read from before.
+		// br is empty, so Reset only makes it read through w, whatever it
+		// read from before.
 		br.Reset(w)
 	}
 	w.ctx, w.br, w.bw, w.err = ctx, br, bw, nil
@@ -126,8 +130,8 @@ func (w *idleWaiter) wait(
 	if err == nil {
 		err = w.err
 	} else if oe, ok := err.(*net.OpError); ok && oe.Op == "raw-read" {
-		// The poller gave up: the deadline passed or the connection was
-		// closed. Report it as Read on the connection would have.
+		// The poller gave up because the deadline passed or the connection
+		// was closed. Report that the way Read on the connection would.
 		oe.Op = "read"
 	}
 	w.err = nil
@@ -137,10 +141,9 @@ func (w *idleWaiter) wait(
 	return ctx, br, bw, err
 }
 
-// try is the callback of rc.Read. It makes one attempt at reading the
-// descriptor and reports whether the wait is over. When it is not, the
-// caller parks the goroutine until the descriptor is readable and calls try
-// again.
+// try is the callback passed to rc.Read. It makes one attempt to read the
+// descriptor and reports whether the wait is over. If it isn't, rc.Read
+// parks the goroutine until the descriptor is readable and calls try again.
 func (w *idleWaiter) try(fd uintptr) bool {
 	if w.ctx == nil {
 		w.ctx = w.s.acquireCtx(w.c)
@@ -159,8 +162,8 @@ func (w *idleWaiter) try(fd uintptr) bool {
 		return true
 	}
 
-	// Nothing to read. Leave the buffers and the context to the connections
-	// that have something to do for as long as this one waits.
+	// Nothing to read. Release the buffers and the context so that busy
+	// connections can use them while this one waits.
 	releaseReader(w.s, w.br)
 	w.br = nil
 	if w.bw != nil && w.bw.Buffered() == 0 {
@@ -173,10 +176,10 @@ func (w *idleWaiter) try(fd uintptr) bool {
 }
 
 // releaseIdleCtx is releaseCtx for a context the serve loop holds between
-// two requests: one it has just acquired, or one whose request and response
-// it has reset after serving a request with them. Resetting those a second
-// time is most of what releaseCtx costs, and a connection that waits for a
-// request releases its context for every one of them.
+// two requests. Such a context has either just been acquired or had its
+// Request and Response reset after the previous request, so releaseIdleCtx
+// doesn't reset them again. That second reset is most of what releaseCtx
+// costs, and a waiting connection releases its context once per request.
 func (s *Server) releaseIdleCtx(ctx *RequestCtx) {
 	if ctx.timeoutResponse != nil {
 		// developer sanity-check
@@ -192,8 +195,8 @@ func (w *idleWaiter) Read(p []byte) (int, error) {
 	if !w.nonblock {
 		return w.c.Read(p)
 	}
-	// One attempt for every call of try: the poller has to be asked before
-	// the next one.
+	// Make only one attempt per call of try: the poller has to be asked
+	// before the next one.
 	w.nonblock = false
 	for {
 		n, err := syscall.Read(w.fd, p)
@@ -209,7 +212,7 @@ func (w *idleWaiter) Read(p []byte) (int, error) {
 			w.wouldBlock = true
 			return 0, errWouldBlock
 		default:
-			// What Read on the connection returns for it.
+			// Return the same error that Read on the connection would.
 			oe := &net.OpError{
 				Op:     "read",
 				Source: w.c.LocalAddr(),

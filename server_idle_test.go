@@ -16,14 +16,14 @@ import (
 	"time"
 )
 
-// The tests in this file serve real connections, the kind a server with many
-// of them waits on for the next request without holding buffers where the
-// platform allows it (see idleWaiter). They hold on every platform: where it
-// doesn't, they cover the wait the server falls back to.
+// The tests in this file serve real connections. Where the platform allows
+// it, a server with many connections waits on these for the next request
+// without holding buffers (see idleWaiter). The tests apply to every
+// platform: elsewhere they cover the wait the server falls back to.
 
 // serveIdleTest serves s on a loopback listener of the given network until
-// the test ends and returns the listener's address. The server takes itself
-// to have many connections.
+// the test ends and returns the listener's address. It first makes s count
+// many open connections (see idleTestManyConns).
 func serveIdleTest(t *testing.T, s *Server, network string) net.Addr {
 	t.Helper()
 
@@ -31,10 +31,10 @@ func serveIdleTest(t *testing.T, s *Server, network string) net.Addr {
 	return serveIdleTestListener(t, s, listenIdleTest(t, network))
 }
 
-// idleTestManyConns makes s count as many open connections as it takes for
-// it to give back what it holds for a connection that waits for its next
-// request, so that a test doesn't have to open them. The function returned
-// takes them off the count again, which the end of the test does as well.
+// idleTestManyConns raises s's count of open connections to the number at
+// which it releases the buffers and the context of an idle connection, so
+// that a test doesn't have to open that many. The returned function lowers
+// the count again, and so does the end of the test.
 func idleTestManyConns(t *testing.T, s *Server) (undo func()) {
 	t.Helper()
 
@@ -113,8 +113,8 @@ func dialIdleTest(t *testing.T, addr net.Addr) net.Conn {
 // find that the next one isn't there yet.
 const idleTestPause = 10 * time.Millisecond
 
-// idleTestEcho answers with the request target and body, so that a response
-// tells which request it belongs to.
+// idleTestEcho answers with the request target and body, so that each
+// response identifies its request.
 func idleTestEcho(ctx *RequestCtx) {
 	ctx.Response.AppendBody(ctx.RequestURI())
 	ctx.Response.AppendBodyString("|")
@@ -152,7 +152,7 @@ func idleTestVerifyEcho(t *testing.T, br *bufio.Reader, uri string, body []byte)
 }
 
 // idleTestBody returns a body that differs from one request to the next in
-// both length and content, and is at times larger than the read buffer.
+// both length and content, and is sometimes larger than the read buffer.
 func idleTestBody(conn, request int) []byte {
 	return bytes.Repeat([]byte{byte('a' + (conn+request)%26)}, (conn*977+request*4099)%10000)
 }
@@ -163,8 +163,8 @@ func TestServerIdleWaitKeepAlive(t *testing.T) {
 	for _, network := range []string{"tcp4", "unix"} {
 		for _, reduceMemoryUsage := range []bool{false, true} {
 			for _, maxConnsPerIP := range []int{0, 8} {
-				// A server with few connections lets each keep its buffers
-				// unless it is told to reduce its memory usage.
+				// A server with few connections lets each one keep its
+				// buffers, unless ReduceMemoryUsage is set.
 				for _, manyConns := range []bool{false, true} {
 					name := fmt.Sprintf("%s/ReduceMemoryUsage=%v/MaxConnsPerIP=%d/ManyConns=%v",
 						network, reduceMemoryUsage, maxConnsPerIP, manyConns)
@@ -205,8 +205,8 @@ func testServerIdleWaitKeepAlive(t *testing.T, network string, reduceMemoryUsage
 	var first seen
 	for i := range 6 {
 		if i > 0 {
-			// The server waits for every request but the first with
-			// nothing left to read.
+			// Pause so that the server finds nothing to read and has
+			// to wait for this request.
 			time.Sleep(idleTestPause)
 		}
 		idleTestRoundTrip(t, c, br, "/request/"+strconv.Itoa(i), idleTestBody(1, i))
@@ -218,8 +218,8 @@ func testServerIdleWaitKeepAlive(t *testing.T, network string, reduceMemoryUsage
 				t.Fatalf("unexpected connection time %v. Expecting one since %v", first.connTime, start)
 			}
 		}
-		// The request may be served with another RequestCtx than the one
-		// before it, and it must still know its connection.
+		// The request may be served with a different RequestCtx than the
+		// previous one, and it must still report the right connection.
 		if !got.connTime.Equal(first.connTime) {
 			t.Fatalf("unexpected connection time %v in request %d. Expecting %v", got.connTime, i, first.connTime)
 		}
@@ -232,8 +232,9 @@ func testServerIdleWaitKeepAlive(t *testing.T, network string, reduceMemoryUsage
 	}
 }
 
-// Connections that take turns at waiting and at being served exchange their
-// buffers and contexts, and none of them may see another one's request.
+// Connections that alternate between waiting and being served swap buffers
+// and contexts with each other. None of them may see another connection's
+// request.
 func TestServerIdleWaitConcurrentConnections(t *testing.T) {
 	t.Parallel()
 
@@ -307,7 +308,7 @@ func TestServerIdleWaitPipelinedAndPartialRequests(t *testing.T) {
 	c := dialIdleTest(t, addr)
 	br := bufio.NewReader(c)
 
-	// A request of which only the first byte arrives at first.
+	// Send only the first byte of a request, then the rest after a pause.
 	req := idleTestRequest("/first-byte", []byte("body"))
 	if _, err := c.Write(req[:1]); err != nil {
 		t.Fatal(err)
@@ -319,9 +320,9 @@ func TestServerIdleWaitPipelinedAndPartialRequests(t *testing.T) {
 	idleTestVerifyEcho(t, br, "/first-byte", []byte("body"))
 	time.Sleep(idleTestPause)
 
-	// Three requests at once, and the start of a fourth: not all of its
-	// header, with which the server would wait for the body before it
-	// sends the responses it has.
+	// Send three requests at once, followed by the start of a fourth. The
+	// fourth stops inside its header: given a complete header, the server
+	// would wait for the body before sending the responses it already has.
 	batch := make([]byte, 0, 512)
 	for i := range 3 {
 		batch = append(batch, idleTestRequest("/pipelined/"+strconv.Itoa(i), []byte("abc"))...)
@@ -341,7 +342,7 @@ func TestServerIdleWaitPipelinedAndPartialRequests(t *testing.T) {
 	}
 	idleTestVerifyEcho(t, br, "/pipelined/last", idleTestBody(3, 3))
 
-	// And the connection still serves a request after that.
+	// The connection still serves a request after that.
 	time.Sleep(idleTestPause)
 	idleTestRoundTrip(t, c, br, "/after", nil)
 }
@@ -400,8 +401,8 @@ func TestServerIdleWaitHijack(t *testing.T) {
 					}
 					ctx.Hijack(func(c net.Conn) {
 						// The first five bytes came with the request
-						// and are in the server's read buffer, the
-						// next five are still to arrive.
+						// and are in the server's read buffer. The
+						// next five have yet to arrive.
 						buf := make([]byte, 10)
 						if _, err := io.ReadFull(c, buf); err != nil {
 							return
@@ -459,7 +460,7 @@ func TestServerIdleWaitIdleTimeout(t *testing.T) {
 	time.Sleep(idleTestPause)
 	idleTestRoundTrip(t, c, br, "/second", nil)
 
-	// The server then closes the connection without a word.
+	// After that the server closes the connection without sending anything.
 	if err := c.SetReadDeadline(time.Now().Add(testTimeout(5 * time.Second))); err != nil {
 		t.Fatal(err)
 	}
@@ -475,9 +476,9 @@ func TestServerIdleWaitIdleTimeout(t *testing.T) {
 	}
 }
 
-// A connection that never sends its first request is answered with the
-// error the read of it failed with, which says that it is a read that timed
-// out.
+// A connection that never sends its first request gets an error response.
+// ErrorHandler receives the error the read failed with, which identifies
+// itself as a read that timed out.
 func TestServerIdleWaitReadTimeoutBeforeFirstRequest(t *testing.T) {
 	t.Parallel()
 
@@ -596,9 +597,10 @@ func TestServerIdleWaitShutdown(t *testing.T) {
 	idleTestRoundTrip(t, c, br, "/only", nil)
 	time.Sleep(idleTestPause)
 
-	// The connection waits for its next request, so Shutdown closes it
-	// instead of waiting for it. It does wait for every connection the
-	// server counts as open, so the ones it only pretends to have go first.
+	// The connection is waiting for its next request, so Shutdown closes
+	// it instead of waiting for it. Shutdown does wait for every connection
+	// the server counts as open, so take the pretended ones off the count
+	// first.
 	undoManyConns()
 	shutdownDone := make(chan error, 1)
 	go func() { shutdownDone <- s.Shutdown() }()
@@ -623,9 +625,9 @@ func TestServerIdleWaitShutdown(t *testing.T) {
 	}
 }
 
-// idleTestCountingConn has a Read of its own, as a connection has that
-// decodes or meters what it reads. Embedding *net.TCPConn gives it every
-// other method of one, SyscallConn included.
+// idleTestCountingConn defines its own Read, like a connection that decodes
+// or meters what it reads. Embedding *net.TCPConn gives it every other
+// method of a TCP connection, including SyscallConn.
 type idleTestCountingConn struct {
 	*net.TCPConn
 
@@ -652,8 +654,9 @@ func (ln *idleTestCountingListener) Accept() (net.Conn, error) {
 	return &idleTestCountingConn{TCPConn: c.(*net.TCPConn), read: ln.read}, nil //nolint:forcetypeassert
 }
 
-// The server reads a connection that isn't one of package net's own through
-// its Read method only, even if it could reach the descriptor under it.
+// The server reads a connection that isn't one of package net's own types
+// only through its Read method, even if it could reach the descriptor
+// underneath.
 func TestServerIdleWaitKeepsToReadOfWrappedConnection(t *testing.T) {
 	t.Parallel()
 
@@ -688,8 +691,8 @@ func idleTestWaitsWithoutBuffers(t *testing.T) bool {
 	return newIdleWaiter(&Server{}, server) != nil
 }
 
-// idleTestConnPair returns both ends of a connection of the given network,
-// as a server and a client have them.
+// idleTestConnPair returns the server end and the client end of a new
+// connection on the given network.
 func idleTestConnPair(t *testing.T, network string) (server, client net.Conn) {
 	t.Helper()
 
@@ -704,10 +707,10 @@ func idleTestConnPair(t *testing.T, network string) (server, client net.Conn) {
 	return server, client
 }
 
-// idleTestHeapInUse returns the size of the heap after the pools have let go
-// of what nothing else holds.
+// idleTestHeapInUse returns the size of the heap once the pools have dropped
+// everything that nothing else references.
 func idleTestHeapInUse() uint64 {
-	// A pool hands what it holds to the garbage collector over two cycles.
+	// A sync.Pool drops its contents over two garbage collection cycles.
 	for range 3 {
 		runtime.GC()
 	}
@@ -726,9 +729,9 @@ func TestServerIdleConnectionsHoldNoBuffers(t *testing.T) {
 }
 
 func testServerIdleConnectionsHoldNoBuffers(t *testing.T, reduceMemoryUsage bool) {
-	// As many connections as it takes for a server to give the buffers of
-	// the waiting ones back, and buffers of a size that makes them stand
-	// out in the heap: a server that kept them would hold conns times both.
+	// Open enough connections for the server to release the buffers of the
+	// idle ones, and use buffers large enough to stand out in the heap: a
+	// server that kept them would hold conns times both.
 	const (
 		conns      = idleReleaseMinConns + 8
 		bufferSize = 256 << 10
@@ -758,14 +761,14 @@ func testServerIdleConnectionsHoldNoBuffers(t *testing.T, reduceMemoryUsage bool
 	}
 	for i, c := range cs {
 		br := bufio.NewReader(c)
-		// Twice, so that the connection has been through both the wait
-		// for its first request and the one for a later request.
+		// Two round trips, so that the connection has been through both
+		// the wait for its first request and the wait for a later one.
 		idleTestRoundTrip(t, c, br, "/conn/"+strconv.Itoa(i), []byte("first"))
 		idleTestRoundTrip(t, c, br, "/conn/"+strconv.Itoa(i), []byte("second"))
 	}
 
-	// All of the connections wait for their next request now, or are
-	// about to. Give the last ones the time to get there.
+	// All the connections are now waiting for their next request, or are
+	// about to. Give the last ones time to get there.
 	limit := uint64(conns * bufferSize / 4)
 	deadline = time.Now().Add(testTimeout(5 * time.Second))
 	var held uint64
@@ -784,7 +787,7 @@ func testServerIdleConnectionsHoldNoBuffers(t *testing.T, reduceMemoryUsage bool
 			conns, held, held/conns, bufferSize)
 	}
 
-	// And they are all still served.
+	// All of them must still be served.
 	for i, c := range cs {
 		idleTestRoundTrip(t, c, bufio.NewReader(c), "/again/"+strconv.Itoa(i), []byte("third"))
 	}

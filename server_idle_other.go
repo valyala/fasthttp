@@ -7,12 +7,12 @@ import (
 	"net"
 )
 
-// idleWaiter waits for a request without holding the buffers of its
-// connection where the connection's descriptor can be read without
-// blocking, which it can't be here. See server_idle_unix.go.
+// idleWaiter waits for a request without holding its connection's buffers.
+// That takes a non-blocking read of the connection's descriptor, which is
+// not available here. See server_idle_unix.go.
 type idleWaiter struct{}
 
-// newIdleWaiter returns nil: no connection can be waited for that way here.
+// newIdleWaiter always returns nil here: no connection supports idleWaiter.
 func newIdleWaiter(*Server, net.Conn) *idleWaiter { return nil }
 
 func (*idleWaiter) wait(
