@@ -33,7 +33,7 @@ func TestNewIdleWaiterConnections(t *testing.T) {
 		t.Fatal("expecting a TCP connection counted for MaxConnsPerIP to be waited for without buffers")
 	}
 
-	// A read of zero bytes isn't the end of a datagram socket.
+	// A zero-byte read doesn't mean end of file on a datagram socket.
 	unixgram, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: idleTestSocketPath(t), Net: "unixgram"})
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +60,8 @@ func TestNewIdleWaiterConnections(t *testing.T) {
 }
 
 // idleWaiterTest holds what a test of idleWaiter.wait needs: both ends of a
-// connection and what a server holds for the one it serves.
+// connection, and the ctx, reader and writer a server holds for the end it
+// serves.
 type idleWaiterTest struct {
 	s      *Server
 	w      *idleWaiter
@@ -124,7 +125,7 @@ func TestIdleWaiterDataAlreadyThere(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	// Nothing was waited for, so nothing was given back either.
+	// wait didn't have to wait, so it must not have released anything.
 	if ctx != it.ctx || br != it.br || bw != it.bw {
 		t.Fatal("unexpected release of what the connection holds while its request was already there")
 	}
@@ -133,7 +134,7 @@ func TestIdleWaiterDataAlreadyThere(t *testing.T) {
 		t.Fatalf("unexpected buffered data %q, error %v", b, err)
 	}
 
-	// What follows is read from the connection as usual.
+	// The rest of the request is read from the connection as usual.
 	if _, err := it.client.Write([]byte("Host: example.com\r\n\r\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +147,7 @@ func TestIdleWaiterDataAlreadyThere(t *testing.T) {
 	}
 }
 
-// A request that is in the reader already isn't waited for, and stays there.
+// A request that is already in the reader isn't waited for, and stays there.
 func TestIdleWaiterDataAlreadyBuffered(t *testing.T) {
 	t.Parallel()
 
@@ -177,7 +178,7 @@ func TestIdleWaiterDataArrivesLater(t *testing.T) {
 		it := newIdleWaiterTest(t)
 		br, bw := it.br, it.bw
 		if !withBuffers {
-			// As on a connection that has not been read from yet.
+			// Like a connection that hasn't been read from yet.
 			releaseReader(it.s, br)
 			releaseWriter(it.s, bw)
 			br, bw = nil, nil
@@ -211,8 +212,8 @@ func TestIdleWaiterDeadline(t *testing.T) {
 	t.Parallel()
 
 	it := newIdleWaiterTest(t)
-	// A response the server holds back is kept: it is not the waiter's to
-	// drop or to send.
+	// A writer that still holds a response is kept as it is: the waiter may
+	// neither drop the response nor send it.
 	if _, err := it.bw.WriteString("pending"); err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +306,7 @@ func TestIdleWaiterClientResets(t *testing.T) {
 	for _, whileWaiting := range []bool{false, true} {
 		it := newIdleWaiterTest(t)
 		reset := func() {
-			// Closing with unread data and no linger time sends a reset.
+			// Closing with a linger time of zero sends a reset.
 			it.client.(*net.TCPConn).SetLinger(0) //nolint:errcheck,forcetypeassert
 			it.client.Close()
 		}
@@ -323,7 +324,7 @@ func TestIdleWaiterClientResets(t *testing.T) {
 		if !errors.As(err, &opErr) || opErr.Op != "read" || !errors.Is(err, syscall.ECONNRESET) {
 			t.Fatalf("unexpected error %T %v. Expecting a read that failed with ECONNRESET", err, err)
 		}
-		// As Read on the connection reports it.
+		// The same fields that Read on the connection reports.
 		if opErr.Net != "tcp" || opErr.Source == nil || opErr.Addr == nil {
 			t.Fatalf("unexpected error %#v. Expecting the network and both addresses of the connection", opErr)
 		}
@@ -354,9 +355,9 @@ func TestIdleWaiterConnectionClosedWhileWaiting(t *testing.T) {
 	}
 }
 
-// A reader that reads the connection itself, as one does that the server
-// reset to it, is not read through the connection's Read while the waiter
-// holds the descriptor.
+// A reader may read the connection directly, as it does after the server
+// resets it to the connection. wait must not go through the connection's
+// Read with such a reader while the waiter holds the descriptor.
 func TestIdleWaiterTakesOverReader(t *testing.T) {
 	t.Parallel()
 
@@ -395,7 +396,8 @@ func TestIdleWaiterNoAllocations(t *testing.T) {
 	request := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	ctx, br, bw := it.ctx, it.br, it.bw
 
-	// One goroutine does all the waiting, so that starting one isn't counted.
+	// One goroutine does all the waiting, so that starting goroutines isn't
+	// counted.
 	start := make(chan struct{})
 	waited := make(chan error)
 	defer close(start)
@@ -408,8 +410,8 @@ func TestIdleWaiterNoAllocations(t *testing.T) {
 	}()
 
 	round := func() {
-		// Let the wait find nothing to read and give the buffers back
-		// before the request is sent.
+		// Let the wait find nothing to read and release the buffers before
+		// the request is sent.
 		start <- struct{}{}
 		runtime.Gosched()
 		if _, err := it.client.Write(request); err != nil {

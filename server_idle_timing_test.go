@@ -9,9 +9,9 @@ import (
 	"testing"
 )
 
-// benchmarkServerTCPKeepAlive measures a request and its response on
-// keep-alive connections over loopback TCP, where every request is waited
-// for: a client sends its next request only once it has the response.
+// benchmarkServerTCPKeepAlive measures request/response round trips on
+// keep-alive connections over loopback TCP. A client sends its next request
+// only after it has the response, so the server waits for every request.
 func benchmarkServerTCPKeepAlive(b *testing.B, conns int) {
 	const request = "GET /api/v1/items?page=2&limit=50 HTTP/1.1\r\n" +
 		"Host: api.example.com\r\n" +
