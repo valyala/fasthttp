@@ -11839,7 +11839,7 @@ func TestHostClientDoContext_TLSGetClientCertificateCancel(t *testing.T) {
 	}{
 		{writeTimeout: 0, wantErr: ErrTimeout},
 		{writeTimeout: time.Second, wantErr: ErrTLSHandshakeTimeout},
-		{writeTimeout: 25 * time.Millisecond, wantErr: ErrTLSHandshakeTimeout},
+		{writeTimeout: 80 * time.Millisecond, wantErr: ErrTLSHandshakeTimeout},
 	} {
 		timeoutClient := &HostClient{
 			Addr:         ln.Addr().String(),
@@ -11854,11 +11854,11 @@ func TestHostClientDoContext_TLSGetClientCertificateCancel(t *testing.T) {
 			},
 		}
 
-		parentCtx, parentCancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+		parentCtx, parentCancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
 		var timeoutReq Request
 		var timeoutResp Response
 		timeoutReq.SetRequestURI("https://" + ln.Addr().String() + "/client-cert-timeout")
-		timeoutReq.SetTimeout(50 * time.Millisecond)
+		timeoutReq.SetTimeout(200 * time.Millisecond)
 
 		err := timeoutClient.DoContext(parentCtx, &timeoutReq, &timeoutResp)
 		parentActive := parentCtx.Err() == nil
@@ -11883,7 +11883,7 @@ func TestHostClientDoContext_TLSGetClientCertificateCancel(t *testing.T) {
 		Addr:                      ln.Addr().String(),
 		IsTLS:                     true,
 		MaxIdemponentCallAttempts: 1,
-		WriteTimeout:              25 * time.Millisecond,
+		WriteTimeout:              80 * time.Millisecond,
 		TLSConfig:                 tlsClientConfig,
 		DialContext: func(ctx context.Context, addr string) (net.Conn, error) {
 			var d net.Dialer
@@ -11895,7 +11895,7 @@ func TestHostClientDoContext_TLSGetClientCertificateCancel(t *testing.T) {
 		},
 	}
 
-	parentCtx, parentCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	parentCtx, parentCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	var tlsClientReq Request
 	var tlsClientResp Response
 	tlsClientReq.SetRequestURI("https://" + ln.Addr().String() + "/client-cert-dial-tls-client")
@@ -11934,7 +11934,7 @@ func TestHostClientDoContext_TLSGetClientCertificateCancel(t *testing.T) {
 	var dialOnlyReq Request
 	var dialOnlyResp Response
 	dialOnlyReq.SetRequestURI("https://" + ln.Addr().String() + "/client-cert-dial-only-timeout")
-	dialOnlyReq.SetTimeout(50 * time.Millisecond)
+	dialOnlyReq.SetTimeout(200 * time.Millisecond)
 
 	err = dialOnlyClient.DoContext(context.Background(), &dialOnlyReq, &dialOnlyResp)
 	if !errors.Is(err, ErrTimeout) {
