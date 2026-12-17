@@ -789,8 +789,7 @@ func caseInsensitiveCompare(a, b []byte) bool {
 }
 
 // equalFoldSameLen reports whether a and b, which are as long as each other,
-// are equal ignoring ASCII case, eight bytes at a time. Adapted from
-// EqualFold of github.com/gofiber/utils.
+// are equal ignoring ASCII case, eight bytes at a time.
 func equalFoldSameLen(a, b []byte) bool {
 	n := len(a)
 	b = b[:n]
