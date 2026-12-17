@@ -111,3 +111,14 @@ func canonicalHeaderKeyWord(w, after uint64) uint64 {
 	hyphen := ^((x | highBits) - lowBits | x) & highBits
 	return w ^ (letter&^(w<<2^(hyphen<<8|after)))>>2
 }
+
+// controlLanes returns a word with bit 7 set in exactly the lanes of w that
+// hold an ASCII control character: below 0x20, or 0x7f (DEL). With the high
+// bits cleared, adding 0x80-0x20 sets a lane's high bit exactly when the lane
+// is at least 0x20, and adding one exactly when it is 0x7f; lanes of 0x80 and
+// above are left out. Adapted from IndexControl.
+func controlLanes(w uint64) uint64 {
+	const notBelowSpace = (0x80 - 0x20) * lowBits
+	b := w &^ highBits
+	return (^(b + notBelowSpace) | (b + lowBits)) &^ w & highBits
+}
