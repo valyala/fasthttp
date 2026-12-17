@@ -157,6 +157,34 @@ func TestRequestCopyTo(t *testing.T) {
 	testRequestCopyTo(t, &req)
 }
 
+// A request with special headers disabled is written from its fields alone,
+// and so is its copy: nothing is added for Host, Content-Type and
+// Content-Length next to the fields that are set.
+func TestRequestCopyToDisableSpecialHeader(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	req.Header.DisableSpecialHeader()
+	req.Header.SetMethod(MethodPost)
+	req.SetRequestURI("http://example.com/path")
+	req.Header.Set(HeaderHost, "origin.example")
+	req.Header.Set(HeaderContentType, "text/plain")
+	req.Header.Set(HeaderContentLength, "2")
+	req.SetBodyString("hi")
+
+	var dst Request
+	req.CopyTo(&dst)
+	if got, want := dst.String(), req.String(); got != want {
+		t.Fatalf("the copy is written as %q, want %q", got, want)
+	}
+	if got, want := dst.Header.Host(), req.Header.Host(); !bytes.Equal(got, want) {
+		t.Fatalf("the copy has the host %q, want %q", got, want)
+	}
+	if !dst.Header.EnableSpecialHeader() {
+		t.Fatal("RequestHeader.CopyTo must copy the DisableSpecialHeader setting")
+	}
+}
+
 func TestRequestCopyToMultipartForm(t *testing.T) {
 	t.Parallel()
 
@@ -1425,6 +1453,39 @@ func TestRequestHostFromHeader(t *testing.T) {
 	h := req.Host()
 	if string(h) != hExpected {
 		t.Fatalf("unexpected host set: %q. Expecting %q", h, hExpected)
+	}
+}
+
+func TestRequestWriteHostWithoutIPv6Zone(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ uri, host, uriHost string }{
+		{"http://[fe80::1%25en0]/foo", "[fe80::1]", "[fe80::1%en0]"},
+		{"http://[fe80::1%25en0]:8080/foo", "[fe80::1]:8080", "[fe80::1%en0]:8080"},
+		{"http://[fe80::1%25%5Den0]:8080/foo", "[fe80::1]:8080", "[fe80::1%]en0]:8080"},
+		{"http://[2001:db8::1]:8080/foo", "[2001:db8::1]:8080", "[2001:db8::1]:8080"},
+		{"http://example.com/foo", "example.com", "example.com"},
+	} {
+		var req Request
+		req.SetRequestURI(tc.uri)
+		s := req.String()
+		if !strings.Contains(s, "\r\nHost: "+tc.host+"\r\n") {
+			t.Fatalf("unexpected request for %q. Expecting Host %q:\n%s", tc.uri, tc.host, s)
+		}
+		// The zone stays in the uri and in the header, only the written
+		// Host line leaves it out.
+		if got := string(req.URI().Host()); got != tc.uriHost {
+			t.Fatalf("unexpected uri host %q for %q. Expecting %q", got, tc.uri, tc.uriHost)
+		}
+		if got := string(req.Header.Host()); got != tc.uriHost {
+			t.Fatalf("unexpected Host header %q for %q. Expecting %q", got, tc.uri, tc.uriHost)
+		}
+	}
+
+	var h RequestHeader
+	h.SetHost("[fe80::1%en0]:8080")
+	if s := h.String(); !strings.Contains(s, "\r\nHost: [fe80::1]:8080\r\n") {
+		t.Fatalf("unexpected header for SetHost with a zone:\n%s", s)
 	}
 }
 
@@ -3214,6 +3275,72 @@ func TestRequestWriteURLAuthKeepsAuthorization(t *testing.T) {
 	}
 }
 
+// With header name normalization disabled an Authorization field keeps the
+// case its caller gave it, and is the request's Authorization all the same:
+// the URL's credentials don't add a second field next to it.
+func TestRequestWriteURLAuthWithoutNormalizing(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		fields [][2]string
+		want   []string
+	}{
+		{"a field of another case", [][2]string{{"authorization", "Bearer token"}}, []string{"authorization: Bearer token"}},
+		{"an empty field of another case", [][2]string{{"authorization", ""}}, []string{"authorization: Basic dXNlcjpwYXNz"}},
+		{
+			"an empty field, then one of another case",
+			[][2]string{{"AUTHORIZATION", ""}, {"authorization", "Bearer token"}},
+			[]string{"AUTHORIZATION: Basic dXNlcjpwYXNz"},
+		},
+		{
+			"a field, then one of another case",
+			[][2]string{{"authorization", "Bearer one"}, {"AUTHORIZATION", "Bearer two"}},
+			[]string{"authorization: Bearer one", "AUTHORIZATION: Bearer two"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req Request
+			req.Header.DisableNormalizing()
+			req.SetRequestURI("http://user:pass@example.com/foo")
+			for _, field := range tc.fields {
+				req.Header.Add(field[0], field[1])
+			}
+			// The credentials are in the header for the write alone: it has
+			// the caller's fields again afterwards, and is written the same
+			// a second time.
+			for range 2 {
+				var w bytes.Buffer
+				bw := bufio.NewWriter(&w)
+				if err := req.Write(bw); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if err := bw.Flush(); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				var got []string
+				for line := range strings.SplitSeq(w.String(), "\r\n") {
+					if name, _, ok := strings.Cut(line, ":"); ok && strings.EqualFold(name, HeaderAuthorization) {
+						got = append(got, line)
+					}
+				}
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Fatalf("the request was written with %q, want %q", got, tc.want)
+				}
+				var kept [][2]string
+				for name, value := range req.Header.All() {
+					if strings.EqualFold(string(name), HeaderAuthorization) {
+						kept = append(kept, [2]string{string(name), string(value)})
+					}
+				}
+				if !reflect.DeepEqual(kept, tc.fields) {
+					t.Fatalf("the header has %q after the write, want %q", kept, tc.fields)
+				}
+			}
+		})
+	}
+}
+
 func TestRequestWriteConnectTargetAfterURIAccess(t *testing.T) {
 	t.Parallel()
 
@@ -3249,6 +3376,92 @@ func TestRequestWriteConnectTargetAfterURIAccess(t *testing.T) {
 				t.Fatalf("unexpected request line %q. Expecting %q", firstLine, want)
 			}
 		})
+	}
+}
+
+func TestRequestWriteOptionsAsteriskMatchesNetHTTP(t *testing.T) {
+	t.Parallel()
+
+	for _, target := range []string{"*", "/", "/foo?bar=baz"} {
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+
+			s := "OPTIONS " + target + " HTTP/1.1\r\nHost: example.com\r\n\r\n"
+
+			hreq, err := http.ReadRequest(bufio.NewReader(strings.NewReader(s)))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var hw bytes.Buffer
+			if err := hreq.Write(&hw); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			want, _, _ := strings.Cut(hw.String(), "\r\n")
+
+			var req Request
+			if err := req.Read(bufio.NewReader(strings.NewReader(s))); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			// Accessing the URI makes RequestURI and Write rebuild the
+			// target from the parsed URI, as a proxy calling ctx.Path()
+			// before forwarding the request does.
+			// Write goes first, since RequestURI stores the rebuilt target
+			// in the header and Write would then just send it.
+			req.URI()
+			var w bytes.Buffer
+			bw := bufio.NewWriter(&w)
+			if err := req.Write(bw); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if err := bw.Flush(); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got, _, _ := strings.Cut(w.String(), "\r\n"); got != want {
+				t.Fatalf("unexpected request line %q. net/http writes %q", got, want)
+			}
+
+			if got := string(req.RequestURI()); got != hreq.RequestURI {
+				t.Fatalf("unexpected request uri %q. net/http has %q", got, hreq.RequestURI)
+			}
+		})
+	}
+}
+
+func TestRequestWriteOptionsAsteriskWithQuery(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	s := "OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n"
+	if err := req.Read(bufio.NewReader(strings.NewReader(s))); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// "*?x=1" isn't a valid request target, so once a query is added the
+	// path goes through normalization like any other.
+	req.URI().QueryArgs().Set("x", "1")
+	var w bytes.Buffer
+	bw := bufio.NewWriter(&w)
+	if err := req.Write(bw); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	firstLine, _, _ := strings.Cut(w.String(), "\r\n")
+	if want := "OPTIONS /%2A?x=1 HTTP/1.1"; firstLine != want {
+		t.Fatalf("unexpected request line %q. Expecting %q", firstLine, want)
+	}
+	if got, want := string(req.RequestURI()), "/%2A?x=1"; got != want {
+		t.Fatalf("unexpected request uri %q. Expecting %q", got, want)
+	}
+
+	if _, err := http.ReadRequest(bufio.NewReader(strings.NewReader(w.String()))); err != nil {
+		t.Fatalf("net/http can't read the written request: %v", err)
+	}
+	var req1 Request
+	if err := req1.Read(bufio.NewReader(strings.NewReader(w.String()))); err != nil {
+		t.Fatalf("can't read the written request: %v", err)
 	}
 }
 
@@ -4388,6 +4601,159 @@ func TestRequestRawBodyReset(t *testing.T) {
 	r.ResetBody()
 
 	testBodyWriteTo(t, &r, "", true)
+}
+
+// A body set with SetBodyRaw is the body that AppendBody and its relatives
+// add to and that SwapBody returns. The raw bytes themselves stay unchanged.
+func TestResponseRawBodyAppend(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		append func(resp *Response)
+	}{
+		{"AppendBody", func(resp *Response) { resp.AppendBody([]byte("+more")) }},
+		{"AppendBodyString", func(resp *Response) { resp.AppendBodyString("+more") }},
+		{"BodyWriter", func(resp *Response) { resp.BodyWriter().Write([]byte("+more")) }}, //nolint:errcheck
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw := []byte("raw-----")
+			var resp Response
+			resp.SetBodyRaw(raw[:3])
+			tc.append(&resp)
+
+			testBodyWriteTo(t, &resp, "raw+more", true)
+			if string(raw) != "raw-----" {
+				t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw-----")
+			}
+		})
+	}
+}
+
+func TestRequestRawBodyAppend(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		append func(req *Request)
+	}{
+		{"AppendBody", func(req *Request) { req.AppendBody([]byte("+more")) }},
+		{"AppendBodyString", func(req *Request) { req.AppendBodyString("+more") }},
+		{"BodyWriter", func(req *Request) { req.BodyWriter().Write([]byte("+more")) }}, //nolint:errcheck
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw := []byte("raw-----")
+			var req Request
+			req.SetBodyRaw(raw[:3])
+			tc.append(&req)
+
+			testBodyWriteTo(t, &req, "raw+more", true)
+			if string(raw) != "raw-----" {
+				t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw-----")
+			}
+		})
+	}
+}
+
+func TestResponseRawBodySwap(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte("raw")
+	var resp Response
+	resp.SetBodyRaw(raw)
+
+	old := resp.SwapBody([]byte("new"))
+	if string(old) != "raw" {
+		t.Fatalf("unexpected body returned: %q. Expecting %q", old, "raw")
+	}
+	testBodyWriteTo(t, &resp, "new", true)
+
+	// The caller owns the returned body, the raw one must not be changed.
+	old[0] = 'R'
+	if string(raw) != "raw" {
+		t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw")
+	}
+}
+
+func TestRequestRawBodySwap(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte("raw")
+	var req Request
+	req.SetBodyRaw(raw)
+
+	old := req.SwapBody([]byte("new"))
+	if string(old) != "raw" {
+		t.Fatalf("unexpected body returned: %q. Expecting %q", old, "raw")
+	}
+	testBodyWriteTo(t, &req, "new", true)
+
+	// The caller owns the returned body, the raw one must not be changed.
+	old[0] = 'R'
+	if string(raw) != "raw" {
+		t.Fatalf("unexpected raw body %q. Expecting %q", raw, "raw")
+	}
+}
+
+func BenchmarkRawBodyAppend(b *testing.B) {
+	raw := make([]byte, 1<<20)
+	suffix := []byte("!")
+
+	b.Run("Response/AppendBody", func(b *testing.B) {
+		var resp Response
+		resp.KeepBodyBuffer = true
+		resp.body = &bytebufferpool.ByteBuffer{}
+
+		b.ReportAllocs()
+		for b.Loop() {
+			resp.body.B = nil
+			resp.SetBodyRaw(raw)
+			resp.AppendBody(suffix)
+		}
+	})
+
+	b.Run("Response/AppendBodyString", func(b *testing.B) {
+		var resp Response
+		resp.KeepBodyBuffer = true
+		resp.body = &bytebufferpool.ByteBuffer{}
+
+		b.ReportAllocs()
+		for b.Loop() {
+			resp.body.B = nil
+			resp.SetBodyRaw(raw)
+			resp.AppendBodyString("!")
+		}
+	})
+
+	b.Run("Request/AppendBody", func(b *testing.B) {
+		var req Request
+		req.KeepBodyBuffer = true
+		req.body = &bytebufferpool.ByteBuffer{}
+
+		b.ReportAllocs()
+		for b.Loop() {
+			req.body.B = nil
+			req.SetBodyRaw(raw)
+			req.AppendBody(suffix)
+		}
+	})
+
+	b.Run("Request/AppendBodyString", func(b *testing.B) {
+		var req Request
+		req.KeepBodyBuffer = true
+		req.body = &bytebufferpool.ByteBuffer{}
+
+		b.ReportAllocs()
+		for b.Loop() {
+			req.body.B = nil
+			req.SetBodyRaw(raw)
+			req.AppendBodyString("!")
+		}
+	})
 }
 
 func TestResponseKeepBodyBuffer(t *testing.T) {

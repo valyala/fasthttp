@@ -6516,6 +6516,59 @@ func TestRequestHeaderAllSkipsUserAgentInRawMode(t *testing.T) {
 	}
 }
 
+// With special headers disabled, Host, Content-Type, Content-Length,
+// User-Agent and Connection are ordinary fields, and what was stored for them
+// isn't written: All yields the fields AppendBytes writes, each once.
+func TestRequestHeaderAllRawSpecialHeadersOnce(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		fields [][2]string
+	}{
+		{name: "nothing but what is stored"},
+		{name: "fields next to what is stored", fields: [][2]string{
+			{HeaderHost, "example.com"},
+			{HeaderContentType, "text/plain"},
+			{HeaderContentLength, "5"},
+			{HeaderUserAgent, "field"},
+			{HeaderConnection, "keep-alive"},
+			{"X-Custom", "1"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var h RequestHeader
+			h.SetUserAgent("stored")
+			h.SetConnectionClose()
+			h.DisableSpecialHeader()
+			want := map[string]int{}
+			for _, f := range tc.fields {
+				h.Set(f[0], f[1])
+				want[f[0]+": "+f[1]]++
+			}
+			// The length SetContentLength stores isn't a field either.
+			h.SetContentLength(7)
+
+			written := map[string]int{}
+			for _, line := range strings.Split(strings.TrimSuffix(h.String(), "\r\n\r\n"), "\r\n")[1:] {
+				written[line]++
+			}
+			if !reflect.DeepEqual(written, want) {
+				t.Fatalf("the header is written with the fields %v, want the ones that were set: %v", written, want)
+			}
+			got := map[string]int{}
+			for key, value := range h.All() {
+				got[string(key)+": "+string(value)]++
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("All() yielded %v with special headers disabled, want the fields that are written: %v", got, want)
+			}
+		})
+	}
+}
+
 // An empty special-header trailer value survives un-announcing as an ordinary
 // header line, since the dedicated storage reads an empty value as absent.
 func TestUnannounceKeepsEmptySpecialTrailer(t *testing.T) {

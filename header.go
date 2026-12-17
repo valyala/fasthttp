@@ -1897,6 +1897,7 @@ func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 	dst.host = append(dst.host, h.host...)
 	dst.userAgent = append(dst.userAgent, h.userAgent...)
 	dst.userAgentSet = h.userAgentSet
+	dst.disableSpecialHeader = h.disableSpecialHeader
 	dst.cookiesCollected = h.cookiesCollected
 	dst.rawHeaders = append(dst.rawHeaders, h.rawHeaders...)
 }
@@ -2085,19 +2086,21 @@ func (h *RequestHeader) VisitAllCookie(f func(key, value []byte)) {
 // behavior and can cause panics.
 func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 	return func(yield func([]byte, []byte) bool) {
-		if host := h.Host(); len(host) > 0 && !yield(strHost, host) {
-			return
-		}
-		if len(h.contentLengthBytes) > 0 && !yield(strContentLength, h.contentLengthBytes) {
-			return
-		}
-
-		if contentType := h.ContentType(); len(contentType) > 0 && !yield(strContentType, contentType) {
-			return
-		}
-
-		if !h.disableSpecialHeader && len(h.userAgent) > 0 && !yield(strUserAgent, h.userAgent) {
-			return
+		// With special headers disabled these live in h.h, as AppendBytes
+		// writes them, and nothing is looked up for them here.
+		if !h.disableSpecialHeader {
+			if host := h.Host(); len(host) > 0 && !yield(strHost, host) {
+				return
+			}
+			if len(h.contentLengthBytes) > 0 && !yield(strContentLength, h.contentLengthBytes) {
+				return
+			}
+			if contentType := h.ContentType(); len(contentType) > 0 && !yield(strContentType, contentType) {
+				return
+			}
+			if len(h.userAgent) > 0 && !yield(strUserAgent, h.userAgent) {
+				return
+			}
 		}
 
 		if len(h.trailer) > 0 && !yield(strTrailer, appendTrailerBytes(nil, h.trailer, strCommaSpace)) {
@@ -2118,7 +2121,9 @@ func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 				return
 			}
 		}
-		if h.ConnectionClose() && !hasConnectionValue(h.h, strClose) && !yield(strConnection, strClose) {
+		// A Connection that isn't a field is written for no request
+		// whose special headers are disabled.
+		if !h.disableSpecialHeader && h.ConnectionClose() && !hasConnectionValue(h.h, strClose) && !yield(strConnection, strClose) {
 			return
 		}
 	}
@@ -3762,7 +3767,11 @@ func (h *RequestHeader) AppendBytes(dst []byte) []byte {
 
 	host := h.Host()
 	if len(host) > 0 && !h.disableSpecialHeader {
-		dst = appendHeaderLine(dst, strHost, host)
+		if host[0] == '[' {
+			dst = appendIPv6HostHeaderLine(dst, host)
+		} else {
+			dst = appendHeaderLine(dst, strHost, host)
+		}
 	}
 
 	contentType := h.ContentType()
@@ -3806,6 +3815,26 @@ func appendHeaderLine(dst, key, value []byte) []byte {
 	dst = append(dst, key...)
 	dst = append(dst, ':', ' ')
 	dst = append(dst, value...)
+	return append(dst, '\r', '\n')
+}
+
+// appendIPv6HostHeaderLine appends the Host header line for a host in
+// brackets, leaving out the zone of the IPv6 literal: "[fe80::1%en0]:8080"
+// is written as "[fe80::1]:8080". The zone names an interface of the sending
+// host and must not be sent (RFC 9844 section 6); net/http leaves it out too.
+// The header keeps it, so the request can still be sent again to the same
+// address.
+func appendIPv6HostHeaderLine(dst, host []byte) []byte {
+	// The zone may hold an escaped ']', so the closing bracket is the last one.
+	end := bytes.LastIndexByte(host, ']')
+	zi := bytes.IndexByte(host, '%')
+	if zi < 0 || zi > end {
+		return appendHeaderLine(dst, strHost, host)
+	}
+	dst = append(dst, strHost...)
+	dst = append(dst, ':', ' ')
+	dst = append(dst, host[:zi]...)
+	dst = append(dst, host[end:]...)
 	return append(dst, '\r', '\n')
 }
 
