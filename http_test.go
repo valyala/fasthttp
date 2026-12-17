@@ -7339,3 +7339,94 @@ func TestRequestBodyStreamWarning(t *testing.T) {
 		t.Fatalf("unexpected log message: got %q, want %q", out, expectedWarning)
 	}
 }
+
+func TestAppendBodyFixedSizeNoAllocOnEarlyError(t *testing.T) {
+	t.Parallel()
+
+	const largeContentLength = 10 << 20
+	boom := errors.New("stalled read")
+
+	cases := []struct {
+		name    string
+		reader  io.Reader
+		wantErr error
+	}{
+		{
+			name:    "eof_before_first_byte",
+			reader:  bytes.NewReader(nil),
+			wantErr: io.ErrUnexpectedEOF,
+		},
+		{
+			name:    "error_before_first_byte",
+			reader:  iotest.ErrReader(boom),
+			wantErr: boom,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			r := bufio.NewReader(tc.reader)
+			out, err := appendBodyFixedSize(r, nil, largeContentLength)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got err=%v, want %v", err, tc.wantErr)
+			}
+			if len(out) != 0 || cap(out) != 0 {
+				t.Fatalf("unexpected allocation on early error: len=%d cap=%d", len(out), cap(out))
+			}
+		})
+	}
+}
+
+func TestAppendBodyFixedSizeReads(t *testing.T) {
+	t.Parallel()
+
+	t.Run("zero_length", func(t *testing.T) {
+		t.Parallel()
+		dst := []byte("prefix:")
+		out, err := appendBodyFixedSize(bufio.NewReader(bytes.NewReader(nil)), dst, 0)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if string(out) != "prefix:" {
+			t.Fatalf("got %q, want %q", out, "prefix:")
+		}
+	})
+
+	t.Run("single_byte", func(t *testing.T) {
+		t.Parallel()
+		out, err := appendBodyFixedSize(bufio.NewReader(strings.NewReader("x")), nil, 1)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if string(out) != "x" {
+			t.Fatalf("got %q, want %q", out, "x")
+		}
+	})
+
+	t.Run("multi_chunk_with_prefix", func(t *testing.T) {
+		t.Parallel()
+		dst := []byte("head-")
+		r := bufio.NewReader(iotest.OneByteReader(strings.NewReader("hello world")))
+		out, err := appendBodyFixedSize(r, dst, len("hello world"))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if string(out) != "head-hello world" {
+			t.Fatalf("got %q, want %q", out, "head-hello world")
+		}
+	})
+
+	t.Run("partial_read_eof", func(t *testing.T) {
+		t.Parallel()
+		r := bufio.NewReader(iotest.OneByteReader(strings.NewReader("abc")))
+		out, err := appendBodyFixedSize(r, nil, 10)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("got err=%v, want %v", err, io.ErrUnexpectedEOF)
+		}
+		if string(out) != "abc" {
+			t.Fatalf("got %q, want %q", out, "abc")
+		}
+	})
+}

@@ -3803,8 +3803,18 @@ func readBodyIdentity(r *bufio.Reader, maxBodySize int, dst []byte) ([]byte, err
 }
 
 func appendBodyFixedSize(r *bufio.Reader, dst []byte, n int) ([]byte, error) {
-	if n == 0 {
+	if n <= 0 {
 		return dst, nil
+	}
+
+	// Gate buffer allocation on receiving the first byte so stalled/EOF
+	// clients with a large Content-Length do not pin large buffers.
+	b0, err := r.ReadByte()
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return dst, io.ErrUnexpectedEOF
+		}
+		return dst, err
 	}
 
 	offset := len(dst)
@@ -3815,6 +3825,11 @@ func appendBodyFixedSize(r *bufio.Reader, dst []byte, n int) ([]byte, error) {
 		dst = b
 	}
 	dst = dst[:dstLen]
+	dst[offset] = b0
+	offset++
+	if offset == dstLen {
+		return dst, nil
+	}
 
 	for {
 		nn, err := r.Read(dst[offset:])
