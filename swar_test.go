@@ -477,3 +477,104 @@ func FuzzHeaderScannerMatchesReference(f *testing.F) {
 		checkHeaderScanner(t, data, request)
 	})
 }
+
+// caseInsensitiveCompareRef is the byte loop that caseInsensitiveCompare
+// replaced, kept as its reference.
+func caseInsensitiveCompareRef(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if toLowerTable[a[i]] != toLowerTable[b[i]] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestFoldEqualWords(t *testing.T) {
+	t.Parallel()
+
+	for _, fills := range [][2]byte{{'a', 'a'}, {'A', 'a'}, {'-', '-'}, {0xc1, 0xc1}} {
+		for _, pos := range []int{0, 3, 7} {
+			for c1 := range 256 {
+				for c2 := range 256 {
+					var x, y [8]byte
+					for i := range x {
+						x[i], y[i] = fills[0], fills[1]
+					}
+					x[pos], y[pos] = byte(c1), byte(c2)
+					exp := caseInsensitiveCompareRef(x[:], y[:])
+					if got := foldEqualWords(loadWord(x[:]), loadWord(y[:])); got != exp {
+						t.Fatalf("unexpected foldEqualWords(%q, %q): %v. Expecting %v", x[:], y[:], got, exp)
+					}
+				}
+			}
+		}
+	}
+}
+
+// swarFoldAlphabet weighs the bytes that differ from a letter or from each
+// other in the case bit alone.
+const swarFoldAlphabet = "aAzZ@`[{^~-0\x01\x7f\x80\xc1\xe1\xff"
+
+func TestCaseInsensitiveCompare(t *testing.T) {
+	t.Parallel()
+
+	rnd := rand.New(rand.NewPCG(7, 8))
+	for n := range 41 {
+		for range 3000 {
+			a := make([]byte, n)
+			for i := range a {
+				a[i] = swarFoldAlphabet[rnd.IntN(len(swarFoldAlphabet))]
+			}
+			b := bytes.Clone(a)
+			for range rnd.IntN(3) {
+				if n > 0 {
+					i := rnd.IntN(n)
+					switch rnd.IntN(3) {
+					case 0:
+						b[i] ^= 0x20
+					case 1:
+						b[i] = swarFoldAlphabet[rnd.IntN(len(swarFoldAlphabet))]
+					default:
+						b[i] = byte(rnd.IntN(256))
+					}
+				}
+			}
+			checkCaseInsensitiveCompare(t, a, b)
+		}
+	}
+}
+
+func checkCaseInsensitiveCompare(t *testing.T, a, b []byte) {
+	t.Helper()
+
+	if got, exp := caseInsensitiveCompare(a, b), caseInsensitiveCompareRef(a, b); got != exp {
+		t.Fatalf("unexpected caseInsensitiveCompare(%q, %q): %v. Expecting %v", a, b, got, exp)
+	}
+	for _, p := range [][]byte{b, b[:len(b)/2]} {
+		exp := len(a) >= len(p) && caseInsensitiveCompareRef(a[:len(p)], p)
+		if got := caseInsensitiveHasPrefix(a, p); got != exp {
+			t.Fatalf("unexpected caseInsensitiveHasPrefix(%q, %q): %v. Expecting %v", a, p, got, exp)
+		}
+	}
+}
+
+func FuzzCaseInsensitiveCompare(f *testing.F) {
+	f.Add([]byte("Content-Type"), []byte("content-type"))
+	f.Add([]byte("@[`{"), []byte("`{@["))
+	f.Add([]byte("\xc1\xe1"), []byte("\xe1\xc1"))
+	f.Fuzz(func(t *testing.T, a, b []byte) {
+		checkCaseInsensitiveCompare(t, a, b)
+		// Equal-length pairs are rare in random input: also compare a with
+		// a copy of itself that has some case bits flipped.
+		c := bytes.Clone(a)
+		for i := range c {
+			if i%3 == 0 {
+				c[i] ^= 0x20
+			}
+		}
+		checkCaseInsensitiveCompare(t, a, c)
+	})
+}
