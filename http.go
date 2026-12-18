@@ -1616,7 +1616,7 @@ func (req *Request) preReadMultipartForm(r *bufio.Reader, contentLength int) (re
 
 	req.multipartForm, err = readMultipartForm(r, req.multipartFormBoundary, contentLength, defaultMaxInMemoryFileSize)
 	if err != nil {
-		req.Reset()
+		req.resetFailedBody()
 	} else {
 		req.preParsedFormSize = contentLength
 	}
@@ -1714,11 +1714,7 @@ func readMultipartForm(r io.Reader, boundary string, size, maxInMemoryFileSize i
 // Reset clears request contents.
 func (req *Request) Reset() {
 	req.userValues.Reset() // it should be at the top, since some values might implement io.Closer interface
-	if !req.KeepBodyBuffer {
-		if bodyPoolSizeLimit := int(atomic.LoadInt64(&requestBodyPoolSizeLimit)); bodyPoolSizeLimit >= 0 && req.body != nil {
-			req.ReleaseBody(bodyPoolSizeLimit)
-		}
-	}
+	req.releaseBodyOverPoolLimit()
 	req.Header.Reset()
 	req.resetSkipHeader()
 	req.timeout = 0
@@ -1726,6 +1722,26 @@ func (req *Request) Reset() {
 	req.forceResponseBodyBuffering = false
 	req.UseHostHeader = false
 	req.DisableRedirectPathNormalizing = false
+}
+
+// releaseBodyOverPoolLimit drops a body buffer larger than the limit set by
+// SetBodySizePoolLimit, unless KeepBodyBuffer is set, so that resetting the
+// body doesn't keep it for reuse.
+func (req *Request) releaseBodyOverPoolLimit() {
+	if req.KeepBodyBuffer || req.body == nil {
+		return
+	}
+	if bodyPoolSizeLimit := int(atomic.LoadInt64(&requestBodyPoolSizeLimit)); bodyPoolSizeLimit >= 0 {
+		req.ReleaseBody(bodyPoolSizeLimit)
+	}
+}
+
+// resetFailedBody resets a body that failed to read. The header stays, so
+// that whoever handles the error, such as the server's ErrorHandler, sees
+// which request it was.
+func (req *Request) resetFailedBody() {
+	req.releaseBodyOverPoolLimit()
+	req.ResetBody()
 }
 
 func (req *Request) resetSkipHeader() {
@@ -1818,6 +1834,7 @@ func (resp *Response) resetSkipHeader() {
 //   - Or close the connection.
 //
 // io.EOF is returned if r is closed before reading the first header byte.
+// If the body fails to read, the header is kept.
 func (req *Request) Read(r *bufio.Reader) error {
 	return req.ReadLimitBody(r, 0)
 }
@@ -1848,6 +1865,7 @@ var ErrGetOnly = errors.New("fasthttp: non-get request received")
 //   - Or close the connection.
 //
 // io.EOF is returned if r is closed before reading the first header byte.
+// If the body fails to read, the header is kept.
 func (req *Request) ReadLimitBody(r *bufio.Reader, maxBodySize int) error {
 	req.resetSkipHeader()
 	if err := req.Header.Read(r); err != nil {
@@ -1964,6 +1982,8 @@ func (req *Request) ContinueReadBody(r *bufio.Reader, maxBodySize int, preParseM
 //
 // If maxBodySize > 0 and the body size exceeds maxBodySize,
 // then ErrBodyTooLarge is returned.
+//
+// If reading the body fails, the body is reset and the header is kept.
 func (req *Request) ReadBody(r *bufio.Reader, contentLength, maxBodySize int) (err error) {
 	bodyBuf := req.bodyBuffer()
 	bodyBuf.Reset()
@@ -1978,11 +1998,13 @@ func (req *Request) ReadBody(r *bufio.Reader, contentLength, maxBodySize int) (e
 		}
 	default:
 		bodyBuf.B, err = readBodyIdentity(r, maxBodySize, bodyBuf.B)
-		req.Header.SetContentLength(len(bodyBuf.B))
+		if err == nil {
+			req.Header.SetContentLength(len(bodyBuf.B))
+		}
 	}
 
 	if err != nil {
-		req.Reset()
+		req.resetFailedBody()
 		return err
 	}
 	return nil
@@ -2043,7 +2065,7 @@ func (req *Request) ContinueReadBodyStream(r *bufio.Reader, maxBodySize int, pre
 			req.bodyStream = acquireRequestStream(bodyBuf, r, &req.Header)
 			return nil
 		}
-		req.Reset()
+		req.resetFailedBody()
 		return err
 	}
 

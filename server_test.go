@@ -10640,6 +10640,81 @@ func TestServerErrorHandlerHeaderErrorKinds(t *testing.T) {
 	}
 }
 
+// A request whose body is cut short reaches the ErrorHandler with its request
+// line and header, so that the handler can tell which request failed.
+func TestServerErrorHandlerSeesRequestWhoseBodyFailed(t *testing.T) {
+	t.Parallel()
+
+	head := "POST /widgets HTTP/1.1\r\nHost: example.com\r\n"
+	tests := []struct {
+		name    string
+		raw     string
+		streams []bool
+	}{
+		{
+			name:    "content length",
+			raw:     head + "Content-Length: 10\r\n\r\nabc",
+			streams: []bool{false, true},
+		},
+		{
+			// With StreamRequestBody a chunked body is streamed to the Handler,
+			// which sees the failure when it reads the body.
+			name:    "chunked",
+			raw:     head + "Transfer-Encoding: chunked\r\n\r\n5\r\nab",
+			streams: []bool{false},
+		},
+		{
+			name: "multipart form",
+			raw: head + "Content-Type: multipart/form-data; boundary=foo\r\nContent-Length: 100\r\n\r\n" +
+				"--foo\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nb",
+			streams: []bool{false, true},
+		},
+		{
+			name:    "expect 100-continue",
+			raw:     head + "Expect: 100-continue\r\nContent-Length: 10\r\n\r\nabc",
+			streams: []bool{false, true},
+		},
+	}
+	for _, tt := range tests {
+		for _, stream := range tt.streams {
+			for _, reduceMemoryUsage := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/stream=%v/reduceMemoryUsage=%v", tt.name, stream, reduceMemoryUsage), func(t *testing.T) {
+					t.Parallel()
+
+					var method, uri, host string
+					var handlerErr error
+					s := &Server{
+						StreamRequestBody: stream,
+						ReduceMemoryUsage: reduceMemoryUsage,
+						Handler: func(ctx *RequestCtx) {
+							t.Errorf("unexpected request %s %s", ctx.Method(), ctx.RequestURI())
+						},
+						ErrorHandler: func(ctx *RequestCtx, err error) {
+							method = string(ctx.Method())
+							uri = string(ctx.RequestURI())
+							host = string(ctx.Host())
+							handlerErr = err
+							ctx.SetStatusCode(StatusBadRequest)
+						},
+					}
+
+					rw := &readWriter{}
+					rw.r.WriteString(tt.raw)
+					if err := s.ServeConn(rw); err == nil {
+						t.Fatal("expecting an error from ServeConn")
+					}
+					if handlerErr == nil {
+						t.Fatal("the ErrorHandler didn't get an error")
+					}
+					if method != MethodPost || uri != "/widgets" || host != "example.com" {
+						t.Fatalf("the ErrorHandler got %s %s on host %q. Expecting POST /widgets on host %q", method, uri, host, "example.com")
+					}
+				})
+			}
+		}
+	}
+}
+
 // A method that is a token reaches the Handler, whether the application knows it
 // or not: Server doesn't reject it, and the application decides whether to
 // answer 501 (Not Implemented, RFC 9110, section 9.1).
