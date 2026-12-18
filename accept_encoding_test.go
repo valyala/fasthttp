@@ -115,6 +115,119 @@ func TestCompressHandlerAcceptEncodingTokens(t *testing.T) {
 	}
 }
 
+func TestRequestHeaderHasAcceptEncodingDisableNormalizing(t *testing.T) {
+	t.Parallel()
+
+	t.Run("wire_mixed_case_and_repeated", func(t *testing.T) {
+		t.Parallel()
+
+		var h RequestHeader
+		h.DisableNormalizing()
+		wire := "GET / HTTP/1.1\r\nHost: example.com\r\naccept-encoding: deflate\r\nACCEPT-ENCODING: gzip;q=0\r\nAccept-encoding: br;q=0.8\r\n\r\n"
+		if err := h.Read(bufio.NewReader(strings.NewReader(wire))); err != nil {
+			t.Fatal(err)
+		}
+		for encoding, want := range map[string]bool{"deflate": true, "gzip": false, "br": true, "zstd": false} {
+			if got := h.HasAcceptEncoding(encoding); got != want {
+				t.Errorf("HasAcceptEncoding(%q) = %v, want %v", encoding, got, want)
+			}
+			if got := h.HasAcceptEncodingBytes([]byte(encoding)); got != want {
+				t.Errorf("HasAcceptEncodingBytes(%q) = %v, want %v", encoding, got, want)
+			}
+		}
+	})
+
+	t.Run("local_trailer_non_canonical", func(t *testing.T) {
+		t.Parallel()
+
+		var h RequestHeader
+		h.DisableNormalizing()
+		if err := h.SetTrailer("accept-encoding"); err != nil {
+			t.Fatal(err)
+		}
+		h.Add("accept-encoding", "deflate")
+		h.Add("accept-encoding", "gzip")
+		if !h.HasAcceptEncoding("deflate") {
+			t.Error("HasAcceptEncoding(deflate) = false, want true")
+		}
+		if !h.HasAcceptEncoding("gzip") {
+			t.Error("HasAcceptEncoding(gzip) = false, want true")
+		}
+		if h.HasAcceptEncoding("br") {
+			t.Error("HasAcceptEncoding(br) = true, want false")
+		}
+	})
+
+	t.Run("header_precedence_over_local_trailer", func(t *testing.T) {
+		t.Parallel()
+
+		var h RequestHeader
+		h.DisableNormalizing()
+		h.Set("ACCEPT-ENCODING", "deflate")
+		if err := h.SetTrailer("accept-encoding"); err != nil {
+			t.Fatal(err)
+		}
+		h.Set("accept-encoding", "gzip")
+		if !h.HasAcceptEncoding("deflate") {
+			t.Error("HasAcceptEncoding(deflate) = false, want true")
+		}
+		if h.HasAcceptEncoding("gzip") {
+			t.Error("HasAcceptEncoding(gzip) = true, want false when header section already has accept-encoding")
+		}
+	})
+
+	t.Run("received_trailer_not_consulted", func(t *testing.T) {
+		t.Parallel()
+
+		s := &Server{
+			DisableHeaderNamesNormalizing: true,
+			Handler: func(ctx *RequestCtx) {
+				if ctx.Request.Header.HasAcceptEncoding("gzip") {
+					t.Error("HasAcceptEncoding(gzip) = true for received trailer, want false")
+				}
+			},
+		}
+		rw := &readWriter{}
+		rw.r.WriteString("POST / HTTP/1.1\r\nHost: a\r\nTrailer: accept-encoding\r\nTransfer-Encoding: chunked\r\n\r\n" +
+			"1\r\nx\r\n0\r\naccept-encoding: gzip\r\n\r\n")
+		if err := s.ServeConn(rw); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestCompressHandlerDisableNormalizing(t *testing.T) {
+	t.Parallel()
+
+	body := strings.Repeat("disable header normalizing compression test ", 100)
+	handler := CompressHandler(func(ctx *RequestCtx) {
+		ctx.SetBodyString(body)
+	})
+
+	var ctx RequestCtx
+	ctx.Request.Header.DisableNormalizing()
+	wire := "GET / HTTP/1.1\r\nHost: example.com\r\naccept-encoding: gzip\r\n\r\n"
+	if err := ctx.Request.Read(bufio.NewReader(strings.NewReader(wire))); err != nil {
+		t.Fatal(err)
+	}
+	handler(&ctx)
+
+	var response Response
+	if err := response.Read(bufio.NewReader(bytes.NewBufferString(ctx.Response.String()))); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(response.Header.ContentEncoding()); got != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", got)
+	}
+	decoded, err := response.BodyGunzip()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(decoded) != body {
+		t.Fatal("decompressed response differs from the original body")
+	}
+}
+
 func BenchmarkRequestHeaderHasAcceptEncodingTokens(b *testing.B) {
 	for _, tc := range []struct {
 		name, header, encoding string
