@@ -297,6 +297,10 @@ type Server struct {
 	// the full request including body. The connection's read
 	// deadline is reset when the connection opens, or for
 	// keep-alive connections after the first byte has been read.
+	// A TLS connection's handshake gets a ReadTimeout of its own
+	// before that. A new connection that sends nothing before the
+	// deadline is closed without a response, as an idle keep-alive
+	// one is.
 	//
 	// By default request read timeout is unlimited.
 	ReadTimeout time.Duration
@@ -2895,12 +2899,14 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			if err == io.EOF {
 				err = nil
 			} else if nr, ok := err.(ErrNothingRead); ok {
-				if connRequestNum > 1 {
-					// This is not the first request and we haven't read a single byte
-					// of a new request yet. This means it's just a keep-alive connection
-					// closing down either because the remote closed it or because
-					// or a read timeout on our side. Either way just close the connection
-					// and don't return any error response.
+				if connRequestNum > 1 || isCommonNetReadError(nr.error) {
+					// Not a byte of a request arrived before the connection timed
+					// out or failed, for example because the remote reset it: a
+					// keep-alive connection closing, or a new one that was never
+					// used, like a browser's spare connection. Close it without an
+					// error response, as net/http does. An error in what a new
+					// connection sent, such as a TLS handshake that fails outright,
+					// still reaches the ErrorHandler.
 					err = nil
 				} else {
 					err = nr.error
@@ -3501,9 +3507,12 @@ func acquireByteReader(ctxP **RequestCtx) (*bufio.Reader, error) {
 	ctx = s.acquireCtx(c)
 	*ctxP = ctx
 	if err != nil {
-		// Treat all errors as EOF on unsuccessful read
-		// of the first request byte.
-		return nil, io.EOF
+		// Nothing arrived. Report it as the other path's Peek does, so that
+		// serveConn treats both alike.
+		if err != io.EOF {
+			err = ErrNothingRead{error: err}
+		}
+		return nil, err
 	}
 	if n != 1 {
 		// developer sanity-check
@@ -3788,6 +3797,19 @@ func (s *Server) writeFastError(w io.Writer, statusCode int, msg string) {
 		"\r\n"+
 		"%s",
 		len(msg), msg)
+}
+
+// isCommonNetReadError reports whether err, from waiting for the first byte of
+// a request, came from the connection timing out or failing rather than from
+// what the remote sent. It is net/http's test of the same name, looking
+// through the wrapping that crypto/tls adds.
+func isCommonNetReadError(err error) bool {
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "read"
 }
 
 func defaultErrorHandler(ctx *RequestCtx, err error) {
