@@ -4,7 +4,9 @@ package fasthttpadaptor
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -34,6 +36,11 @@ import (
 //   - Request bodies are fully buffered via ctx.PostBody() before invoking the
 //     adapted handler, even when StreamRequestBody is enabled. As a result,
 //     http.ResponseController.SetReadDeadline cannot control upload read timeouts.
+//   - Over a multiplexed protocol such as HTTP/2 a request has no connection
+//     of its own: http.ResponseController's SetReadDeadline and
+//     SetWriteDeadline return http.ErrNotSupported, until the server is
+//     done with the response; after that they fail as they do on any
+//     response the server has finished.
 //   - Hijack after Flush returns http.ErrNotSupported because the server
 //     has already taken over the response stream.
 //
@@ -59,6 +66,11 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 //   - Request bodies are fully buffered via ctx.PostBody() before invoking the
 //     adapted handler, even when StreamRequestBody is enabled. As a result,
 //     http.ResponseController.SetReadDeadline cannot control upload read timeouts.
+//   - Over a multiplexed protocol such as HTTP/2 a request has no connection
+//     of its own: http.ResponseController's SetReadDeadline and
+//     SetWriteDeadline return http.ErrNotSupported, until the server is
+//     done with the response; after that they fail as they do on any
+//     response the server has finished.
 //   - Hijack after Flush returns http.ErrNotSupported because the server
 //     has already taken over the response stream.
 //
@@ -70,19 +82,41 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 // Ownership of values implementing io.Closer moves to ServeHTTP. They are
 // removed from the fasthttp request and closed when ServeHTTP returns.
 //
+// A handler can keep running after Flush or Hijack while the server is done
+// with the RequestCtx and reuses it: a flushed response without a body, or
+// one whose client went away, isn't read to its end. So from Flush or Hijack
+// on the handler has what it reads of its request to itself. After Flush the
+// rest of the request body is a copy. After Hijack the body mustn't be read,
+// as http.Hijacker says, and reading it fails with http.ErrBodyReadAfterClose.
+// After Flush, Value answers for the user values the RequestCtx had at the
+// Flush:
+//
+//   - a []byte value is a copy, since it may be a part of the request, whose
+//     storage goes with the RequestCtx. Any other value is the one that was
+//     set: what it refers to is the application's to keep valid;
+//   - a value that implements io.Closer stays the RequestCtx's, which closes
+//     it when the request is over, or when its user values are reset before
+//     that. Value returns what the RequestCtx has under its key until the
+//     server is done with the response, and nil after that;
+//   - RequestCtxKey likewise returns the RequestCtx until the server is done
+//     with the response, and nil after that.
+//
 // So it is advisable using this function only for quick net/http -> fasthttp
 // switching. Then manually convert net/http handlers to fasthttp handlers
 // according to https://github.com/valyala/fasthttp#switching-from-nethttp-to-fasthttp .
 func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
 		var r http.Request
-		if err := ConvertRequest(ctx, &r, true); err != nil {
+		body, err := convertRequest(ctx, &r, true)
+		if err != nil {
 			ctx.Logger().Printf("cannot parse requestURI %q: %v", r.RequestURI, err)
 			ctx.Error("Internal Server Error", fasthttp.StatusInternalServerError)
 			return
 		}
 
 		w := acquireWriter(ctx)
+		w.body.data = body
+		r.Body = &w.body
 		// Serve the net/http handler concurrently so we can react to Flush/Hijack.
 		go func() {
 			req := r.WithContext(&w.requestContext)
@@ -238,6 +272,14 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			// body the server skips, flush them alone.
 			ctx.Response.ImmediateHeaderFlush = len(w.stream.pre) == 0 || bodySkipped(ctx)
 
+			// The server has the response from here on, and can be done
+			// with it and with the RequestCtx before ServeHTTP returns: a
+			// response without a body isn't read to its end, nor is one
+			// whose client is gone. What the handler still reads of the
+			// request is made its own first.
+			w.body.detach()
+			w.requestContext.snapshot(ctx)
+
 			// Signal the writer that streaming is ready so Flush() can return.
 			close(w.streamReady)
 
@@ -338,6 +380,9 @@ func (b *streamBody) Close() error {
 	defer b.mu.Unlock()
 	if !b.closed {
 		b.closed = true
+		// The server is done with the response, and the RequestCtx may be
+		// another request's from here on.
+		b.w.requestContext.release()
 		releaseWriter(b.w)
 	}
 	return b.err
@@ -367,7 +412,9 @@ const (
 // RequestCtxKey is a context key. It can be used in net/http handlers adapted
 // by NewFastHTTPHandler with Context.Value to access the *fasthttp.RequestCtx
 // the request is served on, until the request is hijacked. The server may
-// reuse the RequestCtx from then on, so Value returns nil instead.
+// reuse the RequestCtx from then on, so Value returns nil instead. It may
+// also reuse it once it is done with a response the handler flushed, which
+// can be before the handler returns: Value returns nil from then on too.
 var RequestCtxKey = &contextKey{"fasthttp-request-ctx"}
 
 // contextKey is a value for use with context.WithValue. It's used as
@@ -384,6 +431,23 @@ type handlerContext struct {
 
 	mu       sync.RWMutex
 	detached *fasthttp.RequestCtx
+	// flushed is set once the response is flushed, with the user values the
+	// RequestCtx had then in values.
+	flushed bool
+	values  []contextValue
+	// released is set once the server is done with the response: it may
+	// reuse the RequestCtx from then on, and has closed what the request
+	// owned, or is about to.
+	released bool
+}
+
+// contextValue is a user value as a flushed handler's context keeps it.
+type contextValue struct {
+	key, value any
+	// closer says that the value implements io.Closer: the RequestCtx owns
+	// it and closes it with the request, or when its user values are reset.
+	// Value reads it from the RequestCtx, and value isn't kept.
+	closer bool
 }
 
 func (c *handlerContext) Value(key any) any {
@@ -393,10 +457,71 @@ func (c *handlerContext) Value(key any) any {
 		return c.detached.Value(key)
 	}
 	if key == RequestCtxKey {
+		if c.released {
+			return nil
+		}
 		// The RequestCtx the writer was acquired with.
 		return c.Context
 	}
-	return c.Context.Value(key)
+	if !c.flushed {
+		return c.Context.Value(key)
+	}
+	// As the RequestCtx looks a key up: a []byte is the string of its bytes.
+	bytesKey, isBytes := key.([]byte)
+	for i := range c.values {
+		v := &c.values[i]
+		if isBytes {
+			if stored, ok := v.key.(string); !ok || stored != string(bytesKey) {
+				continue
+			}
+		} else if v.key != key {
+			continue
+		}
+		if !v.closer {
+			return v.value
+		}
+		if c.released {
+			return nil
+		}
+		// The RequestCtx is still the request's, and the value is its own:
+		// it is returned for as long as the RequestCtx has it. A middleware
+		// that resets the user values behind the handler has closed it.
+		return c.Context.Value(key)
+	}
+	return nil
+}
+
+// snapshot keeps the user values of ctx for a handler that flushed its
+// response. The server may reuse ctx before the handler returns, and a
+// lookup in it would then find the values of another request. A []byte may
+// be a part of the request, which goes with ctx, and is copied.
+func (c *handlerContext) snapshot(ctx *fasthttp.RequestCtx) {
+	n := 0
+	ctx.VisitUserValuesAll(func(any, any) { n++ })
+	var values []contextValue
+	if n != 0 {
+		values = make([]contextValue, 0, n)
+		ctx.VisitUserValuesAll(func(key, value any) {
+			_, closer := value.(io.Closer)
+			if closer {
+				value = nil
+			} else if b, ok := value.([]byte); ok {
+				value = bytes.Clone(b)
+			}
+			values = append(values, contextValue{key: key, value: value, closer: closer})
+		})
+	}
+	c.mu.Lock()
+	c.flushed, c.values = true, values
+	c.mu.Unlock()
+}
+
+// release records that the server is done with the response, and so with
+// the RequestCtx as this request's.
+func (c *handlerContext) release() {
+	c.mu.Lock()
+	c.released = true
+	c.mu.Unlock()
 }
 
 func (c *handlerContext) detach(ctx *fasthttp.RequestCtx) {
@@ -404,7 +529,14 @@ func (c *handlerContext) detach(ctx *fasthttp.RequestCtx) {
 	defer c.mu.Unlock()
 
 	values := new(fasthttp.RequestCtx)
-	ctx.VisitUserValuesAll(values.SetUserValue)
+	ctx.VisitUserValuesAll(func(key, value any) {
+		// A []byte can be a part of the request, whose storage goes with
+		// the RequestCtx: the handler keeps a copy, as after Flush.
+		if b, ok := value.([]byte); ok {
+			value = bytes.Clone(b)
+		}
+		values.SetUserValue(key, value)
+	})
 	// Remove from the original only after visiting it: removal reorders entries.
 	values.VisitUserValuesAll(func(key, value any) {
 		if _, ok := value.(io.Closer); ok {
@@ -414,10 +546,162 @@ func (c *handlerContext) detach(ctx *fasthttp.RequestCtx) {
 	c.detached = values
 }
 
+// requestBody is the body an adapted handler reads. It starts out as the
+// bytes the RequestCtx holds, which the server reuses for the next request
+// once it is done with this one. After Flush that can be while ServeHTTP is
+// still running, so what is left to read is copied then. After Hijack there
+// is nothing left to read: net/http's Hijacker forbids it.
+type requestBody struct {
+	mu   sync.Mutex
+	data []byte
+	// own is set once data is a copy, and no longer the RequestCtx's.
+	own bool
+	// hijacked is set once the connection is the handler's.
+	hijacked bool
+}
+
+func (b *requestBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.hijacked {
+		return 0, http.ErrBodyReadAfterClose
+	}
+	if len(b.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data)
+	b.data = b.data[n:]
+	return n, nil
+}
+
+// WriteTo is what io.Copy calls in place of Read, which would have it
+// allocate a buffer of its own for every body. Like bytes.Reader's, it leaves
+// unread what a Write didn't take.
+//
+// Bytes that are still the RequestCtx's pass through a pooled buffer, where
+// a bytes.Reader would write them from where they are: w can be what flushes
+// the response, and the RequestCtx may be another request's before a Write
+// that began with its bytes has returned. For the same reason no such Write
+// is made with the lock held, which detach takes at that Flush. A copy is
+// written as it is, and so is all of it to the request's own writer.
+func (b *requestBody) WriteTo(w io.Writer) (int64, error) {
+	if dst, ok := w.(*writer); ok && &dst.body == b {
+		if n, done, err := b.writeToResponse(dst); done {
+			return n, err
+		}
+	}
+	var buf *[]byte
+	defer func() {
+		if buf != nil {
+			bufferPool.Put(buf)
+		}
+	}()
+	var written int64
+	for {
+		b.mu.Lock()
+		if b.hijacked {
+			b.mu.Unlock()
+			return written, http.ErrBodyReadAfterClose
+		}
+		chunk := b.data
+		if !b.own && len(chunk) != 0 {
+			if buf == nil {
+				buf, _ = bufferPool.Get().(*[]byte)
+			}
+			chunk = (*buf)[:copy(*buf, chunk)]
+		}
+		last := len(chunk) == len(b.data)
+		b.mu.Unlock()
+		if len(chunk) == 0 {
+			return written, nil
+		}
+		n, err := w.Write(chunk)
+		if n < 0 || n > len(chunk) {
+			// Not a count of what was written: nothing is taken as
+			// written, and the copy fails as io.Copy has it fail.
+			n = 0
+			if err == nil {
+				err = errInvalidWrite
+			}
+		}
+		written += int64(n)
+		b.mu.Lock()
+		// A Flush in that Write has replaced data with a copy of it, and a
+		// Hijack has dropped it.
+		b.data = b.data[min(n, len(b.data)):]
+		b.mu.Unlock()
+		if err != nil {
+			return written, err
+		}
+		if n != len(chunk) {
+			return written, io.ErrShortWrite
+		}
+		if last {
+			// All of it is written, whatever that Write did to the body:
+			// the copy of a destination that hijacks the connection as it
+			// takes the last of the body has succeeded.
+			return written, nil
+		}
+	}
+}
+
+// errInvalidWrite is returned for a Write that returned an impossible count.
+var errInvalidWrite = errors.New("invalid write result")
+
+// writeToResponse writes the bytes that are still the RequestCtx's to the
+// response writer of their request, from where they are and in one Write, so
+// that the writer's buffer grows once. That Write copies them and flushes
+// nothing, and a Flush on another goroutine waits in detach until it has.
+// done is false if the bytes aren't the RequestCtx's any more.
+func (b *requestBody) writeToResponse(dst *writer) (written int64, done bool, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.own || b.hijacked {
+		return 0, false, nil
+	}
+	if len(b.data) == 0 {
+		// No Write: one of nothing commits the response's header.
+		return 0, true, nil
+	}
+	n, err := dst.Write(b.data)
+	b.data = b.data[n:]
+	return int64(n), true, err
+}
+
+func (b *requestBody) Close() error {
+	return nil
+}
+
+// detach stops the body from referring to the RequestCtx. A Read that is in
+// progress finishes first.
+func (b *requestBody) detach() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.own {
+		return
+	}
+	b.own = true
+	if len(b.data) == 0 {
+		b.data = nil
+		return
+	}
+	b.data = bytes.Clone(b.data)
+}
+
+// hijack stops the body from referring to the RequestCtx without a copy of
+// what is left of it: a handler mustn't read the body after Hijack, and one
+// that does gets http.ErrBodyReadAfterClose.
+func (b *requestBody) hijack() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.own, b.hijacked, b.data = true, true, nil
+}
+
 // Writer implements http.ResponseWriter + http.Flusher + http.Hijacker +
 // SetReadDeadline/SetWriteDeadline (for http.ResponseController) for the adaptor.
 type writer struct {
 	requestContext handlerContext
+	body           requestBody
 	ctx            *fasthttp.RequestCtx
 	h              http.Header
 	statusCode     atomic.Int64
@@ -570,14 +854,18 @@ func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return nil, nil, http.ErrHijacked
 	}
 
-	// Tell fasthttp not to send any HTTP response before hijacking.
-	w.ctx.HijackSetNoResponse(true)
-
 	conn := &wrappedConn{Conn: w.ctx.Conn()}
 	conn.wg.Add(1)
-	w.ctx.Hijack(func(net.Conn) {
+	if err := w.ctx.TryHijack(func(net.Conn) {
 		conn.wg.Wait()
-	})
+	}); err != nil {
+		// A multiplexed protocol doesn't hand out its connection.
+		w.hijacked.Store(false)
+		return nil, nil, http.ErrNotSupported
+	}
+
+	// Tell fasthttp not to send any HTTP response before hijacking.
+	w.ctx.HijackSetNoResponse(true)
 
 	bufW := bufio.NewWriter(conn)
 
@@ -590,6 +878,7 @@ func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		}
 	}
 
+	w.body.hijack()
 	w.requestContext.detach(w.ctx)
 	select {
 	case w.modeCh <- modeHijacked:
@@ -802,29 +1091,45 @@ func addTrailer(ctx *fasthttp.RequestCtx, name string, values []string) {
 // SetReadDeadline allows handlers to satisfy http.ResponseController calls
 // without returning an unsupported method error, but it cannot be used to
 // control the upload timeout of the incoming request body.
+//
+// A request that a multiplexed protocol serves, as HTTP/2 does, has no
+// connection of its own to set a deadline on: SetReadDeadline returns
+// http.ErrNotSupported for it.
 func (w *writer) SetReadDeadline(deadline time.Time) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.ctx == nil {
 		return fasthttp.ErrNilConnection
 	}
-	err := w.ctx.SetReadDeadline(deadline)
-	if err == fasthttp.ErrNilConnection {
-		return http.ErrNotSupported
-	}
-	return err
+	return deadlineError(w.ctx.SetReadDeadline(deadline))
 }
 
 // SetWriteDeadline sets the write deadline on the underlying connection.
 // This enables support for http.ResponseController.SetWriteDeadline.
+//
+// It returns http.ErrNotSupported for a request that a multiplexed protocol
+// serves, as SetReadDeadline does.
 func (w *writer) SetWriteDeadline(deadline time.Time) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.ctx == nil {
 		return fasthttp.ErrNilConnection
 	}
-	err := w.ctx.SetWriteDeadline(deadline)
-	if err == fasthttp.ErrNilConnection {
+	return deadlineError(w.ctx.SetWriteDeadline(deadline))
+}
+
+// deadlineError is what http.ResponseController reports for err: the
+// RequestCtx's ways of saying that there is no connection to set a deadline
+// on are net/http's http.ErrNotSupported.
+//
+// A writer the server has released is another case, and keeps its error:
+// once the server is done with a response, also with one whose handler
+// still runs after Flush (a response without a body, a stream that was
+// reset), the deadline methods return fasthttp.ErrNilConnection whatever the
+// protocol. There is no response left that a deadline could apply to, which
+// isn't the same as a connection that takes none.
+func deadlineError(err error) error {
+	if err == fasthttp.ErrNilConnection || err == fasthttp.ErrProtocolNotSupported {
 		return http.ErrNotSupported
 	}
 	return err

@@ -112,6 +112,8 @@ type RequestHeader struct {
 	host       []byte
 	userAgent  []byte
 
+	connectProtocol []byte
+
 	// stores an immutable copy of headers as they were received from the
 	// wire.
 	rawHeaders []byte
@@ -184,6 +186,8 @@ func (h *ResponseHeader) SetStatusMessage(statusMessage []byte) {
 }
 
 // SetProtocol sets response protocol bytes.
+//
+// HTTP/2 and HTTP/3 serialize as HTTP/1.1.
 func (h *ResponseHeader) SetProtocol(protocol []byte) {
 	h.protocol = initHeaderValueBytes(h.protocol, protocol)
 }
@@ -769,7 +773,14 @@ func (h *ResponseHeader) SetTrailerBytes(trailer []byte) error {
 	// The default line keeps its place in the header section: no trailer
 	// value returns over it.
 	h.upfrontServer()
-	return h.setTrailerBytes(trailer, h.dedicatedServer())
+	var key [len(HeaderDate)]byte
+	var value [dateValueScratch]byte
+	date, dateValue, returns := h.returningDate(trailer, false, key[:0], value[:0])
+	err := h.setTrailerBytes(trailer, h.dedicatedServer())
+	if returns {
+		h.setDateField(date, dateValue)
+	}
+	return err
 }
 
 func (h *ResponseHeader) dedicatedServer() dedicated {
@@ -796,6 +807,46 @@ type dedicated struct {
 	key   []byte
 	value *[]byte
 	set   *bool
+}
+
+// dateSpellings is a set of names that spell Date: the case of its four
+// letters tells sixteen apart when names aren't normalized.
+type dateSpellings struct {
+	names [16][len(HeaderDate)]byte
+	n     int
+}
+
+func (d *dateSpellings) has(name []byte) bool {
+	for i := range d.names[:d.n] {
+		if bytes.Equal(d.names[i][:], name) {
+			return true
+		}
+	}
+	return false
+}
+
+// trailerListDates returns the names spelling Date that trailer, a Trailer
+// field value, announces, as setTrailerBytes reads the names: the valid
+// ones, normalized.
+func (h *header) trailerListDates(trailer []byte) (dates dateSpellings) {
+	for list, i := trailer, -1; i+1 < len(list); {
+		list = list[i+1:]
+		i = bytes.IndexByte(list, ',')
+		if i < 0 {
+			i = len(list)
+		}
+		name := trim(list[:i])
+		if !caseInsensitiveCompare(name, strDate) || !isValidTrailerKey(name) || isBadTrailer(name) {
+			continue
+		}
+		spelling := [len(HeaderDate)]byte(name)
+		normalizeHeaderKeyValidated(spelling[:], h.disableNormalizing)
+		if !dates.has(spelling[:]) {
+			dates.names[dates.n] = spelling
+			dates.n++
+		}
+	}
+	return dates
 }
 
 // setTrailerBytes replaces the announced set. Local values of dropped names return
@@ -1506,6 +1557,8 @@ func (h *header) Protocol() []byte {
 }
 
 // SetProtocol sets HTTP request protocol.
+//
+// HTTP/2 and HTTP/3 serialize as HTTP/1.1.
 func (h *RequestHeader) SetProtocol(protocol string) {
 	h.protocol = initHeaderValueString(h.protocol, protocol)
 	h.noHTTP11 = !bytes.Equal(h.protocol, strHTTP11)
@@ -1826,6 +1879,7 @@ func (h *RequestHeader) resetSkipNormalize() {
 	h.contentType = h.contentType[:0]
 	h.userAgent = h.userAgent[:0]
 	h.userAgentSet = false
+	h.connectProtocol = h.connectProtocol[:0]
 	h.trailer = h.trailer[:0]
 	h.mulHeader = h.mulHeader[:0]
 
@@ -1898,6 +1952,7 @@ func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 	dst.userAgent = append(dst.userAgent, h.userAgent...)
 	dst.userAgentSet = h.userAgentSet
 	dst.disableSpecialHeader = h.disableSpecialHeader
+	dst.connectProtocol = append(dst.connectProtocol, h.connectProtocol...)
 	dst.cookiesCollected = h.cookiesCollected
 	dst.rawHeaders = append(dst.rawHeaders, h.rawHeaders...)
 }
@@ -1914,6 +1969,7 @@ func (h *RequestHeader) Swap(other *RequestHeader) {
 	h.requestURI, other.requestURI = other.requestURI, h.requestURI
 	h.host, other.host = other.host, h.host
 	h.userAgent, other.userAgent = other.userAgent, h.userAgent
+	h.connectProtocol, other.connectProtocol = other.connectProtocol, h.connectProtocol
 	h.rawHeaders, other.rawHeaders = other.rawHeaders, h.rawHeaders
 	h.disableSpecialHeader, other.disableSpecialHeader = other.disableSpecialHeader, h.disableSpecialHeader
 	h.cookiesCollected, other.cookiesCollected = other.cookiesCollected, h.cookiesCollected
@@ -2219,9 +2275,7 @@ func (h *ResponseHeader) del(key []byte) {
 	case HeaderConnection:
 		h.connectionClose = false
 	case HeaderTrailer:
-		h.upfrontServer()
-		h.restoreTrailer(h.dedicatedServer())
-		h.unannounceTrailers()
+		h.delTrailer()
 	}
 	h.h = delAllArgs(h.h, b2s(key))
 	h.trailerH = delAllArgs(h.trailerH, b2s(key))
@@ -2264,6 +2318,109 @@ func (h *RequestHeader) del(key []byte) {
 	}
 	h.h = delAllArgs(h.h, b2s(key))
 	h.trailerH = delAllArgs(h.trailerH, b2s(key))
+}
+
+// setDateField keeps one Date field, named as key spells it. A header has
+// one Date whatever the case of its name, which only tells fields apart when
+// names aren't normalized.
+func (h *ResponseHeader) setDateField(key, value []byte) {
+	n, found := 0, false
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strDate) {
+			if found {
+				continue
+			}
+			found = true
+			kv := &h.h[i]
+			kv.key = append(kv.key[:0], key...)
+			kv.value = append(kv.value[:0], value...)
+			kv.noValue = false
+		}
+		if n != i {
+			h.h[n], h.h[i] = h.h[i], h.h[n]
+		}
+		n++
+	}
+	h.h = h.h[:n]
+	if !found {
+		h.h = appendArgBytes(h.h, key, value, argsHasValue)
+	}
+}
+
+// delTrailer withdraws every trailer announcement: the values of the trailer
+// section return to the header section.
+func (h *ResponseHeader) delTrailer() {
+	h.upfrontServer()
+	h.restoreTrailer(h.dedicatedServer())
+	var key [len(HeaderDate)]byte
+	var value [dateValueScratch]byte
+	date, dateValue, returns := h.returningDate(nil, true, key[:0], value[:0])
+	h.unannounceTrailers()
+	if returns {
+		h.setDateField(date, dateValue)
+	}
+}
+
+// dateValueScratch is room for the value of a Date that returns from the
+// trailer section: an HTTP date is 29 bytes.
+const dateValueScratch = 48
+
+// returningDate finds the Date that returns from the trailer section to the
+// header section when trailer announcements are withdrawn: all of them, or
+// the ones that trailer, the Trailer value that replaces them, no longer
+// names. Values come back as Add would have put them into the header
+// section, and Add replaces the Date, so the Date that returns is the last
+// one the trailer section holds under a name that goes, in the order the
+// section holds them. That is the order they were added or set there in,
+// see setTrailerDateLast, with one exception: a value that was in the header
+// section and moves to the trailer section when its name is announced goes
+// behind the ones that are there. Whoever withdraws the announcements sets
+// the Date with setDateField once the values are back, whichever order they
+// came back in.
+//
+// The field is appended to key and value, since the trailer section is
+// rewritten before it is set. returns is false if no Date comes back, which
+// is known without a look at the header section.
+func (h *ResponseHeader) returningDate(trailer []byte, all bool, key, value []byte) (date, dateValue []byte, returns bool) {
+	// Nothing is looked at unless a name that spells Date is announced, and
+	// the values only if one of those goes. The list is read once, however
+	// many values the section holds.
+	announced := false
+	for _, name := range h.trailer {
+		if caseInsensitiveCompare(name, strDate) {
+			announced = true
+			break
+		}
+	}
+	if !announced {
+		return nil, nil, false
+	}
+	var kept dateSpellings
+	if !all {
+		kept = h.trailerListDates(trailer)
+	}
+	goes := false
+	for _, name := range h.trailer {
+		if caseInsensitiveCompare(name, strDate) && !kept.has(name) {
+			goes = true
+			break
+		}
+	}
+	if !goes {
+		return nil, nil, false
+	}
+	for i := len(h.trailerH) - 1; i >= 0; i-- {
+		kv := &h.trailerH[i]
+		if kv.receivedTrailer || !caseInsensitiveCompare(kv.key, strDate) {
+			continue
+		}
+		if kept.has(kv.key) {
+			// Still announced: the value stays where it is.
+			continue
+		}
+		return append(key, kv.key...), append(value, kv.value...), true
+	}
+	return nil, nil, false
 }
 
 // setSpecialHeader handles special headers and return true when a header is processed.
@@ -2331,7 +2488,9 @@ func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 		}
 	case 'd':
 		if caseInsensitiveCompare(strDate, key) {
-			// Date is managed automatically.
+			// Kept as a field, as a parsed response holds it; on the wire the
+			// default Date replaces it unless NoDefaultDate.
+			h.setDateField(key, value)
 			return true
 		}
 	}
@@ -2575,6 +2734,34 @@ func (h *ResponseHeader) setCanonical(key, value []byte) {
 		return
 	}
 	h.setNonSpecial(key, h.bufV)
+	if caseInsensitiveCompare(key, strDate) {
+		h.setTrailerDateLast(key)
+	}
+}
+
+// setTrailerDateLast moves the Date of the trailer section that was set
+// under key behind the ones under its other spellings, which names that
+// weren't normalized have: a value that is set takes the place of the first
+// one under its name, and the Date that returns to the header section is the
+// last one of the section, which is to be the one that was set last.
+func (h *ResponseHeader) setTrailerDateLast(key []byte) {
+	at, last := -1, -1
+	for i := range h.trailerH {
+		kv := &h.trailerH[i]
+		if kv.receivedTrailer || !caseInsensitiveCompare(kv.key, strDate) {
+			continue
+		}
+		if at < 0 && bytes.Equal(kv.key, key) {
+			at = i
+		}
+		last = i
+	}
+	if at < 0 || at == last {
+		return
+	}
+	kv := h.trailerH[at]
+	copy(h.trailerH[at:last], h.trailerH[at+1:last+1])
+	h.trailerH[last] = kv
 }
 
 // SetCookie replaces the first response cookie with the given name or appends
@@ -3595,7 +3782,7 @@ func (h *ResponseHeader) appendStatusLine(dst []byte) []byte {
 			return append(dst, line...)
 		}
 	}
-	return formatStatusLine(dst, h.Protocol(), statusCode, h.StatusMessage())
+	return formatStatusLine(dst, h.wireProtocol(), statusCode, h.StatusMessage())
 }
 
 // AppendBytes appends response header representation to dst and returns
@@ -3664,7 +3851,7 @@ func (h *ResponseHeader) AppendBytes(dst []byte) []byte {
 		if h.mustSkipContentLengthOnWire() && caseInsensitiveCompare(kv.key, strTransferEncoding) {
 			continue
 		}
-		if h.noDefaultDate || !bytes.Equal(kv.key, strDate) {
+		if h.noDefaultDate || !caseInsensitiveCompare(kv.key, strDate) {
 			dst = appendHeaderLine(dst, kv.key, kv.value)
 		}
 	}
@@ -3758,7 +3945,7 @@ func (h *RequestHeader) AppendBytes(dst []byte) []byte {
 	dst = append(dst, ' ')
 	dst = append(dst, h.RequestURI()...)
 	dst = append(dst, ' ')
-	dst = append(dst, h.Protocol()...)
+	dst = append(dst, h.wireProtocol()...)
 	dst = append(dst, '\r', '\n')
 
 	if len(h.userAgent) > 0 && !h.disableSpecialHeader {

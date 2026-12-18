@@ -2112,7 +2112,7 @@ func TestHeaderSwapAllFields(t *testing.T) {
 		return &RequestHeader{
 			header: header{contentLength: 1}, method: []byte("a"), requestURI: []byte("b"), host: []byte("c"),
 			userAgent: []byte("d"), rawHeaders: []byte("e"), disableSpecialHeader: true, cookiesCollected: true,
-			userAgentSet: true,
+			userAgentSet: true, connectProtocol: []byte("f"),
 		}
 	})
 	testHeaderSwapAllFields(t, (*ResponseHeader).Swap, func() *ResponseHeader {
@@ -7060,5 +7060,295 @@ func TestSecureHeaderFieldErrorsDoNotQuoteBytes(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A Date set on a response header is a field of it, as the Date of a response
+// that was read is. On the wire the default Date replaces either, and with
+// NoDefaultDate either is written.
+func TestResponseHeaderSetDateIsKept(t *testing.T) {
+	t.Parallel()
+
+	var h ResponseHeader
+	const date = "Sun, 01 Nov 2026 10:00:00 GMT"
+	h.Set(HeaderDate, date)
+	if got := string(h.Peek(HeaderDate)); got != date {
+		t.Fatalf("Peek(Date) = %q", got)
+	}
+	// On the wire the default Date still replaces it.
+	if s := h.String(); strings.Count(s, "Date:") != 1 || strings.Contains(s, date) {
+		t.Fatalf("header with a set Date = %q", s)
+	}
+	h.noDefaultDate = true
+	if s := h.String(); !strings.Contains(s, "Date: "+date) {
+		t.Fatalf("header with NoDefaultDate = %q", s)
+	}
+}
+
+// The default Date replaces a Date field under any spelling of its name.
+func TestResponseHeaderDateKeyUnderDisableNormalizing(t *testing.T) {
+	t.Parallel()
+
+	const date = "Sun, 01 Nov 2026 10:00:00 GMT"
+	var h ResponseHeader
+	h.DisableNormalizing()
+	h.Set("date", date)
+	if got := string(h.Peek("date")); got != date {
+		t.Fatalf("Peek(date) = %q", got)
+	}
+	if s := h.String(); strings.Count(s, "ate:") != 1 || strings.Contains(s, date) {
+		t.Fatalf("header with a set date = %q, want one default Date", s)
+	}
+	h.noDefaultDate = true
+	if s := h.String(); !strings.Contains(s, "date: "+date) || strings.Count(s, "ate:") != 1 {
+		t.Fatalf("header with NoDefaultDate = %q", s)
+	}
+	h.Add("date", date)
+	if s := h.String(); strings.Count(s, "ate:") != 1 {
+		t.Fatalf("header after Add(date) = %q", s)
+	}
+	// It is the same header under another spelling of its name, which the
+	// field takes over with the value.
+	const later = "Mon, 02 Nov 2026 11:00:00 GMT"
+	h.Add("Date", later)
+	if s := h.String(); strings.Count(s, "ate:") != 1 || !strings.Contains(s, "\r\nDate: "+later+"\r\n") {
+		t.Fatalf("header after Add(Date) = %q, want the one Date it was given last", s)
+	}
+	if got := h.PeekAll("Date"); len(got) != 1 || string(got[0]) != later {
+		t.Fatalf("PeekAll(Date) = %q", got)
+	}
+}
+
+// A response read with a lowercase date, normalizing disabled, is written
+// with one Date line: the default one, or with NoDefaultDate the one it has.
+func TestResponseHeaderReadDateIsWrittenOnce(t *testing.T) {
+	t.Parallel()
+
+	const date = "Sun, 01 Nov 2026 10:00:00 GMT"
+	var h ResponseHeader
+	h.DisableNormalizing()
+	if err := h.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\ndate: " + date + "\r\nContent-Length: 0\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if s := h.String(); strings.Count(strings.ToLower(s), "\r\ndate:") != 1 || strings.Contains(s, date) {
+		t.Fatalf("header = %q, want the default Date alone", s)
+	}
+	h.noDefaultDate = true
+	if s := h.String(); strings.Count(strings.ToLower(s), "\r\ndate:") != 1 || !strings.Contains(s, "date: "+date) {
+		t.Fatalf("header with NoDefaultDate = %q, want the date it was read with", s)
+	}
+}
+
+// A Date that returns to the header section when its trailer announcement is
+// dropped is added there as Add adds a Date: the header keeps one, the last
+// that came back.
+func TestResponseHeaderDateReturnsFromTrailerOnce(t *testing.T) {
+	t.Parallel()
+
+	const first, last = "Sun, 01 Nov 2026 10:00:00 GMT", "Mon, 02 Nov 2026 11:00:00 GMT"
+	for _, tc := range []struct {
+		name  string
+		build func(h *ResponseHeader) error
+	}{
+		{"both added under the announcement", func(h *ResponseHeader) error {
+			err := h.AddTrailer(HeaderDate)
+			h.Add(HeaderDate, first)
+			h.Add(HeaderDate, last)
+			return err
+		}},
+		{"one set before the announcement", func(h *ResponseHeader) error {
+			h.Set(HeaderDate, first)
+			err := h.AddTrailer(HeaderDate)
+			h.Add(HeaderDate, last)
+			return err
+		}},
+		{"one of another spelling in the header section", func(h *ResponseHeader) error {
+			h.DisableNormalizing()
+			h.Set("date", first)
+			err := h.AddTrailer(HeaderDate)
+			h.Set(HeaderDate, last)
+			return err
+		}},
+	} {
+		for _, drop := range []struct {
+			name string
+			do   func(h *ResponseHeader) error
+		}{
+			{"Del", func(h *ResponseHeader) error { h.Del(HeaderTrailer); return nil }},
+			{"SetTrailer", func(h *ResponseHeader) error { return h.SetTrailer("X-Other") }},
+		} {
+			t.Run(tc.name+"/"+drop.name, func(t *testing.T) {
+				t.Parallel()
+
+				var h ResponseHeader
+				h.noDefaultDate = true
+				if err := tc.build(&h); err != nil {
+					t.Fatal(err)
+				}
+				if err := drop.do(&h); err != nil {
+					t.Fatal(err)
+				}
+				if s := h.String(); strings.Count(strings.ToLower(s), "\r\ndate:") != 1 || !strings.Contains(s, "\r\nDate: "+last+"\r\n") {
+					t.Fatalf("header = %q, want the one Date that came back last", s)
+				}
+				h.noDefaultDate = false
+				if s := h.String(); strings.Count(strings.ToLower(s), "\r\ndate:") != 1 || strings.Contains(s, last) {
+					t.Fatalf("header = %q, want the default Date alone", s)
+				}
+			})
+		}
+	}
+}
+
+// Which Date returns doesn't depend on how its announcement is withdrawn, nor
+// on how many Date fields the header section has before and after: it is the
+// last one the trailer section holds under a name that goes, in the order
+// the values were added in.
+func TestResponseHeaderDateReturningFromTrailerIsTheLastAdded(t *testing.T) {
+	t.Parallel()
+
+	dates := func(h *ResponseHeader) []string {
+		var lines []string
+		for line := range strings.SplitSeq(h.String(), "\r\n") {
+			if len(line) > 5 && strings.EqualFold(line[:5], "date:") {
+				lines = append(lines, line)
+			}
+		}
+		return lines
+	}
+	for _, drop := range []string{"Del", "SetTrailer"} {
+		t.Run("two spellings, withdrawn by "+drop, func(t *testing.T) {
+			t.Parallel()
+
+			var h ResponseHeader
+			h.DisableNormalizing()
+			h.noDefaultDate = true
+			if err := h.AddTrailer("Date, date"); err != nil {
+				t.Fatal(err)
+			}
+			h.Add("date", "first")
+			h.Add("Date", "last")
+			if drop == "Del" {
+				h.Del(HeaderTrailer)
+			} else if err := h.SetTrailer("X-Other"); err != nil {
+				t.Fatal(err)
+			}
+			if got := dates(&h); len(got) != 1 || got[0] != "Date: last" {
+				t.Fatalf("the header is written with %q, want the Date that was added last", got)
+			}
+		})
+	}
+	// A Date that is set again takes the place of the first one under its
+	// spelling, and is the last one set even so.
+	for _, drop := range []string{"Del", "SetTrailer", "Del with names normalized again", "SetTrailer with names normalized again"} {
+		t.Run("two spellings, one set again, withdrawn by "+drop, func(t *testing.T) {
+			t.Parallel()
+
+			drop, normalized := strings.CutSuffix(drop, " with names normalized again")
+
+			var h ResponseHeader
+			h.DisableNormalizing()
+			h.noDefaultDate = true
+			if err := h.AddTrailer("Date, date"); err != nil {
+				t.Fatal(err)
+			}
+			h.Set("Date", "first")
+			h.Set("date", "second")
+			if normalized {
+				// Names that are in the header keep their spelling.
+				h.EnableNormalizing()
+			}
+			h.Set("Date", "third")
+			if drop == "Del" {
+				h.Del(HeaderTrailer)
+			} else if err := h.SetTrailer("X-Other"); err != nil {
+				t.Fatal(err)
+			}
+			if got := dates(&h); len(got) != 1 || got[0] != "Date: third" {
+				t.Fatalf("the header is written with %q, want the Date that was set last", got)
+			}
+		})
+	}
+	// As many Date fields leave the header section for the trailer section
+	// as return from it.
+	t.Run("an announcement replaced by another spelling", func(t *testing.T) {
+		t.Parallel()
+
+		var h ResponseHeader
+		h.DisableNormalizing()
+		h.noDefaultDate = true
+		const wire = "HTTP/1.1 200 OK\r\nDate: older\r\nDate: old\r\nTrailer: date\r\nTransfer-Encoding: chunked\r\n\r\n"
+		if err := h.Read(bufio.NewReader(strings.NewReader(wire))); err != nil {
+			t.Fatal(err)
+		}
+		h.Add("date", "first")
+		h.Add("date", "last")
+		if err := h.SetTrailer("Date"); err != nil {
+			t.Fatal(err)
+		}
+		if got := dates(&h); len(got) != 1 || got[0] != "date: last" {
+			t.Fatalf("the header is written with %q, want the date that was added last", got)
+		}
+	})
+	// A Date whose announcement stays is a trailer still, and the header's
+	// Date is left alone.
+	t.Run("an announcement that stays", func(t *testing.T) {
+		t.Parallel()
+
+		var h ResponseHeader
+		h.noDefaultDate = true
+		h.Set(HeaderDate, "upfront")
+		if err := h.AddTrailer("X-Sum"); err != nil {
+			t.Fatal(err)
+		}
+		h.Set("X-Sum", "1")
+		if err := h.SetTrailer("X-Sum, X-More"); err != nil {
+			t.Fatal(err)
+		}
+		if got := dates(&h); len(got) != 1 || got[0] != "Date: upfront" {
+			t.Fatalf("the header is written with %q, want its own Date", got)
+		}
+	})
+}
+
+// A message a protocol populated serializes over HTTP/1 as HTTP/1.1; HTTP/1.0
+// stays what it is.
+func TestHeaderProtocolSerializesAsHTTP1(t *testing.T) {
+	var req RequestHeader
+	req.SetMethod(MethodGet)
+	req.SetRequestURI("/x")
+	req.SetHost("example.com")
+	req.SetProtocol("HTTP/2")
+	if got := string(req.Protocol()); got != "HTTP/2" {
+		t.Fatalf("Protocol() = %q", got)
+	}
+	if s := req.String(); !strings.HasPrefix(s, "GET /x HTTP/1.1\r\n") {
+		t.Fatalf("request line = %q", s)
+	}
+	req.SetProtocol("HTTP/1.0")
+	if s := req.String(); !strings.HasPrefix(s, "GET /x HTTP/1.0\r\n") {
+		t.Fatalf("HTTP/1.0 request line = %q", s)
+	}
+	req.SetProtocol("HTTP/3")
+	if s := req.String(); !strings.HasPrefix(s, "GET /x HTTP/1.1\r\n") {
+		t.Fatalf("HTTP/3 request line = %q", s)
+	}
+	// Any other value is written as set.
+	req.SetProtocol("HTTP/3.3")
+	if s := req.String(); !strings.HasPrefix(s, "GET /x HTTP/3.3\r\n") {
+		t.Fatalf("HTTP/3.3 request line = %q", s)
+	}
+	var resp ResponseHeader
+	resp.SetProtocol([]byte("HTTP/2"))
+	resp.SetStatusCode(StatusOK)
+	if got := string(resp.Protocol()); got != "HTTP/2" {
+		t.Fatalf("Protocol() = %q", got)
+	}
+	if s := resp.String(); !strings.HasPrefix(s, "HTTP/1.1 200 OK\r\n") {
+		t.Fatalf("status line = %q", s)
+	}
+	resp.SetProtocol([]byte("HTTP/1.0"))
+	if s := resp.String(); !strings.HasPrefix(s, "HTTP/1.0 200 OK\r\n") {
+		t.Fatalf("HTTP/1.0 status line = %q", s)
 	}
 }
