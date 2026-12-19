@@ -7080,6 +7080,50 @@ func TestServerShutdownClosesConnectionThatSentNothing(t *testing.T) {
 	}
 }
 
+func TestServerShutdownClosesStalledTLSHandshake(t *testing.T) {
+	t.Parallel()
+
+	for _, readTimeout := range []time.Duration{0, 10 * time.Second} {
+		t.Run(readTimeout.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server, client := net.Pipe()
+				defer client.Close()
+				ln := newOneConnListener(tls.Server(server, &tls.Config{}))
+				logs := &testLogger{}
+				s := Server{
+					// Let the worker pool's cleaner exit within the shutdown grace period.
+					MaxIdleWorkerDuration: time.Second,
+					ReadTimeout:           readTimeout,
+					Logger:                logs,
+				}
+				served := make(chan error, 1)
+				// Start partway through a second to exercise deadline rounding.
+				time.Sleep(900 * time.Millisecond)
+				go func() { served <- s.Serve(ln) }()
+				synctest.Wait() // The server is waiting for the ClientHello.
+
+				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+				defer cancel()
+				start := time.Now()
+				if err := s.ShutdownWithContext(ctx); err != nil {
+					t.Fatal(err)
+				}
+				// The grace period is measured in whole Unix seconds.
+				if time.Now().Unix()-start.Unix() < 5 {
+					t.Fatalf("shutdown closed the connection after %v, before the grace period expired", time.Since(start))
+				}
+				if err := <-served; err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait() // The worker logs after it stops counting the connection as open.
+				if logs.out != "" {
+					t.Fatalf("server log = %q, want nothing", logs.out)
+				}
+			})
+		})
+	}
+}
+
 // A peer that sends garbage gets its 400 on a connection that went active.
 func TestServerConnStateActiveOnMalformedRequest(t *testing.T) {
 	var mu sync.Mutex
