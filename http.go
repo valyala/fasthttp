@@ -1724,9 +1724,8 @@ func (req *Request) Reset() {
 	req.DisableRedirectPathNormalizing = false
 }
 
-// releaseBodyOverPoolLimit drops a body buffer larger than the limit set by
-// SetBodySizePoolLimit, unless KeepBodyBuffer is set, so that resetting the
-// body doesn't keep it for reuse.
+// releaseBodyOverPoolLimit releases a body buffer over the SetBodySizePoolLimit
+// limit, unless KeepBodyBuffer is set.
 func (req *Request) releaseBodyOverPoolLimit() {
 	if req.KeepBodyBuffer || req.body == nil {
 		return
@@ -1736,12 +1735,13 @@ func (req *Request) releaseBodyOverPoolLimit() {
 	}
 }
 
-// resetFailedBody resets a body that failed to read. The header stays, so
-// that whoever handles the error, such as the server's ErrorHandler, sees
-// which request it was.
+// resetFailedBody keeps the header, so that the server's ErrorHandler can tell
+// which request failed.
 func (req *Request) resetFailedBody() {
 	req.releaseBodyOverPoolLimit()
 	req.ResetBody()
+	req.postArgs.Reset()
+	req.parsedPostArgs = false
 }
 
 func (req *Request) resetSkipHeader() {

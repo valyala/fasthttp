@@ -10640,8 +10640,6 @@ func TestServerErrorHandlerHeaderErrorKinds(t *testing.T) {
 	}
 }
 
-// A request whose body is cut short reaches the ErrorHandler with its request
-// line and header, so that the handler can tell which request failed.
 func TestServerErrorHandlerSeesRequestWhoseBodyFailed(t *testing.T) {
 	t.Parallel()
 
@@ -10657,8 +10655,7 @@ func TestServerErrorHandlerSeesRequestWhoseBodyFailed(t *testing.T) {
 			streams: []bool{false, true},
 		},
 		{
-			// With StreamRequestBody a chunked body is streamed to the Handler,
-			// which sees the failure when it reads the body.
+			// With StreamRequestBody the Handler sees a chunked body's failure.
 			name:    "chunked",
 			raw:     head + "Transfer-Encoding: chunked\r\n\r\n5\r\nab",
 			streams: []bool{false},

@@ -2293,6 +2293,52 @@ func TestRequestReadBodyKeepsContentLengthWhenBodyFails(t *testing.T) {
 	}
 }
 
+func TestRequestBodyFailureResetsPostArgs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		read func(req *Request, br *bufio.Reader) error
+		name string
+	}{
+		{
+			name: "read",
+			read: func(req *Request, br *bufio.Reader) error { return req.ReadBody(br, 10, 1024) },
+		},
+		{
+			name: "stream",
+			read: func(req *Request, br *bufio.Reader) error { return req.ContinueReadBodyStream(br, 1024) },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var req Request
+			req.Header.SetMethod(MethodPost)
+			req.Header.SetContentTypeBytes(strPostArgsContentType)
+			req.Header.SetContentLength(10)
+			req.SetBodyString("a=old")
+			if got := string(req.PostArgs().Peek("a")); got != "old" {
+				t.Fatalf("got a=%q before the read. Expecting %q", got, "old")
+			}
+
+			err := tt.read(&req, bufio.NewReader(strings.NewReader("a=n")))
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("unexpected error: %v. Expecting %v", err, io.ErrUnexpectedEOF)
+			}
+			if len(req.Body()) != 0 {
+				t.Fatalf("unexpected body %q left after the failed read", req.Body())
+			}
+			if req.parsedPostArgs {
+				t.Fatal("the post args still count as parsed after the failed read")
+			}
+			if got := req.PostArgs().String(); got != "" {
+				t.Fatalf("unexpected post args %q left after the failed read", got)
+			}
+		})
+	}
+}
+
 // Not parallel: SetBodySizePoolLimit is global.
 func TestRequestBodyFailureAppliesPoolSizeLimit(t *testing.T) {
 	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
@@ -2325,8 +2371,7 @@ func TestRequestBodyFailureAppliesPoolSizeLimit(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var req Request
-			// A Server without ReduceMemoryUsage keeps the body buffer on the
-			// request, so a buffer the limit didn't release would stay here.
+			// As a Server without ReduceMemoryUsage sets it.
 			req.keepBodyBuffer = true
 			err := tt.read(&req, bufio.NewReader(strings.NewReader(head)))
 			if !errors.Is(err, io.ErrUnexpectedEOF) {
