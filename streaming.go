@@ -28,6 +28,8 @@ type requestStream struct {
 	chunkOverhead  int
 	strictEOF      bool
 	eof            bool
+	// The server still drains this stream even if a handler passes it to another request.
+	serverOwned bool
 	// releaseOnClose is set on a response stream, which is released when the
 	// response body is closed. A request stream is instead released by the
 	// server loop once it has drained what the handler left unread, so a
@@ -213,6 +215,7 @@ func releaseRequestStream(rs *requestStream) {
 	rs.contentLength = 0
 	rs.eof = false
 	rs.strictEOF = false
+	rs.serverOwned = false
 	rs.releaseOnClose = false
 	requestStreamPool.Put(rs)
 }

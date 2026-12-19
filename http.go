@@ -74,11 +74,17 @@ type Request struct {
 	// if <= 0, means not set
 	timeout time.Duration
 
-	secureErrorLogMessage bool
-
-	// Group bool members in order to reduce Request object size.
+	// Keep the four flags cleared by resetSkipHeader together so the compiler
+	// can reset them with a single store.
 	parsedURI      bool
 	parsedPostArgs bool
+	bodyExposed    bool // Body may have returned a slice backed by body.
+
+	// Used by Server to indicate the request was received on a HTTPS endpoint.
+	// Client/HostClient shouldn't use this field but should depend on the uri.scheme instead.
+	isTLS bool
+
+	secureErrorLogMessage bool
 
 	// KeepBodyBuffer controls whether the request body buffer is kept
 	// across Reset() and ResetBody() calls instead of returning it to requestBodyPool.
@@ -95,9 +101,8 @@ type Request struct {
 	//   - CopyTo leaves the destination's KeepBodyBuffer setting unchanged.
 	//   - ReleaseRequest clears the setting and releases the buffer to the pool.
 	//   - Server contexts clear the public setting between requests.
-	//   - PipelineClient.DoTimeout and DoDeadline may copy body data to preserve
-	//     caller ownership across timeouts, so enabling this isn't necessarily
-	//     faster for those methods.
+	//   - PipelineClient.DoTimeout and DoDeadline may copy the body to keep
+	//     the buffer attached to the request across timeouts.
 	KeepBodyBuffer bool
 	keepBodyBuffer bool
 
@@ -105,10 +110,6 @@ type Request struct {
 	// inside the normal buffered request path. This is deliberately not copied
 	// by Request.CopyTo; it is scoped to the helper's synchronous Do call.
 	forceResponseBodyBuffering bool
-
-	// Used by Server to indicate the request was received on a HTTPS endpoint.
-	// Client/HostClient shouldn't use this field but should depend on the uri.scheme instead.
-	isTLS bool
 
 	// Use Host header (request.Header.SetHost) instead of the host from SetRequestURI, SetHost, or URI().SetHost
 	UseHostHeader bool
@@ -1021,7 +1022,7 @@ func (resp *Response) SetBodyRaw(body []byte) {
 	resp.bodyRaw = body
 }
 
-// SetBodyRaw sets response body, but without copying it.
+// SetBodyRaw sets the request body without copying it.
 //
 // From this point onward the body argument must not be changed.
 func (req *Request) SetBodyRaw(body []byte) {
@@ -1062,6 +1063,7 @@ func (req *Request) ReleaseBody(size int) {
 	if cap(req.body.B) > size {
 		req.closeBodyStream() //nolint:errcheck
 		req.body = nil
+		req.bodyExposed = false
 	}
 }
 
@@ -1118,6 +1120,7 @@ func (req *Request) SwapBody(body []byte) []byte {
 
 	oldBody := bb.B
 	bb.B = body
+	req.bodyExposed = false
 	return oldBody
 }
 
@@ -1143,6 +1146,7 @@ func (req *Request) Body() []byte {
 		}
 		return body
 	}
+	req.bodyExposed = true
 	return req.bodyBytes()
 }
 
@@ -1186,6 +1190,12 @@ func (req *Request) SetBodyString(body string) {
 
 // ResetBody resets request body.
 func (req *Request) ResetBody() {
+	req.bodyExposed = false
+	req.resetBody()
+}
+
+// resetBody leaves bodyExposed for the caller to clear with the other flags.
+func (req *Request) resetBody() {
 	req.bodyRaw = nil
 	req.RemoveMultipartFormFiles()
 	req.closeBodyStream() //nolint:errcheck
@@ -1738,11 +1748,12 @@ func (req *Request) Reset() {
 }
 
 func (req *Request) resetSkipHeader() {
-	req.ResetBody()
+	req.resetBody()
 	req.uri.Reset()
-	req.parsedURI = false
 	req.postArgs.Reset()
+	req.parsedURI = false
 	req.parsedPostArgs = false
+	req.bodyExposed = false
 	req.isTLS = false
 }
 
@@ -1899,7 +1910,7 @@ func (req *Request) readBodyStream(r *bufio.Reader, maxBodySize int, getOnly, pr
 		return nil
 	}
 
-	return req.ContinueReadBodyStream(r, maxBodySize, preParseMultipartForm)
+	return req.continueReadBodyStream(r, maxBodySize, preParseMultipartForm, true)
 }
 
 // MayContinue returns true if the request contains
@@ -2005,22 +2016,21 @@ func (req *Request) ReadBody(r *bufio.Reader, contentLength, maxBodySize int) (e
 // A body larger than a positive maxBodySize is made available through
 // BodyStream, including multipart forms that would otherwise be pre-parsed.
 func (req *Request) ContinueReadBodyStream(r *bufio.Reader, maxBodySize int, preParseMultipartForm ...bool) error {
-	var err error
+	return req.continueReadBodyStream(r, maxBodySize, len(preParseMultipartForm) == 0 || preParseMultipartForm[0], false)
+}
+
+// continueReadBodyStream marks streams the server will drain after the handler returns.
+func (req *Request) continueReadBodyStream(r *bufio.Reader, maxBodySize int, preParseMultipartForm, serverOwned bool) error {
 	contentLength := req.Header.ContentLength()
-	if contentLength > 0 && (maxBodySize <= 0 || contentLength <= maxBodySize) {
-		if len(preParseMultipartForm) == 0 || preParseMultipartForm[0] {
-			if read, perr := req.preReadMultipartForm(r, contentLength); read {
-				return perr
-			}
-			// A form with a boundary that mime/multipart can't write again is
-			// kept as it came. It is read into memory instead of left on the
-			// stream, so that reading the form doesn't use up the body of a
-			// request that is written afterwards. A larger body, of which
-			// pre-reading would have moved files to disk, stays on the stream.
-			if contentLength <= defaultMaxInMemoryFileSize && req.multipartFormBoundary != "" &&
-				len(req.Header.peek(strContentEncoding)) == 0 {
-				return req.ReadBody(r, contentLength, maxBodySize)
-			}
+	if preParseMultipartForm && contentLength > 0 && (maxBodySize <= 0 || contentLength <= maxBodySize) {
+		if read, err := req.preReadMultipartForm(r, contentLength); read {
+			return err
+		}
+		// Keep a small form with a boundary that mime/multipart can't write
+		// again in memory. Larger forms stay on the stream.
+		if contentLength <= defaultMaxInMemoryFileSize && req.multipartFormBoundary != "" &&
+			len(req.Header.peek(strContentEncoding)) == 0 {
+			return req.ReadBody(r, contentLength, maxBodySize)
 		}
 	}
 
@@ -2039,26 +2049,22 @@ func (req *Request) ContinueReadBodyStream(r *bufio.Reader, maxBodySize int, pre
 
 	bodyBuf := req.bodyBuffer()
 	bodyBuf.Reset()
-	bodyBuf.B, err = readBodyWithStreaming(r, contentLength, maxBodySize, bodyBuf.B)
-	if err != nil {
-		if err == ErrBodyTooLarge {
-			req.Header.SetContentLength(contentLength)
-			req.body = bodyBuf
-			req.bodyStream = acquireRequestStream(bodyBuf, r, &req.Header)
-			return nil
+	if contentLength >= 0 {
+		// Prefetch only from this body, leaving the next request in r (#1816).
+		// requestStream reads chunked bodies itself.
+		n := min(contentLength, maxBodySize, 8*1024)
+		var err error
+		bodyBuf.B, err = appendBodyFixedSize(r, bodyBuf.B, n)
+		if err != nil {
+			req.Reset()
+			return err
 		}
-		if err == errChunkedStream {
-			req.body = bodyBuf
-			req.bodyStream = acquireRequestStream(bodyBuf, r, &req.Header)
-			return nil
-		}
-		req.Reset()
-		return err
+		req.Header.SetContentLength(contentLength)
 	}
 
-	req.body = bodyBuf
-	req.bodyStream = acquireRequestStream(bodyBuf, r, &req.Header)
-	req.Header.SetContentLength(contentLength)
+	rs := acquireRequestStream(bodyBuf, r, &req.Header)
+	rs.serverOwned = serverOwned
+	req.bodyStream = rs
 	return nil
 }
 
@@ -3829,35 +3835,6 @@ func readBody(r *bufio.Reader, contentLength, maxBodySize int, dst []byte) ([]by
 		return dst, ErrBodyTooLarge
 	}
 	return appendBodyFixedSize(r, dst, contentLength)
-}
-
-var errChunkedStream = errors.New("chunked stream")
-
-func readBodyWithStreaming(r *bufio.Reader, contentLength, maxBodySize int, dst []byte) (b []byte, err error) {
-	if contentLength == -1 {
-		// handled in requestStream.Read()
-		return b, errChunkedStream
-	}
-
-	dst = dst[:0]
-
-	readN := min(maxBodySize, contentLength)
-	readN = min(readN, 8*1024)
-
-	// A fixed-length pre-read function should be used here; otherwise,
-	// it may read content beyond the request body into areas outside
-	// the br buffer. This could affect the handling of the next request
-	// in the br buffer, if there is one. The original two branches can
-	// be handled with this single branch. by the way,
-	// fix issue: https://github.com/valyala/fasthttp/issues/1816
-	b, err = appendBodyFixedSize(r, dst, readN)
-	if err != nil {
-		return b, err
-	}
-	if contentLength > maxBodySize {
-		return b, ErrBodyTooLarge
-	}
-	return b, nil
 }
 
 func readBodyIdentity(r *bufio.Reader, maxBodySize int, dst []byte) ([]byte, error) {

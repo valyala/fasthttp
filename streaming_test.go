@@ -23,6 +23,14 @@ Host: example.com
 Content-Length: 10
 
 aaaaaaaaaa
+POST /chunked HTTP/1.1
+Host: example.com
+Transfer-Encoding: chunked
+
+a
+aaaaaaaaaa
+0
+
 POST /two HTTP/1.1
 Host: example.com
 Content-Length: 10
@@ -31,6 +39,7 @@ aaaaaaaaaa`, "\n", "\r\n")
 
 	ln := fasthttputil.NewInmemoryListener()
 
+	var firstBuffer *byte
 	s := &Server{
 		StreamRequestBody: true,
 		Handler: func(ctx *RequestCtx) {
@@ -38,7 +47,12 @@ aaaaaaaaaa`, "\n", "\r\n")
 			expected := "aaaaaaaaaa"
 			if string(ctx.Path()) == "/one" {
 				body = string(ctx.PostBody())
+				firstBuffer = &ctx.Request.body.B[0]
 			} else {
+				// The chunked request should leave the prefetch buffer for /two.
+				if string(ctx.Path()) == "/two" && &ctx.Request.body.B[0] != firstBuffer {
+					t.Error("prefetch buffer was replaced after a chunked request")
+				}
 				all, err := io.ReadAll(ctx.RequestBodyStream())
 				if err != nil {
 					t.Error(err)
@@ -71,18 +85,13 @@ aaaaaaaaaa`, "\n", "\r\n")
 	br := bufio.NewReader(conn)
 	respCh := make(chan struct{})
 	go func() {
-		if err := resp.Read(br); err != nil {
-			t.Errorf("error when reading response: %v", err)
-		}
-		if resp.StatusCode() != StatusOK {
-			t.Errorf("unexpected status code %d. Expecting %d", resp.StatusCode(), StatusOK)
-		}
-
-		if err := resp.Read(br); err != nil {
-			t.Errorf("error when reading response: %v", err)
-		}
-		if resp.StatusCode() != StatusOK {
-			t.Errorf("unexpected status code %d. Expecting %d", resp.StatusCode(), StatusOK)
+		for range 3 {
+			if err := resp.Read(br); err != nil {
+				t.Errorf("error when reading response: %v", err)
+			}
+			if resp.StatusCode() != StatusOK {
+				t.Errorf("unexpected status code %d. Expecting %d", resp.StatusCode(), StatusOK)
+			}
 		}
 		close(respCh)
 	}()
