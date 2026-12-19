@@ -2339,10 +2339,12 @@ func (s *Server) Shutdown() error {
 // ShutdownWithContext works by first closing all open listeners and then waiting for all connections to return to idle
 // or context timeout and then shut down.
 //
-// A connection still negotiating TLS or reading its first request's headers
-// is closed once the five-second grace for new connections has passed, even
-// when no ReadTimeout is set. Once the headers are read the request is
-// waited for, even while its body is still arriving.
+// ShutdownWithContext closes connections still negotiating TLS or reading
+// their first request's headers once the grace period expires, even when
+// no ReadTimeout is set. The deadline is five seconds after acceptance,
+// rounded down to the nearest second. Once the headers are read,
+// ShutdownWithContext waits for the request to finish, even while its
+// body is still arriving.
 //
 // When ShutdownWithContext is called, Serve, ListenAndServe, and ListenAndServeTLS immediately return nil.
 // Make sure the program doesn't exit and waits instead for ShutdownWithContext to return.
@@ -2659,8 +2661,8 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		s.idleConns[c] = idleConnTime
 	}
 
-	// The five-second grace covers the TLS handshake and first request headers.
-	// Same as net/http.Server:
+	// The grace period covers the TLS handshake and first request headers.
+	// Like net/http.Server, track new connections in whole seconds.
 	// https://github.com/golang/go/blob/85d7bab91d9a3ed1f76842e4328973ea75efef54/src/net/http/server.go#L2834-L2836
 	firstRequestDeadline := connTime.Add(time.Second * 5).Unix()
 	idleConnTime.Store(firstRequestDeadline)
@@ -2734,6 +2736,10 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			// Apply ReadTimeout to the first request byte.
 			if s.ReadTimeout > 0 {
 				if err = c.SetReadDeadline(time.Now().Add(s.ReadTimeout)); err != nil {
+					// Shutdown may have closed the connection during the TLS handshake.
+					if idleConnTime.Load() == idleConnClaimedByShutdown {
+						err = nil
+					}
 					break
 				}
 			}
