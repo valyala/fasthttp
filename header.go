@@ -27,7 +27,6 @@ type header struct {
 
 	bufK               []byte
 	bufV               []byte
-	bufTrailer         []byte
 	contentLengthBytes []byte
 	contentType        []byte
 	protocol           []byte
@@ -1953,8 +1952,8 @@ func (h *ResponseHeader) All() iter.Seq2[[]byte, []byte] {
 		}
 
 		if len(h.trailer) > 0 {
-			h.bufTrailer = appendTrailerBytes(h.bufTrailer[:0], h.trailer, strCommaSpace)
-			if !yield(strTrailer, h.bufTrailer) {
+			h.bufV = appendTrailerBytes(h.bufV[:0], h.trailer, strCommaSpace)
+			if !yield(strTrailer, h.bufV) {
 				return
 			}
 		}
@@ -2108,8 +2107,8 @@ func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 		}
 
 		if len(h.trailer) > 0 {
-			h.bufTrailer = appendTrailerBytes(h.bufTrailer[:0], h.trailer, strCommaSpace)
-			if !yield(strTrailer, h.bufTrailer) {
+			h.bufV = appendTrailerBytes(h.bufV[:0], h.trailer, strCommaSpace)
+			if !yield(strTrailer, h.bufV) {
 				return
 			}
 		}
@@ -3677,8 +3676,10 @@ func (h *ResponseHeader) AppendBytes(dst []byte) []byte {
 	}
 
 	if len(h.trailer) > 0 {
-		h.bufTrailer = appendTrailerBytes(h.bufTrailer[:0], h.trailer, strCommaSpace)
-		dst = appendHeaderLine(dst, strTrailer, h.bufTrailer)
+		dst = append(dst, strTrailer...)
+		dst = append(dst, ':', ' ')
+		dst = appendTrailerBytes(dst, h.trailer, strCommaSpace)
+		dst = append(dst, '\r', '\n')
 	}
 
 	n := len(h.cookies)
@@ -3799,8 +3800,10 @@ func (h *RequestHeader) AppendBytes(dst []byte) []byte {
 	}
 
 	if len(h.trailer) > 0 {
-		h.bufTrailer = appendTrailerBytes(h.bufTrailer[:0], h.trailer, strCommaSpace)
-		dst = appendHeaderLine(dst, strTrailer, h.bufTrailer)
+		dst = append(dst, strTrailer...)
+		dst = append(dst, ':', ' ')
+		dst = appendTrailerBytes(dst, h.trailer, strCommaSpace)
+		dst = append(dst, '\r', '\n')
 	}
 
 	// there is no need in h.collectCookies() here, since if cookies aren't collected yet,
