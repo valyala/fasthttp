@@ -815,10 +815,20 @@ func TestRequestHeaderDisableSpecialHeaderCookieMethods(t *testing.T) {
 			want:   "Cookie: sid=new\r\nX-A: 1\r\n",
 		},
 		{
-			name:   "SetCookie replaces a cookie of every field",
-			fields: "Cookie: a=1; sid=x\r\nCookie: sid=y\r\nX-A: 1\r\nCookie: sid=z; c=3\r\n",
+			name:   "SetCookie replaces the first cookie of the name and removes the later ones, as among collected cookies",
+			fields: "Cookie: a=1; sid=x;c=3; sid=w\r\nCookie: sid=y\r\nX-A: 1\r\nCookie: sid=z; d=4\r\n",
 			do:     func(_ *testing.T, h *RequestHeader) { h.SetCookie("sid", "new") },
-			want:   "Cookie: a=1\r\nX-A: 1\r\nCookie: c=3; sid=new\r\n",
+			want:   "Cookie: a=1; sid=new;c=3\r\nX-A: 1\r\nCookie: d=4\r\n",
+		},
+		{
+			name:   "SetCookie replaces a cookie by a longer and by a shorter one",
+			fields: "Cookie: a=1; sid=old; c=3\r\n",
+			do: func(_ *testing.T, h *RequestHeader) {
+				h.SetCookie("sid", strings.Repeat("x", 100))
+				h.SetCookie("a", "")
+				h.SetCookie("sid", " y")
+			},
+			want: "Cookie: a=; sid=\" y\"; c=3\r\n",
 		},
 		{
 			name:   "SetCookie adds to the last field",
@@ -836,7 +846,7 @@ func TestRequestHeaderDisableSpecialHeaderCookieMethods(t *testing.T) {
 			name:   "SetCookieBytesK with a key from the field",
 			fields: "Cookie: a=1; b=2\r\n",
 			do:     func(_ *testing.T, h *RequestHeader) { h.SetCookieBytesK(h.Peek(HeaderCookie)[:1], "9") },
-			want:   "Cookie: b=2; a=9\r\n",
+			want:   "Cookie: a=9; b=2\r\n",
 		},
 		{
 			name:   "SetCookieBytesKV with a key and a value from the field",
@@ -845,7 +855,7 @@ func TestRequestHeaderDisableSpecialHeaderCookieMethods(t *testing.T) {
 				field := h.Peek(HeaderCookie)
 				h.SetCookieBytesKV(field[:1], field[len(field)-1:])
 			},
-			want: "Cookie: b=2; a=2\r\n",
+			want: "Cookie: a=2; b=2\r\n",
 		},
 		{
 			name:   "SetCookie with space around the name",
@@ -854,7 +864,7 @@ func TestRequestHeaderDisableSpecialHeaderCookieMethods(t *testing.T) {
 				h.SetCookie("sid ", "new")
 				h.SetCookie(" sid", "newer")
 			},
-			want: "Cookie: a=1; sid=newer\r\n",
+			want: "Cookie: sid=newer; a=1\r\n",
 		},
 		{
 			name:   "DelCookie leaves the other cookies as they are",
@@ -1141,10 +1151,11 @@ func TestRequestHeaderDisableSpecialHeaderCookieSwitch(t *testing.T) {
 	}
 
 	// Neither does a change of the cookies between two switches take the
-	// field. A cookie that the field has is set and removed there, and the
-	// field keeps its other cookies. Any other cookie is set with the ones
-	// the header has from before, which aren't written once special headers
-	// are disabled again.
+	// field. A cookie that the field has is set and removed there, where it
+	// is, and the field keeps its other cookies. Any other cookie is set
+	// with the collected ones, behind the field's as it would be had the
+	// field been collected, and isn't written once special headers are
+	// disabled again.
 	for _, tc := range []struct {
 		name   string
 		field  string
@@ -1156,15 +1167,25 @@ func TestRequestHeaderDisableSpecialHeaderCookieSwitch(t *testing.T) {
 		{name: "a cookie that isn't there removed", change: func(h *RequestHeader) { h.DelCookie("absent") }, enabled: "a=1; n=2", disabled: "n=2"},
 		{name: "a collected cookie set again", change: func(h *RequestHeader) { h.SetCookie("a", "1") }, enabled: "a=1; n=2", disabled: "n=2"},
 		{name: "a collected cookie removed", change: func(h *RequestHeader) { h.DelCookie("a") }, enabled: "n=2", disabled: "n=2"},
-		{name: "another cookie set", change: func(h *RequestHeader) { h.SetCookie("b", "3") }, enabled: "a=1; b=3; n=2", disabled: "n=2"},
+		{name: "another cookie set", change: func(h *RequestHeader) { h.SetCookie("b", "3") }, enabled: "a=1; n=2; b=3", disabled: "n=2"},
 		{name: "a Cookie header without a cookie added", change: func(h *RequestHeader) { h.Add(HeaderCookie, "") }, enabled: "a=1; n=2", disabled: "n=2"},
-		{name: "a Cookie header added", change: func(h *RequestHeader) { h.Add(HeaderCookie, "b=3") }, enabled: "a=1; b=3; n=2", disabled: "n=2"},
+		{name: "a Cookie header added", change: func(h *RequestHeader) { h.Add(HeaderCookie, "b=3") }, enabled: "a=1; n=2; b=3", disabled: "n=2"},
+		{name: "a Cookie header set", change: func(h *RequestHeader) { h.Set(HeaderCookie, "b=3") }, enabled: "a=1; n=2; b=3", disabled: "n=2"},
+		{name: "another cookie set and the collected one removed", change: func(h *RequestHeader) {
+			h.SetCookie("b", "3")
+			h.DelCookie("a")
+		}, enabled: "n=2; b=3", disabled: "n=2"},
+		{name: "another cookie set, switched off and on again", change: func(h *RequestHeader) {
+			h.SetCookie("b", "3")
+			h.DisableSpecialHeader()
+			h.EnableSpecialHeader()
+		}, enabled: "a=1; n=2; b=3", disabled: "n=2"},
 		{name: "another field set", change: func(h *RequestHeader) { h.Set("X-Other", "3") }, enabled: "a=1; n=2", disabled: "n=2"},
 		{name: "the field's cookie set", change: func(h *RequestHeader) { h.SetCookie("n", "9") }, enabled: "a=1; n=9", disabled: "n=9"},
 		{name: "the field's cookie removed", change: func(h *RequestHeader) { h.DelCookie("n") }, enabled: "a=1"},
 		{
 			name: "one of the field's cookies set", field: "n=2; p=3",
-			change: func(h *RequestHeader) { h.SetCookie("n", "9") }, enabled: "a=1; p=3; n=9", disabled: "p=3; n=9",
+			change: func(h *RequestHeader) { h.SetCookie("n", "9") }, enabled: "a=1; n=9; p=3", disabled: "n=9; p=3",
 		},
 		{
 			name: "one of the field's cookies removed", field: "n=2; p=3",
@@ -1258,12 +1279,13 @@ func TestRequestHeaderDisableSpecialHeaderCookieSwitch(t *testing.T) {
 		h.EnableSpecialHeader()
 		h.SetCookie("sid", "new")
 		h.DisableSpecialHeader()
-		check(t, "set and switched off again", &h, "p=3; sid=new")
+		check(t, "set and switched off again", &h, "sid=new; p=3")
 	})
 
 	// A Cookie header that is set or added with special headers enabled
-	// goes to the collected cookies, which come before the kept fields: of
-	// two cookies of a name the one it brings is the first.
+	// goes to the collected cookies, behind the ones of the kept fields, as
+	// it goes behind the cookies of a field that is collected: of two
+	// cookies of a name the field's is the first.
 	for _, add := range []bool{false, true} {
 		t.Run(fmt.Sprintf("a field kept through a switch, a Cookie header of its cookie added: %v", add), func(t *testing.T) {
 			t.Parallel()
@@ -1277,14 +1299,89 @@ func TestRequestHeaderDisableSpecialHeaderCookieSwitch(t *testing.T) {
 			} else {
 				h.Set(HeaderCookie, "sid=second")
 			}
-			check(t, "switched on and set", &h, "sid=second; sid=first")
-			if got := h.Cookie("sid"); string(got) != "second" {
-				t.Fatalf("switched on and set: Cookie(sid) = %q, want %q", got, "second")
+			check(t, "switched on and set", &h, "sid=first; sid=second")
+			if got := h.Cookie("sid"); string(got) != "first" {
+				t.Fatalf("switched on and set: Cookie(sid) = %q, want %q", got, "first")
+			}
+			if got := cookiesOf(&h); got != "sid=first|sid=second" {
+				t.Fatalf("switched on and set: Cookies() = %q", got)
 			}
 			h.DisableSpecialHeader()
 			check(t, "set and switched off again", &h, "sid=first")
 		})
 	}
+
+	// Special headers enabled, a header is written with one Cookie header,
+	// whether or not it has collected cookies next to the kept fields and
+	// whatever was done with its cookies. Disabled again, the fields are
+	// the ones that were set.
+	for _, tc := range []struct {
+		name    string
+		change  func(h *RequestHeader)
+		enabled string
+		// The Cookie fields with special headers disabled again.
+		fields []string
+	}{
+		{name: "nothing else", change: func(*RequestHeader) {}, enabled: "a=1; b=2", fields: []string{"a=1", "b=2"}},
+		{name: "a cookie of the second set", change: func(h *RequestHeader) { h.SetCookie("b", "3") }, enabled: "a=1; b=3", fields: []string{"a=1", "b=3"}},
+		{name: "a cookie of the first set", change: func(h *RequestHeader) { h.SetCookie("a", "3") }, enabled: "a=3; b=2", fields: []string{"a=3", "b=2"}},
+		{name: "another cookie set", change: func(h *RequestHeader) { h.SetCookie("c", "3") }, enabled: "a=1; b=2; c=3", fields: []string{"a=1", "b=2"}},
+		{name: "a cookie of the first removed", change: func(h *RequestHeader) { h.DelCookie("a") }, enabled: "b=2", fields: []string{"b=2"}},
+		{name: "the fields counted", change: func(h *RequestHeader) { _ = h.Len() }, enabled: "a=1; b=2", fields: []string{"a=1", "b=2"}},
+	} {
+		t.Run("two fields kept through a switch, "+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var h RequestHeader
+			h.DisableSpecialHeader()
+			h.Add(HeaderCookie, "a=1")
+			h.Add(HeaderCookie, "b=2")
+			h.EnableSpecialHeader()
+			tc.change(&h)
+			check(t, "switched on", &h, tc.enabled)
+			if got, want := cookiesOf(&h), strings.ReplaceAll(tc.enabled, "; ", "|"); got != want {
+				t.Fatalf("switched on: Cookies() = %q, want %q", got, want)
+			}
+			if got := h.Len(); got != 1 {
+				t.Fatalf("switched on: Len() = %d, want the one Cookie header", got)
+			}
+			h.DisableSpecialHeader()
+			if got := fmt.Sprintf("%q", h.PeekAll(HeaderCookie)); got != fmt.Sprintf("%q", tc.fields) {
+				t.Fatalf("switched off again: the Cookie fields are %s, want %q", got, tc.fields)
+			}
+		})
+	}
+
+	// A cookie of a kept field is set where it is, as one of a collected
+	// field is: the others stay ahead of it and behind it.
+	t.Run("a field kept through a switch, a cookie between two others set", func(t *testing.T) {
+		t.Parallel()
+
+		var h RequestHeader
+		h.DisableSpecialHeader()
+		h.Add(HeaderCookie, "a=1; b=2; c=3")
+		h.EnableSpecialHeader()
+		h.SetCookie("b", "9")
+		check(t, "switched on and set", &h, "a=1; b=9; c=3")
+		h.DisableSpecialHeader()
+		check(t, "set and switched off again", &h, "a=1; b=9; c=3")
+	})
+
+	// Fields without a cookie make no Cookie header.
+	t.Run("a field without a cookie kept through a switch", func(t *testing.T) {
+		t.Parallel()
+
+		var h RequestHeader
+		h.DisableSpecialHeader()
+		h.Set(HeaderCookie, "; ")
+		h.EnableSpecialHeader()
+		check(t, "switched on", &h, "")
+		if got := h.Len(); got != 0 {
+			t.Fatalf("switched on: Len() = %d, want no header", got)
+		}
+		h.DisableSpecialHeader()
+		check(t, "switched off again", &h, "; ")
+	})
 
 	// A part of a Cookie field without a name and a value is no cookie, and
 	// not the one without a name: that one is set where it is, and a field
@@ -2868,8 +2965,9 @@ func TestHeaderSwapAllFields(t *testing.T) {
 			userAgentSet: true,
 		}
 		// What a header keeps about a Cookie field that special headers
-		// are enabled over is set by doing that.
+		// are enabled over is set by doing that, with a cookie it has.
 		h.h = []argsKV{{key: []byte(HeaderCookie), value: []byte("a=b")}}
+		h.cookies = []argsKV{{key: []byte("c"), value: []byte("d")}}
 		h.EnableSpecialHeader()
 		h.disableSpecialHeader, h.cookiesCollected = true, true
 		return h

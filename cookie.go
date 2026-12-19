@@ -668,6 +668,28 @@ func delRequestCookie(src, key []byte) []byte {
 	return dst
 }
 
+// requestCookieAt finds the first cookie named key in src, the value of a
+// Cookie header, as delRequestCookie finds the ones it removes. It is
+// written in src[start:end], without the separator after it.
+func requestCookieAt(src, key []byte) (start, end int, ok bool) {
+	var s cookieScanner
+	s.b = src
+	var k, v []byte
+	for len(s.b) > 0 {
+		seg := s.b
+		s.nextRaw(&k, &v)
+		// A segment without a name and a value is no cookie.
+		if (len(k) != 0 || len(v) != 0) && bytes.Equal(k, key) {
+			start = len(src) - len(seg)
+			if i := bytes.IndexByte(seg, ';'); i >= 0 {
+				return start, start + i, true
+			}
+			return start, len(src), true
+		}
+	}
+	return 0, 0, false
+}
+
 type cookieScanner struct {
 	b []byte
 }
