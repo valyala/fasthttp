@@ -2651,6 +2651,47 @@ func TestPipelineClientDeadlineMethodsPreserveStreamBody(t *testing.T) {
 	}
 }
 
+func TestPipelineClientUnexposedRequestBody(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, r.Body)
+	}))
+	defer backend.Close()
+	client := PipelineClient{Addr: backend.Listener.Addr().String()}
+	forward := func(req *Request) {
+		t.Helper()
+		var resp Response
+		if err := client.DoTimeout(req, &resp, time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if req.body != nil {
+			t.Error("expected the client to take the unexposed request body")
+		}
+		if got := string(resp.Body()); got != "body" {
+			t.Fatalf("forwarded body = %q, want body", got)
+		}
+	}
+
+	var req Request
+	req.Header.SetMethod(MethodPost)
+	req.SetRequestURI(backend.URL)
+	if req.Body() != nil {
+		t.Fatal("expected a nil body")
+	}
+	req.SetBodyString("body")
+	forward(&req)
+
+	s := Server{Handler: func(ctx *RequestCtx) {
+		forward(&ctx.Request)
+	}}
+	rw := &readWriter{}
+	rw.r.WriteString("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r\nbody")
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPipelineClientRejectsServerRequestStream(t *testing.T) {
 	t.Parallel()
 
