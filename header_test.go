@@ -7062,3 +7062,67 @@ func TestSecureHeaderFieldErrorsDoNotQuoteBytes(t *testing.T) {
 		}
 	}
 }
+
+// Header and TrailerHeader return the header's own buffer, and what is taken
+// from it is good for a setter until the header is released: the setter
+// reads its argument before it uses that buffer for something else.
+func TestHeaderSetterWithArgumentFromHeader(t *testing.T) {
+	t.Parallel()
+
+	type setter interface {
+		Set(key, value string)
+		Header() []byte
+		Peek(key string) []byte
+		String() string
+		SetBytesK(key []byte, value string)
+		SetCanonical(key, value []byte)
+	}
+	for name, h := range map[string]func() setter{
+		"request":  func() setter { return &RequestHeader{} },
+		"response": func() setter { return &ResponseHeader{} },
+	} {
+		for _, method := range []string{"SetBytesK", "SetCanonical"} {
+			// SetCanonical copies a key on the stack or, past 64 bytes, in
+			// a buffer of the header.
+			for keyName, key := range map[string]string{
+				"short key": "X-Name",
+				"long key":  "X-Name-A" + strings.Repeat("a", 64),
+			} {
+				t.Run(name+"/"+method+"/"+keyName, func(t *testing.T) {
+					t.Parallel()
+
+					h := h()
+					h.Set(key, "first")
+					buf := h.Header()
+					at := bytes.Index(buf, []byte(key+": "))
+					if at < 0 {
+						t.Fatalf("no %s in the header %q", key, buf)
+					}
+					borrowed := buf[at : at+len(key)]
+					// As long as the buffer, so that it is written where
+					// the key is.
+					value := strings.Repeat("y", len(buf))
+					if method == "SetBytesK" {
+						h.SetBytesK(borrowed, value)
+					} else {
+						h.SetCanonical(borrowed, []byte(value))
+					}
+					if got := h.Peek(key); string(got) != value {
+						t.Fatalf("Peek(%s) = %q, want %q; the header is %q", key, got, value, h.String())
+					}
+				})
+			}
+		}
+	}
+
+	t.Run("request/SetMultipartFormBoundaryBytes", func(t *testing.T) {
+		t.Parallel()
+
+		var h RequestHeader
+		h.Set("X-Name", "first")
+		h.SetMultipartFormBoundaryBytes(h.Header()[:len("GET")])
+		if got := h.MultipartFormBoundary(); string(got) != "GET" {
+			t.Fatalf("MultipartFormBoundary() = %q, want %q", got, "GET")
+		}
+	})
+}
