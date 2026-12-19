@@ -1587,7 +1587,9 @@ func addrToIP(addr net.Addr) net.IP {
 //
 // Warning: this will reset the response headers and body already set!
 func (ctx *RequestCtx) Error(msg string, statusCode int) {
+	disableNormalizing := ctx.Response.Header.disableNormalizing
 	ctx.Response.Reset()
+	ctx.Response.Header.disableNormalizing = disableNormalizing
 	ctx.SetStatusCode(statusCode)
 	ctx.SetContentTypeBytes(defaultContentType)
 	ctx.SetBodyString(msg)
@@ -1820,7 +1822,9 @@ func isNotModifiedHeader(key []byte) bool {
 
 // NotFound resets response and sets '404 Not Found' response status code.
 func (ctx *RequestCtx) NotFound() {
+	disableNormalizing := ctx.Response.Header.disableNormalizing
 	ctx.Response.Reset()
+	ctx.Response.Header.disableNormalizing = disableNormalizing
 	ctx.SetStatusCode(StatusNotFound)
 	ctx.SetBodyString("404 Page not found")
 }

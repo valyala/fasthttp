@@ -736,6 +736,40 @@ func TestRequestCtxNotModified(t *testing.T) {
 	}
 }
 
+func TestRequestCtxErrorKeepsHeaderNamesNormalizing(t *testing.T) {
+	t.Parallel()
+
+	for _, disableNormalizing := range []bool{false, true} {
+		for name, respond := range map[string]func(*RequestCtx){
+			"Error":    func(ctx *RequestCtx) { ctx.Error("bad gateway", StatusBadGateway) },
+			"NotFound": func(ctx *RequestCtx) { ctx.NotFound() },
+		} {
+			t.Run(fmt.Sprintf("%s/disableNormalizing=%t", name, disableNormalizing), func(t *testing.T) {
+				s := &Server{
+					Handler: func(ctx *RequestCtx) {
+						respond(ctx)
+						ctx.Response.Header.Set("x-request-id", "1")
+					},
+					DisableHeaderNamesNormalizing: disableNormalizing,
+				}
+
+				rw := &readWriter{}
+				rw.r.WriteString("GET / HTTP/1.1\r\nHost: google.com\r\n\r\n")
+				if err := s.ServeConn(rw); err != nil {
+					t.Fatalf("Unexpected error from serveConn: %v", err)
+				}
+				want := "\r\nX-Request-Id: 1\r\n"
+				if disableNormalizing {
+					want = "\r\nx-request-id: 1\r\n"
+				}
+				if resp := rw.w.String(); !strings.Contains(resp, want) {
+					t.Fatalf("missing %q in response %q", want, resp)
+				}
+			})
+		}
+	}
+}
+
 func TestRequestCtxNotModifiedClosesBodyStreamFirst(t *testing.T) {
 	t.Parallel()
 
