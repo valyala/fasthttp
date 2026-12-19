@@ -23,7 +23,8 @@
 //
 // A cancelled or expired context yields its error; ReadTimeout and
 // WriteTimeout yield a timeout error; closing with [Conn.CloseNow], or writing
-// after the Close frame has been sent, yields [net.ErrClosed].
+// after the Close frame has been sent, yields [net.ErrClosed], and a ping or
+// pong callback that panicked or exited its goroutine an error wrapping it.
 //
 // Compression with permessage-deflate (RFC 7692) is off unless CompressionMode
 // in the options enables it; MaxMessageSize then bounds messages before and
