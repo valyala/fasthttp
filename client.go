@@ -3162,7 +3162,7 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 			return err
 		}
 		w.reqCopy.Header.SetMultipartFormBoundary(req.multipartFormBoundary)
-	case req.body != nil && (req.bodyExposed || req.KeepBodyBuffer || req.keepBodyBuffer || req.serverStream != nil):
+	case req.body != nil && (req.bodyExposed || req.KeepBodyBuffer || req.serverStream != nil):
 		// The caller or the server may still use this buffer after a timeout.
 		if req.bodyStream != nil {
 			w.reqCopy.bodyStream = req.bodyStream

@@ -1169,8 +1169,9 @@ func (req *Request) Body() []byte {
 		}
 		return body
 	}
-	req.bodyExposed = true
-	return req.bodyBytes()
+	body := req.bodyBytes()
+	req.bodyExposed = body != nil
+	return body
 }
 
 // AppendBody appends p to request body.
