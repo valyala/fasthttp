@@ -1725,6 +1725,7 @@ func (h *fsHandler) resetResponse(ctx *RequestCtx) {
 	resp.laddr = nil
 	resp.ImmediateHeaderFlush = false
 	resp.StreamBody = false
+	resp.StreamBodyIf = nil
 	hdr := &resp.Header
 	hdr.statusMessage = hdr.statusMessage[:0]
 	hdr.protocol = hdr.protocol[:0]
