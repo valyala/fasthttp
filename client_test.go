@@ -12551,6 +12551,16 @@ func TestHostClientDoContext_DialContextTimeoutError(t *testing.T) {
 	})
 }
 
+type testHandshakeOnlyConn struct {
+	net.Conn
+
+	handshake func() error
+}
+
+func (c *testHandshakeOnlyConn) Handshake() error {
+	return c.handshake()
+}
+
 func TestHostClient_TLSHandshakeReadTimeoutWithoutWriteTimeout(t *testing.T) {
 	t.Parallel()
 
@@ -12703,6 +12713,81 @@ func TestHostClient_TLSHandshakeReadTimeoutWithoutWriteTimeout(t *testing.T) {
 		}
 		if ctx.Err() != nil {
 			t.Fatalf("expected caller context to remain active, got %v", ctx.Err())
+		}
+	})
+
+	newHandshakeOnlyDial := func(tlsCfg *tls.Config) DialFunc {
+		return func(addr string) (net.Conn, error) {
+			rawConn, dialErr := net.Dial("tcp4", addr)
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			tlsConn := tls.Client(rawConn, tlsCfg)
+			return &testHandshakeOnlyConn{
+				Conn:      tlsConn,
+				handshake: tlsConn.Handshake,
+			}, nil
+		}
+	}
+
+	t.Run("Do_GetClientCertificate_HandshakeOnlyWrapper", func(t *testing.T) {
+		tlsCfg := &tls.Config{
+			InsecureSkipVerify: true,
+			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				return &tls.Certificate{}, nil
+			},
+		}
+		client := &HostClient{
+			Addr:                      ln.Addr().String(),
+			IsTLS:                     true,
+			ReadTimeout:               20 * time.Millisecond,
+			WriteTimeout:              0,
+			MaxIdemponentCallAttempts: 1,
+			Dial:                      newHandshakeOnlyDial(tlsCfg),
+			TLSConfig:                 tlsCfg,
+		}
+
+		var req Request
+		var resp Response
+		req.SetRequestURI("https://" + ln.Addr().String() + "/stalled-handshake-wrapper-cert")
+
+		start := time.Now()
+		err := client.Do(&req, &resp)
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected ErrTimeout, got %v", err)
+		}
+		if elapsed >= 200*time.Millisecond {
+			t.Fatalf("expected ReadTimeout to bound TLS handshake, took %v", elapsed)
+		}
+	})
+
+	t.Run("DoContext_Background_HandshakeOnlyWrapper", func(t *testing.T) {
+		tlsCfg := &tls.Config{
+			InsecureSkipVerify: true,
+		}
+		client := &HostClient{
+			Addr:                      ln.Addr().String(),
+			IsTLS:                     true,
+			ReadTimeout:               20 * time.Millisecond,
+			WriteTimeout:              0,
+			MaxIdemponentCallAttempts: 1,
+			Dial:                      newHandshakeOnlyDial(tlsCfg),
+			TLSConfig:                 tlsCfg,
+		}
+
+		var req Request
+		var resp Response
+		req.SetRequestURI("https://" + ln.Addr().String() + "/stalled-handshake-wrapper-ctx-bg")
+
+		start := time.Now()
+		err := client.DoContext(context.Background(), &req, &resp)
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected ErrTimeout, got %v", err)
+		}
+		if elapsed >= 200*time.Millisecond {
+			t.Fatalf("expected ReadTimeout to bound TLS handshake, took %v", elapsed)
 		}
 	})
 }
