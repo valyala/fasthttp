@@ -9197,6 +9197,31 @@ func checkReader(t *testing.T, r io.Reader, expected string) {
 	}
 }
 
+func TestHeaderReceivedReadTimeoutKeepAlive(t *testing.T) {
+	t.Parallel()
+
+	c := &deadlineRecordingConn{response: []byte("GET /first HTTP/1.1\r\nHost: a\r\n\r\n" +
+		"GET /second HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")}
+	var deadlines []time.Time
+	s := &Server{
+		HeaderReceived: func(h *RequestHeader) RequestConfig {
+			if string(h.RequestURI()) == "/first" {
+				return RequestConfig{ReadTimeout: time.Second}
+			}
+			return RequestConfig{}
+		},
+		Handler: func(*RequestCtx) {
+			deadlines = append(deadlines, c.readDeadline)
+		},
+	}
+	if err := s.ServeConn(c); err != nil {
+		t.Fatal(err)
+	}
+	if len(deadlines) != 2 || deadlines[0].IsZero() || !deadlines[1].IsZero() {
+		t.Fatalf("expected a read deadline only on the first request, got %v", deadlines)
+	}
+}
+
 func TestMaxReadTimeoutPerRequest(t *testing.T) {
 	t.Parallel()
 
