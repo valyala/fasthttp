@@ -7838,53 +7838,186 @@ func TestServerShutdownDeliversFirstRequestHeaderErrorResponse(t *testing.T) {
 	}
 }
 
-// The wait for a first request that never arrives ends in a 408 once
-// ReadTimeout expires; a request sent after that is not served.
-func TestServerFirstRequestAfterReadTimeout(t *testing.T) {
+// A new connection that sends nothing is closed without calling the
+// ErrorHandler.
+func TestServerNewConnectionThatSendsNothing(t *testing.T) {
 	t.Parallel()
 
-	readTimeout := testTimeout(100 * time.Millisecond)
-	accepted := make(chan struct{})
-	s := &Server{
-		Handler:     func(ctx *RequestCtx) { ctx.SetBodyString("ok") },
-		ReadTimeout: readTimeout,
-		ConnState: func(_ net.Conn, st ConnState) {
-			if st == StateNew {
-				close(accepted)
-			}
+	certData, keyData, err := GenerateTestCertificate("localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := tls.X509KeyPair(certData, keyData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsConfig := &tls.Config{Certificates: []tls.Certificate{cert}}
+	serverDateOnce.Do(updateServerDate) // Its refresh goroutine must not start inside the bubble.
+
+	const readTimeout = time.Second
+	tests := []struct {
+		name            string
+		send            string
+		wantElapsed     time.Duration
+		tls             bool
+		clientHandshake bool
+		reset           bool
+		wantErr         bool
+	}{
+		{name: "plain", wantElapsed: readTimeout},
+		{name: "reset", reset: true},
+		{name: "tls without a hello", tls: true, wantElapsed: readTimeout},
+		{name: "tls after the handshake", tls: true, clientHandshake: true, wantElapsed: readTimeout},
+		{
+			name:    "plain request to tls",
+			tls:     true,
+			send:    "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			wantErr: true,
 		},
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	serveDone := make(chan struct{})
-	go func() { defer close(serveDone); _ = s.Serve(ln) }()
-	defer func() { _ = ln.Close(); <-serveDone }()
+	for _, tt := range tests {
+		for _, reduceMemoryUsage := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/reduceMemoryUsage=%v", tt.name, reduceMemoryUsage), func(t *testing.T) {
+				t.Parallel()
 
-	c, err := net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	// The server arms ReadTimeout once it has accepted the connection.
-	<-accepted
-	if err := c.SetReadDeadline(time.Now().Add(readTimeout + readTimeout/2)); err != nil {
-		t.Fatal(err)
-	}
-	br := bufio.NewReader(c)
-	var resp Response
-	if err := resp.Read(br); err != nil {
-		// Nothing answered the timeout, so the request arrives after it.
-		_ = c.SetReadDeadline(time.Time{})
-		_, _ = c.Write([]byte("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
-		if err := resp.Read(br); err != nil {
-			t.Fatalf("no response on the timed-out connection: %v", err)
+				synctest.Test(t, func(t *testing.T) {
+					var handlerErr error
+					s := &Server{
+						ReadTimeout:       readTimeout,
+						ReduceMemoryUsage: reduceMemoryUsage,
+						Handler: func(ctx *RequestCtx) {
+							t.Errorf("unexpected request %s %s", ctx.Method(), ctx.RequestURI())
+						},
+						ErrorHandler: func(ctx *RequestCtx, err error) {
+							handlerErr = err
+							defaultErrorHandler(ctx, err)
+						},
+					}
+
+					c, peer := net.Pipe()
+					defer peer.Close()
+					serverConn := c
+					if tt.reset {
+						serverConn = resetBeforeFirstByteConn{Conn: c}
+					}
+					if tt.tls {
+						serverConn = tls.Server(c, tlsConfig)
+					}
+					start := time.Now()
+					served := make(chan error, 1)
+					go func() { served <- s.ServeConn(serverConn) }()
+
+					var client io.Reader = peer
+					if tt.clientHandshake {
+						tlsClient := tls.Client(peer, &tls.Config{InsecureSkipVerify: true})
+						if err := tlsClient.Handshake(); err != nil {
+							t.Fatal(err)
+						}
+						client = tlsClient
+					}
+					if tt.send != "" {
+						if _, err := peer.Write([]byte(tt.send)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					got, err := io.ReadAll(client)
+					if err != nil {
+						t.Fatal(err)
+					}
+					serveErr := <-served
+					elapsed := time.Since(start)
+
+					if elapsed != tt.wantElapsed {
+						t.Fatalf("the connection was closed after %v. Expecting %v", elapsed, tt.wantElapsed)
+					}
+					if tt.wantErr {
+						if serveErr == nil || handlerErr == nil {
+							t.Fatalf("ServeConn returned %v and the ErrorHandler got %v. Expecting both to report the failed handshake", serveErr, handlerErr)
+						}
+						return
+					}
+					if len(got) != 0 {
+						t.Fatalf("unexpected response %q to a connection that sent nothing", got)
+					}
+					if handlerErr != nil {
+						t.Fatalf("the ErrorHandler got %v for a connection that sent nothing", handlerErr)
+					}
+					if serveErr != nil {
+						t.Fatalf("unexpected error from ServeConn: %v", serveErr)
+					}
+				})
+			})
 		}
 	}
-	if resp.StatusCode() != StatusRequestTimeout {
-		t.Fatalf("status = %d, want %d", resp.StatusCode(), StatusRequestTimeout)
+}
+
+func TestServerReportsCertificateLookupError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		err     error
+		name    string
+		hideTLS bool
+	}{
+		{name: "timeout", err: context.DeadlineExceeded},
+		{name: "wrapped timeout", err: fmt.Errorf("certificate lookup: %w", context.DeadlineExceeded)},
+		{name: "read error", err: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}},
+		{
+			// As netutil.LimitListener wraps it.
+			name:    "timeout on a wrapped connection",
+			err:     fmt.Errorf("certificate lookup: %w", context.DeadlineExceeded),
+			hideTLS: true,
+		},
 	}
+	for _, tt := range tests {
+		for _, reduceMemoryUsage := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/reduceMemoryUsage=%v", tt.name, reduceMemoryUsage), func(t *testing.T) {
+				t.Parallel()
+
+				var handlerErr error
+				s := &Server{
+					ReduceMemoryUsage: reduceMemoryUsage,
+					Handler: func(ctx *RequestCtx) {
+						t.Errorf("unexpected request %s %s", ctx.Method(), ctx.RequestURI())
+					},
+					ErrorHandler: func(_ *RequestCtx, err error) {
+						handlerErr = err
+					},
+				}
+
+				c, peer := net.Pipe()
+				defer peer.Close()
+				var serverConn net.Conn = tls.Server(c, &tls.Config{
+					GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+						return nil, tt.err
+					},
+				})
+				if tt.hideTLS {
+					serverConn = struct{ net.Conn }{serverConn}
+				}
+				served := make(chan error, 1)
+				go func() { served <- s.ServeConn(serverConn) }()
+
+				if err := tls.Client(peer, &tls.Config{InsecureSkipVerify: true}).Handshake(); err == nil {
+					t.Fatal("expecting the handshake to fail without a certificate")
+				}
+				if err := <-served; !errors.Is(err, tt.err) {
+					t.Fatalf("ServeConn returned %v. Expecting %v", err, tt.err)
+				}
+				if !errors.Is(handlerErr, tt.err) {
+					t.Fatalf("the ErrorHandler got %v. Expecting %v", handlerErr, tt.err)
+				}
+			})
+		}
+	}
+}
+
+type resetBeforeFirstByteConn struct {
+	net.Conn
+}
+
+func (resetBeforeFirstByteConn) Read([]byte) (int, error) {
+	return 0, &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
 }
 
 func TestServerGetOnly(t *testing.T) {
