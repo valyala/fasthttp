@@ -1453,8 +1453,6 @@ func doRequestFollowRedirects(
 			}
 			req.Header.dropRedirectBodyHeaders()
 			req.ResetBody()
-			req.postArgs.Reset()
-			req.parsedPostArgs = false
 			// The body is gone for the rest of the chain, so later
 			// body-preserving redirects have nothing left to replay.
 			hasBodyStream = false
