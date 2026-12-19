@@ -776,6 +776,30 @@ func TestClientStreamingDoesNotPreReadFixedLengthBody(t *testing.T) {
 			if err := <-serverDone; err != nil {
 				t.Fatalf("unexpected server error: %v", err)
 			}
+
+			// Only the caller's streaming option should follow resp to another client.
+			limited := HostClient{
+				Addr:                client.Addr,
+				MaxResponseBodySize: 1,
+				Dial: func(string) (net.Conn, error) {
+					return &singleReadConn{s: "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody"}, nil
+				},
+			}
+			t.Cleanup(limited.CloseIdleConnections)
+			defer resp.Reset()
+			err = limited.Do(&req, &resp)
+			if tc.streamResponseBody {
+				if !errors.Is(err, ErrBodyTooLarge) {
+					t.Fatalf("got %v, want %v", err, ErrBodyTooLarge)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !resp.IsBodyStream() || string(resp.Body()) != "body" {
+				t.Fatal("expected the second client to honor Response.StreamBody")
+			}
 		})
 	}
 }
