@@ -2718,6 +2718,45 @@ func TestPipelineClientDeadlineMethodsPreserveStreamBody(t *testing.T) {
 	}
 }
 
+func TestPipelineClientRejectsServerRequestStream(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, r.Body)
+	}))
+	defer backend.Close()
+	client := PipelineClient{Addr: backend.Listener.Addr().String()}
+	rw := &readWriter{}
+	rw.r.WriteString("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r\nbody")
+	var resp Response
+	s := Server{
+		StreamRequestBody: true,
+		Handler: func(ctx *RequestCtx) {
+			var req Request
+			ctx.Request.Header.CopyTo(&req.Header)
+			req.SetBodyStream(ctx.RequestBodyStream(), req.Header.ContentLength())
+			if err := client.DoTimeout(&req, nil, time.Second); err != errPipelineServerStream {
+				t.Fatalf("DoTimeout with forwarded stream: got %v, want %v", err, errPipelineServerStream)
+			}
+			if err := client.DoDeadline(&ctx.Request, nil, time.Now().Add(time.Second)); err != errPipelineServerStream {
+				t.Fatalf("DoDeadline with server request: got %v, want %v", err, errPipelineServerStream)
+			}
+
+			// Both rejections must leave the body available for a buffered retry.
+			ctx.PostBody()
+			if err := client.DoTimeout(&ctx.Request, &resp, time.Second); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(resp.Body()); got != "body" {
+		t.Fatalf("forwarded body = %q, want body", got)
+	}
+}
+
 func TestPipelineClientContinueReadBodyStreamTimeoutReuse(t *testing.T) {
 	t.Parallel()
 
