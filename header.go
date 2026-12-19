@@ -2569,9 +2569,18 @@ func (h *ResponseHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked response body.
 func (h *ResponseHeader) SetCanonical(key, value []byte) {
-	// The key is copied before the value is, like SetBytesK's.
-	h.bufK = append(h.bufK[:0], key...)
-	h.setCanonical(sanitizeCanonicalHeaderKey(&h.bufK, h.bufK), value)
+	// The key is copied before the value is, like SetBytesK's: on the stack
+	// when it fits, so that a new header doesn't allocate bufK for it.
+	var buf [canonicalKeyStackSize]byte
+	if len(key) <= len(buf) {
+		key = buf[:copy(buf[:], key)]
+	} else {
+		h.bufK = append(h.bufK[:0], key...)
+		key = h.bufK
+	}
+	// The copy is this call's own: it is sanitized in place.
+	normalizeHeaderKey(key, true)
+	h.setCanonical(key, value)
 }
 
 func (h *ResponseHeader) setCanonical(key, value []byte) {
@@ -2817,9 +2826,18 @@ func (h *RequestHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked request body.
 func (h *RequestHeader) SetCanonical(key, value []byte) {
-	// The key is copied before the value is, like SetBytesK's.
-	h.bufK = append(h.bufK[:0], key...)
-	h.setCanonical(sanitizeCanonicalHeaderKey(&h.bufK, h.bufK), value)
+	// The key is copied before the value is, like SetBytesK's: on the stack
+	// when it fits, so that a new header doesn't allocate bufK for it.
+	var buf [canonicalKeyStackSize]byte
+	if len(key) <= len(buf) {
+		key = buf[:copy(buf[:], key)]
+	} else {
+		h.bufK = append(h.bufK[:0], key...)
+		key = h.bufK
+	}
+	// The copy is this call's own: it is sanitized in place.
+	normalizeHeaderKey(key, true)
+	h.setCanonical(key, value)
 }
 
 func (h *RequestHeader) setCanonical(key, value []byte) {
@@ -4664,23 +4682,8 @@ func normalizeHeaderKey(b []byte, disableNormalizing bool) {
 	normalizeHeaderKeyValidated(b, disableNormalizing)
 }
 
-// sanitizeCanonicalHeaderKey returns key, or a sanitized copy in *buf if key
-// holds bytes that could change where peers see the header name or line end.
-func sanitizeCanonicalHeaderKey(buf *[]byte, key []byte) []byte {
-	valid := true
-	for _, c := range key {
-		if !validHeaderFieldByte(c) {
-			valid = false
-			break
-		}
-	}
-	if valid {
-		return key
-	}
-	*buf = append((*buf)[:0], key...)
-	sanitizeInvalidHeaderKey(*buf)
-	return *buf
-}
+// canonicalKeyStackSize is the longest key SetCanonical copies on the stack.
+const canonicalKeyStackSize = 64
 
 // sanitizeInvalidHeaderKey keeps delimiters in a name from changing where
 // peers see the header name or line end. Only edge whitespace is structural.

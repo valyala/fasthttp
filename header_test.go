@@ -7082,29 +7082,36 @@ func TestHeaderSetterWithArgumentFromHeader(t *testing.T) {
 		"response": func() setter { return &ResponseHeader{} },
 	} {
 		for _, method := range []string{"SetBytesK", "SetCanonical"} {
-			t.Run(name+"/"+method, func(t *testing.T) {
-				t.Parallel()
+			// SetCanonical copies a key on the stack or, past 64 bytes, in
+			// a buffer of the header.
+			for keyName, key := range map[string]string{
+				"short key": "X-Name",
+				"long key":  "X-Name-A" + strings.Repeat("a", 64),
+			} {
+				t.Run(name+"/"+method+"/"+keyName, func(t *testing.T) {
+					t.Parallel()
 
-				h := h()
-				h.Set("X-Name", "first")
-				buf := h.Header()
-				at := bytes.Index(buf, []byte("X-Name: "))
-				if at < 0 {
-					t.Fatalf("no X-Name in the header %q", buf)
-				}
-				key := buf[at : at+len("X-Name")]
-				// As long as the buffer, so that it is written where the
-				// key is.
-				value := strings.Repeat("y", len(buf))
-				if method == "SetBytesK" {
-					h.SetBytesK(key, value)
-				} else {
-					h.SetCanonical(key, []byte(value))
-				}
-				if got := h.Peek("X-Name"); string(got) != value {
-					t.Fatalf("Peek(X-Name) = %q, want %q; the header is %q", got, value, h.String())
-				}
-			})
+					h := h()
+					h.Set(key, "first")
+					buf := h.Header()
+					at := bytes.Index(buf, []byte(key+": "))
+					if at < 0 {
+						t.Fatalf("no %s in the header %q", key, buf)
+					}
+					borrowed := buf[at : at+len(key)]
+					// As long as the buffer, so that it is written where
+					// the key is.
+					value := strings.Repeat("y", len(buf))
+					if method == "SetBytesK" {
+						h.SetBytesK(borrowed, value)
+					} else {
+						h.SetCanonical(borrowed, []byte(value))
+					}
+					if got := h.Peek(key); string(got) != value {
+						t.Fatalf("Peek(%s) = %q, want %q; the header is %q", key, got, value, h.String())
+					}
+				})
+			}
 		}
 	}
 
