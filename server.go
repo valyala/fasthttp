@@ -765,7 +765,9 @@ func (ctx *RequestCtx) EarlyHints() error {
 	if !ctx.Request.Header.IsHTTP11() {
 		return nil
 	}
-	links := ctx.Response.Header.PeekAll(b2s(strLink))
+	// A Link of the trailer section is written after the body, with the
+	// trailers: it isn't a hint to send ahead of the response.
+	links := ctx.Response.Header.headerLinks()
 	if len(links) > 0 {
 		c := acquireWriter(ctx)
 		defer releaseWriter(ctx.s, c)
@@ -774,9 +776,6 @@ func (ctx *RequestCtx) EarlyHints() error {
 			return err
 		}
 		for _, l := range links {
-			if len(l) == 0 {
-				continue
-			}
 			_, err = c.Write(strLink)
 			if err != nil {
 				return err
