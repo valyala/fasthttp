@@ -977,9 +977,11 @@ func (ctx *RequestCtx) tlsConnection() (tlsConn, bool) {
 	return tc, ok
 }
 
-func (ctx *RequestCtx) tlsHandshakeUnfinished() bool {
-	tc, ok := ctx.tlsConnection()
-	return ok && !tc.ConnectionState().HandshakeComplete
+// tlsFailedAfterHello reports whether the TLS handshake failed once the client's
+// hello had set Version.
+func (ctx *RequestCtx) tlsFailedAfterHello() bool {
+	state := ctx.TLSConnectionState()
+	return state != nil && state.Version != 0 && !state.HandshakeComplete
 }
 
 // IsTLS returns true if the underlying connection is tls.Conn.
@@ -2903,11 +2905,11 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			if err == io.EOF {
 				err = nil
 			} else if nr, ok := err.(ErrNothingRead); ok {
-				if connRequestNum > 1 || (isConnReadError(nr.error) && !ctx.tlsHandshakeUnfinished()) {
+				if connRequestNum > 1 || (isConnReadError(nr.error) && !ctx.tlsFailedAfterHello()) {
 					// A keep-alive connection closing, or a new one that was never
-					// used: close it without an error response. An unfinished TLS
-					// handshake is reported, since its error may come from one of
-					// the server's tls.Config callbacks.
+					// used: close it without an error response. A TLS handshake that
+					// fails after the hello is reported, since its error may come
+					// from one of the server's tls.Config callbacks.
 					err = nil
 				} else {
 					err = nr.error

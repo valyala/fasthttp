@@ -7221,7 +7221,7 @@ func TestServerShutdownDeliversFirstRequestHeaderErrorResponse(t *testing.T) {
 }
 
 // A new connection that sends nothing is closed without calling the
-// ErrorHandler, unless its TLS handshake didn't finish.
+// ErrorHandler.
 func TestServerNewConnectionThatSendsNothing(t *testing.T) {
 	t.Parallel()
 
@@ -7248,7 +7248,7 @@ func TestServerNewConnectionThatSendsNothing(t *testing.T) {
 	}{
 		{name: "plain", wantElapsed: readTimeout},
 		{name: "reset", reset: true},
-		{name: "tls without a hello", tls: true, wantElapsed: readTimeout, wantErr: true},
+		{name: "tls without a hello", tls: true, wantElapsed: readTimeout},
 		{name: "tls after the handshake", tls: true, clientHandshake: true, wantElapsed: readTimeout},
 		{
 			name:    "plain request to tls",
