@@ -493,7 +493,7 @@ type Server struct {
 	// header to be excluded from the Response.
 	//
 	// The default Date header value is the current date value. When
-	// set to true, the Date will not be present.
+	// set to true, the response has no Date unless the handler sets one.
 	NoDefaultDate bool
 
 	// NoDefaultContentType, when set to true, causes the default Content-Type
