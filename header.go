@@ -3687,7 +3687,10 @@ func (h *ResponseHeader) AppendBytes(dst []byte) []byte {
 	}
 
 	if len(h.trailer) > 0 {
-		dst = appendHeaderLine(dst, strTrailer, appendTrailerBytes(nil, h.trailer, strCommaSpace))
+		dst = append(dst, strTrailer...)
+		dst = append(dst, ':', ' ')
+		dst = appendTrailerBytes(dst, h.trailer, strCommaSpace)
+		dst = append(dst, '\r', '\n')
 	}
 
 	n := len(h.cookies)
@@ -3808,7 +3811,10 @@ func (h *RequestHeader) AppendBytes(dst []byte) []byte {
 	}
 
 	if len(h.trailer) > 0 {
-		dst = appendHeaderLine(dst, strTrailer, appendTrailerBytes(nil, h.trailer, strCommaSpace))
+		dst = append(dst, strTrailer...)
+		dst = append(dst, ':', ' ')
+		dst = appendTrailerBytes(dst, h.trailer, strCommaSpace)
+		dst = append(dst, '\r', '\n')
 	}
 
 	// there is no need in h.collectCookies() here, since if cookies aren't collected yet,
