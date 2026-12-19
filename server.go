@@ -2873,6 +2873,12 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 						if err = c.SetReadDeadline(deadline); err != nil {
 							break
 						}
+						// Clear this deadline with the handler's deadlines unless
+						// the next idle wait will replace it.
+						if s.idleTimeout() <= 0 {
+							ctx.handlerReadDeadlineSet = true
+							ctx.handlerDeadlineSet.Store(true)
+						}
 					}
 					switch {
 					case reqConf.MaxRequestBodySize > 0:
