@@ -2905,11 +2905,10 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			if err == io.EOF {
 				err = nil
 			} else if nr, ok := err.(ErrNothingRead); ok {
-				if connRequestNum > 1 || (isConnReadError(nr.error) && !ctx.tlsFailedAfterHello()) {
+				if connRequestNum > 1 || (isConnReadError(c, nr.error) && !ctx.tlsFailedAfterHello()) {
 					// A keep-alive connection closing, or a new one that was never
-					// used: close it without an error response. A TLS handshake that
-					// fails after the hello is reported, since its error may come
-					// from one of the server's tls.Config callbacks.
+					// used: close it without an error response. A client that sent
+					// its TLS hello did use it, so that failed handshake is reported.
 					err = nil
 				} else {
 					err = nr.error
@@ -3510,11 +3509,9 @@ func acquireByteReader(ctxP **RequestCtx) (*bufio.Reader, error) {
 	ctx = s.acquireCtx(c)
 	*ctxP = ctx
 	if err != nil {
-		// As serveConn does when Peek fails.
-		if err != io.EOF {
-			err = ErrNothingRead{error: err}
-		}
-		return nil, err
+		// Treat all errors as EOF on unsuccessful read
+		// of the first request byte.
+		return nil, io.EOF
 	}
 	if n != 1 {
 		// developer sanity-check
@@ -3801,15 +3798,12 @@ func (s *Server) writeFastError(w io.Writer, statusCode int, msg string) {
 		len(msg), msg)
 }
 
-// isConnReadError reports whether err looks like a connection's read deadline
-// passing or its read failing. It doesn't use net.Error's Timeout, which is also
-// true for context.DeadlineExceeded from a tls.Config callback.
-func isConnReadError(err error) bool {
-	if errors.Is(err, os.ErrDeadlineExceeded) {
-		return true
-	}
-	var opErr *net.OpError
-	return errors.As(err, &opErr) && opErr.Op == "read"
+// isConnReadError reports whether err comes from reading c itself. A tls.Config
+// callback can fail with a read error too, but one with another connection's
+// address, or none.
+func isConnReadError(c net.Conn, err error) bool {
+	opErr, ok := errors.AsType[*net.OpError](err)
+	return ok && opErr.Op == "read" && opErr.Addr != nil && opErr.Addr == c.RemoteAddr()
 }
 
 func defaultErrorHandler(ctx *RequestCtx, err error) {

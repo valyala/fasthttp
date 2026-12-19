@@ -4820,8 +4820,8 @@ func copyTrailer(dst, src [][]byte) [][]byte {
 	return dst
 }
 
-// ErrNothingRead wraps the error from waiting for the first byte of a
-// request when none arrived.
+// ErrNothingRead is returned when a keep-alive connection is closed,
+// either because the remote closed it or because of a read timeout.
 type ErrNothingRead struct {
 	error
 }
