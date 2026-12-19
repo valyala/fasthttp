@@ -3316,9 +3316,6 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		}
 	}
 
-	if br != nil {
-		releaseReader(s, br)
-	}
 	if bw != nil {
 		releaseWriter(s, bw)
 	}
@@ -3330,6 +3327,10 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 	// the stream still reads from over to it.
 	if reqStream != nil {
 		releaseRequestStream(reqStream)
+	}
+	// Request cleanup may still use the reader.
+	if br != nil {
+		releaseReader(s, br)
 	}
 
 	s.idleConnsMu.Lock()
@@ -3345,12 +3346,12 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 
 func (s *Server) releaseAfterCompression(done <-chan struct{}, br *bufio.Reader, ctx *RequestCtx, reqStream *requestStream) {
 	<-done
-	if br != nil {
-		releaseReader(s, br)
-	}
 	s.releaseCtx(ctx)
 	if reqStream != nil {
 		releaseRequestStream(reqStream)
+	}
+	if br != nil {
+		releaseReader(s, br)
 	}
 }
 
@@ -3370,16 +3371,17 @@ func hijackConnHandler(ctx *RequestCtx, r io.Reader, c net.Conn, s *Server, h Hi
 	hjc := s.acquireHijackConn(r, c)
 	h(hjc)
 
-	// When the caller keeps using the hijacked connection after return,
-	// the buffered reader must remain owned by that escaped connection.
-	if br, ok := r.(*bufio.Reader); ok && !s.KeepHijackedConns {
-		releaseReader(s, br)
-	}
 	if !s.KeepHijackedConns {
 		c.Close()
 		s.releaseHijackConn(hjc)
 	}
 	s.releaseCtx(ctx)
+
+	// When the caller keeps using the hijacked connection after return,
+	// the buffered reader must remain owned by that escaped connection.
+	if br, ok := r.(*bufio.Reader); ok && !s.KeepHijackedConns {
+		releaseReader(s, br)
+	}
 }
 
 // detachReader makes br read c directly, keeping its buffered bytes. An error
