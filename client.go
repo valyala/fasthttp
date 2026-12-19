@@ -1544,6 +1544,8 @@ func stripSensitiveHeadersOnRedirect(req *Request, initialHost []byte, wasHTTPS 
 	h.cookies = h.cookies[:0]
 	h.h = stripSensitiveFields(h.h)
 	h.trailerH = stripSensitiveFields(h.trailerH)
+	// No Cookie field is left that special headers were enabled over.
+	h.keepCookieFields()
 }
 
 func stripSensitiveFields(fields []argsKV) []argsKV {

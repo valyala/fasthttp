@@ -628,6 +628,68 @@ func parseRequestCookies(cookies []argsKV, src []byte) []argsKV {
 	return releaseArg(cookies)
 }
 
+// delRequestCookie removes the cookies named key from src, the value of a
+// Cookie header, and returns what is left of it there: the other cookies as
+// they are written, or nothing when none is left. Without such a cookie src
+// is returned as it is. key must not be a part of src.
+func delRequestCookie(src, key []byte) []byte {
+	var s cookieScanner
+	s.b = src
+	var k, v []byte
+	dst, cookies, last := src[:0], 0, false
+	for len(s.b) > 0 {
+		seg := s.b
+		s.nextRaw(&k, &v)
+		// The cookie as it is written, with the separator after it.
+		seg = seg[:len(seg)-len(s.b)]
+		// A segment without a name and a value is no cookie, and stays.
+		if last = (len(k) != 0 || len(v) != 0) && bytes.Equal(k, key); last {
+			continue
+		}
+		dst = append(dst, seg...)
+		if len(k) > 0 || len(v) > 0 {
+			cookies++
+		}
+	}
+	switch {
+	case len(dst) == len(src):
+		return src
+	case cookies == 0:
+		return dst[:0]
+	}
+	if last {
+		// The separator of the cookie before the removed ones goes too.
+		n := len(dst) - 1
+		if dst[n] == ' ' {
+			n--
+		}
+		dst = dst[:n]
+	}
+	return dst
+}
+
+// requestCookieAt finds the first cookie named key in src, the value of a
+// Cookie header, as delRequestCookie finds the ones it removes. It is
+// written in src[start:end], without the separator after it.
+func requestCookieAt(src, key []byte) (start, end int, ok bool) {
+	var s cookieScanner
+	s.b = src
+	var k, v []byte
+	for len(s.b) > 0 {
+		seg := s.b
+		s.nextRaw(&k, &v)
+		// A segment without a name and a value is no cookie.
+		if (len(k) != 0 || len(v) != 0) && bytes.Equal(k, key) {
+			start = len(src) - len(seg)
+			if i := bytes.IndexByte(seg, ';'); i >= 0 {
+				return start, start + i, true
+			}
+			return start, len(src), true
+		}
+	}
+	return 0, 0, false
+}
+
 type cookieScanner struct {
 	b []byte
 }
