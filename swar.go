@@ -13,6 +13,17 @@ const (
 	lowBits uint64 = 0x0101010101010101
 	// highBits has bit 7 of every lane set.
 	highBits uint64 = 0x8080808080808080
+	// caseLanes has the ASCII case bit, which is set in lower case, in every
+	// lane.
+	caseLanes uint64 = 0x20 * lowBits
+	// With the high bits cleared, adding notBelowA to a word sets the high
+	// bit of exactly the lanes that are 'a' or above, and adding aboveZ that
+	// of exactly the lanes past 'z'. Neither sum carries into the next lane.
+	notBelowA uint64 = (0x80 - 'a') * lowBits
+	aboveZ    uint64 = (0x80 - 'z' - 1) * lowBits
+	// notBelow0 and above9 do the same for the digits.
+	notBelow0 uint64 = (0x80 - '0') * lowBits
+	above9    uint64 = (0x80 - '9' - 1) * lowBits
 )
 
 func loadWord(b []byte) uint64 {
@@ -73,4 +84,73 @@ func lowercaseWord(w uint64) uint64 {
 	atLeastA := ascii + (0x80-'A')*lowBits
 	pastZ := ascii + (0x80-('Z'+1))*lowBits
 	return w | (atLeastA&^pastZ&^w&highBits)>>2
+}
+
+// canonicalHeaderKeyWord returns w with every ASCII letter lane in the case
+// header key normalization gives it: upper case at the start of the key and
+// after a '-', lower case everywhere else. after has bit 7 of lane 0 set when
+// lane 0 starts the key or follows a '-'. Other lanes are left unchanged.
+//
+// Shifting w left by two moves each lane's case bit to bit 7, and shifting
+// the '-' lanes up by one lane marks the lanes that follow one: a letter is in
+// the wrong case exactly where those two bits agree, and flipping its case bit
+// corrects it.
+func canonicalHeaderKeyWord(w, after uint64) uint64 {
+	const hyphens = '-' * lowBits
+	f := (w | caseLanes) &^ highBits
+	letter := (f + notBelowA) &^ (f + aboveZ) &^ w & highBits
+	// Setting each lane's high bit before subtracting keeps a borrow from
+	// crossing lanes: only a lane of x that is zero, a '-' in w, ends up with
+	// its high bit clear.
+	x := w ^ hyphens
+	hyphen := ^((x | highBits) - lowBits | x) & highBits
+	return w ^ (letter&^(w<<2^(hyphen<<8|after)))>>2
+}
+
+// controlLanes returns a word with bit 7 set in exactly the lanes of w that
+// hold an ASCII control character: below 0x20, or 0x7f (DEL). With the high
+// bits cleared, adding 0x80-0x20 sets a lane's high bit exactly when the lane
+// is at least 0x20, and adding one exactly when it is 0x7f; lanes of 0x80 and
+// above are left out.
+func controlLanes(w uint64) uint64 {
+	const notBelowSpace = (0x80 - 0x20) * lowBits
+	b := w &^ highBits
+	return (^(b + notBelowSpace) | (b + lowBits)) &^ w & highBits
+}
+
+// foldEqualWords reports whether x and y hold the same bytes lane by lane,
+// with ASCII letters compared regardless of case. Lanes may differ only in the
+// case bit, which d<<2 moves to bit 7, and only where x holds a letter: the
+// XOR of the two biased sums has bit 7 set exactly in the lanes that hold a
+// letter once case-folded, and a lane of 0x80 or above has it set in x.
+func foldEqualWords(x, y uint64) bool {
+	d := x ^ y
+	if d&^caseLanes != 0 {
+		return false
+	}
+	f := (x | caseLanes) &^ highBits
+	letter := (f + notBelowA) ^ (f + aboveZ)
+	return d<<2&(^letter|x) == 0
+}
+
+// matchByteMask returns a word with bit 7 set in exactly the lanes of w that
+// equal c. Setting each lane's high bit before subtracting keeps a borrow
+// from crossing into the next lane.
+func matchByteMask(w uint64, c byte) uint64 {
+	x := w ^ repeatByte(c)
+	return ^((x | highBits) - lowBits | x) & highBits
+}
+
+// headerKeyLanes returns a word with bit 7 set in exactly the lanes of w that
+// hold an ASCII letter, a digit or a '-', the bytes nearly every header key
+// is made of.
+func headerKeyLanes(w uint64) uint64 {
+	const hyphens = '-' * lowBits
+	b := w &^ highBits
+	f := b | caseLanes
+	x := w ^ hyphens
+	letter := (f + notBelowA) &^ (f + aboveZ)
+	digit := (b + notBelow0) &^ (b + above9)
+	hyphen := ^((x | highBits) - lowBits | x)
+	return (letter | digit | hyphen) &^ w & highBits
 }
