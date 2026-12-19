@@ -297,10 +297,9 @@ type Server struct {
 	// the full request including body. The connection's read
 	// deadline is reset when the connection opens, or for
 	// keep-alive connections after the first byte has been read.
-	// A TLS connection's handshake gets a ReadTimeout of its own
-	// before that. A new connection that sends nothing before the
-	// deadline is closed without a response, as an idle keep-alive
-	// one is.
+	// A TLS handshake gets a ReadTimeout of its own before that.
+	// A new connection that sends nothing before the deadline is
+	// closed without a response.
 	//
 	// By default request read timeout is unlimited.
 	ReadTimeout time.Duration
@@ -976,6 +975,11 @@ func (ctx *RequestCtx) tlsConnection() (tlsConn, bool) {
 	}
 	tc, ok := conn.(tlsConn)
 	return tc, ok
+}
+
+func (ctx *RequestCtx) tlsHandshakeUnfinished() bool {
+	tc, ok := ctx.tlsConnection()
+	return ok && !tc.ConnectionState().HandshakeComplete
 }
 
 // IsTLS returns true if the underlying connection is tls.Conn.
@@ -2899,14 +2903,11 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			if err == io.EOF {
 				err = nil
 			} else if nr, ok := err.(ErrNothingRead); ok {
-				if connRequestNum > 1 || isCommonNetReadError(nr.error) {
-					// Not a byte of a request arrived before the connection timed
-					// out or failed, for example because the remote reset it: a
-					// keep-alive connection closing, or a new one that was never
-					// used, like a browser's spare connection. Close it without an
-					// error response, as net/http does. An error in what a new
-					// connection sent, such as a TLS handshake that fails outright,
-					// still reaches the ErrorHandler.
+				if connRequestNum > 1 || (isConnReadError(nr.error) && !ctx.tlsHandshakeUnfinished()) {
+					// A keep-alive connection closing, or a new one that was never
+					// used: close it without an error response. An unfinished TLS
+					// handshake is reported, since its error may come from one of
+					// the server's tls.Config callbacks.
 					err = nil
 				} else {
 					err = nr.error
@@ -3507,8 +3508,7 @@ func acquireByteReader(ctxP **RequestCtx) (*bufio.Reader, error) {
 	ctx = s.acquireCtx(c)
 	*ctxP = ctx
 	if err != nil {
-		// Nothing arrived. Report it as the other path's Peek does, so that
-		// serveConn treats both alike.
+		// As serveConn does when Peek fails.
 		if err != io.EOF {
 			err = ErrNothingRead{error: err}
 		}
@@ -3799,13 +3799,11 @@ func (s *Server) writeFastError(w io.Writer, statusCode int, msg string) {
 		len(msg), msg)
 }
 
-// isCommonNetReadError reports whether err, from waiting for the first byte of
-// a request, came from the connection timing out or failing rather than from
-// what the remote sent. It is net/http's test of the same name, looking
-// through the wrapping that crypto/tls adds.
-func isCommonNetReadError(err error) bool {
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
+// isConnReadError reports whether err looks like a connection's read deadline
+// passing or its read failing. It doesn't use net.Error's Timeout, which is also
+// true for context.DeadlineExceeded from a tls.Config callback.
+func isConnReadError(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
 		return true
 	}
 	var opErr *net.OpError

@@ -4821,8 +4821,7 @@ func copyTrailer(dst, src [][]byte) [][]byte {
 }
 
 // ErrNothingRead wraps the error from waiting for the first byte of a
-// request when no byte arrived, for example because the remote reset the
-// connection or the read timed out.
+// request when none arrived.
 type ErrNothingRead struct {
 	error
 }

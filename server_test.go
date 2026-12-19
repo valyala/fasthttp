@@ -7220,10 +7220,8 @@ func TestServerShutdownDeliversFirstRequestHeaderErrorResponse(t *testing.T) {
 	}
 }
 
-// A new connection that sends nothing before ReadTimeout, or that the remote
-// resets before sending anything, is closed without a response and without
-// calling the ErrorHandler, as a keep-alive connection is. A TLS handshake
-// that fails outright still reaches the ErrorHandler.
+// A new connection that sends nothing is closed without calling the
+// ErrorHandler, unless its TLS handshake didn't finish.
 func TestServerNewConnectionThatSendsNothing(t *testing.T) {
 	t.Parallel()
 
@@ -7250,7 +7248,7 @@ func TestServerNewConnectionThatSendsNothing(t *testing.T) {
 	}{
 		{name: "plain", wantElapsed: readTimeout},
 		{name: "reset", reset: true},
-		{name: "tls without a hello", tls: true, wantElapsed: readTimeout},
+		{name: "tls without a hello", tls: true, wantElapsed: readTimeout, wantErr: true},
 		{name: "tls after the handshake", tls: true, clientHandshake: true, wantElapsed: readTimeout},
 		{
 			name:    "plain request to tls",
@@ -7311,6 +7309,9 @@ func TestServerNewConnectionThatSendsNothing(t *testing.T) {
 					serveErr := <-served
 					elapsed := time.Since(start)
 
+					if elapsed != tt.wantElapsed {
+						t.Fatalf("the connection was closed after %v. Expecting %v", elapsed, tt.wantElapsed)
+					}
 					if tt.wantErr {
 						if serveErr == nil || handlerErr == nil {
 							t.Fatalf("ServeConn returned %v and the ErrorHandler got %v. Expecting both to report the failed handshake", serveErr, handlerErr)
@@ -7326,17 +7327,73 @@ func TestServerNewConnectionThatSendsNothing(t *testing.T) {
 					if serveErr != nil {
 						t.Fatalf("unexpected error from ServeConn: %v", serveErr)
 					}
-					if elapsed != tt.wantElapsed {
-						t.Fatalf("the connection was closed after %v. Expecting %v", elapsed, tt.wantElapsed)
-					}
 				})
 			})
 		}
 	}
 }
 
-// resetBeforeFirstByteConn is a connection whose remote reset it before
-// sending anything.
+func TestServerReportsCertificateLookupError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		err     error
+		name    string
+		hideTLS bool
+	}{
+		{name: "timeout", err: context.DeadlineExceeded},
+		{name: "wrapped timeout", err: fmt.Errorf("certificate lookup: %w", context.DeadlineExceeded)},
+		{name: "read error", err: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}},
+		{
+			// As netutil.LimitListener wraps it.
+			name:    "timeout on a wrapped connection",
+			err:     fmt.Errorf("certificate lookup: %w", context.DeadlineExceeded),
+			hideTLS: true,
+		},
+	}
+	for _, tt := range tests {
+		for _, reduceMemoryUsage := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/reduceMemoryUsage=%v", tt.name, reduceMemoryUsage), func(t *testing.T) {
+				t.Parallel()
+
+				var handlerErr error
+				s := &Server{
+					ReduceMemoryUsage: reduceMemoryUsage,
+					Handler: func(ctx *RequestCtx) {
+						t.Errorf("unexpected request %s %s", ctx.Method(), ctx.RequestURI())
+					},
+					ErrorHandler: func(_ *RequestCtx, err error) {
+						handlerErr = err
+					},
+				}
+
+				c, peer := net.Pipe()
+				defer peer.Close()
+				var serverConn net.Conn = tls.Server(c, &tls.Config{
+					GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+						return nil, tt.err
+					},
+				})
+				if tt.hideTLS {
+					serverConn = struct{ net.Conn }{serverConn}
+				}
+				served := make(chan error, 1)
+				go func() { served <- s.ServeConn(serverConn) }()
+
+				if err := tls.Client(peer, &tls.Config{InsecureSkipVerify: true}).Handshake(); err == nil {
+					t.Fatal("expecting the handshake to fail without a certificate")
+				}
+				if err := <-served; !errors.Is(err, tt.err) {
+					t.Fatalf("ServeConn returned %v. Expecting %v", err, tt.err)
+				}
+				if !errors.Is(handlerErr, tt.err) {
+					t.Fatalf("the ErrorHandler got %v. Expecting %v", handlerErr, tt.err)
+				}
+			})
+		}
+	}
+}
+
 type resetBeforeFirstByteConn struct {
 	net.Conn
 }
