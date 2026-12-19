@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/textproto"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -6425,6 +6426,114 @@ func TestResponseCompressedBodyStreamCloseKeepsWriteError(t *testing.T) {
 	case <-time.After(testTimeout(time.Second)):
 		t.Fatalf("timeout waiting for original body stream close")
 	}
+}
+
+// A panic of the body stream is the stream's failure for a compressed body
+// too, whose stream is read and closed on the compressor's goroutine: the
+// write fails with *ErrBodyStreamWritePanic, as it does for a body that
+// isn't compressed. Each response is written in a child process of its own,
+// which a panic nothing recovers ends.
+func TestResponseCompressedBodyStreamPanic(t *testing.T) {
+	for _, panics := range []string{"Read", "Close"} {
+		for _, method := range []string{"Write", "BodyWriteTo"} {
+			t.Run(panics+"In"+method, func(t *testing.T) {
+				if !inChildProcess(t) {
+					return
+				}
+				var closes atomic.Int32
+				var bodyStream io.Reader = panicBodyReader{}
+				if panics == "Close" {
+					bodyStream = panicBodyCloser{strings.NewReader(strings.Repeat("body", 1024)), &closes}
+				}
+				var resp Response
+				resp.Header.SetContentType("text/plain")
+				resp.SetBodyStream(bodyStream, -1)
+				resp.gzipBody(CompressDefaultCompression)
+				var err error
+				if method == "Write" {
+					err = resp.Write(bufio.NewWriter(io.Discard))
+				} else {
+					err = resp.BodyWriteTo(io.Discard)
+				}
+				if _, ok := errors.AsType[*ErrBodyStreamWritePanic](err); !ok {
+					t.Errorf("a body stream whose %s panics: %s returned %v, want *ErrBodyStreamWritePanic", panics, method, err)
+				}
+				// A Close that panicked isn't tried again.
+				if panics == "Close" && closes.Load() != 1 {
+					t.Errorf("the body stream was closed %d times, want once", closes.Load())
+				}
+			})
+		}
+	}
+}
+
+// A body stream's Close may return what an earlier write of the application
+// failed with, an *ErrBodyStreamWritePanic among it. That is a Close error
+// like any other, which doesn't fail BodyWriteTo: only a panic of this
+// write's does.
+func TestResponseBodyWriteToIgnoresPanicErrorFromClose(t *testing.T) {
+	t.Parallel()
+
+	earlier := fmt.Errorf("an earlier write: %w", &ErrBodyStreamWritePanic{error: errors.New("boom")})
+	for _, compressed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compressed=%v", compressed), func(t *testing.T) {
+			t.Parallel()
+
+			var resp Response
+			resp.Header.SetContentType("text/plain")
+			resp.SetBodyStream(errorCloser{strings.NewReader(strings.Repeat("body", 1024)), earlier}, -1)
+			if compressed {
+				resp.gzipBody(CompressDefaultCompression)
+			}
+			if err := resp.BodyWriteTo(io.Discard); err != nil {
+				t.Fatalf("BodyWriteTo returned %v for a body it wrote, want nil", err)
+			}
+		})
+	}
+}
+
+// errorCloser is a body stream whose Close returns err.
+type errorCloser struct {
+	io.Reader
+
+	err error
+}
+
+func (c errorCloser) Close() error { return c.err }
+
+type panicBodyReader struct{}
+
+func (panicBodyReader) Read([]byte) (int, error) { panic("read boom") }
+
+// panicBodyCloser is a body stream whose Close panics, and counts.
+type panicBodyCloser struct {
+	io.Reader
+
+	closes *atomic.Int32
+}
+
+func (c panicBodyCloser) Close() error {
+	c.closes.Add(1)
+	panic("close boom")
+}
+
+// inChildProcess runs the calling test or subtest once more in a child
+// process and reports whether this is that process. A panic nothing recovers
+// ends the child, and fails the test in the parent with the child's output.
+func inChildProcess(t *testing.T) bool {
+	t.Helper()
+	const env = "FASTHTTP_TEST_CHILD_PROCESS"
+	if os.Getenv(env) == t.Name() {
+		return true
+	}
+	// Each element of the name is matched on its own.
+	pattern := "^" + strings.ReplaceAll(t.Name(), "/", "$/^") + "$"
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run="+pattern, "-test.timeout=30s")
+	cmd.Env = append(os.Environ(), env+"="+t.Name())
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("in a child process: %v\n%s", err, output)
+	}
+	return false
 }
 
 func TestResponseCompressedBodyStreamCloseDoesNotReleaseRequestStreamBeforeReadDone(t *testing.T) {
