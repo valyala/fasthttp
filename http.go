@@ -1927,6 +1927,10 @@ func (req *Request) MayContinue() bool {
 // If maxBodySize > 0 and the body size exceeds maxBodySize,
 // then ErrBodyTooLarge is returned.
 func (req *Request) ContinueReadBody(r *bufio.Reader, maxBodySize int, preParseMultipartForm ...bool) error {
+	// Args parsed from a body that wasn't read yet (e.g. by ExpectHandler) are stale.
+	req.postArgs.Reset()
+	req.parsedPostArgs = false
+
 	var err error
 	contentLength := req.Header.ContentLength()
 	if contentLength > 0 {
@@ -2005,6 +2009,10 @@ func (req *Request) ReadBody(r *bufio.Reader, contentLength, maxBodySize int) (e
 // A body larger than a positive maxBodySize is made available through
 // BodyStream, including multipart forms that would otherwise be pre-parsed.
 func (req *Request) ContinueReadBodyStream(r *bufio.Reader, maxBodySize int, preParseMultipartForm ...bool) error {
+	// Args parsed from a body that wasn't read yet (e.g. by ExpectHandler) are stale.
+	req.postArgs.Reset()
+	req.parsedPostArgs = false
+
 	var err error
 	contentLength := req.Header.ContentLength()
 	if contentLength > 0 && (maxBodySize <= 0 || contentLength <= maxBodySize) {

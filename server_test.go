@@ -11318,3 +11318,28 @@ func TestServerRejectsFragmentInRequestTarget(t *testing.T) {
 		verifyResponse(t, bufio.NewReader(&rw.w), StatusBadRequest, string(defaultContentType), "Error when parsing request")
 	}
 }
+
+func TestServerExpectHandlerParsesPostArgs(t *testing.T) {
+	t.Parallel()
+
+	s := &Server{
+		ExpectHandler: func(ctx *RequestCtx) int {
+			ctx.FormValue("token")
+			return StatusContinue
+		},
+		Handler: func(ctx *RequestCtx) {
+			fmt.Fprintf(ctx, "body=%q a=%q", ctx.PostBody(), ctx.PostArgs().Peek("a"))
+		},
+	}
+
+	for _, stream := range []bool{false, true} {
+		s.StreamRequestBody = stream
+		rw := &readWriter{}
+		rw.r.WriteString("POST / HTTP/1.1\r\nHost: gle.com\r\nExpect: 100-continue\r\nContent-Length: 5\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\na=new")
+		if err := s.ServeConn(rw); err != nil {
+			t.Fatalf("Unexpected error from serveConn: %v", err)
+		}
+		br := bufio.NewReader(&rw.w)
+		verifyResponse(t, br, StatusOK, string(defaultContentType), `body="a=new" a="new"`)
+	}
+}
