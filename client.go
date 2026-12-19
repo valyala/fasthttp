@@ -2877,55 +2877,66 @@ var ErrTLSHandshakeTimeout = errors.New("fasthttp: tls handshake timed out")
 //nolint:contextcheck
 func tlsClientHandshake(
 	ctx context.Context, hasCallerCtx bool, rawConn net.Conn, tlsConfig *tls.Config, deadline time.Time,
-) (_ net.Conn, retErr error) {
-	defer func() {
-		if retErr != nil {
-			rawConn.Close()
-		}
-	}()
+) (net.Conn, error) {
 	conn := tls.Client(rawConn, tlsConfig)
 	if !deadline.IsZero() {
-		err := conn.SetDeadline(deadline)
-		if err != nil {
+		if err := conn.SetDeadline(deadline); err != nil {
+			_ = rawConn.Close()
 			return nil, err
 		}
 	}
 	var err error
-	handshakeCtx := ctx
+	var handshakeCtx context.Context
 	hasCertCallback := tlsConfig != nil && tlsConfig.GetClientCertificate != nil
 	if hasCallerCtx || (!deadline.IsZero() && hasCertCallback) {
+		handshakeCtx = ctx
 		if handshakeCtx == nil {
 			handshakeCtx = context.Background()
 		}
+		var cancel context.CancelFunc
 		if !deadline.IsZero() {
 			if ctxDeadline, ok := handshakeCtx.Deadline(); !ok || deadline.Before(ctxDeadline) {
-				var cancel context.CancelFunc
 				handshakeCtx, cancel = context.WithDeadline(handshakeCtx, deadline)
-				defer cancel()
 			}
 		}
 		err = conn.HandshakeContext(handshakeCtx)
-	} else {
-		err = conn.Handshake()
-	}
-	if ctxErr := contextErr(ctx); ctxErr != nil {
-		return nil, ctxErr
-	}
-	if err != nil {
 		handshakeExpired := !deadline.IsZero() &&
-			(!time.Now().Before(deadline) || (handshakeCtx != nil && errors.Is(handshakeCtx.Err(), context.DeadlineExceeded)))
-		if netErr, ok := err.(interface{ Timeout() bool }); ok && netErr.Timeout() {
-			if !errors.Is(err, context.DeadlineExceeded) || handshakeExpired {
+			(!time.Now().Before(deadline) || errors.Is(handshakeCtx.Err(), context.DeadlineExceeded))
+		if cancel != nil {
+			cancel()
+		}
+		if ctxErr := contextErr(ctx); ctxErr != nil {
+			_ = rawConn.Close()
+			return nil, ctxErr
+		}
+		if err != nil {
+			_ = rawConn.Close()
+			if netErr, ok := err.(interface{ Timeout() bool }); ok && netErr.Timeout() {
+				if !errors.Is(err, context.DeadlineExceeded) || handshakeExpired {
+					return nil, ErrTLSHandshakeTimeout
+				}
+			} else if errors.Is(err, context.DeadlineExceeded) && handshakeExpired {
 				return nil, ErrTLSHandshakeTimeout
 			}
-		} else if errors.Is(err, context.DeadlineExceeded) && handshakeExpired {
-			return nil, ErrTLSHandshakeTimeout
+			return nil, err
 		}
-		return nil, err
+	} else {
+		err = conn.Handshake()
+		if ctxErr := contextErr(ctx); ctxErr != nil {
+			_ = rawConn.Close()
+			return nil, ctxErr
+		}
+		if err != nil {
+			_ = rawConn.Close()
+			if netErr, ok := err.(interface{ Timeout() bool }); ok && netErr.Timeout() {
+				return nil, ErrTLSHandshakeTimeout
+			}
+			return nil, err
+		}
 	}
 	if !deadline.IsZero() {
-		err = conn.SetDeadline(time.Time{})
-		if err != nil {
+		if err := conn.SetDeadline(time.Time{}); err != nil {
+			_ = rawConn.Close()
 			return nil, err
 		}
 	}
