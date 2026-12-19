@@ -546,6 +546,12 @@ type requestBody struct {
 	own bool
 	// hijacked is set once the connection is the handler's.
 	hijacked bool
+
+	// passing is the start of the buffer WriteTo passes the body through,
+	// while it does, and left what is to be written of the body from the
+	// chunk that is in it. See passingThrough.
+	passing atomic.Pointer[byte]
+	left    atomic.Int64
 }
 
 func (b *requestBody) Read(p []byte) (int, error) {
@@ -571,7 +577,9 @@ func (b *requestBody) Read(p []byte) (int, error) {
 // the response, and the RequestCtx may be another request's before a Write
 // that began with its bytes has returned. For the same reason no such Write
 // is made with the lock held, which detach takes at that Flush. A copy is
-// written as it is, and so is all of it to the request's own writer.
+// written as it is, and so is all of it to the request's own writer. A
+// writer that wraps that one gets the body a buffer at a time, and the
+// writer under it is told how much follows, see passingThrough.
 func (b *requestBody) WriteTo(w io.Writer) (int64, error) {
 	if dst, ok := w.(*writer); ok && &dst.body == b {
 		if n, done, err := b.writeToResponse(dst); done {
@@ -581,6 +589,7 @@ func (b *requestBody) WriteTo(w io.Writer) (int64, error) {
 	var buf *[]byte
 	defer func() {
 		if buf != nil {
+			b.passing.Store(nil)
 			bufferPool.Put(buf)
 		}
 	}()
@@ -595,7 +604,9 @@ func (b *requestBody) WriteTo(w io.Writer) (int64, error) {
 		if !b.own && len(chunk) != 0 {
 			if buf == nil {
 				buf, _ = bufferPool.Get().(*[]byte)
+				b.passing.Store(&(*buf)[0])
 			}
+			b.left.Store(int64(len(chunk)))
 			chunk = (*buf)[:copy(*buf, chunk)]
 		}
 		last := len(chunk) == len(b.data)
@@ -631,6 +642,19 @@ func (b *requestBody) WriteTo(w io.Writer) (int64, error) {
 			return written, nil
 		}
 	}
+}
+
+// passingThrough tells the request's writer how much of the body WriteTo is
+// yet to write if p is the chunk of it that WriteTo is writing now: p has
+// come through a writer that wraps this one, as middleware does, and the
+// chunks that follow will too. The writer makes room for all of them at
+// once, as it does for a body that is written to it in one Write. Nothing
+// follows what a wrapper has made of the body, which isn't in that buffer.
+func (b *requestBody) passingThrough(p []byte) int {
+	if len(p) == 0 || b.passing.Load() != &p[0] {
+		return 0
+	}
+	return int(b.left.Load())
 }
 
 // errInvalidWrite is returned for a Write that returned an impossible count.
@@ -798,6 +822,9 @@ func (w *writer) Write(p []byte) (int, error) {
 		w.bufPool = bufferPool.Get().(*[]byte) //nolint:forcetypeassert
 		w.responseBody = (*w.bufPool)[:0]
 		w.commit()
+	}
+	if n := w.body.passingThrough(p); n > len(p) {
+		w.responseBody = slices.Grow(w.responseBody, n)
 	}
 	w.responseBody = append(w.responseBody, p...)
 	return len(p), nil

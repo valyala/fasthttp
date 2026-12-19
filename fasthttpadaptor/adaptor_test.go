@@ -1551,6 +1551,71 @@ func TestHandlerRequestBodyWriteToWithHijackInTheLastWrite(t *testing.T) {
 	}
 }
 
+// A body copied to a writer that wraps the response writer, as middleware
+// does, reaches the response a buffer at a time. The response makes room for
+// all of it once, as it does for a body that is copied to the writer itself,
+// and the body arrives whole.
+func TestHandlerRequestBodyWriteToThroughWrapperGrowsTheResponseOnce(t *testing.T) {
+	t.Parallel()
+
+	body := make([]byte, 1<<20)
+	for i := range body {
+		body[i] = byte(i * 7)
+	}
+	for name, wrap := range map[string]func(w http.ResponseWriter) io.Writer{
+		"embedded": func(w http.ResponseWriter) io.Writer { return struct{ http.ResponseWriter }{w} },
+		"written in two halves": func(w http.ResponseWriter) io.Writer {
+			return writerFunc(func(p []byte) (int, error) {
+				n, err := w.Write(p[:len(p)/2])
+				if err != nil {
+					return n, err
+				}
+				m, err := w.Write(p[len(p)/2:])
+				return n + m, err
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI("http://example.com/")
+			ctx.Request.SetBody(body)
+			// The sizes the response's buffer had after a Write.
+			var sizes []int
+			NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				response, ok := w.(*writer)
+				if !ok {
+					t.Errorf("the handler's writer is a %T", w)
+					return
+				}
+				dst := wrap(w)
+				n, err := io.Copy(writerFunc(func(p []byte) (int, error) {
+					n, err := dst.Write(p)
+					response.mu.Lock()
+					size := cap(response.responseBody)
+					response.mu.Unlock()
+					if len(sizes) == 0 || sizes[len(sizes)-1] != size {
+						sizes = append(sizes, size)
+					}
+					return n, err
+				}), r.Body)
+				if n != int64(len(body)) || err != nil {
+					t.Errorf("io.Copy returned (%d, %v), want (%d, nil)", n, err, len(body))
+				}
+			})(&ctx)
+			if !bytes.Equal(ctx.Response.Body(), body) {
+				t.Fatalf("the response has %d bytes that aren't the body's %d", len(ctx.Response.Body()), len(body))
+			}
+			// The buffer it starts with, and the one that holds the body.
+			if len(sizes) > 2 {
+				t.Fatalf("the response's buffer grew %d times as the body was copied: %v", len(sizes)-1, sizes)
+			}
+		})
+	}
+}
+
 // writerFunc is a destination whose Write is the function.
 type writerFunc func(p []byte) (int, error)
 
@@ -3244,24 +3309,32 @@ func TestHandlerContextBytesOutliveHijack(t *testing.T) {
 // A handler that copies its request body to the response writes it to the
 // adaptor's own writer, whose buffer grows to the size of the body once.
 func BenchmarkHandlerCopyRequestBody(b *testing.B) {
-	handler := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, err := io.Copy(w, r.Body); err != nil {
-			b.Error(err)
-		}
-	})
 	body := bytes.Repeat([]byte("a"), 1<<20)
-	var ctx fasthttp.RequestCtx
-	b.ReportAllocs()
-	b.SetBytes(int64(len(body)))
-	for b.Loop() {
-		ctx.Request.Reset()
-		ctx.Response.Reset()
-		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
-		ctx.Request.SetRequestURI("http://example.com/")
-		ctx.Request.SetBody(body)
-		handler(&ctx)
-		if len(ctx.Response.Body()) != len(body) {
-			b.Fatalf("the response has %d bytes of the body's %d", len(ctx.Response.Body()), len(body))
-		}
+	for name, dst := range map[string]func(w http.ResponseWriter) io.Writer{
+		"response writer": func(w http.ResponseWriter) io.Writer { return w },
+		// As middleware wraps it.
+		"wrapped response writer": func(w http.ResponseWriter) io.Writer { return struct{ http.ResponseWriter }{w} },
+	} {
+		b.Run(name, func(b *testing.B) {
+			handler := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if _, err := io.Copy(dst(w), r.Body); err != nil {
+					b.Error(err)
+				}
+			})
+			var ctx fasthttp.RequestCtx
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				ctx.Request.Reset()
+				ctx.Response.Reset()
+				ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+				ctx.Request.SetRequestURI("http://example.com/")
+				ctx.Request.SetBody(body)
+				handler(&ctx)
+				if len(ctx.Response.Body()) != len(body) {
+					b.Fatalf("the response has %d bytes of the body's %d", len(ctx.Response.Body()), len(body))
+				}
+			}
+		})
 	}
 }
