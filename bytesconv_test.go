@@ -411,23 +411,23 @@ func TestParseUintError(t *testing.T) {
 	t.Parallel()
 
 	// empty string
-	testParseUintError(t, "")
+	testParseUintError(t, "", errEmptyInt)
 
 	// negative value
-	testParseUintError(t, "-123")
+	testParseUintError(t, "-123", errUnexpectedFirstChar)
 
 	// non-num
-	testParseUintError(t, "foobar234")
+	testParseUintError(t, "foobar234", errUnexpectedFirstChar)
 
 	// non-num chars at the end
-	testParseUintError(t, "123w")
+	testParseUintError(t, "123w", errUnexpectedTrailingChar)
 
 	// floating point num
-	testParseUintError(t, "1234.545")
+	testParseUintError(t, "1234.545", errUnexpectedTrailingChar)
 
 	// too big num
-	testParseUintError(t, "12345678901234567890")
-	testParseUintError(t, "1234567890123456789012")
+	testParseUintError(t, "12345678901234567890", errTooLongInt)
+	testParseUintError(t, "1234567890123456789012", errTooLongInt)
 }
 
 // The digit gate in parseUintBuf has to be conservative on whatever int size
@@ -695,10 +695,13 @@ func testParseUfloatSuccess(t *testing.T, s string, expectedF float64) {
 	}
 }
 
-func testParseUintError(t *testing.T, s string) {
+func testParseUintError(t *testing.T, s string, expectedErr error) {
 	n, err := ParseUint([]byte(s))
 	if err == nil {
 		t.Fatalf("Expecting error when parsing %q. obtained %d", s, n)
+	}
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("Unexpected error when parsing %q: %v. Expected %v", s, err, expectedErr)
 	}
 	if n >= 0 {
 		t.Fatalf("Unexpected n=%d when parsing %q. Expected negative num", n, s)
