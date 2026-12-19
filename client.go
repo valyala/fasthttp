@@ -554,6 +554,10 @@ func contextErr(ctx context.Context) error {
 // (for example by closing the pipe writer), after which DoContext returns ctx.Err()
 // and frees the connection slot.
 //
+// Closing a TLS connection on cancellation may also block while sending the
+// close_notify alert if the peer is not reading, which can delay DoContext
+// returning ctx.Err().
+//
 // ErrNoFreeConns is returned if all Client.MaxConnsPerHost connections
 // to the requested host are busy.
 //
@@ -1898,6 +1902,10 @@ func (c *HostClient) DoDeadline(req *Request, resp *Response, deadline time.Time
 // reader. The caller is responsible for unblocking or closing the upload source
 // (for example by closing the pipe writer), after which DoContext returns ctx.Err()
 // and frees the connection slot.
+//
+// Closing a TLS connection on cancellation may also block while sending the
+// close_notify alert if the peer is not reading, which can delay DoContext
+// returning ctx.Err().
 //
 // ErrNoFreeConns is returned if all HostClient.MaxConns connections
 // to the host are busy.
@@ -4412,7 +4420,7 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 		}
 		cc.writeDeadlineSet = !writeDeadline.IsZero()
 	}
-	if hc.IsTLS {
+	if hc.IsTLS && (hasCallerCtx || !handshakeDeadline.IsZero()) {
 		handshakeComplete := false
 		if csConn, ok := conn.(interface{ ConnectionState() tls.ConnectionState }); ok {
 			handshakeComplete = csConn.ConnectionState().HandshakeComplete
@@ -4463,6 +4471,15 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 								err = ErrTimeout
 							}
 						}
+						watcher.stop()
+						hc.CloseConn(cc)
+						if ctxErr := contextErr(req.ctx); ctxErr != nil {
+							return false, ctxErr
+						}
+						return true, err
+					}
+				} else if !handshakeDeadline.IsZero() {
+					if err = cc.handshake(handshakeDeadline); err != nil {
 						watcher.stop()
 						hc.CloseConn(cc)
 						if ctxErr := contextErr(req.ctx); ctxErr != nil {

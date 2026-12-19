@@ -343,6 +343,9 @@ func TestAllocationClient_FreshTLSDial_WriteTimeout(t *testing.T) {
 	if timeoutAllocs > baseAllocs {
 		t.Fatalf("WriteTimeout added allocations on fresh TLS connection: got %f allocs/op with timeout, baseline was %f allocs/op", timeoutAllocs, baseAllocs)
 	}
+	if baseAllocs > timeoutAllocs {
+		t.Fatalf("Do without timeout allocated more than Do with WriteTimeout on fresh TLS connection: got %f allocs/op without timeout, %f allocs/op with timeout", baseAllocs, timeoutAllocs)
+	}
 
 	// 3. Measure AcquireConn fresh TLS connection allocations with WriteTimeout set
 	cc, err := cNoTimeout.AcquireConn(0, true)
