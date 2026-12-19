@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net"
 	"os"
+	"os/exec"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -6058,6 +6059,275 @@ func (cv *slowCloserValue) Close() error {
 	<-cv.unblock
 	(*cv.closeCalls)++
 	return nil
+}
+
+// countingCloser is a user value the server closes with its request.
+type countingCloser struct{ closes *atomic.Int32 }
+
+func (c countingCloser) Close() error {
+	c.closes.Add(1)
+	return nil
+}
+
+// panicOnCloseReader is a body stream whose Close panics.
+type panicOnCloseReader struct{ io.Reader }
+
+func (panicOnCloseReader) Close() error { panic("close boom") }
+
+// panicOnCloseConn is a net.Conn body stream whose Close panics, and doesn't
+// end a Read.
+type panicOnCloseConn struct {
+	net.Conn
+
+	reading chan struct{}
+}
+
+func (c panicOnCloseConn) Read(p []byte) (int, error) {
+	select {
+	case <-c.reading:
+	default:
+		close(c.reading)
+	}
+	return c.Conn.Read(p)
+}
+
+func (panicOnCloseConn) Close() error { panic("close boom") }
+
+// A body stream's Close that panics while its response is written fails that
+// response, with ErrBodyStreamWritePanic. The response of a handler that
+// timed out is never written, and its body stream is closed when the handler
+// is done with its context: a panic there is recovered and logged as well,
+// and the rest of what the context holds is still released. The request is
+// served in a child process, which a panic nothing recovers ends.
+func TestServerTimeoutHandlerCleanupRecoversClosePanic(t *testing.T) {
+	for name, setBody := range map[string]func(ctx *RequestCtx){
+		"a stream nothing read": func(ctx *RequestCtx) {
+			ctx.SetBodyStream(panicOnCloseReader{strings.NewReader("late")}, -1)
+		},
+		// The Close panics without ending the Read the compressor is in,
+		// and nothing else ends it: the compressor doesn't get to close the
+		// stream itself, on a goroutine where nothing recovers.
+		"a stream the compressor reads": func(ctx *RequestCtx) {
+			body, _ := net.Pipe()
+			reading := make(chan struct{})
+			ctx.SetContentType("text/plain")
+			ctx.SetBodyStream(panicOnCloseConn{Conn: body, reading: reading}, -1)
+			ctx.Response.gzipBody(CompressDefaultCompression)
+			// Compression starts with the first read.
+			_, _ = ctx.Response.BodyStream().Read(nil)
+			<-reading
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const child = "FASTHTTP_TEST_TIMEOUT_CLEANUP_CHILD"
+			if os.Getenv(child) != t.Name() {
+				t.Parallel()
+				// Each element of the name is matched on its own.
+				pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(t.Name()), "/", "$/^") + "$"
+				cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run="+pattern, "-test.timeout=30s")
+				cmd.Env = append(os.Environ(), child+"="+t.Name())
+				if output, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("in a child process: %v\n%s", err, output)
+				}
+				return
+			}
+			logger := &testLogger{}
+			release := make(chan struct{})
+			var closes atomic.Int32
+			s := Server{Logger: logger, Concurrency: 2}
+			s.Handler = TimeoutHandler(func(ctx *RequestCtx) {
+				ctx.SetUserValue("closer", countingCloser{closes: &closes})
+				setBody(ctx)
+				<-release
+			}, 10*time.Millisecond, "timeout")
+			rw := &readWriter{}
+			rw.r.WriteString("GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n")
+			if err := s.ServeConn(rw); err != nil {
+				t.Fatal(err)
+			}
+			verifyResponse(t, bufio.NewReader(&rw.w), StatusRequestTimeout, string(defaultContentType), "timeout")
+			close(release)
+			logged := func() int {
+				logger.lock.Lock()
+				defer logger.lock.Unlock()
+				return strings.Count(logger.out, "panic while writing body stream: close boom")
+			}
+			for deadline := time.Now().Add(testTimeout(5 * time.Second)); logged() == 0 || closes.Load() == 0; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("the panic of the body stream's Close was logged %d times and %d user values were closed, want one of each", logged(), closes.Load())
+				}
+			}
+			if logged() != 1 || closes.Load() != 1 {
+				t.Fatalf("the panic was logged %d times and %d user values were closed, want one of each", logged(), closes.Load())
+			}
+		})
+	}
+}
+
+// closerFunc is a user value whose Close is the function.
+type closerFunc func()
+
+func (f closerFunc) Close() error {
+	f()
+	return nil
+}
+
+// readSignal says when its reader is first read.
+type readSignal struct {
+	io.Reader
+
+	reading chan struct{}
+}
+
+func (r readSignal) Read(p []byte) (int, error) {
+	select {
+	case <-r.reading:
+	default:
+		close(r.reading)
+	}
+	return r.Reader.Read(p)
+}
+
+// lockedReader is a body stream that lets one of its Read and Close run at a
+// time, as a stream may whose storage can't be used by both: its Close waits
+// for a Read that is in progress.
+type lockedReader struct {
+	mu sync.Mutex
+	r  io.ReadCloser
+}
+
+func (r *lockedReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.r.Read(p)
+}
+
+func (r *lockedReader) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.r.Close()
+}
+
+// The Read a compressor waits in may be one that only a user value ends: the
+// writer of a pipe that the body stream, with something in front of it,
+// reads. The stream may have no Close at all, or one that waits for the
+// Read. The cleanup closes the user values before it closes the response,
+// where it would wait for itself, and the handler's place under
+// TimeoutHandler comes back.
+func TestServerTimeoutHandlerCleanupClosesTheUserValueACompressorWaitsFor(t *testing.T) {
+	t.Parallel()
+
+	for name, wrap := range map[string]func(pipe *io.PipeReader, reading chan struct{}) io.Reader{
+		"a stream without a Close": func(pipe *io.PipeReader, reading chan struct{}) io.Reader {
+			return io.MultiReader(strings.NewReader("a chunk for the compressor"), readSignal{pipe, reading})
+		},
+		"a stream whose Close waits for its Read": func(pipe *io.PipeReader, reading chan struct{}) io.Reader {
+			return &lockedReader{r: struct {
+				io.Reader
+				io.Closer
+			}{readSignal{pipe, reading}, pipe}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pipeReader, pipeWriter := io.Pipe()
+			reading, release := make(chan struct{}), make(chan struct{})
+			s := Server{Concurrency: 1}
+			s.Handler = TimeoutHandler(func(ctx *RequestCtx) {
+				ctx.SetUserValue("writer", pipeWriter)
+				ctx.SetContentType("text/plain")
+				ctx.SetBodyStream(wrap(pipeReader, reading), -1)
+				ctx.Response.gzipBody(CompressDefaultCompression)
+				_, _ = ctx.Response.BodyStream().Read(nil)
+				<-reading
+				<-release
+			}, 10*time.Millisecond, "timeout")
+			rw := &readWriter{}
+			rw.r.WriteString("GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n")
+			if err := s.ServeConn(rw); err != nil {
+				t.Fatal(err)
+			}
+			verifyResponse(t, bufio.NewReader(&rw.w), StatusRequestTimeout, string(defaultContentType), "timeout")
+			close(release)
+			slots := s.getConcurrencyCh()
+			free := func() bool {
+				select {
+				case slots <- struct{}{}:
+					<-slots
+					return true
+				default:
+					return false
+				}
+			}
+			for deadline := time.Now().Add(testTimeout(5 * time.Second)); !free(); time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					// Let the handler's goroutine go.
+					_ = pipeWriter.Close()
+					t.Fatal("the cleanup waits for a compressor that waits for a user value: the handler's place didn't come back")
+				}
+			}
+		})
+	}
+}
+
+// heldConn is a net.Conn body stream whose Close ends a Read, and whose
+// CloseWithError, which the compressor calls once it has read the stream for
+// the last time, returns when a user value has been closed.
+type heldConn struct {
+	net.Conn
+
+	released chan struct{}
+}
+
+func (c *heldConn) CloseWithError(error) error {
+	<-c.released
+	return nil
+}
+
+// What the compressor closes the stream with may wait for a user value as
+// well. The cleanup closes the user values first and waits for nothing the
+// compressor does, and the handler's place under TimeoutHandler comes back.
+func TestServerTimeoutHandlerCleanupDoesNotWaitForTheCompressorsClose(t *testing.T) {
+	t.Parallel()
+
+	streamConn, peer := net.Pipe()
+	defer peer.Close()
+	released := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(released) })
+	release := make(chan struct{})
+	s := Server{Concurrency: 1}
+	s.Handler = TimeoutHandler(func(ctx *RequestCtx) {
+		ctx.SetUserValue("resource", closerFunc(releaseOnce))
+		ctx.SetContentType("text/plain")
+		ctx.SetBodyStream(&heldConn{Conn: streamConn, released: released}, -1)
+		ctx.Response.gzipBody(CompressDefaultCompression)
+		// Compression starts with the first read.
+		_, _ = ctx.Response.BodyStream().Read(nil)
+		<-release
+	}, 10*time.Millisecond, "timeout")
+	rw := &readWriter{}
+	rw.r.WriteString("GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n")
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatal(err)
+	}
+	verifyResponse(t, bufio.NewReader(&rw.w), StatusRequestTimeout, string(defaultContentType), "timeout")
+	close(release)
+	slots := s.getConcurrencyCh()
+	free := func() bool {
+		select {
+		case slots <- struct{}{}:
+			<-slots
+			return true
+		default:
+			return false
+		}
+	}
+	for deadline := time.Now().Add(testTimeout(5 * time.Second)); !free(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			// Let the handler's goroutine go.
+			releaseOnce()
+			t.Fatal("the cleanup waits for the compressor's Close of the stream, which waits for a user value: the handler's place didn't come back")
+		}
+	}
 }
 
 func TestTimeoutHandlerSuccess(t *testing.T) {

@@ -1972,10 +1972,29 @@ func (ctx *RequestCtx) dropTimeoutHandlerRef() bool {
 	return ctx.timeoutHandlers.Add(-1) == -1 && !ctx.timeoutRetained.Load()
 }
 
+// releaseTimeoutResources releases what the context of a handler that timed
+// out holds, once nothing uses it. Its response is never written.
 func (ctx *RequestCtx) releaseTimeoutResources() {
 	ctx.Request.ResetUserValues()
 	ctx.Request.RemoveMultipartFormFiles()
 	_ = ctx.Request.CloseBodyStream()
+	ctx.closeUnsentResponseBody()
+}
+
+// closeUnsentResponseBody closes the body stream of a response that is never
+// written. A panic of its Close is the stream's failure, as it is while a
+// response is written: recovered, logged as *ErrBodyStreamWritePanic, and not
+// tried again. On the goroutine of a handler that timed out nothing else
+// would recover it.
+func (ctx *RequestCtx) closeUnsentResponseBody() {
+	defer func() {
+		if r := recover(); r != nil {
+			ctx.Response.bodyStream = nil
+			ctx.s.logger().Printf("error when releasing the response of a timed out handler: %v", &ErrBodyStreamWritePanic{
+				error: fmt.Errorf("panic while writing body stream: %+v", r),
+			})
+		}
+	}()
 	_ = ctx.Response.CloseBodyStream()
 }
 
