@@ -1458,6 +1458,26 @@ func TestFSFSOldModTime(t *testing.T) {
 	}
 }
 
+func TestFSFileClosedOnReadHeaderError(t *testing.T) {
+	t.Parallel()
+
+	// The original filename has no extension, so FS must detect its content type.
+	name := "file" + FSCompressedFileSuffixes["gzip"]
+	testFS := fstest.MapFS{name: {Data: []byte("not gzip")}}
+	f, err := testFS.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := &seekFile{File: f}
+	h := &fsHandler{compressedFileSuffixes: FSCompressedFileSuffixes}
+	if _, err := h.newCompressedFSFile(file, name, "gzip"); err == nil {
+		t.Fatal("expected an error for invalid gzip data")
+	}
+	if file.closes != 1 {
+		t.Fatalf("file closed %d times. Expecting 1", file.closes)
+	}
+}
+
 func TestFSFSSmallFileServedFromMemory(t *testing.T) {
 	t.Parallel()
 
@@ -1524,18 +1544,25 @@ func (fsys fileWrapFS) Open(name string) (fs.File, error) {
 		return nil, err
 	}
 	if fsys.extraSize != 0 {
-		return resizedFile{seekFile: seekFile{f}, extraSize: fsys.extraSize}, nil
+		return &resizedFile{seekFile: seekFile{File: f}, extraSize: fsys.extraSize}, nil
 	}
-	return seekFile{f}, nil
+	return &seekFile{File: f}, nil
 }
 
 // seekFile keeps the Seek method the file readers need and hides ReadAt.
 type seekFile struct {
 	fs.File
+
+	closes int
 }
 
-func (f seekFile) Seek(offset int64, whence int) (int64, error) {
+func (f *seekFile) Seek(offset int64, whence int) (int64, error) {
 	return f.File.(io.Seeker).Seek(offset, whence) //nolint:forcetypeassert
+}
+
+func (f *seekFile) Close() error {
+	f.closes++
+	return f.File.Close()
 }
 
 type resizedFile struct {
