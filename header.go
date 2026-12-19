@@ -737,6 +737,20 @@ func appendTokenOrQuotedString(dst, v []byte) []byte {
 // 5. response control data (e.g., see Section 7.1 of [RFC7231]),
 // 6. determining how to process the payload (e.g., Content-Encoding, Content-Type, Content-Range, and Trailer)
 //
+// A Date that was set as a trailer returns to the header when its name is no
+// longer announced, by a new list or by Del(HeaderTrailer), and replaces the
+// header's Date. If several return, the one that was set last is kept.
+//
+// With header name normalizing disabled, Date and date are different names,
+// and the order in which their values were set is not recorded. The Date that
+// is kept can then be an older one in two cases:
+//   - A value that was set before its name was announced moves behind the
+//     values that are trailers already: announcing date after a Date trailer
+//     was set puts the older date last.
+//   - Each change of the list replaces the header's Date with the one that
+//     returns: removing Date and date one after the other can keep a
+//     different value than removing both at once.
+//
 // Return ErrBadTrailer if contain any forbidden trailers.
 func (h *ResponseHeader) SetTrailer(trailer string) error {
 	return h.SetTrailerBytes(s2b(trailer))
@@ -763,6 +777,9 @@ func (h *RequestHeader) SetTrailer(trailer string) error {
 // 4. authentication (e.g., see [RFC7235] and [RFC6265]),
 // 5. response control data (e.g., see Section 7.1 of [RFC7231]),
 // 6. determining how to process the payload (e.g., Content-Encoding, Content-Type, Content-Range, and Trailer)
+//
+// See SetTrailer for the Date that is kept when a Date trailer is no longer
+// announced.
 //
 // Return ErrBadTrailer if contain any forbidden trailers.
 func (h *ResponseHeader) SetTrailerBytes(trailer []byte) error {

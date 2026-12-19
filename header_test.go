@@ -7216,6 +7216,34 @@ func TestResponseHeaderDateReturningFromTrailerIsTheLastAdded(t *testing.T) {
 			}
 		})
 	}
+	// The order two spellings were set in isn't recorded, see
+	// ResponseHeader.SetTrailer: each withdrawal replaces the header's Date
+	// with the one that returns, so the spelling that is withdrawn last is
+	// the one that stays, where both at once leave the Date added last.
+	for _, c := range []struct{ first, then, want string }{
+		{first: "Date", then: "date", want: "date: first"},
+		{first: "date", then: "Date", want: "Date: last"},
+	} {
+		t.Run("two spellings, withdrawn one after the other, "+c.first+" first", func(t *testing.T) {
+			t.Parallel()
+
+			var h ResponseHeader
+			h.DisableNormalizing()
+			h.noDefaultDate = true
+			if err := h.AddTrailer("Date, date"); err != nil {
+				t.Fatal(err)
+			}
+			h.Add("date", "first")
+			h.Add("Date", "last")
+			if err := h.SetTrailer(c.then); err != nil {
+				t.Fatal(err)
+			}
+			h.Del(HeaderTrailer)
+			if got := dates(&h); len(got) != 1 || got[0] != c.want {
+				t.Fatalf("the header is written with %q, want %q, the Date that was withdrawn last", got, c.want)
+			}
+		})
+	}
 	// As many Date fields leave the header section for the trailer section
 	// as return from it.
 	t.Run("an announcement replaced by another spelling", func(t *testing.T) {
