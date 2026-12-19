@@ -1951,11 +1951,8 @@ func (h *ResponseHeader) All() iter.Seq2[[]byte, []byte] {
 			}
 		}
 
-		if len(h.trailer) > 0 {
-			h.bufV = appendTrailerBytes(h.bufV[:0], h.trailer, strCommaSpace)
-			if !yield(strTrailer, h.bufV) {
-				return
-			}
+		if len(h.trailer) > 0 && !yield(strTrailer, appendTrailerBytes(nil, h.trailer, strCommaSpace)) {
+			return
 		}
 
 		for i := range h.h {
@@ -2106,11 +2103,8 @@ func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 			}
 		}
 
-		if len(h.trailer) > 0 {
-			h.bufV = appendTrailerBytes(h.bufV[:0], h.trailer, strCommaSpace)
-			if !yield(strTrailer, h.bufV) {
-				return
-			}
+		if len(h.trailer) > 0 && !yield(strTrailer, appendTrailerBytes(nil, h.trailer, strCommaSpace)) {
+			return
 		}
 
 		h.collectCookies()

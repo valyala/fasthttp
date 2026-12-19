@@ -1208,6 +1208,66 @@ func TestRequestHeaderSetTrailerGetBytes(t *testing.T) {
 	}
 }
 
+func TestHeaderTrailerLenKeepsHeader(t *testing.T) {
+	t.Parallel()
+
+	resp := &ResponseHeader{}
+	resp.Set("Foo", "bar")
+	resp.Set(HeaderTrailer, "Grpc-Status, Grpc-Message")
+	resp.Set("Grpc-Status", "0")
+
+	req := &RequestHeader{}
+	req.Set("Foo", "bar")
+	req.Set(HeaderTrailer, "Grpc-Status, Grpc-Message")
+	req.Set("Grpc-Status", "0")
+
+	for name, tc := range map[string]struct {
+		get func() []byte
+		len func() int
+	}{
+		"ResponseHeader.Header":        {resp.Header, resp.Len},
+		"ResponseHeader.TrailerHeader": {resp.TrailerHeader, resp.Len},
+		"RequestHeader.Header":         {req.Header, req.Len},
+		"RequestHeader.TrailerHeader":  {req.TrailerHeader, req.Len},
+	} {
+		got := tc.get()
+		want := string(got)
+		tc.len()
+		if string(got) != want {
+			t.Errorf("%s: Len changed the returned bytes from %q to %q", name, want, got)
+		}
+	}
+}
+
+func TestHeaderAllTrailerValueStable(t *testing.T) {
+	t.Parallel()
+
+	const want = "Grpc-Status, Grpc-Message"
+
+	resp := &ResponseHeader{}
+	resp.Set(HeaderTrailer, want)
+	for k, v := range resp.All() {
+		if string(k) == HeaderTrailer {
+			resp.Header()
+			if string(v) != want {
+				t.Errorf("ResponseHeader: Trailer value changed to %q", v)
+			}
+		}
+	}
+
+	req := &RequestHeader{}
+	req.Set(HeaderTrailer, want)
+	for k, v := range req.All() {
+		if string(k) == HeaderTrailer {
+			req.HasAcceptEncoding("gzip")
+			req.Header()
+			if string(v) != want {
+				t.Errorf("RequestHeader: Trailer value changed to %q", v)
+			}
+		}
+	}
+}
+
 func TestAppendNormalizedHeaderKeyBytes(t *testing.T) {
 	t.Parallel()
 

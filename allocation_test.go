@@ -194,14 +194,6 @@ func TestAllocationHeaderTrailer(t *testing.T) {
 	buf := make([]byte, 0, 1024)
 
 	for name, f := range map[string]func(){
-		"ResponseHeader.All": func() {
-			for range resp.All() {
-			}
-		},
-		"RequestHeader.All": func() {
-			for range req.All() {
-			}
-		},
 		"ResponseHeader.AppendBytes": func() { buf = resp.AppendBytes(buf[:0]) },
 		"RequestHeader.AppendBytes":  func() { buf = req.AppendBytes(buf[:0]) },
 	} {
