@@ -4899,6 +4899,96 @@ func TestCompressHandlerKeepsAdditionalVaryLines(t *testing.T) {
 	}
 }
 
+func TestCompressHandlerPartialContent(t *testing.T) {
+	t.Parallel()
+
+	content := createFixedBody(2e4)
+	part := content[1000:10000]
+	for _, tc := range []struct {
+		wrap      func(RequestHandler) RequestHandler
+		name      string
+		encodings []string
+	}{
+		{
+			name:      "CompressHandler",
+			wrap:      CompressHandler,
+			encodings: []string{"gzip", "deflate", "zstd"},
+		},
+		{
+			name: "CompressHandlerBrotliLevel",
+			wrap: func(h RequestHandler) RequestHandler {
+				return CompressHandlerBrotliLevel(h, CompressBrotliDefaultCompression, CompressDefaultCompression)
+			},
+			encodings: []string{"br", "gzip", "deflate", "zstd"},
+		},
+	} {
+		for _, stream := range []bool{false, true} {
+			for _, encoding := range tc.encodings {
+				t.Run(fmt.Sprintf("%s/%s/stream=%v", tc.name, encoding, stream), func(t *testing.T) {
+					t.Parallel()
+
+					serve := func(status int) *Response {
+						h := tc.wrap(func(ctx *RequestCtx) {
+							ctx.SetContentType("text/plain")
+							body := content
+							if status == StatusPartialContent {
+								ctx.SetStatusCode(StatusPartialContent)
+								ctx.Response.Header.SetContentRange(1000, 9999, len(content))
+								body = part
+							}
+							if stream {
+								ctx.SetBodyStream(bytes.NewReader(body), len(body))
+							} else {
+								ctx.SetBody(body)
+							}
+						})
+						var ctx RequestCtx
+						ctx.Request.Header.Set(HeaderAcceptEncoding, encoding)
+						if status == StatusPartialContent {
+							ctx.Request.Header.Set(HeaderRange, "bytes=1000-9999")
+						}
+						h(&ctx)
+						var resp Response
+						if err := resp.Read(bufio.NewReader(bytes.NewBufferString(ctx.Response.String()))); err != nil {
+							t.Fatalf("unexpected error: %v", err)
+						}
+						return &resp
+					}
+
+					// The whole representation is compressed as usual.
+					full := serve(StatusOK)
+					if ce := full.Header.ContentEncoding(); string(ce) != encoding {
+						t.Fatalf("unexpected Content-Encoding of the 200 response: %q. Expecting %q", ce, encoding)
+					}
+					if v := full.Header.Peek(HeaderVary); string(v) != HeaderAcceptEncoding {
+						t.Fatalf("unexpected Vary of the 200 response: %q. Expecting %q", v, HeaderAcceptEncoding)
+					}
+
+					// A range of it is sent as it is, so that Content-Range
+					// describes the bytes sent.
+					resp := serve(StatusPartialContent)
+					if resp.StatusCode() != StatusPartialContent {
+						t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusPartialContent)
+					}
+					if ce := resp.Header.ContentEncoding(); len(ce) != 0 {
+						t.Fatalf("unexpected Content-Encoding of the 206 response: %q. Expecting none", ce)
+					}
+					// It still varies by Accept-Encoding, as the 200 response does.
+					if v := resp.Header.Peek(HeaderVary); string(v) != HeaderAcceptEncoding {
+						t.Fatalf("unexpected Vary of the 206 response: %q. Expecting %q", v, HeaderAcceptEncoding)
+					}
+					if cr := resp.Header.Peek(HeaderContentRange); string(cr) != "bytes 1000-9999/20000" {
+						t.Fatalf("unexpected Content-Range: %q. Expecting %q", cr, "bytes 1000-9999/20000")
+					}
+					if !bytes.Equal(resp.Body(), part) {
+						t.Fatalf("unexpected body of %d bytes. Expecting bytes 1000-9999 of the content", len(resp.Body()))
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestCompressHandlerVaryTrailer(t *testing.T) {
 	t.Parallel()
 
