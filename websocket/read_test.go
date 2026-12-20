@@ -262,11 +262,15 @@ func TestReadDeadlineBoundsPingStream(t *testing.T) {
 }
 
 // A Read whose pong waits behind a blocked write until ReadTimeout passes
-// returns the timeout and closes the connection.
+// returns the timeout, closes the connection and skips OnPingReceived.
 func TestReadTimeoutWithPongBehindWrite(t *testing.T) {
 	srv, _, writes := pipePair(t)
 	ping := frame(opPing, true, []byte("p"))
-	c := newConn(srv, bytes.NewReader(ping), false, "", connConfig{readTimeout: 50 * time.Millisecond})
+	var pinged atomic.Bool
+	c := newConn(srv, bytes.NewReader(ping), false, "", connConfig{
+		readTimeout: 50 * time.Millisecond,
+		onPing:      func(context.Context, []byte) { pinged.Store(true) },
+	})
 	t.Cleanup(func() { _ = c.CloseNow() })
 	writeDone := make(chan error, 1)
 	go func() { writeDone <- c.Write(t.Context(), MessageBinary, []byte("held")) }() // The peer never reads it.
@@ -282,6 +286,9 @@ func TestReadTimeoutWithPongBehindWrite(t *testing.T) {
 	}
 	if len(writes) != 0 {
 		t.Fatal("the pong reached the transport")
+	}
+	if pinged.Load() {
+		t.Fatal("OnPingReceived ran without its pong")
 	}
 }
 

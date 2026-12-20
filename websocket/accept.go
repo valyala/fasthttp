@@ -58,7 +58,8 @@ type AcceptOptions struct {
 	// OnPingReceived and OnPongReceived, when not nil, are called with the
 	// payload of each Ping and each Pong received, unsolicited Pongs included.
 	// They only observe: the package itself answers each Ping and matches each
-	// Pong to [Conn.Ping], before or after the callback. Control frames are
+	// Pong to [Conn.Ping], before or after the callback. A Ping whose Pong
+	// cannot be sent fails the read and skips OnPingReceived. Control frames are
 	// only seen while the connection is read: a callback runs on the goroutine
 	// reading it, in [Conn.Read], [Conn.Reader] or its reader, [Conn.Close], or
 	// the one [Conn.CloseRead] starts, with the context given to that call,
