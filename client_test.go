@@ -7711,6 +7711,24 @@ func startEchoServerExt(t *testing.T, network, addr string, isTLS bool) *testEch
 	}
 }
 
+type handshakeDeadlineConn struct {
+	net.Conn
+
+	mu       sync.Mutex
+	deadline time.Time
+	called   bool
+}
+
+func (c *handshakeDeadlineConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	if !c.called {
+		c.deadline = t
+		c.called = true
+	}
+	c.mu.Unlock()
+	return c.Conn.SetDeadline(t)
+}
+
 func TestClientTLSHandshakeTimeout(t *testing.T) {
 	t.Parallel()
 
@@ -7736,18 +7754,35 @@ func TestClientTLSHandshakeTimeout(t *testing.T) {
 	}()
 
 	dialDuration := 50 * time.Millisecond
+	writeTimeout := 100 * time.Millisecond
+	var (
+		mu           sync.Mutex
+		dialStart    time.Time
+		recordedConn *handshakeDeadlineConn
+	)
 	client := Client{
 		Dial: func(addr string) (net.Conn, error) {
+			t0 := time.Now()
 			time.Sleep(dialDuration)
-			return net.Dial("tcp", addr)
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				return nil, err
+			}
+			wrapped := &handshakeDeadlineConn{Conn: conn}
+			mu.Lock()
+			dialStart = t0
+			recordedConn = wrapped
+			mu.Unlock()
+			return wrapped, nil
 		},
-		WriteTimeout: 100 * time.Millisecond,
-		ReadTimeout:  100 * time.Millisecond,
+		WriteTimeout: writeTimeout,
+		ReadTimeout:  writeTimeout,
 	}
 
 	start := time.Now()
 	_, _, err = client.Get(nil, "https://"+addr)
-	elapsed := time.Since(start)
+	afterGet := time.Now()
+	elapsed := afterGet.Sub(start)
 	if err == nil {
 		t.Fatal("tlsClientHandshake completed successfully")
 	}
@@ -7755,8 +7790,33 @@ func TestClientTLSHandshakeTimeout(t *testing.T) {
 	if err != ErrTLSHandshakeTimeout {
 		t.Errorf("resulting error not a timeout: %v\nType %T: %#v", err, err, err)
 	}
-	if elapsed >= 140*time.Millisecond {
-		t.Fatalf("expected TLS handshake timeout to include dial time and take ~100ms, took %v", elapsed)
+	mu.Lock()
+	gotDialStart := dialStart
+	gotConn := recordedConn
+	mu.Unlock()
+	if gotConn == nil {
+		t.Fatal("expected Dial to be called")
+	}
+	gotConn.mu.Lock()
+	gotDeadline := gotConn.deadline
+	gotCalled := gotConn.called
+	gotConn.mu.Unlock()
+	maxDeadline := gotDialStart.Add(writeTimeout)
+	if gotCalled {
+		if gotDeadline.IsZero() {
+			t.Fatal("expected non-zero TLS handshake deadline")
+		}
+		if gotDeadline.After(maxDeadline) {
+			t.Fatalf(
+				"expected TLS handshake deadline to include dial time (<= %v from dial start), got %v",
+				writeTimeout, gotDeadline.Sub(gotDialStart),
+			)
+		}
+	} else if afterGet.Before(maxDeadline) {
+		t.Fatalf("expected TLS handshake SetDeadline before %v from dial start, returned after %v", writeTimeout, elapsed)
+	}
+	if elapsed >= testTimeout(200*time.Millisecond) {
+		t.Fatalf("expected TLS handshake timeout to include dial time and take ~%v, took %v", writeTimeout, elapsed)
 	}
 }
 
