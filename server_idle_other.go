@@ -20,3 +20,7 @@ func (*idleWaiter) wait(
 ) (*RequestCtx, *bufio.Reader, *bufio.Writer, error) {
 	panic("BUG: there is no idleWaiter on this platform")
 }
+
+func (*idleWaiter) release() {
+	panic("BUG: there is no idleWaiter on this platform")
+}

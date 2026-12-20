@@ -2736,9 +2736,12 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		continueReadingRequest = true
 
 		// iw waits for the next request without holding br, bw and ctx.
-		// It is created the first time the server wants to wait that way.
-		// noIdleWaiter records that the connection or the platform
-		// doesn't support it, so that it isn't tried again.
+		// It is acquired the first time the server wants to wait that way,
+		// and released once the connection has been served. A br that iw
+		// has returned reads through it, so iw is dropped instead wherever
+		// br is handed to code that may read it after this function has
+		// returned. noIdleWaiter records that the connection or the
+		// platform doesn't support iw, so that it isn't tried again.
 		iw           *idleWaiter
 		noIdleWaiter bool
 	)
@@ -3134,6 +3137,8 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			if reqStream != nil {
 				connectionClose = true
 				br = nil
+				// br reads through iw.
+				iw, noIdleWaiter = nil, true
 			}
 			reqStream = nil
 			oldCtx := ctx
@@ -3242,6 +3247,8 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 					// Return so the connection closes and unblocks network reads.
 					go s.releaseAfterCompression(cs.done, br, ctx, reqStream)
 					br, ctx, reqStream = nil, nil, nil
+					// br reads through iw.
+					iw = nil
 				}
 				break
 			}
@@ -3305,8 +3312,10 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				hjr = br
 			}
 			go hijackConnHandler(ctx, hjr, c, s, hijackHandler)
-			// The hijack handler now owns the context and its request stream.
+			// The hijack handler now owns the context and its request stream,
+			// and br, which reads through iw.
 			br, ctx, reqStream = nil, nil, nil
+			iw = nil
 			err = errHijacked
 			break
 		}
@@ -3390,6 +3399,10 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 	// Request cleanup may still use the reader.
 	if br != nil {
 		releaseReader(s, br)
+	}
+	// And the reader reads through iw.
+	if iw != nil {
+		iw.release()
 	}
 
 	s.idleConnsMu.Lock()

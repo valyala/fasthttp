@@ -385,6 +385,58 @@ func TestServerIdleWaitStreamRequestBody(t *testing.T) {
 	}
 }
 
+// A handler that has timed out may still read the streamed request body
+// after the server has answered for it and stopped serving the connection.
+func TestServerIdleWaitTimedOutHandlerKeepsReading(t *testing.T) {
+	t.Parallel()
+
+	proceed := make(chan struct{})
+	letProceed := sync.OnceFunc(func() { close(proceed) })
+	t.Cleanup(letProceed)
+	read := make(chan error, 1)
+	s := &Server{
+		StreamRequestBody: true,
+		Handler: TimeoutHandler(func(ctx *RequestCtx) {
+			// Read only once the server is done with the connection.
+			<-proceed
+			_, err := io.Copy(io.Discard, ctx.RequestBodyStream())
+			read <- err
+		}, 5*idleTestPause, "timed out"),
+	}
+	addr := serveIdleTest(t, s, "tcp4")
+	c := dialIdleTest(t, addr)
+	if err := c.SetDeadline(time.Now().Add(testTimeout(10 * time.Second))); err != nil {
+		t.Fatal(err)
+	}
+
+	// A request with a body larger than the read buffer, after a pause that
+	// lets the server wait for it.
+	time.Sleep(idleTestPause)
+	if _, err := c.Write(idleTestRequest("/slow", bytes.Repeat([]byte("b"), 20000))); err != nil {
+		t.Fatal(err)
+	}
+	var resp Response
+	if err := resp.Read(bufio.NewReader(c)); err != nil {
+		t.Fatalf("unexpected error when reading the response: %v", err)
+	}
+	if resp.StatusCode() != StatusRequestTimeout {
+		t.Fatalf("unexpected status code %d. Expecting %d", resp.StatusCode(), StatusRequestTimeout)
+	}
+	// The server closes the connection, as the handler may still read it.
+	if _, err := c.Read(make([]byte, 1)); err == nil {
+		t.Fatal("unexpected data from a connection the server should have closed")
+	}
+
+	// The handler reads what is left of the body from the closed connection:
+	// whatever that returns, it has to return.
+	letProceed()
+	select {
+	case <-read:
+	case <-time.After(testTimeout(10 * time.Second)):
+		t.Fatal("the timed out handler did not finish reading")
+	}
+}
+
 func TestServerIdleWaitHijack(t *testing.T) {
 	t.Parallel()
 
@@ -437,6 +489,84 @@ func TestServerIdleWaitHijack(t *testing.T) {
 				t.Fatalf("unexpected data %q from the hijacked connection. Expecting %q", buf, "HELLOWORLD")
 			}
 		})
+	}
+}
+
+// A hijacked connection keeps reading its own connection after the server
+// has stopped serving it and gone on to serve others, which reuse what a
+// served connection gives back.
+func TestServerIdleWaitHijackOutlivesOtherConnections(t *testing.T) {
+	t.Parallel()
+
+	proceed := make(chan struct{})
+	letProceed := sync.OnceFunc(func() { close(proceed) })
+	t.Cleanup(letProceed)
+	s := &Server{
+		Handler: func(ctx *RequestCtx) {
+			if string(ctx.Path()) != "/hijack" {
+				idleTestEcho(ctx)
+				return
+			}
+			ctx.Hijack(func(c net.Conn) {
+				// Read only once the other connections have been served.
+				<-proceed
+				buf := make([]byte, 10)
+				if _, err := io.ReadFull(c, buf); err != nil {
+					return
+				}
+				c.Write(bytes.ToUpper(buf)) //nolint:errcheck
+			})
+		},
+	}
+	addr := serveIdleTest(t, s, "tcp4")
+	c := dialIdleTest(t, addr)
+	if err := c.SetDeadline(time.Now().Add(testTimeout(10 * time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(c)
+
+	idleTestRoundTrip(t, c, br, "/before", []byte("x"))
+	time.Sleep(idleTestPause)
+
+	if _, err := c.Write([]byte("GET /hijack HTTP/1.1\r\nHost: example.com\r\n\r\nhello")); err != nil {
+		t.Fatal(err)
+	}
+	var resp Response
+	if err := resp.Read(br); err != nil {
+		t.Fatalf("unexpected error when reading the response: %v", err)
+	}
+	// Let the server finish with the hijacked connection.
+	time.Sleep(idleTestPause)
+
+	type other struct {
+		c  net.Conn
+		br *bufio.Reader
+	}
+	others := make([]other, 4*runtime.GOMAXPROCS(0))
+	for i := range others {
+		oc := dialIdleTest(t, addr)
+		if err := oc.SetDeadline(time.Now().Add(testTimeout(10 * time.Second))); err != nil {
+			t.Fatal(err)
+		}
+		others[i] = other{c: oc, br: bufio.NewReader(oc)}
+		idleTestRoundTrip(t, oc, others[i].br, fmt.Sprintf("/other/%d", i), []byte("y"))
+	}
+	// Let them wait for their next requests.
+	time.Sleep(idleTestPause)
+
+	letProceed()
+	if _, err := c.Write([]byte("world")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 10)
+	if _, err := io.ReadFull(br, buf); err != nil {
+		t.Fatalf("unexpected error when reading from the hijacked connection: %v", err)
+	}
+	if string(buf) != "HELLOWORLD" {
+		t.Fatalf("unexpected data %q from the hijacked connection. Expecting %q", buf, "HELLOWORLD")
+	}
+	for i, o := range others {
+		idleTestRoundTrip(t, o.c, o.br, fmt.Sprintf("/other/%d/again", i), []byte("z"))
 	}
 }
 

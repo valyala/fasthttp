@@ -431,3 +431,71 @@ func TestIdleWaiterNoAllocations(t *testing.T) {
 		t.Fatalf("unexpected allocations in a wait: %v per request", n)
 	}
 }
+
+// A released idleWaiter keeps nothing of its connection but stays bound to
+// its try method, and the next connection's idleWaiter, which may be the
+// same one, serves that connection.
+//
+// Not parallel: it looks at an idleWaiter after releasing it, which a test
+// running at the same time could have taken from the pool.
+func TestIdleWaiterRelease(t *testing.T) {
+	first := newIdleWaiterTest(t)
+	if _, err := first.client.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	first.waitReadable(t)
+	_, br, _, err := first.w.wait(first.ctx, first.br, first.bw)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if b, err := br.Peek(br.Buffered()); err != nil || string(b) != "first" {
+		t.Fatalf("unexpected buffered data %q, error %v", b, err)
+	}
+
+	w := first.w
+	w.release()
+	if w.s != nil || w.c != nil || w.rc != nil || w.ctx != nil || w.br != nil || w.bw != nil || w.err != nil {
+		t.Fatalf("a released idleWaiter still holds something of its connection: %+v", w)
+	}
+	if w.tryRead == nil {
+		t.Fatal("a released idleWaiter lost its bound try method")
+	}
+
+	second := newIdleWaiterTest(t)
+	if second.w.c != second.server || second.w.s != second.s {
+		t.Fatal("unexpected connection or server in an idleWaiter taken for another connection")
+	}
+	if _, err := second.client.Write([]byte("second")); err != nil {
+		t.Fatal(err)
+	}
+	second.waitReadable(t)
+	_, br, _, err = second.w.wait(second.ctx, second.br, second.bw)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if b, err := br.Peek(br.Buffered()); err != nil || string(b) != "second" {
+		t.Fatalf("unexpected buffered data %q, error %v", b, err)
+	}
+}
+
+// Not parallel: it counts allocations.
+func TestNewIdleWaiterAllocations(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector allocates, and its sync.Pool drops what is put into it")
+	}
+
+	it := newIdleWaiterTest(t)
+	it.w.release()
+	n := testing.AllocsPerRun(200, func() {
+		w := newIdleWaiter(it.s, it.server)
+		if w == nil {
+			t.Fatal("unexpected nil idleWaiter for a TCP connection")
+		}
+		w.release()
+	})
+	// SyscallConn allocates the RawConn it returns. The idleWaiter and its
+	// bound try method are reused.
+	if n > 1 {
+		t.Fatalf("unexpected allocations for a connection's idleWaiter: %v. Expecting at most 1", n)
+	}
+}

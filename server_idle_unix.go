@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 	"syscall"
 )
 
@@ -43,13 +44,16 @@ var errWouldBlock = errors.New("fasthttp: read would block")
 //
 // idleWaiter is also the io.Reader that the connection's bufio.Reader reads
 // from. Outside of wait it passes reads through to the connection.
+//
+// An idleWaiter serves one connection at a time and goes back to
+// idleWaiterPool with release once that connection has been served.
 type idleWaiter struct {
 	s  *Server
 	c  net.Conn
 	rc syscall.RawConn
 
-	// tryRead is the method value w.try, bound once so that wait doesn't
-	// allocate a closure for every request.
+	// tryRead is the method value w.try, bound when w is allocated. Neither
+	// a request nor a connection that reuses w allocates a closure for it.
 	tryRead func(fd uintptr) bool
 
 	// ctx, br and bw are what the serving goroutine holds for the
@@ -99,9 +103,32 @@ func newIdleWaiter(s *Server, c net.Conn) *idleWaiter {
 	if err != nil {
 		return nil
 	}
-	w := &idleWaiter{s: s, c: c, rc: rc}
-	w.tryRead = w.try
+	w, _ := idleWaiterPool.Get().(*idleWaiter)
+	if w == nil {
+		w = &idleWaiter{}
+		w.tryRead = w.try
+	}
+	w.s, w.c, w.rc = s, c, rc
 	return w
+}
+
+// idleWaiterPool holds the idleWaiters of connections that have been served,
+// each with its tryRead still bound, for newIdleWaiter to reuse. An
+// idleWaiter keeps nothing of the server it was used by, so servers share
+// the pool.
+var idleWaiterPool sync.Pool
+
+// release returns w to idleWaiterPool for another connection to use.
+//
+// Nothing may read through w afterwards. A bufio.Reader that wait has
+// returned reads through w, so w must not be released while anything other
+// than the reader pool still holds that reader: a hijack handler, say, or a
+// handler that outlived its request.
+func (w *idleWaiter) release() {
+	w.s, w.c, w.rc = nil, nil, nil
+	w.ctx, w.br, w.bw, w.err = nil, nil, nil, nil
+	w.fd, w.nonblock, w.wouldBlock = 0, false, false
+	idleWaiterPool.Put(w)
 }
 
 // wait returns once br holds the first byte of the next request, or with the
