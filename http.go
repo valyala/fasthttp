@@ -3860,6 +3860,10 @@ func writeBufferedBodyChunked(w *bufio.Writer, body []byte) error {
 // the given limit.
 var ErrBodyTooLarge = errors.New("fasthttp: body size exceeds the given limit")
 
+var limitedReaderPool = sync.Pool{
+	New: func() any { return new(io.LimitedReader) },
+}
+
 func copyZeroAllocWithLimit(w io.Writer, r io.Reader, maxBodySize int) (int64, error) {
 	if maxBodySize <= 0 {
 		return copyZeroAlloc(w, r)
@@ -3873,18 +3877,16 @@ func copyZeroAllocWithLimit(w io.Writer, r io.Reader, maxBodySize int) (int64, e
 	if limit < math.MaxInt64 {
 		limit++
 	}
-	lr := &io.LimitedReader{
-		R: r,
-		N: limit,
-	}
+	lr := limitedReaderPool.Get().(*io.LimitedReader) //nolint:forcetypeassert
+	lr.R = r
+	lr.N = limit
 	n, err := copyZeroAlloc(w, lr)
-	if err != nil {
-		return n, err
+	if err == nil && lr.N <= 0 {
+		err = ErrBodyTooLarge
 	}
-	if lr.N <= 0 {
-		return n, ErrBodyTooLarge
-	}
-	return n, nil
+	lr.R = nil
+	limitedReaderPool.Put(lr)
+	return n, err
 }
 
 func readBody(r *bufio.Reader, contentLength, maxBodySize int, dst []byte) ([]byte, error) {
