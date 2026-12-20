@@ -37,8 +37,9 @@ var errWouldBlock = errors.New("fasthttp: read would block")
 // repeats the read. The number of reads doesn't change: one for a request
 // that is already there, two for a request that has to be waited for.
 //
-// A server waits this way once it has idleReleaseMinConns open connections,
-// or at any number of connections with ReduceMemoryUsage.
+// A server waits this way once its count of open connections reaches
+// idleReleaseMinConns, or at any number of connections with
+// ReduceMemoryUsage.
 //
 // idleWaiter is also the io.Reader that the connection's bufio.Reader reads
 // from. Outside of wait it passes reads through to the connection.

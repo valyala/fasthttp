@@ -393,11 +393,10 @@ type Server struct {
 	// serving mostly idle keep-alive connections. This may reduce memory
 	// usage by more than 50%.
 	//
-	// On Unix systems, a server with 128 or more open connections releases
-	// the buffers of idle plain TCP and Unix socket connections even
-	// without this option, at no CPU cost. Setting the option extends that
-	// to servers with fewer connections and to other kinds of connections,
-	// such as TLS.
+	// On Unix systems, a server with many open connections releases the
+	// buffers of idle plain TCP and Unix socket connections even without
+	// this option. Setting the option extends that to servers with fewer
+	// connections and to other kinds of connections, such as TLS.
 	//
 	// Aggressive memory usage reduction is disabled by default.
 	ReduceMemoryUsage bool
@@ -3568,10 +3567,11 @@ const (
 	defaultWriteBufferSize = 4096
 )
 
-// idleReleaseMinConns is the number of open connections at which a server
-// starts releasing the buffers and the RequestCtx of a connection while it
-// waits for its next request, where the connection supports that (see
-// idleWaiter). With ReduceMemoryUsage the server does it at any number of
+// idleReleaseMinConns is the value of Server.open at which a server starts
+// releasing the buffers and the RequestCtx of a connection while it waits
+// for its next request, where the connection supports that (see idleWaiter).
+// Server.open counts the open connections and each listener that waits in
+// Accept. With ReduceMemoryUsage the server does it at any number of
 // connections.
 //
 // Releasing and reacquiring them costs a few pool operations for every
