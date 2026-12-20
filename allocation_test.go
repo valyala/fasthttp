@@ -59,22 +59,30 @@ func TestAllocationClient(t *testing.T) {
 	c := &Client{}
 	url := "http://test:test@" + ln.Addr().String() + "/foo?bar=baz"
 
-	n := testing.AllocsPerRun(100, func() {
-		req := AcquireRequest()
-		res := AcquireResponse()
+	// A response that StreamBodyIf keeps buffered costs what one without
+	// streaming does.
+	for _, streamBodyIf := range []bool{false, true} {
+		n := testing.AllocsPerRun(100, func() {
+			req := AcquireRequest()
+			res := AcquireResponse()
 
-		req.SetRequestURI(url)
-		req.Header.Add("Foo", "bar")
-		if err := c.Do(req, res); err != nil {
-			t.Fatal(err)
+			req.SetRequestURI(url)
+			req.Header.Add("Foo", "bar")
+			if streamBodyIf {
+				res.StreamBody = true
+				res.StreamBodyIf = func(*ResponseHeader) bool { return false }
+			}
+			if err := c.Do(req, res); err != nil {
+				t.Fatal(err)
+			}
+
+			ReleaseRequest(req)
+			ReleaseResponse(res)
+		})
+
+		if n != 0 {
+			t.Fatalf("StreamBodyIf=%t: expected 0 allocations, got %f", streamBodyIf, n)
 		}
-
-		ReleaseRequest(req)
-		ReleaseResponse(res)
-	})
-
-	if n != 0 {
-		t.Fatalf("expected 0 allocations, got %f", n)
 	}
 }
 
@@ -178,6 +186,28 @@ func TestAllocationFSTrimmedSlash(t *testing.T) {
 		}
 		if n := testing.AllocsPerRun(100, get); n != 0 {
 			t.Fatalf("%s: expected 0 allocations, got %f", uri, n)
+		}
+	}
+}
+
+func TestAllocationHeaderTrailer(t *testing.T) {
+	var resp ResponseHeader
+	if err := resp.SetTrailer("Grpc-Status, Grpc-Message"); err != nil {
+		t.Fatal(err)
+	}
+	var req RequestHeader
+	if err := req.SetTrailer("Grpc-Status, Grpc-Message"); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 0, 1024)
+
+	for name, f := range map[string]func(){
+		"ResponseHeader.AppendBytes": func() { buf = resp.AppendBytes(buf[:0]) },
+		"RequestHeader.AppendBytes":  func() { buf = req.AppendBytes(buf[:0]) },
+	} {
+		f()
+		if n := testing.AllocsPerRun(100, f); n != 0 {
+			t.Errorf("%s: expected 0 allocations, got %f", name, n)
 		}
 	}
 }

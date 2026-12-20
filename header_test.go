@@ -1208,6 +1208,66 @@ func TestRequestHeaderSetTrailerGetBytes(t *testing.T) {
 	}
 }
 
+func TestHeaderTrailerLenKeepsHeader(t *testing.T) {
+	t.Parallel()
+
+	resp := &ResponseHeader{}
+	resp.Set("Foo", "bar")
+	resp.Set(HeaderTrailer, "Grpc-Status, Grpc-Message")
+	resp.Set("Grpc-Status", "0")
+
+	req := &RequestHeader{}
+	req.Set("Foo", "bar")
+	req.Set(HeaderTrailer, "Grpc-Status, Grpc-Message")
+	req.Set("Grpc-Status", "0")
+
+	for name, tc := range map[string]struct {
+		get func() []byte
+		len func() int
+	}{
+		"ResponseHeader.Header":        {resp.Header, resp.Len},
+		"ResponseHeader.TrailerHeader": {resp.TrailerHeader, resp.Len},
+		"RequestHeader.Header":         {req.Header, req.Len},
+		"RequestHeader.TrailerHeader":  {req.TrailerHeader, req.Len},
+	} {
+		got := tc.get()
+		want := string(got)
+		tc.len()
+		if string(got) != want {
+			t.Errorf("%s: Len changed the returned bytes from %q to %q", name, want, got)
+		}
+	}
+}
+
+func TestHeaderAllTrailerValueStable(t *testing.T) {
+	t.Parallel()
+
+	const want = "Grpc-Status, Grpc-Message"
+
+	resp := &ResponseHeader{}
+	resp.Set(HeaderTrailer, want)
+	for k, v := range resp.All() {
+		if string(k) == HeaderTrailer {
+			resp.Header()
+			if string(v) != want {
+				t.Errorf("ResponseHeader: Trailer value changed to %q", v)
+			}
+		}
+	}
+
+	req := &RequestHeader{}
+	req.Set(HeaderTrailer, want)
+	for k, v := range req.All() {
+		if string(k) == HeaderTrailer {
+			req.HasAcceptEncoding("gzip")
+			req.Header()
+			if string(v) != want {
+				t.Errorf("RequestHeader: Trailer value changed to %q", v)
+			}
+		}
+	}
+}
+
 func TestAppendNormalizedHeaderKeyBytes(t *testing.T) {
 	t.Parallel()
 
@@ -6513,6 +6573,59 @@ func TestRequestHeaderAllSkipsUserAgentInRawMode(t *testing.T) {
 		if string(k) == HeaderUserAgent {
 			t.Fatal("All() yielded the User-Agent field that raw-header mode hides")
 		}
+	}
+}
+
+// With special headers disabled, Host, Content-Type, Content-Length,
+// User-Agent and Connection are ordinary fields, and what was stored for them
+// isn't written: All yields the fields AppendBytes writes, each once.
+func TestRequestHeaderAllRawSpecialHeadersOnce(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		fields [][2]string
+	}{
+		{name: "nothing but what is stored"},
+		{name: "fields next to what is stored", fields: [][2]string{
+			{HeaderHost, "example.com"},
+			{HeaderContentType, "text/plain"},
+			{HeaderContentLength, "5"},
+			{HeaderUserAgent, "field"},
+			{HeaderConnection, "keep-alive"},
+			{"X-Custom", "1"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var h RequestHeader
+			h.SetUserAgent("stored")
+			h.SetConnectionClose()
+			h.DisableSpecialHeader()
+			want := map[string]int{}
+			for _, f := range tc.fields {
+				h.Set(f[0], f[1])
+				want[f[0]+": "+f[1]]++
+			}
+			// The length SetContentLength stores isn't a field either.
+			h.SetContentLength(7)
+
+			written := map[string]int{}
+			for _, line := range strings.Split(strings.TrimSuffix(h.String(), "\r\n\r\n"), "\r\n")[1:] {
+				written[line]++
+			}
+			if !reflect.DeepEqual(written, want) {
+				t.Fatalf("the header is written with the fields %v, want the ones that were set: %v", written, want)
+			}
+			got := map[string]int{}
+			for key, value := range h.All() {
+				got[string(key)+": "+string(value)]++
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("All() yielded %v with special headers disabled, want the fields that are written: %v", got, want)
+			}
+		})
 	}
 }
 

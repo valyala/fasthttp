@@ -1961,6 +1961,7 @@ func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 	dst.host = append(dst.host, h.host...)
 	dst.userAgent = append(dst.userAgent, h.userAgent...)
 	dst.userAgentSet = h.userAgentSet
+	dst.disableSpecialHeader = h.disableSpecialHeader
 	dst.cookiesCollected = h.cookiesCollected
 	dst.rawHeaders = append(dst.rawHeaders, h.rawHeaders...)
 }
@@ -2149,19 +2150,21 @@ func (h *RequestHeader) VisitAllCookie(f func(key, value []byte)) {
 // behavior and can cause panics.
 func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 	return func(yield func([]byte, []byte) bool) {
-		if host := h.Host(); len(host) > 0 && !yield(strHost, host) {
-			return
-		}
-		if len(h.contentLengthBytes) > 0 && !yield(strContentLength, h.contentLengthBytes) {
-			return
-		}
-
-		if contentType := h.ContentType(); len(contentType) > 0 && !yield(strContentType, contentType) {
-			return
-		}
-
-		if !h.disableSpecialHeader && len(h.userAgent) > 0 && !yield(strUserAgent, h.userAgent) {
-			return
+		// With special headers disabled these live in h.h, as AppendBytes
+		// writes them, and nothing is looked up for them here.
+		if !h.disableSpecialHeader {
+			if host := h.Host(); len(host) > 0 && !yield(strHost, host) {
+				return
+			}
+			if len(h.contentLengthBytes) > 0 && !yield(strContentLength, h.contentLengthBytes) {
+				return
+			}
+			if contentType := h.ContentType(); len(contentType) > 0 && !yield(strContentType, contentType) {
+				return
+			}
+			if len(h.userAgent) > 0 && !yield(strUserAgent, h.userAgent) {
+				return
+			}
 		}
 
 		if len(h.trailer) > 0 && !yield(strTrailer, appendTrailerBytes(nil, h.trailer, strCommaSpace)) {
@@ -2182,7 +2185,9 @@ func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 				return
 			}
 		}
-		if h.ConnectionClose() && !hasConnectionValue(h.h, strClose) && !yield(strConnection, strClose) {
+		// A Connection that isn't a field is written for no request
+		// whose special headers are disabled.
+		if !h.disableSpecialHeader && h.ConnectionClose() && !hasConnectionValue(h.h, strClose) && !yield(strConnection, strClose) {
 			return
 		}
 	}
@@ -3251,6 +3256,23 @@ func (h *ResponseHeader) peekAll(key []byte) [][]byte {
 	return h.mulHeader
 }
 
+// headerLinks returns the values of the Link fields of the header section,
+// in whichever case their names are spelled when names aren't normalized.
+// PeekAll returns those of the trailer section with them: a response read
+// from the wire can have a Link in both. A value that is empty, or nothing
+// but space, is no link and isn't returned.
+//
+// The returned values are valid until the next call of a Peek method.
+func (h *ResponseHeader) headerLinks() [][]byte {
+	h.mulHeader = h.mulHeader[:0]
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strLink) && len(bytes.Trim(h.h[i].value, " \t")) > 0 {
+			h.mulHeader = append(h.mulHeader, h.h[i].value)
+		}
+	}
+	return h.mulHeader
+}
+
 // PeekKeys return all header keys.
 //
 // The returned value is valid until the request is released,
@@ -3860,7 +3882,10 @@ func (h *ResponseHeader) AppendBytes(dst []byte) []byte {
 	}
 
 	if len(h.trailer) > 0 {
-		dst = appendHeaderLine(dst, strTrailer, appendTrailerBytes(nil, h.trailer, strCommaSpace))
+		dst = append(dst, strTrailer...)
+		dst = append(dst, ':', ' ')
+		dst = appendTrailerBytes(dst, h.trailer, strCommaSpace)
+		dst = append(dst, '\r', '\n')
 	}
 
 	n := len(h.cookies)
@@ -3957,7 +3982,11 @@ func (h *RequestHeader) AppendBytes(dst []byte) []byte {
 
 	host := h.Host()
 	if len(host) > 0 && !h.disableSpecialHeader {
-		dst = appendHeaderLine(dst, strHost, host)
+		if host[0] == '[' {
+			dst = appendIPv6HostHeaderLine(dst, host)
+		} else {
+			dst = appendHeaderLine(dst, strHost, host)
+		}
 	}
 
 	contentType := h.ContentType()
@@ -3977,7 +4006,10 @@ func (h *RequestHeader) AppendBytes(dst []byte) []byte {
 	}
 
 	if len(h.trailer) > 0 {
-		dst = appendHeaderLine(dst, strTrailer, appendTrailerBytes(nil, h.trailer, strCommaSpace))
+		dst = append(dst, strTrailer...)
+		dst = append(dst, ':', ' ')
+		dst = appendTrailerBytes(dst, h.trailer, strCommaSpace)
+		dst = append(dst, '\r', '\n')
 	}
 
 	// there is no need in h.collectCookies() here, since if cookies aren't collected yet,
@@ -4001,6 +4033,26 @@ func appendHeaderLine(dst, key, value []byte) []byte {
 	dst = append(dst, key...)
 	dst = append(dst, ':', ' ')
 	dst = append(dst, value...)
+	return append(dst, '\r', '\n')
+}
+
+// appendIPv6HostHeaderLine appends the Host header line for a host in
+// brackets, leaving out the zone of the IPv6 literal: "[fe80::1%en0]:8080"
+// is written as "[fe80::1]:8080". The zone names an interface of the sending
+// host and must not be sent (RFC 9844 section 6); net/http leaves it out too.
+// The header keeps it, so the request can still be sent again to the same
+// address.
+func appendIPv6HostHeaderLine(dst, host []byte) []byte {
+	// The zone may hold an escaped ']', so the closing bracket is the last one.
+	end := bytes.LastIndexByte(host, ']')
+	zi := bytes.IndexByte(host, '%')
+	if zi < 0 || zi > end {
+		return appendHeaderLine(dst, strHost, host)
+	}
+	dst = append(dst, strHost...)
+	dst = append(dst, ':', ' ')
+	dst = append(dst, host[:zi]...)
+	dst = append(dst, host[end:]...)
 	return append(dst, '\r', '\n')
 }
 
@@ -4864,21 +4916,60 @@ func normalizeHeaderKeyValidated(b []byte, disableNormalizing bool) {
 	if disableNormalizing {
 		return
 	}
+	canonicalizeHeaderKey(b, b)
+}
 
-	n := len(b)
-	if n == 0 {
-		return
-	}
-
-	upper := true
-	for i, c := range b {
-		if upper {
-			c = toUpperTable[c]
-		} else {
-			c = toLowerTable[c]
+// canonicalizeHeaderKey writes src to dst in canonical header key form: the
+// first byte and every byte after a '-' upper case, all other bytes lower
+// case. Only ASCII letters change. dst must be at least as long as src, and
+// may be src itself.
+func canonicalizeHeaderKey(dst, src []byte) {
+	n := len(src)
+	dst = dst[:n]
+	switch {
+	case n >= 8:
+		// Eight bytes at a time, and the last eight once more where n isn't
+		// a multiple of eight. That last word is loaded before any store, as
+		// loading bytes that were just stored stalls when dst is src; it
+		// canonicalizes the bytes it shares with the word before it from the
+		// same source bytes, so its store rewrites them unchanged.
+		last := loadWord(src[n-8:])
+		lastAfter := uint64(0)
+		if n == 8 || src[n-9] == '-' {
+			lastAfter = 0x80
 		}
-		upper = c == '-'
-		b[i] = c
+		after := uint64(0x80) // the start of the key upper-cases lane 0
+		for i := 0; i < n-8; i += 8 {
+			w := loadWord(src[i : i+8])
+			storeWord(dst[i:i+8], canonicalHeaderKeyWord(w, after))
+			// Lane 7's byte decides the case of the next word's lane 0.
+			if w>>56 == '-' {
+				after = 0x80
+			} else {
+				after = 0
+			}
+		}
+		storeWord(dst[n-8:], canonicalHeaderKeyWord(last, lastAfter))
+	case n >= 4:
+		// Two 4-byte windows that overlap, side by side in one word whose
+		// lanes past the key are zero and so are left alone.
+		lo := binary.LittleEndian.Uint32(src)
+		hi := binary.LittleEndian.Uint32(src[n-4:])
+		shift := uint(n-4) * 8
+		w := canonicalHeaderKeyWord(uint64(lo)|uint64(hi)<<shift, 0x80)
+		binary.LittleEndian.PutUint32(dst, uint32(w&0xffffffff))
+		binary.LittleEndian.PutUint32(dst[n-4:], uint32(w>>shift&0xffffffff))
+	default:
+		upper := true
+		for i, c := range src {
+			if upper {
+				c = toUpperTable[c]
+			} else {
+				c = toLowerTable[c]
+			}
+			upper = c == '-'
+			dst[i] = c
+		}
 	}
 }
 

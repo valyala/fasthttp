@@ -185,7 +185,14 @@ func unwrapHijacked(nc net.Conn) net.Conn {
 // vectorWriter returns the TCP or Unix socket under nc, whose writev sends a
 // header and payload at once, or nil.
 func vectorWriter(nc net.Conn) net.Conn {
-	switch raw := unwrapHijacked(nc); raw.(type) {
+	raw := nc
+	// fasthttp's hijacked conn shows its connection without the server's
+	// wrapper for MaxConnsPerIP, which only overrides Close. Nothing else is
+	// unwrapped: a connection of the caller's keeps its Write.
+	if u, ok := nc.(interface{ UnsafeRawConn() net.Conn }); ok {
+		raw = u.UnsafeRawConn()
+	}
+	switch raw.(type) {
 	case *net.TCPConn, *net.UnixConn:
 		return raw
 	}
@@ -224,9 +231,11 @@ func (c *Conn) closeWith(err error) {
 	c.closeMu.Unlock()
 	c.rdWatch.stopWatch()
 	c.wrWatch.stopWatch()
-	// A hijacked conn's Close is a no-op until the handler returns: the
-	// deadline unblocks reads and writes meanwhile, and a socket in sight is
-	// closed at once.
+	// A hijacked conn's Close is a no-op until the handler returns, unless
+	// the Server has KeepHijackedConns set or counts the connection for
+	// MaxConnsPerIP: with either, it closes the connection at once. The
+	// deadline unblocks reads and writes without them, and a socket in sight
+	// is closed at once.
 	_ = c.nc.SetDeadline(aLongTimeAgo)
 	if c.vw != nil {
 		_ = c.vw.Close()

@@ -776,6 +776,30 @@ func TestClientStreamingDoesNotPreReadFixedLengthBody(t *testing.T) {
 			if err := <-serverDone; err != nil {
 				t.Fatalf("unexpected server error: %v", err)
 			}
+
+			// Only the caller's streaming option should follow resp to another client.
+			limited := HostClient{
+				Addr:                client.Addr,
+				MaxResponseBodySize: 1,
+				Dial: func(string) (net.Conn, error) {
+					return &singleReadConn{s: "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody"}, nil
+				},
+			}
+			t.Cleanup(limited.CloseIdleConnections)
+			defer resp.Reset()
+			err = limited.Do(&req, &resp)
+			if tc.streamResponseBody {
+				if !errors.Is(err, ErrBodyTooLarge) {
+					t.Fatalf("got %v, want %v", err, ErrBodyTooLarge)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !resp.IsBodyStream() || string(resp.Body()) != "body" {
+				t.Fatal("expected the second client to honor Response.StreamBody")
+			}
 		})
 	}
 }
@@ -2627,12 +2651,19 @@ func TestPipelineClientDeadlineMethodsPreserveStreamBody(t *testing.T) {
 			req.SetRequestURI("http://example.com/")
 			var resp Response
 			resp.StreamBody = true
+			resp.StreamBodyIf = func(*ResponseHeader) bool {
+				t.Error("PipelineClient called StreamBodyIf")
+				return false
+			}
 
 			if err := tc.do(&client, &req, &resp); err != nil {
 				t.Fatalf("request failed: %v", err)
 			}
 			if !resp.StreamBody || !resp.IsBodyStream() {
 				t.Fatalf("stream body setting was lost: enabled=%v, stream=%T", resp.StreamBody, resp.BodyStream())
+			}
+			if resp.StreamBodyIf == nil {
+				t.Fatal("StreamBodyIf was lost")
 			}
 			body, err := io.ReadAll(resp.BodyStream())
 			if err != nil {
@@ -5869,6 +5900,46 @@ func TestHasNonHTTPSchemeWithoutAuthority(t *testing.T) {
 	}
 }
 
+func TestClientIPv6ZoneHost(t *testing.T) {
+	t.Parallel()
+
+	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
+	s := &Server{
+		Handler: func(ctx *RequestCtx) {
+			ctx.Write(ctx.Host()) //nolint:errcheck
+		},
+	}
+	go s.Serve(ln) //nolint:errcheck
+
+	var dialed []string
+	c := &Client{
+		Dial: func(addr string) (net.Conn, error) {
+			dialed = append(dialed, addr)
+			return ln.Dial()
+		},
+	}
+	req, resp := AcquireRequest(), AcquireResponse()
+	defer func() {
+		ReleaseRequest(req)
+		ReleaseResponse(resp)
+	}()
+	req.SetRequestURI("http://[fe80::1%25en0]:8080/foo")
+	req.SetConnectionClose()
+	// The second request checks that the address to dial keeps the zone.
+	for i := range 2 {
+		if err := c.Do(req, resp); err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		if resp.StatusCode() != StatusOK || string(resp.Body()) != "[fe80::1]:8080" {
+			t.Fatalf("request %d: unexpected response %d %q. Expecting 200 %q", i, resp.StatusCode(), resp.Body(), "[fe80::1]:8080")
+		}
+	}
+	if len(dialed) != 2 || dialed[0] != "[fe80::1%en0]:8080" || dialed[1] != dialed[0] {
+		t.Fatalf("unexpected dialed addresses %q. Expecting %q twice", dialed, "[fe80::1%en0]:8080")
+	}
+}
+
 func TestClientRedirectSameSchemeRelative(t *testing.T) {
 	t.Parallel()
 
@@ -5898,6 +5969,55 @@ func TestClientRedirectSameSchemeRelative(t *testing.T) {
 	}
 	if len(requested) != 2 || requested[1] != "/foo/baz" {
 		t.Fatalf("unexpected requests %q. Expecting a redirect to %q", requested, "/foo/baz")
+	}
+}
+
+func TestClientRedirectIPv6Zone(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ location, target string }{
+		{"/bar", "/bar"},
+		{"baz", "/foo/baz"},
+		{"?q=1", "/foo/bar?q=1"},
+	} {
+		var hosts, requested, auth, cookies []string
+		transport := &TransportMock{wrapperFunc: func(_ *HostClient, req *Request, resp *Response) (bool, error) {
+			hosts = append(hosts, string(req.URI().Host()))
+			requested = append(requested, string(req.URI().RequestURI()))
+			auth = append(auth, string(req.Header.Peek(HeaderAuthorization)))
+			cookies = append(cookies, string(req.Header.Cookie("session")))
+			if len(requested) == 1 {
+				resp.Header.SetStatusCode(StatusFound)
+				resp.Header.Set(HeaderLocation, tc.location)
+			} else {
+				resp.Header.SetStatusCode(StatusOK)
+			}
+			return false, nil
+		}}
+		c := &Client{Transport: transport}
+
+		req := AcquireRequest()
+		resp := AcquireResponse()
+		req.SetRequestURI("http://[fe80::1%25en0]:8080/foo/bar")
+		req.Header.Set(HeaderAuthorization, "Bearer token")
+		req.Header.SetCookie("session", "abc")
+		if err := c.DoRedirects(req, resp, 1); err != nil {
+			t.Fatalf("unexpected error for location %q: %v", tc.location, err)
+		}
+		if len(requested) != 2 || requested[1] != tc.target {
+			t.Fatalf("unexpected requests %q for location %q. Expecting a redirect to %q", requested, tc.location, tc.target)
+		}
+		// The zone stays in the address the redirect is sent to.
+		if hosts[1] != "[fe80::1%en0]:8080" {
+			t.Fatalf("unexpected host %q for location %q. Expecting %q", hosts[1], tc.location, "[fe80::1%en0]:8080")
+		}
+		// The host is the same, so the credentials go along.
+		if auth[1] != "Bearer token" || cookies[1] != "abc" {
+			t.Fatalf("unexpected Authorization %q and Cookie session=%q after the redirect to %q. Expecting both kept",
+				auth[1], cookies[1], tc.location)
+		}
+		ReleaseRequest(req)
+		ReleaseResponse(resp)
 	}
 }
 
@@ -6233,6 +6353,18 @@ func TestShouldStripSensitiveHeadersOnRedirect(t *testing.T) {
 			name:        "unrelated host strips headers",
 			initialURL:  "http://example.com/foo",
 			redirectURL: "http://example.net/bar",
+			expected:    true,
+		},
+		{
+			name:        "same IPv6 host with a zone keeps headers",
+			initialURL:  "http://[fe80::1%25en0]:8080/foo",
+			redirectURL: "http://[fe80::1%25en0]:8080/bar",
+			expected:    false,
+		},
+		{
+			name:        "IPv6 host with another zone strips headers",
+			initialURL:  "http://[fe80::1%25en0]/foo",
+			redirectURL: "http://[fe80::1%25en1]/bar",
 			expected:    true,
 		},
 	}
@@ -9424,4 +9556,187 @@ func TestClientDoKeepBodyBuffer(t *testing.T) {
 	if resp.body != buf {
 		t.Fatalf("expected resp.body to be reused across requests")
 	}
+}
+
+func TestClientHostClientPinsPendingRequests(t *testing.T) {
+	t.Parallel()
+
+	for _, isTLS := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls=%t", isTLS), func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				c := &Client{
+					MaxIdleConnDuration: time.Second,
+				}
+				host := []byte("example.com")
+				hostMap := func() map[string]*HostClient {
+					if isTLS {
+						return c.ms
+					}
+					return c.m
+				}
+
+				// Creation path must pin pendingClientRequests before mCleaner can evict hc.
+				hc1, err := c.hostClient(host, isTLS)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				t.Cleanup(func() {
+					atomic.StoreInt32(&hc1.pendingClientRequests, 0)
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+				})
+				if got := atomic.LoadInt32(&hc1.pendingClientRequests); got != 1 {
+					t.Fatalf("unexpected pendingClientRequests after create: got %d, want 1", got)
+				}
+
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+
+				c.mLock.RLock()
+				pinned := hostMap()[string(host)]
+				c.mLock.RUnlock()
+				if pinned != hc1 {
+					t.Fatalf("mCleaner evicted active HostClient while request was pending")
+				}
+
+				// RLock fast path must also increment pendingClientRequests under mLock.
+				hc2, err := c.hostClient(host, isTLS)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if hc2 != hc1 {
+					t.Fatalf("expected cached HostClient to be reused")
+				}
+				if got := atomic.LoadInt32(&hc1.pendingClientRequests); got != 2 {
+					t.Fatalf("unexpected pendingClientRequests after cache hit: got %d, want 2", got)
+				}
+
+				// Concurrent callers racing on hostClient must all share and pin hc1.
+				const concurrent = 8
+				var wg sync.WaitGroup
+				for range concurrent {
+					wg.Go(func() {
+						hc, err := c.hostClient(host, isTLS)
+						if err != nil {
+							t.Errorf("unexpected error: %v", err)
+							return
+						}
+						if hc != hc1 {
+							t.Errorf("expected shared HostClient")
+						}
+					})
+				}
+				wg.Wait()
+				if got := atomic.LoadInt32(&hc1.pendingClientRequests); got != 2+concurrent {
+					t.Fatalf("unexpected pendingClientRequests after concurrent hits: got %d, want %d", got, 2+concurrent)
+				}
+
+				// Releasing all but one request keeps hc1 pinned; releasing the last lets mCleaner evict and exit.
+				atomic.AddInt32(&hc1.pendingClientRequests, -(1 + concurrent))
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+
+				c.mLock.RLock()
+				stillPinned := hostMap()[string(host)]
+				c.mLock.RUnlock()
+				if stillPinned != hc1 {
+					t.Fatalf("mCleaner evicted HostClient with 1 pending request remaining")
+				}
+
+				atomic.AddInt32(&hc1.pendingClientRequests, -1)
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+
+				c.mLock.RLock()
+				evicted := hostMap()[string(host)]
+				c.mLock.RUnlock()
+				if evicted != nil {
+					t.Fatalf("expected mCleaner to evict idle HostClient once pending requests reached 0")
+				}
+			})
+		})
+	}
+}
+
+func TestClientHostClientConcurrentCreatePinsPendingRequests(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		c := &Client{
+			MaxIdleConnDuration: time.Second,
+		}
+		host := []byte("example.com")
+		const workers = 16
+		start := make(chan struct{})
+		hcs := make([]*HostClient, workers)
+		errs := make([]error, workers)
+
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Go(func() {
+				<-start
+				hcs[i], errs[i] = c.hostClient(host, false)
+			})
+		}
+		close(start)
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("worker %d unexpected error: %v", i, err)
+			}
+			if hcs[i] != hcs[0] {
+				t.Fatalf("worker %d got distinct HostClient", i)
+			}
+		}
+		hc := hcs[0]
+		t.Cleanup(func() {
+			atomic.StoreInt32(&hc.pendingClientRequests, 0)
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+		})
+		if got := atomic.LoadInt32(&hc.pendingClientRequests); got != workers {
+			t.Fatalf("unexpected pendingClientRequests: got %d, want %d", got, workers)
+		}
+
+		// mCleaner must not evict hc while workers hold references.
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		c.mLock.RLock()
+		pinned := c.m[string(host)]
+		c.mLock.RUnlock()
+		if pinned != hc {
+			t.Fatalf("mCleaner evicted active HostClient during concurrent requests")
+		}
+	})
+}
+
+func TestClientHostClientConfigureErrorDoesNotLeak(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		wantErr := errors.New("configure failed")
+		c := &Client{
+			MaxIdleConnDuration: time.Second,
+			ConfigureClient: func(*HostClient) error {
+				return wantErr
+			},
+		}
+
+		hc, err := c.hostClient([]byte("example.com"), false)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("unexpected error: got %v, want %v", err, wantErr)
+		}
+		if hc != nil {
+			t.Fatalf("expected nil HostClient on ConfigureClient error")
+		}
+		c.mLock.RLock()
+		n := len(c.m)
+		c.mLock.RUnlock()
+		if n != 0 {
+			t.Fatalf("expected empty host map on ConfigureClient error, got %d", n)
+		}
+	})
 }
