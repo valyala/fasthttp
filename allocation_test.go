@@ -189,3 +189,25 @@ func TestAllocationFSTrimmedSlash(t *testing.T) {
 		}
 	}
 }
+
+func TestAllocationHeaderTrailer(t *testing.T) {
+	var resp ResponseHeader
+	if err := resp.SetTrailer("Grpc-Status, Grpc-Message"); err != nil {
+		t.Fatal(err)
+	}
+	var req RequestHeader
+	if err := req.SetTrailer("Grpc-Status, Grpc-Message"); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 0, 1024)
+
+	for name, f := range map[string]func(){
+		"ResponseHeader.AppendBytes": func() { buf = resp.AppendBytes(buf[:0]) },
+		"RequestHeader.AppendBytes":  func() { buf = req.AppendBytes(buf[:0]) },
+	} {
+		f()
+		if n := testing.AllocsPerRun(100, f); n != 0 {
+			t.Errorf("%s: expected 0 allocations, got %f", name, n)
+		}
+	}
+}
