@@ -796,10 +796,11 @@ type fsFile struct {
 
 	bigFiles      []*bigFileReader
 	contentLength int
-	readersCount  int
+	readersCount  int // Includes one reference while the file is cached.
 
-	bigFilesLock sync.Mutex
-	compressed   bool
+	bigFilesLock  sync.Mutex
+	cacheBigFiles bool // Protected by bigFilesLock once the file is published.
+	compressed    bool
 
 	// inCompressRoot is set for a compressed copy FS wrote to CompressRoot,
 	// which bigFileReader opens again in CompressRoot rather than in Root.
@@ -850,6 +851,10 @@ func (ff *fsFile) isBig() bool {
 	}
 	return ff.contentLength > maxSmallFileSize && len(ff.dirIndex) == 0
 }
+
+// Keep readers for concurrent downloads without retaining a descriptor
+// for every request in the largest burst until the file expires.
+const maxIdleBigFileReaders = 16
 
 func (ff *fsFile) bigFileReader() (io.Reader, error) {
 	if ff.f == nil {
@@ -908,15 +913,23 @@ func (ff *fsFile) Release() {
 	}
 	if ff.f != nil {
 		_ = ff.f.Close()
+	}
+}
 
-		if ff.isBig() {
-			ff.bigFilesLock.Lock()
-			for _, r := range ff.bigFiles {
-				_ = r.f.Close()
-			}
-			ff.bigFilesLock.Unlock()
+// evict closes idle readers before dropping the cache's reference. Active
+// readers keep the file alive and close their own handles when done.
+func (ff *fsFile) evict() {
+	if ff.isBig() {
+		ff.bigFilesLock.Lock()
+		ff.cacheBigFiles = false
+		idle := ff.bigFiles
+		ff.bigFiles = nil
+		ff.bigFilesLock.Unlock()
+		for _, r := range idle {
+			_ = r.f.Close()
 		}
 	}
+	ff.decReadersCount()
 }
 
 func (ff *fsFile) decReadersCount() {
@@ -961,27 +974,28 @@ func (r *bigFileReader) WriteTo(w io.Writer) (int64, error) {
 }
 
 func (r *bigFileReader) Close() error {
-	r.r = r.f
+	ff := r.ff
+	defer ff.decReadersCount()
+
 	seeker, ok := r.f.(io.Seeker)
 	if !ok {
 		_ = r.f.Close()
 		return errors.New("must implement seek")
 	}
 	n, err := seeker.Seek(0, io.SeekStart)
+	if err == nil && n != 0 {
+		err = errors.New("bug: seek to start returned (non-zero, nil)")
+	}
 	if err == nil {
-		if n == 0 {
-			ff := r.ff
-			ff.bigFilesLock.Lock()
+		ff.bigFilesLock.Lock()
+		if ff.cacheBigFiles && len(ff.bigFiles) < maxIdleBigFileReaders {
 			ff.bigFiles = append(ff.bigFiles, r)
 			ff.bigFilesLock.Unlock()
-		} else {
-			_ = r.f.Close()
-			err = errors.New("bug: seek to start returned (non-zero, nil)")
+			return nil
 		}
-	} else {
-		_ = r.f.Close()
+		ff.bigFilesLock.Unlock()
 	}
-	r.ff.decReadersCount()
+	_ = r.f.Close()
 	return err
 }
 
@@ -1096,8 +1110,6 @@ func (r *fsSmallFileReader) WriteTo(w io.Writer) (int64, error) {
 }
 
 type cacheManager interface {
-	Lock()
-	Unlock()
 	Close()
 	DecReadersCount(ff *fsFile)
 	GetFileFromCache(cacheKind CacheKind, path []byte) (*fsFile, bool)
@@ -1146,14 +1158,6 @@ type noopCacheManager struct {
 	cacheLock sync.Mutex
 }
 
-func (n *noopCacheManager) Lock() {
-	n.cacheLock.Lock()
-}
-
-func (n *noopCacheManager) Unlock() {
-	n.cacheLock.Unlock()
-}
-
 func (*noopCacheManager) Close() {}
 
 func (n *noopCacheManager) DecReadersCount(ff *fsFile) {
@@ -1187,69 +1191,19 @@ func (n *noopCacheManager) SetFileToCache(cacheKind CacheKind, path []byte, ff *
 }
 
 type inMemoryCacheManager struct {
+	noopCacheManager
+
 	cache         map[string]*fsFile
 	cacheBrotli   map[string]*fsFile
 	cacheGzip     map[string]*fsFile
 	cacheZstd     map[string]*fsFile
 	cacheDuration time.Duration
 	cleanStop     chan struct{}
-	cleanStopOnce sync.Once
-	pendingFiles  []*fsFile
 	closed        bool
-	cacheLock     sync.Mutex
-}
-
-func (cm *inMemoryCacheManager) Lock() {
-	cm.cacheLock.Lock()
-}
-
-func (cm *inMemoryCacheManager) Unlock() {
-	cm.cacheLock.Unlock()
 }
 
 func (cm *inMemoryCacheManager) Close() {
-	filesToRelease := cm.close()
-	for _, ff := range filesToRelease {
-		ff.Release()
-	}
-}
-
-func (cm *inMemoryCacheManager) close() []*fsFile {
-	closedNow := false
-	cm.cleanStopOnce.Do(func() {
-		close(cm.cleanStop)
-		closedNow = true
-	})
-	if !closedNow {
-		return nil
-	}
-
-	cm.cacheLock.Lock()
-	cm.closed = true
-	filesToRelease := cm.collectAllFilesToReleaseNolock(nil)
-	cm.cacheLock.Unlock()
-
-	return filesToRelease
-}
-
-func (cm *inMemoryCacheManager) DecReadersCount(ff *fsFile) {
-	release := false
-
-	cm.cacheLock.Lock()
-	ff.readersCount--
-	if ff.readersCount < 0 {
-		cm.cacheLock.Unlock()
-		panic("bug: fsFile.readersCount < 0")
-	}
-	if cm.closed && ff.readersCount == 0 {
-		release = true
-		cm.removePendingFileNolock(ff)
-	}
-	cm.cacheLock.Unlock()
-
-	if release {
-		ff.Release()
-	}
+	cm.cleanCache(true)
 }
 
 func (cm *inMemoryCacheManager) getFsCache(cacheKind CacheKind) map[string]*fsFile {
@@ -1294,7 +1248,8 @@ func (cm *inMemoryCacheManager) SetFileToCache(cacheKind CacheKind, path []byte,
 	ff1, ok := fileCache[string(path)]
 	if !ok {
 		fileCache[string(path)] = ff
-		ff.readersCount++
+		ff.cacheBigFiles = true
+		ff.readersCount += 2 // The cache and the first request.
 	} else {
 		ff1.readersCount++
 	}
@@ -1312,117 +1267,49 @@ func (cm *inMemoryCacheManager) SetFileToCache(cacheKind CacheKind, path []byte,
 }
 
 func (cm *inMemoryCacheManager) handleCleanCache(cleanStop chan struct{}) {
-	clean := func() {
-		filesToRelease := cm.cleanCache()
-		for _, ff := range filesToRelease {
-			ff.Release()
-		}
-	}
-
 	t := time.NewTicker(cm.cacheDuration / 2)
 	defer t.Stop()
 
 	for {
 		select {
 		case <-t.C:
-			clean()
+			cm.cleanCache(false)
 		case <-cm.cleanStop:
 			return
 		case _, stillOpen := <-cleanStop:
 			// Ignore values send on the channel, only stop when it is closed.
 			if !stillOpen {
-				filesToRelease := cm.close()
-				for _, ff := range filesToRelease {
-					ff.Release()
-				}
+				cm.Close()
 				return
 			}
 		}
 	}
 }
 
-func (cm *inMemoryCacheManager) cleanCache() []*fsFile {
-	var filesToRelease []*fsFile
-
+func (cm *inMemoryCacheManager) cleanCache(closeAll bool) {
+	var expired []*fsFile
 	cm.cacheLock.Lock()
 	if cm.closed {
 		cm.cacheLock.Unlock()
-		return nil
+		return
 	}
-
-	// Close files which couldn't be closed before due to non-zero
-	// readers count on the previous run.
-	var remainingFiles []*fsFile
-	for _, ff := range cm.pendingFiles {
-		if ff.readersCount > 0 {
-			remainingFiles = append(remainingFiles, ff)
-		} else {
-			filesToRelease = append(filesToRelease, ff)
+	if closeAll {
+		cm.closed = true
+		close(cm.cleanStop)
+	}
+	now := time.Now()
+	for _, cache := range []map[string]*fsFile{cm.cache, cm.cacheBrotli, cm.cacheGzip, cm.cacheZstd} {
+		for k, ff := range cache {
+			if closeAll || now.Sub(ff.t) > cm.cacheDuration {
+				delete(cache, k)
+				expired = append(expired, ff)
+			}
 		}
 	}
-	cm.pendingFiles = remainingFiles
-
-	filesToRelease = cm.cleanCacheNolock(cm.cache, filesToRelease)
-	filesToRelease = cm.cleanCacheNolock(cm.cacheBrotli, filesToRelease)
-	filesToRelease = cm.cleanCacheNolock(cm.cacheGzip, filesToRelease)
-	filesToRelease = cm.cleanCacheNolock(cm.cacheZstd, filesToRelease)
-
 	cm.cacheLock.Unlock()
 
-	return filesToRelease
-}
-
-func (cm *inMemoryCacheManager) cleanCacheNolock(cache map[string]*fsFile, filesToRelease []*fsFile) []*fsFile {
-	t := time.Now()
-	for k, ff := range cache {
-		if t.Sub(ff.t) > cm.cacheDuration {
-			filesToRelease = cm.addFileToReleaseNolock(filesToRelease, ff)
-			delete(cache, k)
-		}
-	}
-	return filesToRelease
-}
-
-func (cm *inMemoryCacheManager) collectAllFilesToReleaseNolock(filesToRelease []*fsFile) []*fsFile {
-	filesToRelease = cm.collectCacheFilesToReleaseNolock(cm.cache, filesToRelease)
-	filesToRelease = cm.collectCacheFilesToReleaseNolock(cm.cacheBrotli, filesToRelease)
-	filesToRelease = cm.collectCacheFilesToReleaseNolock(cm.cacheGzip, filesToRelease)
-	filesToRelease = cm.collectCacheFilesToReleaseNolock(cm.cacheZstd, filesToRelease)
-
-	pendingFiles := cm.pendingFiles
-	cm.pendingFiles = nil
-	for _, ff := range pendingFiles {
-		filesToRelease = cm.addFileToReleaseNolock(filesToRelease, ff)
-	}
-	return filesToRelease
-}
-
-func (cm *inMemoryCacheManager) collectCacheFilesToReleaseNolock(cache map[string]*fsFile, filesToRelease []*fsFile) []*fsFile {
-	for k, ff := range cache {
-		filesToRelease = cm.addFileToReleaseNolock(filesToRelease, ff)
-		delete(cache, k)
-	}
-	return filesToRelease
-}
-
-func (cm *inMemoryCacheManager) addFileToReleaseNolock(filesToRelease []*fsFile, ff *fsFile) []*fsFile {
-	if ff.readersCount > 0 {
-		// There are pending readers on the file handle, so we cannot close it.
-		// Put it into pendingFiles so it will be closed later.
-		cm.pendingFiles = append(cm.pendingFiles, ff)
-		return filesToRelease
-	}
-	return append(filesToRelease, ff)
-}
-
-func (cm *inMemoryCacheManager) removePendingFileNolock(ff *fsFile) {
-	for i, pendingFile := range cm.pendingFiles {
-		if pendingFile == ff {
-			copy(cm.pendingFiles[i:], cm.pendingFiles[i+1:])
-			cm.pendingFiles[len(cm.pendingFiles)-1] = nil
-			cm.pendingFiles = cm.pendingFiles[:len(cm.pendingFiles)-1]
-			return
-		}
+	for _, ff := range expired {
+		ff.evict()
 	}
 }
 
@@ -1838,6 +1725,7 @@ func (h *fsHandler) resetResponse(ctx *RequestCtx) {
 	resp.laddr = nil
 	resp.ImmediateHeaderFlush = false
 	resp.StreamBody = false
+	resp.StreamBodyIf = nil
 	hdr := &resp.Header
 	hdr.statusMessage = hdr.statusMessage[:0]
 	hdr.protocol = hdr.protocol[:0]
@@ -2560,6 +2448,7 @@ func (h *fsHandler) newFSFile(f fs.File, fileInfo fs.FileInfo, compressed bool, 
 	if contentType == "" {
 		data, err := readFileHeader(f, compressed, fileEncoding)
 		if err != nil {
+			_ = f.Close()
 			return nil, fmt.Errorf("cannot read header of the file %q: %w", fileInfo.Name(), err)
 		}
 		contentType = http.DetectContentType(data)

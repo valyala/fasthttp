@@ -320,7 +320,9 @@ type Client struct {
 	// If response streaming is enabled for Do methods through StreamResponseBody
 	// or Response.StreamBody, MaxResponseBodySize is ignored and the response
 	// body isn't fully buffered before Do returns. The caller must limit reads
-	// from BodyStream itself. Get and Post methods always enforce this limit.
+	// from BodyStream itself. The limit still applies to a response that
+	// Response.StreamBodyIf keeps buffered. Get and Post methods always enforce
+	// this limit.
 	MaxResponseBodySize int
 
 	// Maximum duration for waiting for a free connection.
@@ -382,6 +384,9 @@ type Client struct {
 	//
 	// See the [Response.BodyStream] example for retaining only a bounded prefix
 	// of a response body.
+	//
+	// Set [Response.StreamBodyIf] to stream only some responses. The others
+	// are fully read before Do returns and have no body stream.
 	//
 	// Get and Post methods still read the full response body before returning.
 	// If Do is called with a nil Response, the client drains only small,
@@ -955,7 +960,9 @@ type HostClient struct {
 	// If response streaming is enabled for Do methods through StreamResponseBody
 	// or Response.StreamBody, MaxResponseBodySize is ignored and the response
 	// body isn't fully buffered before Do returns. The caller must limit reads
-	// from BodyStream itself. Get and Post methods always enforce this limit.
+	// from BodyStream itself. The limit still applies to a response that
+	// Response.StreamBodyIf keeps buffered. Get and Post methods always enforce
+	// this limit.
 	MaxResponseBodySize int
 
 	// Maximum duration for waiting for a free connection.
@@ -1027,6 +1034,9 @@ type HostClient struct {
 	//
 	// See the [Response.BodyStream] example for retaining only a bounded prefix
 	// of a response body.
+	//
+	// Set [Response.StreamBodyIf] to stream only some responses. The others
+	// are fully read before Do returns and have no body stream.
 	//
 	// Get and Post methods still read the full response body before returning.
 	// If Do is called with a nil Response, the client drains only small,
@@ -1956,11 +1966,13 @@ func (c *HostClient) doNonNilReqResp(req *Request, resp *Response) (bool, error)
 
 	// Preserve response options that may have been set explicitly.
 	customSkipBody := resp.SkipBody
-	customStreamBody := !req.forceResponseBodyBuffering && (resp.StreamBody || c.StreamResponseBody)
+	customStreamBody := resp.StreamBody
+	customStreamBodyIf := resp.StreamBodyIf
 	customNoDefaultContentType := resp.Header.noDefaultContentType
 	resp.Reset()
 	resp.SkipBody = customSkipBody
-	resp.StreamBody = customStreamBody
+	resp.StreamBody = !req.forceResponseBodyBuffering && (customStreamBody || c.StreamResponseBody)
+	resp.StreamBodyIf = customStreamBodyIf
 	resp.Header.noDefaultContentType = customNoDefaultContentType
 
 	req.uri.DisablePathNormalizing = c.DisablePathNormalizing
@@ -1976,7 +1988,11 @@ func (c *HostClient) doNonNilReqResp(req *Request, resp *Response) (bool, error)
 		}
 	}
 
-	return c.transport().RoundTrip(c, req, resp)
+	retry, err := c.transport().RoundTrip(c, req, resp)
+	// Restore the caller's setting so this client's StreamResponseBody doesn't
+	// bypass the next client's MaxResponseBodySize when resp is reused.
+	resp.StreamBody = customStreamBody
+	return retry, err
 }
 
 func (c *HostClient) transport() RoundTripper {
@@ -2842,10 +2858,9 @@ func (q *wantConnQueue) clearFront() (cleaned bool) {
 // It is safe calling PipelineClient methods from concurrently running
 // goroutines.
 //
-// PipelineClient buffers complete response bodies without a size limit. If
-// Response.StreamBody is set, BodyStream reads from that buffered body; it
-// doesn't stream from the network. Use Client or HostClient with a positive
-// MaxResponseBodySize when requesting untrusted servers.
+// PipelineClient buffers complete response bodies. If Response.StreamBody is
+// set, BodyStream reads from that buffered body; it doesn't stream from the
+// network, and Response.StreamBodyIf isn't called.
 type PipelineClient struct {
 	noCopy noCopy
 
@@ -3168,6 +3183,8 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 	select {
 	case <-w.done:
 		if resp != nil {
+			// copyToSkipBody resets resp, which clears StreamBodyIf.
+			streamBodyIf := resp.StreamBodyIf
 			if resp.KeepBodyBuffer && resp.body != nil {
 				w.respCopy.copyToSkipBody(resp)
 				resp.SetBody(w.respCopy.bodyBytes())
@@ -3179,6 +3196,7 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 				swapResponseBody(resp, &w.respCopy)
 			}
 			resp.StreamBody = streamBody
+			resp.StreamBodyIf = streamBodyIf
 		}
 		err = w.err
 		c.releasePipelineWork(w)
@@ -3979,9 +3997,10 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 				hc.releaseConn(cc)
 			}
 		}
-		// ReadLimitBody always creates a network-backed requestStream when
-		// StreamBody is enabled. A Read may still be in flight when the caller
-		// closes, so interrupt it and wait before pooling anything.
+		// The body stream ReadLimitBody creates when StreamBody is enabled is
+		// always a network-backed requestStream. It creates none for a body
+		// that StreamBodyIf kept buffered. A Read may still be in flight when
+		// the caller closes, so interrupt it and wait before pooling anything.
 		rs := resp.bodyStream.(*requestStream) //nolint:forcetypeassert
 		resp.bodyStream = &clientStreamBody{
 			reader:    rs,

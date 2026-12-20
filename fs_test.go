@@ -480,6 +480,61 @@ func TestFSSmallFileServedFromMemory(t *testing.T) {
 	}
 }
 
+func TestFSBigFileIdleReaders(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	body := bytes.Repeat([]byte("x"), maxSmallFileSize+1)
+	if err := os.WriteFile(filepath.Join(dir, "big.txt"), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Run the cache sweep explicitly while two responses are still open.
+	cm := &inMemoryCacheManager{cache: make(map[string]*fsFile), cleanStop: make(chan struct{})}
+	defer cm.Close()
+	h := fsHandler{filesystem: os.DirFS(dir), cacheManager: cm}
+	readers := make([]*bigFileReader, maxIdleBigFileReaders+3)
+	for i := range readers {
+		var ctx RequestCtx
+		ctx.Request.SetRequestURI("/big.txt")
+		h.handleRequest(&ctx)
+		r, ok := ctx.Response.BodyStream().(*bigFileReader)
+		if !ok {
+			t.Fatalf("unexpected body stream %T", ctx.Response.BodyStream())
+		}
+		readers[i] = r
+	}
+	active, last := readers[0], readers[1]
+	for _, r := range readers[2:] {
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkClosed := func(f iofs.File) {
+		t.Helper()
+		var b [1]byte
+		if _, err := f.Read(b[:]); !errors.Is(err, os.ErrClosed) {
+			t.Errorf("Read after release: %v, want a closed file", err)
+		}
+	}
+	checkClosed(readers[len(readers)-1].f)
+
+	active.ff.t = time.Time{}
+	cm.cleanCache(false)
+	checkClosed(readers[2].f)
+	if err := last.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkClosed(last.f)
+	if got, err := io.ReadAll(active); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("active reader returned %d bytes, %v", len(got), err)
+	}
+	if err := active.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkClosed(active.f)
+	checkClosed(active.ff.f)
+}
+
 func TestFSBigFileGrownAfterCached(t *testing.T) {
 	t.Parallel()
 

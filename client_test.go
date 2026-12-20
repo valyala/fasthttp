@@ -776,6 +776,30 @@ func TestClientStreamingDoesNotPreReadFixedLengthBody(t *testing.T) {
 			if err := <-serverDone; err != nil {
 				t.Fatalf("unexpected server error: %v", err)
 			}
+
+			// Only the caller's streaming option should follow resp to another client.
+			limited := HostClient{
+				Addr:                client.Addr,
+				MaxResponseBodySize: 1,
+				Dial: func(string) (net.Conn, error) {
+					return &singleReadConn{s: "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody"}, nil
+				},
+			}
+			t.Cleanup(limited.CloseIdleConnections)
+			defer resp.Reset()
+			err = limited.Do(&req, &resp)
+			if tc.streamResponseBody {
+				if !errors.Is(err, ErrBodyTooLarge) {
+					t.Fatalf("got %v, want %v", err, ErrBodyTooLarge)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !resp.IsBodyStream() || string(resp.Body()) != "body" {
+				t.Fatal("expected the second client to honor Response.StreamBody")
+			}
 		})
 	}
 }
@@ -2627,12 +2651,19 @@ func TestPipelineClientDeadlineMethodsPreserveStreamBody(t *testing.T) {
 			req.SetRequestURI("http://example.com/")
 			var resp Response
 			resp.StreamBody = true
+			resp.StreamBodyIf = func(*ResponseHeader) bool {
+				t.Error("PipelineClient called StreamBodyIf")
+				return false
+			}
 
 			if err := tc.do(&client, &req, &resp); err != nil {
 				t.Fatalf("request failed: %v", err)
 			}
 			if !resp.StreamBody || !resp.IsBodyStream() {
 				t.Fatalf("stream body setting was lost: enabled=%v, stream=%T", resp.StreamBody, resp.BodyStream())
+			}
+			if resp.StreamBodyIf == nil {
+				t.Fatal("StreamBodyIf was lost")
 			}
 			body, err := io.ReadAll(resp.BodyStream())
 			if err != nil {

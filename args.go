@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"iter"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -474,18 +475,10 @@ func appendArgNormalized(args []argsKV, key, value []byte, disableNormalizing bo
 	if disableNormalizing {
 		kv.key = append(kv.key[:0], key...)
 	} else {
-		dst := kv.key[:0]
-		upper := true
-		for _, c := range key {
-			if upper {
-				c = toUpperTable[c]
-			} else {
-				c = toLowerTable[c]
-			}
-			upper = c == '-'
-			dst = append(dst, c)
-		}
-		kv.key = dst
+		// Grown as append would, but not copied: canonicalizeHeaderKey
+		// writes every byte.
+		kv.key = slices.Grow(kv.key[:0], len(key))[:len(key)]
+		canonicalizeHeaderKey(kv.key, key)
 	}
 	kv.value = append(kv.value[:0], value...)
 	kv.noValue = argsHasValue

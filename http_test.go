@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/textproto"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -2257,6 +2258,133 @@ func TestRequestContinueReadBody(t *testing.T) {
 	}
 	if string(tail) != "f4343" {
 		t.Fatalf("unexpected tail %q. Expecting %q", tail, "f4343")
+	}
+}
+
+func TestRequestReadKeepsHeaderWhenBodyFails(t *testing.T) {
+	t.Parallel()
+
+	s := "POST /widgets HTTP/1.1\r\nHost: example.com\r\nContent-Length: 10\r\n\r\nabc"
+	var r Request
+	if err := r.Read(bufio.NewReader(strings.NewReader(s))); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("unexpected error: %v. Expecting %v", err, io.ErrUnexpectedEOF)
+	}
+	if string(r.Header.Method()) != MethodPost || string(r.RequestURI()) != "/widgets" || string(r.Host()) != "example.com" {
+		t.Fatalf("got %s %s on host %q. Expecting POST /widgets on host %q", r.Header.Method(), r.RequestURI(), r.Host(), "example.com")
+	}
+	if len(r.Body()) != 0 {
+		t.Fatalf("unexpected body %q left from the failed read", r.Body())
+	}
+}
+
+func TestRequestReadBodyKeepsContentLengthWhenBodyFails(t *testing.T) {
+	t.Parallel()
+
+	br := bufio.NewReader(strings.NewReader("POST /widgets HTTP/1.1\r\nHost: example.com\r\n\r\n" + strings.Repeat("x", 50)))
+	var r Request
+	if err := r.Header.Read(br); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	contentLength := r.Header.ContentLength()
+	if err := r.ReadBody(br, -2, 10); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("unexpected error: %v. Expecting %v", err, ErrBodyTooLarge)
+	}
+	if got := r.Header.ContentLength(); got != contentLength {
+		t.Fatalf("Content-Length is %d after the failed read. Expecting %d, as it was", got, contentLength)
+	}
+}
+
+func TestRequestBodyFailureResetsPostArgs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		read func(req *Request, br *bufio.Reader) error
+		name string
+	}{
+		{
+			name: "read",
+			read: func(req *Request, br *bufio.Reader) error { return req.ReadBody(br, 10, 1024) },
+		},
+		{
+			name: "stream",
+			read: func(req *Request, br *bufio.Reader) error { return req.ContinueReadBodyStream(br, 1024) },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var req Request
+			req.Header.SetMethod(MethodPost)
+			req.Header.SetContentTypeBytes(strPostArgsContentType)
+			req.Header.SetContentLength(10)
+			req.SetBodyString("a=old")
+			if got := string(req.PostArgs().Peek("a")); got != "old" {
+				t.Fatalf("got a=%q before the read. Expecting %q", got, "old")
+			}
+
+			err := tt.read(&req, bufio.NewReader(strings.NewReader("a=n")))
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("unexpected error: %v. Expecting %v", err, io.ErrUnexpectedEOF)
+			}
+			if len(req.Body()) != 0 {
+				t.Fatalf("unexpected body %q left after the failed read", req.Body())
+			}
+			if req.parsedPostArgs {
+				t.Fatal("the post args still count as parsed after the failed read")
+			}
+			if got := req.PostArgs().String(); got != "" {
+				t.Fatalf("unexpected post args %q left after the failed read", got)
+			}
+		})
+	}
+}
+
+// Not parallel: SetBodySizePoolLimit is global.
+func TestRequestBodyFailureAppliesPoolSizeLimit(t *testing.T) {
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	SetBodySizePoolLimit(1024, int(oldResponseLimit))
+	t.Cleanup(func() {
+		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
+	})
+
+	// The body buffer is sized to the claimed length before the body is read.
+	const head = "POST /widgets HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4096\r\n\r\nabc"
+	tests := []struct {
+		read func(req *Request, br *bufio.Reader) error
+		name string
+	}{
+		{
+			name: "read",
+			read: func(req *Request, br *bufio.Reader) error { return req.Read(br) },
+		},
+		{
+			name: "stream",
+			read: func(req *Request, br *bufio.Reader) error {
+				if err := req.Header.Read(br); err != nil {
+					return err
+				}
+				return req.ContinueReadBodyStream(br, 8*1024)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var req Request
+			// As a Server without ReduceMemoryUsage sets it.
+			req.keepBodyBuffer = true
+			err := tt.read(&req, bufio.NewReader(strings.NewReader(head)))
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("unexpected error: %v. Expecting %v", err, io.ErrUnexpectedEOF)
+			}
+			if req.body != nil {
+				t.Fatalf("a body buffer of %d bytes outlived the failed read. Expecting the 1024-byte pool size limit to release it", cap(req.body.B))
+			}
+			if string(req.Header.Method()) != MethodPost {
+				t.Fatalf("got method %q after the failed read. Expecting %q", req.Header.Method(), MethodPost)
+			}
+		})
 	}
 }
 
@@ -6425,6 +6553,114 @@ func TestResponseCompressedBodyStreamCloseKeepsWriteError(t *testing.T) {
 	case <-time.After(testTimeout(time.Second)):
 		t.Fatalf("timeout waiting for original body stream close")
 	}
+}
+
+// A panic of the body stream is the stream's failure for a compressed body
+// too, whose stream is read and closed on the compressor's goroutine: the
+// write fails with *ErrBodyStreamWritePanic, as it does for a body that
+// isn't compressed. Each response is written in a child process of its own,
+// which a panic nothing recovers ends.
+func TestResponseCompressedBodyStreamPanic(t *testing.T) {
+	for _, panics := range []string{"Read", "Close"} {
+		for _, method := range []string{"Write", "BodyWriteTo"} {
+			t.Run(panics+"In"+method, func(t *testing.T) {
+				if !inChildProcess(t) {
+					return
+				}
+				var closes atomic.Int32
+				var bodyStream io.Reader = panicBodyReader{}
+				if panics == "Close" {
+					bodyStream = panicBodyCloser{strings.NewReader(strings.Repeat("body", 1024)), &closes}
+				}
+				var resp Response
+				resp.Header.SetContentType("text/plain")
+				resp.SetBodyStream(bodyStream, -1)
+				resp.gzipBody(CompressDefaultCompression)
+				var err error
+				if method == "Write" {
+					err = resp.Write(bufio.NewWriter(io.Discard))
+				} else {
+					err = resp.BodyWriteTo(io.Discard)
+				}
+				if _, ok := errors.AsType[*ErrBodyStreamWritePanic](err); !ok {
+					t.Errorf("a body stream whose %s panics: %s returned %v, want *ErrBodyStreamWritePanic", panics, method, err)
+				}
+				// A Close that panicked isn't tried again.
+				if panics == "Close" && closes.Load() != 1 {
+					t.Errorf("the body stream was closed %d times, want once", closes.Load())
+				}
+			})
+		}
+	}
+}
+
+// A body stream's Close may return what an earlier write of the application
+// failed with, an *ErrBodyStreamWritePanic among it. That is a Close error
+// like any other, which doesn't fail BodyWriteTo: only a panic of this
+// write's does.
+func TestResponseBodyWriteToIgnoresPanicErrorFromClose(t *testing.T) {
+	t.Parallel()
+
+	earlier := fmt.Errorf("an earlier write: %w", &ErrBodyStreamWritePanic{error: errors.New("boom")})
+	for _, compressed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compressed=%v", compressed), func(t *testing.T) {
+			t.Parallel()
+
+			var resp Response
+			resp.Header.SetContentType("text/plain")
+			resp.SetBodyStream(errorCloser{strings.NewReader(strings.Repeat("body", 1024)), earlier}, -1)
+			if compressed {
+				resp.gzipBody(CompressDefaultCompression)
+			}
+			if err := resp.BodyWriteTo(io.Discard); err != nil {
+				t.Fatalf("BodyWriteTo returned %v for a body it wrote, want nil", err)
+			}
+		})
+	}
+}
+
+// errorCloser is a body stream whose Close returns err.
+type errorCloser struct {
+	io.Reader
+
+	err error
+}
+
+func (c errorCloser) Close() error { return c.err }
+
+type panicBodyReader struct{}
+
+func (panicBodyReader) Read([]byte) (int, error) { panic("read boom") }
+
+// panicBodyCloser is a body stream whose Close panics, and counts.
+type panicBodyCloser struct {
+	io.Reader
+
+	closes *atomic.Int32
+}
+
+func (c panicBodyCloser) Close() error {
+	c.closes.Add(1)
+	panic("close boom")
+}
+
+// inChildProcess runs the calling test or subtest once more in a child
+// process and reports whether this is that process. A panic nothing recovers
+// ends the child, and fails the test in the parent with the child's output.
+func inChildProcess(t *testing.T) bool {
+	t.Helper()
+	const env = "FASTHTTP_TEST_CHILD_PROCESS"
+	if os.Getenv(env) == t.Name() {
+		return true
+	}
+	// Each element of the name is matched on its own.
+	pattern := "^" + strings.ReplaceAll(t.Name(), "/", "$/^") + "$"
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run="+pattern, "-test.timeout=30s")
+	cmd.Env = append(os.Environ(), env+"="+t.Name())
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("in a child process: %v\n%s", err, output)
+	}
+	return false
 }
 
 func TestResponseCompressedBodyStreamCloseDoesNotReleaseRequestStreamBeforeReadDone(t *testing.T) {
