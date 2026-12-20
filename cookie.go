@@ -690,6 +690,54 @@ func requestCookieAt(src, key []byte) (start, end int, ok bool) {
 	return 0, 0, false
 }
 
+// requestCookiesAsWritten reports whether src, the value of a Cookie header,
+// is byte for byte what appendRequestCookieBytes writes for the cookies that
+// parseRequestCookies reads from it: reading it and writing it again would
+// change nothing.
+func requestCookiesAsWritten(src []byte) bool {
+	if len(src) == 0 {
+		// No cookie, and no header is written for none.
+		return false
+	}
+	var s cookieScanner
+	s.b = src
+	var k, v []byte
+	for s.nextRaw(&k, &v) {
+		// What isn't read as a cookie isn't written.
+		if len(k) == 0 && len(v) == 0 || !validCookieValue(v) {
+			return false
+		}
+		// The name, as appendRequestCookieBytes writes it.
+		if len(k) > 0 || bytes.IndexByte(v, '=') >= 0 {
+			if !bytes.HasPrefix(src, k) || len(src) == len(k) || src[len(k)] != '=' {
+				return false
+			}
+			src = src[len(k)+1:]
+		}
+		// The value, in quotes where appendCookieValue puts it in quotes:
+		// the condition is that one's.
+		if len(v) > 0 && (v[0] == ' ' || v[len(v)-1] == ' ') && v[len(v)-1] != '\t' && !bytes.ContainsAny(v, "\"\\\t") {
+			if len(src) < len(v)+2 || src[0] != '"' || src[len(v)+1] != '"' || !bytes.Equal(src[1:len(v)+1], v) {
+				return false
+			}
+			src = src[len(v)+2:]
+		} else {
+			if !bytes.HasPrefix(src, v) {
+				return false
+			}
+			src = src[len(v):]
+		}
+		// "; " between two cookies, and nothing behind the last.
+		if len(s.b) > 0 {
+			if len(src) < 2 || src[0] != ';' || src[1] != ' ' {
+				return false
+			}
+			src = src[2:]
+		}
+	}
+	return len(src) == 0
+}
+
 type cookieScanner struct {
 	b []byte
 }

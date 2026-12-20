@@ -140,6 +140,30 @@ func TestAllocationsHeaderScanner(t *testing.T) {
 	}
 }
 
+// A Cookie field that special headers are enabled over is peeked at where it
+// is when it is the whole Cookie header as that is written.
+func TestAllocationRequestHeaderPeekKeptCookieField(t *testing.T) {
+	var h RequestHeader
+	h.DisableSpecialHeader()
+	h.Add(HeaderCookie, "sid=first; theme=dark")
+	h.EnableSpecialHeader()
+
+	var peeked []byte
+	if n := testing.AllocsPerRun(100, func() { peeked = h.Peek(HeaderCookie) }); n != 0 {
+		t.Fatalf("Peek(Cookie): expected 0 allocations, got %f", n)
+	}
+	if string(peeked) != "sid=first; theme=dark" {
+		t.Fatalf("Peek(Cookie) = %q", peeked)
+	}
+	var all [][]byte
+	if n := testing.AllocsPerRun(100, func() { all = h.PeekAll(HeaderCookie) }); n != 0 {
+		t.Fatalf("PeekAll(Cookie): expected 0 allocations, got %f", n)
+	}
+	if len(all) != 1 || string(all[0]) != "sid=first; theme=dark" {
+		t.Fatalf("PeekAll(Cookie) = %q", all)
+	}
+}
+
 func TestAllocationFSTrimmedSlash(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "docs"), 0o755); err != nil {
