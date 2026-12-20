@@ -178,6 +178,14 @@ func TestCanonicalizeHeaderKey(t *testing.T) {
 	} {
 		checkCanonicalizeHeaderKey(t, []byte(s))
 	}
+
+	// The helper leaves its input as it was: FuzzCanonicalizeHeaderKey
+	// passes it the fuzz engine's own bytes.
+	src := []byte("content-type")
+	checkCanonicalizeHeaderKey(t, src)
+	if string(src) != "content-type" {
+		t.Fatalf("checkCanonicalizeHeaderKey changed its input to %q", src)
+	}
 }
 
 func checkCanonicalizeHeaderKey(t *testing.T, src []byte) {
@@ -197,10 +205,11 @@ func checkCanonicalizeHeaderKey(t *testing.T, src []byte) {
 		t.Fatalf("canonicalizeHeaderKey changed its source %q to %q", orig, src)
 	}
 
-	// In place.
-	canonicalizeHeaderKey(src, src)
-	if !bytes.Equal(src, exp) {
-		t.Fatalf("unexpected in-place canonicalizeHeaderKey(%q): %q. Expecting %q", orig, src, exp)
+	// In place, on the copy: src may belong to the fuzz engine, which
+	// forbids changing it.
+	canonicalizeHeaderKey(orig, orig)
+	if !bytes.Equal(orig, exp) {
+		t.Fatalf("unexpected in-place canonicalizeHeaderKey(%q): %q. Expecting %q", src, orig, exp)
 	}
 }
 
