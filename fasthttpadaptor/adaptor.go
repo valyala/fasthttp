@@ -208,7 +208,13 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 				ctx.Response.SetBodyStream(w.stream, -1)
 				return
 			}
-			if len(w.responseBody) > 0 {
+			if w.tail != nil {
+				// SwapBody would read a previous stream. Discard it first,
+				// keeping the response buffer to join the blocks in.
+				ctx.Response.SetBody(nil)
+				dst := ctx.Response.SwapBody(nil)
+				ctx.Response.SwapBody(w.joinBody(dst))
+			} else if len(w.responseBody) > 0 {
 				ctx.Response.SetBody(w.responseBody)
 			}
 			releaseWriter(w)
@@ -302,7 +308,7 @@ func noContentType(vv []string) bool {
 // server is done with it.
 type streamBody struct {
 	mu        sync.Mutex
-	pre       []byte // pooled pre-flush bytes, recycled by Close
+	pre       []byte // pre-flush bytes, possibly backed by the writer's first buffer until Close
 	w         *writer
 	announced map[string]bool
 	err       error
@@ -382,11 +388,19 @@ func (b *streamBody) CloseWithError(error) error {
 	return b.Close()
 }
 
+// A buffer holds one chunk of a request in WriteTo or of a buffered
+// response in Write. Only the latter can have more buffers following it.
+type buffer struct {
+	data []byte
+	next *buffer
+}
+
 var bufferPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 32*1024)
-		return &b
-	},
+	New: func() any { return &buffer{data: make([]byte, 0, 32<<10)} },
+}
+
+func acquireBuffer() *buffer {
+	return bufferPool.Get().(*buffer) //nolint:forcetypeassert
 }
 
 const (
@@ -547,11 +561,9 @@ type requestBody struct {
 	// hijacked is set once the connection is the handler's.
 	hijacked bool
 
-	// passing is the start of the buffer WriteTo passes the body through,
-	// while it does, and left what is to be written of the body from the
-	// chunk that is in it. See passingThrough.
-	passing atomic.Pointer[byte]
-	left    atomic.Int64
+	// copying says WriteTo is passing the body through a pooled buffer.
+	// The destination may wrap the response writer. See writer.Write.
+	copying atomic.Bool
 }
 
 func (b *requestBody) Read(p []byte) (int, error) {
@@ -577,19 +589,17 @@ func (b *requestBody) Read(p []byte) (int, error) {
 // the response, and the RequestCtx may be another request's before a Write
 // that began with its bytes has returned. For the same reason no such Write
 // is made with the lock held, which detach takes at that Flush. A copy is
-// written as it is, and so is all of it to the request's own writer. A
-// writer that wraps that one gets the body a buffer at a time, and the
-// writer under it is told how much follows, see passingThrough.
+// written as it is, and so is all of it to the request's own writer.
 func (b *requestBody) WriteTo(w io.Writer) (int64, error) {
 	if dst, ok := w.(*writer); ok && &dst.body == b {
 		if n, done, err := b.writeToResponse(dst); done {
 			return n, err
 		}
 	}
-	var buf *[]byte
+	var buf *buffer
 	defer func() {
 		if buf != nil {
-			b.passing.Store(nil)
+			b.copying.Store(false)
 			bufferPool.Put(buf)
 		}
 	}()
@@ -603,11 +613,11 @@ func (b *requestBody) WriteTo(w io.Writer) (int64, error) {
 		chunk := b.data
 		if !b.own && len(chunk) != 0 {
 			if buf == nil {
-				buf, _ = bufferPool.Get().(*[]byte)
-				b.passing.Store(&(*buf)[0])
+				buf = acquireBuffer()
+				b.copying.Store(true)
 			}
-			b.left.Store(int64(len(chunk)))
-			chunk = (*buf)[:copy(*buf, chunk)]
+			data := buf.data[:cap(buf.data)]
+			chunk = data[:copy(data, chunk)]
 		}
 		last := len(chunk) == len(b.data)
 		b.mu.Unlock()
@@ -642,19 +652,6 @@ func (b *requestBody) WriteTo(w io.Writer) (int64, error) {
 			return written, nil
 		}
 	}
-}
-
-// passingThrough tells the request's writer how much of the body WriteTo is
-// yet to write if p is the chunk of it that WriteTo is writing now: p has
-// come through a writer that wraps this one, as middleware does, and the
-// chunks that follow will too. The writer makes room for all of them at
-// once, as it does for a body that is written to it in one Write. Nothing
-// follows what a wrapper has made of the body, which isn't in that buffer.
-func (b *requestBody) passingThrough(p []byte) int {
-	if len(p) == 0 || b.passing.Load() != &p[0] {
-		return 0
-	}
-	return int(b.left.Load())
 }
 
 // errInvalidWrite is returned for a Write that returned an impossible count.
@@ -718,9 +715,12 @@ type writer struct {
 	h              http.Header
 	statusCode     atomic.Int64
 
-	mu           sync.Mutex
+	mu sync.Mutex
+	// The prefix stays contiguous for content sniffing and framing. It
+	// starts in bufPool but may have grown out of it before a body copy.
 	responseBody []byte
-	bufPool      *[]byte
+	bufPool      *buffer
+	tail         *buffer // last buffer after the prefix, nil until the first overflow
 
 	pr     *io.PipeReader
 	stream *streamBody
@@ -755,12 +755,20 @@ func releaseWriter(w *writer) {
 	_ = w.Close()
 	w.mu.Lock()
 	w.ctx = nil
-	w.responseBody = nil
-	if w.bufPool != nil {
-		bufferPool.Put(w.bufPool)
-		w.bufPool = nil
-	}
+	w.releaseBuffers()
 	w.mu.Unlock()
+}
+
+func (w *writer) releaseBuffers() {
+	w.responseBody = nil
+	w.tail = nil
+	for w.bufPool != nil {
+		b := w.bufPool
+		w.bufPool = b.next
+		b.next = nil
+		b.data = b.data[:0]
+		bufferPool.Put(b)
+	}
 }
 
 func (w *writer) Header() http.Header {
@@ -819,15 +827,56 @@ func (w *writer) Write(p []byte) (int, error) {
 	defer w.mu.Unlock()
 
 	if w.responseBody == nil {
-		w.bufPool = bufferPool.Get().(*[]byte) //nolint:forcetypeassert
-		w.responseBody = (*w.bufPool)[:0]
+		w.bufPool = acquireBuffer()
+		w.responseBody = w.bufPool.data
 		w.commit()
 	}
-	if n := w.body.passingThrough(p); n > len(p) {
-		w.responseBody = slices.Grow(w.responseBody, n)
+	// A wrapper may buffer, shorten or stop the copy. Keep the bytes it
+	// actually writes in blocks instead of growing the prefix for every
+	// chunk. Once started, keep using the blocks even after WriteTo returns:
+	// a bufio.Writer can still have its last chunk to flush.
+	if w.tail != nil || (len(p) > cap(w.responseBody)-len(w.responseBody) && w.body.copying.Load()) {
+		w.writeBlocks(p)
+	} else {
+		w.responseBody = append(w.responseBody, p...)
 	}
-	w.responseBody = append(w.responseBody, p...)
 	return len(p), nil
+}
+
+func (w *writer) writeBlocks(p []byte) {
+	if w.tail == nil {
+		n := cap(w.responseBody) - len(w.responseBody)
+		w.responseBody = append(w.responseBody, p[:n]...)
+		p = p[n:]
+		w.tail = w.bufPool
+	}
+	for len(p) > 0 {
+		if w.tail == w.bufPool || len(w.tail.data) == cap(w.tail.data) {
+			w.tail.next = acquireBuffer()
+			w.tail = w.tail.next
+		}
+		n := min(len(p), cap(w.tail.data)-len(w.tail.data))
+		w.tail.data = append(w.tail.data, p[:n]...)
+		p = p[n:]
+	}
+}
+
+// joinBody copies the prefix and its following blocks once, when the
+// response is handed off. Only the fixed-size buffers go back to the pool.
+func (w *writer) joinBody(dst []byte) []byte {
+	n := len(w.responseBody)
+	for b := w.bufPool.next; b != nil; b = b.next {
+		n += len(b.data)
+	}
+	if cap(dst) < n {
+		dst = make([]byte, 0, n)
+	}
+	dst = append(dst[:0], w.responseBody...)
+	for b := w.bufPool.next; b != nil; b = b.next {
+		dst = append(dst, b.data...)
+	}
+	w.releaseBuffers()
+	return dst
 }
 
 func (w *writer) Flush() {
@@ -926,6 +975,9 @@ func (w *writer) status() int {
 func (w *writer) consumePreflush() []byte {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.tail != nil {
+		return w.joinBody(nil)
+	}
 	if len(w.responseBody) == 0 {
 		return nil
 	}
