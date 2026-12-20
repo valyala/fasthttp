@@ -12790,6 +12790,179 @@ func TestHostClient_TLSHandshakeReadTimeoutWithoutWriteTimeout(t *testing.T) {
 			t.Fatalf("expected ReadTimeout to bound TLS handshake, took %v", elapsed)
 		}
 	})
+
+	t.Run("Do_GetClientCertificate_HandshakeOnlyWrapper_SlowUpload", func(t *testing.T) {
+		certData, keyData, certErr := GenerateTestCertificate("127.0.0.1")
+		if certErr != nil {
+			t.Fatalf("cannot generate test certificate: %v", certErr)
+		}
+		cert, certErr := tls.X509KeyPair(certData, keyData)
+		if certErr != nil {
+			t.Fatalf("cannot load test certificate: %v", certErr)
+		}
+		tlsLnRaw, listenErr := net.Listen("tcp4", "127.0.0.1:0")
+		if listenErr != nil {
+			t.Fatalf("cannot listen: %v", listenErr)
+		}
+		tlsLn := tls.NewListener(tlsLnRaw, &tls.Config{
+			Certificates: []tls.Certificate{cert},
+		})
+		srv := &Server{
+			Handler: func(ctx *RequestCtx) {
+				ctx.SetStatusCode(StatusOK)
+				ctx.SetBody(ctx.PostBody())
+			},
+		}
+		srvDone := make(chan struct{})
+		go func() {
+			defer close(srvDone)
+			_ = srv.Serve(tlsLn)
+		}()
+		defer func() {
+			_ = tlsLn.Close()
+			<-srvDone
+		}()
+
+		var handshakeCalls atomic.Int32
+		tlsCfg := &tls.Config{
+			InsecureSkipVerify: true,
+			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				return &tls.Certificate{}, nil
+			},
+		}
+		client := &HostClient{
+			Addr:                      tlsLnRaw.Addr().String(),
+			IsTLS:                     true,
+			ReadTimeout:               30 * time.Millisecond,
+			WriteTimeout:              0,
+			MaxIdemponentCallAttempts: 1,
+			Dial: func(addr string) (net.Conn, error) {
+				rawConn, dialErr := net.Dial("tcp4", addr)
+				if dialErr != nil {
+					return nil, dialErr
+				}
+				tlsConn := tls.Client(rawConn, tlsCfg)
+				return &testHandshakeOnlyConn{
+					Conn: tlsConn,
+					handshake: func() error {
+						handshakeCalls.Add(1)
+						return tlsConn.Handshake()
+					},
+				}, nil
+			},
+			TLSConfig: tlsCfg,
+		}
+
+		var req Request
+		var resp Response
+		req.SetRequestURI("https://" + tlsLnRaw.Addr().String() + "/slow-upload")
+		req.Header.SetMethod(MethodPost)
+		payload := []byte("slow-upload-payload")
+		req.SetBodyStream(&delayedReader{
+			delay: 100 * time.Millisecond,
+			r:     bytes.NewReader(payload),
+		}, len(payload))
+
+		if err := client.Do(&req, &resp); err != nil {
+			t.Fatalf("expected slow upload without WriteTimeout to succeed, got %v", err)
+		}
+		if resp.StatusCode() != StatusOK {
+			t.Fatalf("unexpected status code: %d", resp.StatusCode())
+		}
+		if !bytes.Equal(resp.Body(), payload) {
+			t.Fatalf("unexpected response body: %q", resp.Body())
+		}
+		if got := handshakeCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 Handshake() call on first request, got %d", got)
+		}
+
+		// Reused connection must not re-run handshake or handshake deadline calculation.
+		req.Reset()
+		resp.Reset()
+		req.SetRequestURI("https://" + tlsLnRaw.Addr().String() + "/reused")
+		if err := client.Do(&req, &resp); err != nil {
+			t.Fatalf("expected reused connection request to succeed, got %v", err)
+		}
+		if got := handshakeCalls.Load(); got != 1 {
+			t.Fatalf("expected Handshake() not to be called on reused connection, got %d", got)
+		}
+	})
+
+	t.Run("Do_GetClientCertificate_HandshakeOnlyWrapper_WriteTimeoutEnforced", func(t *testing.T) {
+		certData, keyData, certErr := GenerateTestCertificate("127.0.0.1")
+		if certErr != nil {
+			t.Fatalf("cannot generate test certificate: %v", certErr)
+		}
+		cert, certErr := tls.X509KeyPair(certData, keyData)
+		if certErr != nil {
+			t.Fatalf("cannot load test certificate: %v", certErr)
+		}
+		tlsLnRaw, listenErr := net.Listen("tcp4", "127.0.0.1:0")
+		if listenErr != nil {
+			t.Fatalf("cannot listen: %v", listenErr)
+		}
+		tlsLn := tls.NewListener(tlsLnRaw, &tls.Config{
+			Certificates: []tls.Certificate{cert},
+		})
+		srv := &Server{
+			Handler: func(ctx *RequestCtx) {
+				ctx.SetStatusCode(StatusOK)
+			},
+		}
+		srvDone := make(chan struct{})
+		go func() {
+			defer close(srvDone)
+			_ = srv.Serve(tlsLn)
+		}()
+		defer func() {
+			_ = tlsLn.Close()
+			<-srvDone
+		}()
+
+		tlsCfg := &tls.Config{
+			InsecureSkipVerify: true,
+			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				return &tls.Certificate{}, nil
+			},
+		}
+		client := &HostClient{
+			Addr:                      tlsLnRaw.Addr().String(),
+			IsTLS:                     true,
+			ReadTimeout:               500 * time.Millisecond,
+			WriteTimeout:              20 * time.Millisecond,
+			MaxIdemponentCallAttempts: 1,
+			Dial:                      newHandshakeOnlyDial(tlsCfg),
+			TLSConfig:                 tlsCfg,
+		}
+
+		var req Request
+		var resp Response
+		req.SetRequestURI("https://" + tlsLnRaw.Addr().String() + "/slow-upload-write-timeout")
+		req.Header.SetMethod(MethodPost)
+		payload := []byte("slow-upload-payload")
+		req.SetBodyStream(&delayedReader{
+			delay: 100 * time.Millisecond,
+			r:     bytes.NewReader(payload),
+		}, len(payload))
+
+		err := client.Do(&req, &resp)
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected ErrTimeout when WriteTimeout is exceeded, got %v", err)
+		}
+	})
+}
+
+type delayedReader struct {
+	delay time.Duration
+	r     io.Reader
+	once  sync.Once
+}
+
+func (d *delayedReader) Read(p []byte) (int, error) {
+	d.once.Do(func() {
+		time.Sleep(d.delay)
+	})
+	return d.r.Read(p)
 }
 
 func TestTCPDialer_DialContextSlotTimeoutCallerDeadlineWins(t *testing.T) {
@@ -12960,5 +13133,65 @@ func TestHostClient_WantConnCancelClearsContext(t *testing.T) {
 	}
 	if err := <-waiter1Done; err != nil {
 		t.Fatalf("waiter1 request failed: %v", err)
+	}
+}
+
+func TestHostClientDialContext_AddMissingPort(t *testing.T) {
+	t.Parallel()
+
+	sentinel := errors.New("dial stopped")
+	cases := []struct {
+		name     string
+		addr     string
+		isTLS    bool
+		wantAddr string
+	}{
+		{
+			name:     "HTTPMissingPort",
+			addr:     "example.com",
+			isTLS:    false,
+			wantAddr: "example.com:80",
+		},
+		{
+			name:     "HTTPSMissingPort",
+			addr:     "example.com",
+			isTLS:    true,
+			wantAddr: "example.com:443",
+		},
+		{
+			name:     "ExplicitPortPreserved",
+			addr:     "example.com:8080",
+			isTLS:    true,
+			wantAddr: "example.com:8080",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotAddr string
+			client := &HostClient{
+				Addr:  tc.addr,
+				IsTLS: tc.isTLS,
+				DialContext: func(_ context.Context, addr string) (net.Conn, error) {
+					gotAddr = addr
+					return nil, sentinel
+				},
+			}
+			var req Request
+			var resp Response
+			scheme := "http"
+			if tc.isTLS {
+				scheme = "https"
+			}
+			req.SetRequestURI(scheme + "://" + tc.addr + "/")
+
+			err := client.DoContext(context.Background(), &req, &resp)
+			if !errors.Is(err, sentinel) {
+				t.Fatalf("expected %v, got %v", sentinel, err)
+			}
+			if gotAddr != tc.wantAddr {
+				t.Fatalf("DialContext got addr %q, want %q", gotAddr, tc.wantAddr)
+			}
+		})
 	}
 }
