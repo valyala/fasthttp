@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3803,7 +3804,17 @@ func (s *Server) writeFastError(w io.Writer, statusCode int, msg string) {
 // address, or none.
 func isConnReadError(c net.Conn, err error) bool {
 	opErr, ok := errors.AsType[*net.OpError](err)
-	return ok && opErr.Op == "read" && opErr.Addr != nil && opErr.Addr == c.RemoteAddr()
+	if !ok || opErr.Op != "read" || opErr.Addr == nil {
+		return false
+	}
+	// Pointer addresses such as *net.TCPAddr are always comparable.
+	// Skip Value.Comparable for them since it can allocate.
+	addr := reflect.ValueOf(opErr.Addr)
+	if addr.Kind() != reflect.Pointer && !addr.Comparable() {
+		return false
+	}
+	sameAddr := opErr.Addr == c.RemoteAddr()
+	return sameAddr
 }
 
 func defaultErrorHandler(ctx *RequestCtx, err error) {

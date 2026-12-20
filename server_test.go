@@ -7337,6 +7337,54 @@ func TestServerNewConnectionThatSendsNothing(t *testing.T) {
 	}
 }
 
+type sliceAddr []byte
+
+func (sliceAddr) Network() string  { return "test" }
+func (a sliceAddr) String() string { return string(a) }
+
+type firstReadErrorConn struct {
+	readWriter
+
+	err *net.OpError
+}
+
+func (c *firstReadErrorConn) Read([]byte) (int, error) { return 0, c.err }
+func (c *firstReadErrorConn) RemoteAddr() net.Addr     { return c.err.Addr }
+
+func TestServerFirstReadTimeoutWithUncomparableAddr(t *testing.T) {
+	t.Parallel()
+
+	addr := sliceAddr("peer")
+	tests := []struct {
+		name string
+		addr net.Addr
+	}{
+		{"slice", addr},
+		{"wrapped slice", struct{ net.Addr }{addr}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var handlerErr error
+			s := &Server{
+				ErrorHandler: func(ctx *RequestCtx, err error) {
+					handlerErr = err
+					defaultErrorHandler(ctx, err)
+				},
+			}
+			timeout := &net.OpError{Op: "read", Net: "test", Addr: tt.addr, Err: os.ErrDeadlineExceeded}
+			c := &firstReadErrorConn{err: timeout}
+			err := s.ServeConn(c)
+			if !errors.Is(err, timeout) {
+				t.Fatalf("ServeConn returned %v, want %v", err, timeout)
+			}
+			if !errors.Is(handlerErr, timeout) {
+				t.Fatalf("ErrorHandler got %v, want %v", handlerErr, timeout)
+			}
+			verifyResponse(t, bufio.NewReader(&c.w), StatusRequestTimeout, string(defaultContentType), "Request timeout")
+		})
+	}
+}
+
 func TestServerReportsCertificateLookupError(t *testing.T) {
 	t.Parallel()
 
