@@ -2339,11 +2339,12 @@ func (s *Server) Shutdown() error {
 // ShutdownWithContext works by first closing all open listeners and then waiting for all connections to return to idle
 // or context timeout and then shut down.
 //
-// A connection that is still reading the headers of its first request is
-// closed once the accept-time grace for new connections has passed, like a
-// connection that sent nothing, so a client that stalls mid-headers cannot
-// block shutdown when no ReadTimeout is set. Once the headers are read the
-// request is waited for, even while its body is still arriving.
+// ShutdownWithContext closes connections still negotiating TLS or reading
+// their first request's headers once the grace period expires, even when
+// no ReadTimeout is set. The deadline is five seconds after acceptance,
+// rounded down to the nearest second. Once the headers are read,
+// ShutdownWithContext waits for the request to finish, even while its
+// body is still arriving.
 //
 // When ShutdownWithContext is called, Serve, ListenAndServe, and ListenAndServeTLS immediately return nil.
 // Make sure the program doesn't exit and waits instead for ShutdownWithContext to return.
@@ -2645,28 +2646,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		s.concurrency.Add(1)
 	}
 
-	proto, err := s.getNextProto(c)
-	if err != nil {
-		return err
-	}
-	if handler, ok := s.nextProtos[proto]; ok {
-		// Remove read or write deadlines that might have previously been set.
-		// The next handler is responsible for setting its own deadlines.
-		if s.ReadTimeout > 0 || s.WriteTimeout > 0 {
-			if err := c.SetDeadline(zeroTime); err != nil {
-				return err
-			}
-		}
-
-		return handler(c)
-	}
-
 	connTime := time.Now()
-	if s.LazyRequestTime {
-		// The refresher keeps the coarse second the idle bookkeeping runs on.
-		serverDateOnce.Do(updateServerDate)
-	}
-
 	s.idleConnsMu.Lock()
 	if s.idleConns == nil {
 		s.idleConns = make(map[net.Conn]*atomic.Int64)
@@ -2681,12 +2661,38 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		s.idleConns[c] = idleConnTime
 	}
 
-	// Count the connection as Idle after 5 seconds.
-	// Same as net/http.Server:
+	// The grace period covers the TLS handshake and first request headers.
+	// Like net/http.Server, track new connections in whole seconds.
 	// https://github.com/golang/go/blob/85d7bab91d9a3ed1f76842e4328973ea75efef54/src/net/http/server.go#L2834-L2836
 	firstRequestDeadline := connTime.Add(time.Second * 5).Unix()
 	idleConnTime.Store(firstRequestDeadline)
 	s.idleConnsMu.Unlock()
+
+	proto, err := s.getNextProto(c)
+	if err != nil {
+		s.removeIdleConn(c)
+		return err
+	}
+	if handler, ok := s.nextProtos[proto]; ok {
+		// Hand the connection over only if Shutdown hasn't already closed it.
+		if !s.removeIdleConn(c) {
+			return nil
+		}
+		// Remove read or write deadlines that might have previously been set.
+		// The next handler is responsible for setting its own deadlines.
+		if s.ReadTimeout > 0 || s.WriteTimeout > 0 {
+			if err := c.SetDeadline(zeroTime); err != nil {
+				return err
+			}
+		}
+
+		return handler(c)
+	}
+
+	if s.LazyRequestTime {
+		// The refresher keeps the coarse second the idle bookkeeping runs on.
+		serverDateOnce.Do(updateServerDate)
+	}
 
 	serverName := s.getServerName()
 	serverNameLine := s.getServerNameLine(serverName)
@@ -2700,8 +2706,12 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 	previousWriteTimeout := time.Duration(0)
 
 	ctx := s.acquireCtx(c)
-	ctx.connTime = connTime
 	isTLS := ctx.IsTLS()
+	if isTLS {
+		// ConnTime starts after the handshake, unlike the shutdown grace.
+		connTime = time.Now()
+	}
+	ctx.connTime = connTime
 	var (
 		br *bufio.Reader
 		bw *bufio.Writer
@@ -2726,6 +2736,10 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			// Apply ReadTimeout to the first request byte.
 			if s.ReadTimeout > 0 {
 				if err = c.SetReadDeadline(time.Now().Add(s.ReadTimeout)); err != nil {
+					// Shutdown may have closed the connection during the TLS handshake.
+					if idleConnTime.Load() == idleConnClaimedByShutdown {
+						err = nil
+					}
 					break
 				}
 			}
@@ -2936,7 +2950,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			}
 			// A connection the server closed itself, as Shutdown does with an
 			// idle one, gets no error response.
-			if errors.Is(err, net.ErrClosed) {
+			if err != nil && (idleConnTime.Load() == idleConnClaimedByShutdown || errors.Is(err, net.ErrClosed)) {
 				err = nil
 			}
 
@@ -3339,6 +3353,12 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		releaseReader(s, br)
 	}
 
+	s.removeIdleConn(c)
+	return err
+}
+
+// removeIdleConn stops tracking c and reports whether Shutdown left it open.
+func (s *Server) removeIdleConn(c net.Conn) bool {
 	s.idleConnsMu.Lock()
 	ic, ok := s.idleConns[c]
 	if ok {
@@ -3346,8 +3366,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		delete(s.idleConns, c)
 	}
 	s.idleConnsMu.Unlock()
-
-	return err
+	return ok
 }
 
 func (s *Server) releaseAfterCompression(done <-chan struct{}, br *bufio.Reader, ctx *RequestCtx, reqStream *requestStream) {
