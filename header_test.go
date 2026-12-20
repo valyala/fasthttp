@@ -7260,6 +7260,160 @@ func TestResponseHeaderDateReturnsFromTrailerOnce(t *testing.T) {
 	}
 }
 
+// A response whose Date is announced as a trailer is written with one Date,
+// whichever of Set and AddTrailer comes first: the default one, in the header
+// section, which replaces the one that was set wherever that is, or with
+// NoDefaultDate the one that was set, after the last chunk as it is
+// announced. The rest of the response is what it is without that.
+func TestResponseDateAnnouncedAsTrailerIsWrittenOnce(t *testing.T) {
+	t.Parallel()
+
+	const date = "Thu, 01 Dec 2033 15:00:00 GMT"
+	for _, tc := range []struct {
+		name  string
+		build func(h *ResponseHeader)
+		// The Trailer header that is written, the fields of the header
+		// section and of the trailer section that are written with
+		// NoDefaultDate, and the trailer section without it.
+		announced, header, trailers, trailersWithDefault string
+	}{
+		{
+			name: "Set then AddTrailer",
+			build: func(h *ResponseHeader) {
+				h.Set(HeaderDate, date)
+				_ = h.AddTrailer(HeaderDate)
+			},
+			announced: "Date", trailers: "Date: " + date + "\r\n",
+		},
+		{
+			name: "AddTrailer then Set",
+			build: func(h *ResponseHeader) {
+				_ = h.AddTrailer(HeaderDate)
+				h.Set(HeaderDate, date)
+			},
+			announced: "Date", trailers: "Date: " + date + "\r\n",
+		},
+		{
+			// Of several the last one is the Date, as it is of several
+			// that return to the header section.
+			name: "AddTrailer then Add twice",
+			build: func(h *ResponseHeader) {
+				_ = h.AddTrailer(HeaderDate)
+				h.Add(HeaderDate, "Wed, 30 Nov 2033 15:00:00 GMT")
+				h.Add(HeaderDate, date)
+			},
+			announced: "Date", trailers: "Date: " + date + "\r\n",
+		},
+		{
+			name:      "AddTrailer and no Date set",
+			build:     func(h *ResponseHeader) { _ = h.AddTrailer(HeaderDate) },
+			announced: "Date",
+		},
+		{
+			name: "AddTrailer of two names then Set of both",
+			build: func(h *ResponseHeader) {
+				_ = h.AddTrailer("X-Sum, Date")
+				h.Set(HeaderDate, date)
+				h.Set("X-Sum", "1")
+			},
+			announced: "X-Sum, Date", trailers: "Date: " + date + "\r\nX-Sum: 1\r\n", trailersWithDefault: "X-Sum: 1\r\n",
+		},
+		{
+			// With names that aren't normalized the header section can
+			// have a Date of its own next to the one that is a trailer.
+			name: "a date in the header section and a Date trailer",
+			build: func(h *ResponseHeader) {
+				h.DisableNormalizing()
+				h.Set("date", "Wed, 30 Nov 2033 15:00:00 GMT")
+				_ = h.AddTrailer(HeaderDate)
+				h.Set(HeaderDate, date)
+			},
+			announced: "Date", header: "date: Wed, 30 Nov 2033 15:00:00 GMT\r\n",
+		},
+	} {
+		// A body that is set and one that is a stream are written with
+		// their trailers in different places.
+		for _, variant := range [][2]bool{{false, false}, {false, true}, {true, false}, {true, true}} {
+			noDefaultDate, stream := variant[0], variant[1]
+			t.Run(fmt.Sprintf("%s/noDefaultDate=%t/stream=%t", tc.name, noDefaultDate, stream), func(t *testing.T) {
+				t.Parallel()
+
+				var resp Response
+				resp.Header.noDefaultDate = noDefaultDate
+				tc.build(&resp.Header)
+				if stream {
+					resp.SetBodyStream(strings.NewReader("hello"), -1)
+				} else {
+					resp.SetBodyString("hello")
+				}
+				var buf bytes.Buffer
+				bw := bufio.NewWriter(&buf)
+				if err := resp.Write(bw); err != nil {
+					t.Fatal(err)
+				}
+				if err := bw.Flush(); err != nil {
+					t.Fatal(err)
+				}
+				got := buf.String()
+
+				defaultDate, header, trailers := "", tc.header, tc.trailers
+				if !noDefaultDate {
+					// The default Date is whatever the clock made it.
+					header, trailers = "", tc.trailersWithDefault
+					if _, rest, ok := strings.Cut(got, "\r\nDate: "); ok {
+						line, _, _ := strings.Cut(rest, "\r\n")
+						defaultDate = "Date: " + line + "\r\n"
+					}
+					if defaultDate == "" || defaultDate == "Date: "+date+"\r\n" {
+						t.Fatalf("the response is %q, want the default Date in its header section", got)
+					}
+				}
+				want := "HTTP/1.1 200 OK\r\n" + defaultDate + "Content-Type: text/plain; charset=utf-8\r\n" + header +
+					"Transfer-Encoding: chunked\r\nTrailer: " + tc.announced + "\r\n\r\n" +
+					"5\r\nhello\r\n0\r\n" + trailers + "\r\n"
+				if got != want {
+					t.Fatalf("the response is %q, want %q", got, want)
+				}
+				if n := strings.Count(strings.ToLower(got), "\r\ndate: "); n > 1 {
+					t.Fatalf("the response is written with %d Dates: %q", n, got)
+				}
+			})
+		}
+	}
+}
+
+// A body stream may set a Date as it is read, which is after the header
+// section was written. Which Date a response is written with was decided
+// there: a Date that is set too late for the header section doesn't keep the
+// one of the trailer section from being written.
+func TestResponseDateTrailerIsDecidedWithTheHeader(t *testing.T) {
+	t.Parallel()
+
+	const date = "Thu, 01 Dec 2033 15:00:00 GMT"
+	var resp Response
+	h := &resp.Header
+	h.DisableNormalizing()
+	h.noDefaultDate = true
+	if err := h.AddTrailer(HeaderDate); err != nil {
+		t.Fatal(err)
+	}
+	resp.SetBodyStream(&finishingReader{finish: func() {
+		h.Set(HeaderDate, date)
+		h.Set("date", "Wed, 30 Nov 2033 15:00:00 GMT")
+	}}, -1)
+	var buf bytes.Buffer
+	bw := bufio.NewWriter(&buf)
+	if err := resp.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if got := buf.String(); !strings.HasSuffix(got, "0\r\nDate: "+date+"\r\n\r\n") || strings.Count(strings.ToLower(got), "\r\ndate: ") != 1 {
+		t.Fatalf("the response is %q, want the Date of the trailer section and no other", got)
+	}
+}
+
 // Which Date returns doesn't depend on how its announcement is withdrawn, nor
 // on how many Date fields the header section has before and after: it is the
 // last one the trailer section holds under a name that goes, in the order

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -737,13 +738,16 @@ func appendTokenOrQuotedString(dst, v []byte) []byte {
 // 5. response control data (e.g., see Section 7.1 of [RFC7231]),
 // 6. determining how to process the payload (e.g., Content-Encoding, Content-Type, Content-Range, and Trailer)
 //
-// A Date that was set as a trailer returns to the header when its name is no
-// longer announced, by a new list or by Del(HeaderTrailer), and replaces the
-// header's Date. If several return, the one that was set last is kept.
+// A response is written with one Date. One that was set as a trailer is
+// written after the body only where the header has none, which takes
+// NoDefaultDate, and of several the one that was set last is. It returns to
+// the header when its name is no longer announced, by a new list or by
+// Del(HeaderTrailer), and replaces the header's Date. If several return, the
+// one that was set last is kept.
 //
 // With header name normalizing disabled, Date and date are different names,
 // and the order in which their values were set is not recorded. The Date that
-// is kept can then be an older one in two cases:
+// is written or kept can then be an older one in two cases:
 //   - A value that was set before its name was announced moves behind the
 //     values that are trailers already: announcing date after a Date trailer
 //     was set puts the older date last.
@@ -3767,10 +3771,58 @@ func (h *ResponseHeader) Header() []byte {
 	return h.bufV
 }
 
-// writeTrailer writes response trailer to w.
-func (h *ResponseHeader) writeTrailer(w *bufio.Writer) error {
-	_, err := w.Write(h.TrailerHeader())
+// allowsDateTrailer reports whether a Date may be written in the trailer
+// section: not next to a Date in the header section, be that the default one,
+// which replaces a Date that was set wherever it is, or with NoDefaultDate
+// one that was set there. A response is written with one Date. It is asked
+// before the header section is written, which is when that is decided: a
+// body stream may set a Date later.
+func (h *ResponseHeader) allowsDateTrailer() bool {
+	return h.noDefaultDate && !h.hasDateField()
+}
+
+// hasDateField reports whether the header section has a Date field, under
+// whichever spelling of its name.
+func (h *ResponseHeader) hasDateField() bool {
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strDate) {
+			return true
+		}
+	}
+	return false
+}
+
+// writeTrailer writes response trailer to w: all of the trailer section but
+// its Dates, of which the last one is written if date says so, see
+// allowsDateTrailer, and none otherwise.
+func (h *ResponseHeader) writeTrailer(w *bufio.Writer, date bool) error {
+	last := -1
+	if date {
+		last = h.lastTrailerDate()
+	}
+	h.bufV = h.bufV[:0]
+	for i := range h.trailerH {
+		kv := &h.trailerH[i]
+		if i == last || !caseInsensitiveCompare(kv.key, strDate) {
+			h.bufV = appendHeaderLine(h.bufV, kv.key, kv.value)
+		}
+	}
+	h.bufV = append(h.bufV, '\r', '\n')
+	_, err := w.Write(h.bufV)
 	return err
+}
+
+// lastTrailerDate returns the index of the last Date in the trailer section,
+// under whichever spelling of its name, or -1 without one. That is the one
+// that was set last but for the cases SetTrailer documents, as it is of the
+// Dates that return to the header section, see returningDate.
+func (h *ResponseHeader) lastTrailerDate() int {
+	for i := range slices.Backward(h.trailerH) {
+		if caseInsensitiveCompare(h.trailerH[i].key, strDate) {
+			return i
+		}
+	}
+	return -1
 }
 
 // TrailerHeader returns the trailer section: one line per value received or

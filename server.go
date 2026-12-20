@@ -1805,8 +1805,11 @@ func (ctx *RequestCtx) IfModifiedSince(lastModified time.Time) bool {
 
 // NotModified resets response and sets '304 Not Modified' response status code.
 //
-// Cache-Control, Content-Location, ETag, Expires and Vary are kept, since a 304
-// must carry those the 200 response would. Date is written by the server.
+// Cache-Control, Content-Location, Date, ETag, Expires and Vary are kept,
+// since a 304 must carry those the 200 response would. A Date the handler set
+// is written with Server.NoDefaultDate; without it the server writes its own.
+// A 304 has no trailer section, and what the handler set as a trailer, a Date
+// included, isn't written.
 // See https://www.rfc-editor.org/rfc/rfc9110#section-15.4.5
 func (ctx *RequestCtx) NotModified() {
 	resp := &ctx.Response
@@ -1833,6 +1836,7 @@ func (ctx *RequestCtx) NotModified() {
 func isNotModifiedHeader(key []byte) bool {
 	return caseInsensitiveCompare(key, strCacheControl) ||
 		caseInsensitiveCompare(key, strContentLocation) ||
+		caseInsensitiveCompare(key, strDate) ||
 		caseInsensitiveCompare(key, strETag) ||
 		caseInsensitiveCompare(key, strExpires) ||
 		caseInsensitiveCompare(key, strVary)
