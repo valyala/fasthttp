@@ -3145,7 +3145,7 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 				rs.clonePrefetchedBytes()
 			}
 		} else {
-			w.reqCopy.SetBody(req.bodyBytes())
+			w.reqCopy.bodyBuffer().Set(req.bodyBytes())
 		}
 	default:
 		swapRequestBody(req, &w.reqCopy)
