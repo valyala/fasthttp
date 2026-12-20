@@ -4440,7 +4440,7 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 	needHandshake := false
 	if cc.firstRequest {
 		cc.firstRequest = false
-		if hc.IsTLS {
+		if hc.IsTLS && (hasCallerCtx || hc.ReadTimeout > 0 || !writeDeadline.IsZero()) {
 			needHandshake = true
 			if csConn, ok := conn.(interface{ ConnectionState() tls.ConnectionState }); ok {
 				needHandshake = !csConn.ConnectionState().HandshakeComplete
