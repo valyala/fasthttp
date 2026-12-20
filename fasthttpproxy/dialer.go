@@ -165,6 +165,13 @@ func (d *Dialer) getDialFunc(useEnv bool, scheme string) (fasthttp.DialFunc, err
 			return nil, errors.New("proxy: unknown scheme: " + proxyURL.Scheme)
 		}
 		return func(addr string) (net.Conn, error) {
+			if useEnv {
+				// Like net/http, a proxy from the environment is not used for
+				// localhost and loopback addresses, even without NO_PROXY.
+				if u, _ := proxyFunc(&url.URL{Scheme: reqURL.Scheme, Host: addr}); u == nil {
+					return d.Dial(network, addr)
+				}
+			}
 			return proxyDialer.Dial(network, addr)
 		}, nil
 	}

@@ -378,6 +378,72 @@ func TestDialerGetDialFuncForTLSNoProxy(t *testing.T) {
 	}
 }
 
+func TestFasthttpProxyHTTPDialerDoesNotProxyLoopback(t *testing.T) {
+	counts := make([]atomic.Int64, 1)
+	lns := startProxyServer(t, []string{"0"}, counts)
+	defer lns[0].Close()
+	_, proxyPort, err := net.SplitHostPort(lns[0].Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	go func() {
+		for {
+			conn, err := target.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	_, targetPort, err := net.SplitHostPort(target.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// With the same proxy for both schemes and no NO_PROXY, the proxy is
+	// picked once, but httpproxy and net/http still dial localhost and
+	// loopback addresses directly.
+	proxy := "http://127.0.0.1:" + proxyPort
+	t.Setenv("HTTP_PROXY", proxy)
+	t.Setenv("HTTPS_PROXY", proxy)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	tlsDial, err := (&Dialer{}).GetDialFuncForTLS(true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name     string
+		dial     fasthttp.DialFunc
+		addr     string
+		expected int64
+	}{
+		{name: "loopback IP", dial: FasthttpProxyHTTPDialer(), addr: "127.0.0.1:" + targetPort},
+		{name: "localhost", dial: FasthttpProxyHTTPDialer(), addr: "localhost:" + targetPort},
+		{name: "loopback IP over TLS", dial: tlsDial, addr: "127.0.0.1:" + targetPort},
+		{name: "other host", dial: FasthttpProxyHTTPDialer(), addr: "example.com:80", expected: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn, err := tt.dial(tt.addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn.Close()
+			if got := counts[0].Load(); got != tt.expected {
+				t.Fatalf("proxy got %d CONNECT requests; want %d", got, tt.expected)
+			}
+		})
+		counts[0].Store(0)
+	}
+}
+
 func TestHTTPProxyDialPreservesBufferedTunnelBytes(t *testing.T) {
 	t.Parallel()
 
