@@ -563,17 +563,25 @@ func (h *RequestHeader) SetMultipartFormBoundary(boundary string) {
 // where ... is substituted by the given boundary, in quotes if it holds
 // a character that a token can't, such as ':' or '='.
 func (h *RequestHeader) SetMultipartFormBoundaryBytes(boundary []byte) {
-	// Not in bufV, which the boundary may be a part of when it is taken from
-	// what Header returned.
-	b := h.bufK[:0]
+	// The boundary may be a part of bufV, when it is taken from what Header
+	// returned, so it is copied before bufV is written: on the stack when it
+	// fits, and a header whose bufV has room allocates nothing for it.
+	var buf [setterStackCopySize]byte
+	if len(boundary) <= len(buf) {
+		boundary = buf[:copy(buf[:], boundary)]
+	} else {
+		h.bufK = append(h.bufK[:0], boundary...)
+		boundary = h.bufK
+	}
+	b := h.bufV[:0]
 	b = append(b, strMultipartFormData...)
 	b = append(b, ';', ' ')
 	b = append(b, strBoundary...)
 	b = append(b, '=')
 	b = appendTokenOrQuotedString(b, boundary)
-	h.bufK = b
+	h.bufV = b
 
-	h.SetContentTypeBytes(h.bufK)
+	h.SetContentTypeBytes(h.bufV)
 }
 
 // parseQuotedString returns the content of a quoted-string, b being its bytes
@@ -2571,7 +2579,7 @@ func (h *ResponseHeader) SetBytesKV(key, value []byte) {
 func (h *ResponseHeader) SetCanonical(key, value []byte) {
 	// The key is copied before the value is, like SetBytesK's: on the stack
 	// when it fits, so that a new header doesn't allocate bufK for it.
-	var buf [canonicalKeyStackSize]byte
+	var buf [setterStackCopySize]byte
 	if len(key) <= len(buf) {
 		key = buf[:copy(buf[:], key)]
 	} else {
@@ -2828,7 +2836,7 @@ func (h *RequestHeader) SetBytesKV(key, value []byte) {
 func (h *RequestHeader) SetCanonical(key, value []byte) {
 	// The key is copied before the value is, like SetBytesK's: on the stack
 	// when it fits, so that a new header doesn't allocate bufK for it.
-	var buf [canonicalKeyStackSize]byte
+	var buf [setterStackCopySize]byte
 	if len(key) <= len(buf) {
 		key = buf[:copy(buf[:], key)]
 	} else {
@@ -4682,8 +4690,10 @@ func normalizeHeaderKey(b []byte, disableNormalizing bool) {
 	normalizeHeaderKeyValidated(b, disableNormalizing)
 }
 
-// canonicalKeyStackSize is the longest key SetCanonical copies on the stack.
-const canonicalKeyStackSize = 64
+// setterStackCopySize is the longest argument that SetCanonical and
+// SetMultipartFormBoundaryBytes copy on the stack, and not into a buffer of
+// the header.
+const setterStackCopySize = 64
 
 // sanitizeInvalidHeaderKey keeps delimiters in a name from changing where
 // peers see the header name or line end. Only edge whitespace is structural.

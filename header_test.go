@@ -7063,9 +7063,9 @@ func TestSecureHeaderFieldErrorsDoNotQuoteBytes(t *testing.T) {
 	}
 }
 
-// Header and TrailerHeader return the header's own buffer, and what is taken
-// from it is good for a setter until the header is released: the setter
-// reads its argument before it uses that buffer for something else.
+// Header and TrailerHeader return the header's own buffer. What is taken
+// from it can be passed straight to a setter: the setter reads its argument
+// before it uses that buffer for something else.
 func TestHeaderSetterWithArgumentFromHeader(t *testing.T) {
 	t.Parallel()
 
@@ -7115,14 +7115,37 @@ func TestHeaderSetterWithArgumentFromHeader(t *testing.T) {
 		}
 	}
 
-	t.Run("request/SetMultipartFormBoundaryBytes", func(t *testing.T) {
-		t.Parallel()
+	// SetMultipartFormBoundaryBytes copies a boundary on the stack or, past
+	// 64 bytes, in a buffer of the header. One that isn't a token is set
+	// in quotes. Each is taken from where the Content-Type is built.
+	for name, boundary := range map[string]string{
+		"short boundary":  "GET",
+		"quoted boundary": "b:b=b",
+		"boundary of 64":  strings.Repeat("b", 64),
+		"boundary of 65":  strings.Repeat("b", 65),
+		"long boundary":   strings.Repeat("b", 129),
+		"long, quoted":    strings.Repeat("b:", 40),
+		"a long method":   strings.Repeat("M", 200),
+	} {
+		t.Run("request/SetMultipartFormBoundaryBytes/"+name, func(t *testing.T) {
+			t.Parallel()
 
-		var h RequestHeader
-		h.Set("X-Name", "first")
-		h.SetMultipartFormBoundaryBytes(h.Header()[:len("GET")])
-		if got := h.MultipartFormBoundary(); string(got) != "GET" {
-			t.Fatalf("MultipartFormBoundary() = %q, want %q", got, "GET")
-		}
-	})
+			var h RequestHeader
+			if name == "a long method" {
+				// At the very start of the buffer.
+				h.SetMethod(boundary)
+			}
+			h.Set("X-Name", boundary)
+			buf := h.Header()
+			at := bytes.Index(buf, []byte(boundary))
+			// The Content-Type takes up the start of the buffer.
+			if at < 0 || at > len("multipart/form-data; boundary=") {
+				t.Fatalf("%s is at %d in the header %q", boundary, at, buf)
+			}
+			h.SetMultipartFormBoundaryBytes(buf[at : at+len(boundary)])
+			if got := h.MultipartFormBoundary(); string(got) != boundary {
+				t.Fatalf("MultipartFormBoundary() = %q, want %q", got, boundary)
+			}
+		})
+	}
 }
