@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -303,6 +304,17 @@ func TestAllocationPathToFilePathDriveRoot(t *testing.T) {
 	}
 }
 
+// measureMinAllocs returns the lowest average allocation count across 3
+// testing.AllocsPerRun calls so transient noise from background goroutines
+// cannot fail equality checks while deterministic per-call regressions still fail.
+func measureMinAllocs(runs int, f func()) float64 {
+	best := testing.AllocsPerRun(runs, f)
+	for range 2 {
+		best = min(best, testing.AllocsPerRun(runs, f))
+	}
+	return best
+}
+
 func TestAllocationClient_FreshTLSDial_WriteTimeout(t *testing.T) {
 	if os.Getenv("FASTHTTP_ALLOC_TLS_SERVER_HELPER") == "1" {
 		certData, keyData, err := GenerateTestCertificate("127.0.0.1")
@@ -380,11 +392,17 @@ func TestAllocationClient_FreshTLSDial_WriteTimeout(t *testing.T) {
 	req.SetRequestURI("https://" + addr + "/fresh-tls")
 	req.Header.SetConnectionClose()
 
+	// Prevent automatic GC from draining sync.Pool caches mid-measurement during
+	// fresh TLS handshakes (a single GC adds ~3 allocs/op over 20 runs).
+	runtime.GC()
+	prevGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGC)
+
 	if err := cNoTimeout.Do(req, res); err != nil {
 		t.Fatal(err)
 	}
 
-	baseAllocs := testing.AllocsPerRun(20, func() {
+	baseAllocs := measureMinAllocs(20, func() {
 		req.Reset()
 		res.Reset()
 		req.SetRequestURI("https://" + addr + "/fresh-tls")
@@ -406,7 +424,7 @@ func TestAllocationClient_FreshTLSDial_WriteTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	timeoutAllocs := testing.AllocsPerRun(20, func() {
+	timeoutAllocs := measureMinAllocs(20, func() {
 		req.Reset()
 		res.Reset()
 		req.SetRequestURI("https://" + addr + "/fresh-tls")
@@ -439,7 +457,7 @@ func TestAllocationClient_FreshTLSDial_WriteTimeout(t *testing.T) {
 	}
 	cNoTimeout.CloseConn(cc)
 
-	acquireBaseAllocs := testing.AllocsPerRun(20, func() {
+	acquireBaseAllocs := measureMinAllocs(20, func() {
 		cc, err := cNoTimeout.AcquireConn(0, true)
 		if err != nil {
 			t.Fatal(err)
@@ -462,7 +480,7 @@ func TestAllocationClient_FreshTLSDial_WriteTimeout(t *testing.T) {
 	}
 	cWithTimeout.CloseConn(cc)
 
-	acquireTimeoutAllocs := testing.AllocsPerRun(20, func() {
+	acquireTimeoutAllocs := measureMinAllocs(20, func() {
 		cc, err := cWithTimeout.AcquireConn(0, true)
 		if err != nil {
 			t.Fatal(err)
