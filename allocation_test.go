@@ -211,3 +211,29 @@ func TestAllocationHeaderTrailer(t *testing.T) {
 		}
 	}
 }
+
+func TestAllocationAppendDecompress(t *testing.T) {
+	for _, codec := range withLimitCodecs {
+		if codec.name != "gzip" && codec.name != "deflate" {
+			continue
+		}
+		t.Run(codec.name, func(t *testing.T) {
+			src := codec.compress(nil, compressBenchBody)
+			dst := make([]byte, 0, len(compressBenchBody))
+			for _, limit := range []int{0, len(compressBenchBody)} {
+				n := testing.AllocsPerRun(100, func() {
+					got, err := codec.withLimit(dst, src, limit)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(got, compressBenchBody) {
+						t.Fatal("unexpected decompressed body")
+					}
+				})
+				if n != 0 {
+					t.Errorf("limit=%d: expected 0 allocations, got %v", limit, n)
+				}
+			}
+		})
+	}
+}
