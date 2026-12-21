@@ -6724,6 +6724,33 @@ func TestRequestBodyTruncatedStreamKeepsPartialBody(t *testing.T) {
 	}
 }
 
+func TestRequestBodyFromTruncatedResponseStream(t *testing.T) {
+	t.Parallel()
+
+	for _, method := range []string{"Body", "SwapBody"} {
+		t.Run(method, func(t *testing.T) {
+			var resp Response
+			resp.StreamBody = true
+			if err := resp.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n123"))); err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Reset()
+
+			var req Request
+			req.SetBodyStream(resp.BodyStream(), resp.Header.ContentLength())
+			var body []byte
+			if method == "Body" {
+				body = req.Body()
+			} else {
+				body = req.SwapBody(nil)
+			}
+			if string(body) != io.ErrUnexpectedEOF.Error() {
+				t.Fatalf("got %q, want %q", body, io.ErrUnexpectedEOF)
+			}
+		})
+	}
+}
+
 func TestAcquireRequestStreamAllocations(t *testing.T) {
 	var bodyBuf bytebufferpool.ByteBuffer
 	reader := bufio.NewReader(bytes.NewReader(nil))

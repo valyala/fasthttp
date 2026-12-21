@@ -587,7 +587,7 @@ func (req *Request) bodyBytes() []byte {
 		if err != nil {
 			// Body and SwapBody cannot return an error. Keep the bytes
 			// received before a premature EOF on a fixed-length request.
-			if rs, ok := stream.(*requestStream); !ok || !rs.truncated() {
+			if rs, ok := stream.(*requestStream); !ok || rs.releaseOnClose || !rs.truncated() {
 				bodyBuf.SetString(err.Error())
 			}
 		}
