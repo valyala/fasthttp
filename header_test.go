@@ -7452,35 +7452,50 @@ func TestResponseHeaderDateReturningFromTrailerIsTheLastAdded(t *testing.T) {
 			}
 		})
 	}
-	t.Run("replacement list borrowed from a returning trailer", func(t *testing.T) {
-		t.Parallel()
+	// The new list can be one of the header's own values, whose room the
+	// values that move for it take: it is read to its end as it was passed,
+	// short enough for a copy on the stack or not, and what Header returned
+	// before stays what it was.
+	for name, second := range map[string]string{"short": "Yyyy", "long": "Y" + strings.Repeat("y", 70)} {
+		t.Run("a "+name+" list borrowed from a trailer that returns", func(t *testing.T) {
+			t.Parallel()
 
-		const last = "Wed, 04 Jan 2006 15:04:05 GMT"
-		var h ResponseHeader
-		h.DisableNormalizing()
-		h.noDefaultDate = true
-		h.Set("X", "X, Date")
-		h.Set("DATE", "Mon, 02 Jan 2006 15:04:05 GMT")
-		if err := h.AddTrailer("date, Date, X-Names"); err != nil {
-			t.Fatal(err)
-		}
-		h.Add("date", "Tue, 03 Jan 2006 15:04:05 GMT")
-		h.Add("Date", last)
-		h.Add("X-Names", "X, Yyyy")
-		// Moving X can reuse the storage holding the second name.
-		if err := h.SetTrailerBytes(h.PeekTrailer("X-Names")); err != nil {
-			t.Fatal(err)
-		}
-		if got := dates(&h); len(got) != 1 || got[0] != "Date: "+last {
-			t.Fatalf("got %q, want the last Date alone", got)
-		}
-		if got := string(h.Peek(HeaderTrailer)); got != "X, Yyyy" {
-			t.Fatalf("Trailer = %q, want X, Yyyy", got)
-		}
-		if got := string(h.TrailerHeader()); got != "X: X, Date\r\n\r\n" {
-			t.Fatalf("trailer section = %q, want only X", got)
-		}
-	})
+			const last = "Wed, 04 Jan 2006 15:04:05 GMT"
+			list := "X, " + second
+			// As long as the list, so that it fits where the list is, and
+			// read from there it announces Date again.
+			moved := "X, Date" + strings.Repeat(", Zz", (len(list)-len("X, Date"))/len(", Zz"))
+			moved += strings.Repeat("z", len(list)-len(moved))
+			var h ResponseHeader
+			h.DisableNormalizing()
+			h.noDefaultDate = true
+			h.Set("X", moved)
+			h.Set("DATE", "Mon, 02 Jan 2006 15:04:05 GMT")
+			if err := h.AddTrailer("date, Date, X-Names"); err != nil {
+				t.Fatal(err)
+			}
+			h.Add("date", "Tue, 03 Jan 2006 15:04:05 GMT")
+			h.Add("Date", last)
+			h.Add("X-Names", list)
+			written := h.Header()
+			before := string(written)
+			if err := h.SetTrailerBytes(h.PeekTrailer("X-Names")); err != nil {
+				t.Fatal(err)
+			}
+			if string(written) != before {
+				t.Fatalf("what Header returned before is %q now, it was %q", written, before)
+			}
+			if got := dates(&h); len(got) != 1 || got[0] != "Date: "+last {
+				t.Fatalf("the header is written with %q, want the Date that was added last alone", got)
+			}
+			if got := string(h.Peek(HeaderTrailer)); got != list {
+				t.Fatalf("the header announces %q, want the list it was given: %q", got, list)
+			}
+			if got, want := string(h.TrailerHeader()), "X: "+moved+"\r\n\r\n"; got != want {
+				t.Fatalf("the trailer section is %q, want the value of X alone: %q", got, want)
+			}
+		})
+	}
 	t.Run("a later Date stays announced alongside a bad name", func(t *testing.T) {
 		t.Parallel()
 
