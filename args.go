@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"iter"
+	"math/bits"
 	"slices"
 	"sort"
 	"sync"
@@ -604,58 +605,120 @@ func (s *argsScanner) next(kv *argsKV) bool {
 }
 
 func decodeArgAppend(dst, src []byte) []byte {
-	idxPercent := bytes.IndexByte(src, '%')
-	idxPlus := bytes.IndexByte(src, '+')
-
-	var idx int
-	switch {
-	case idxPercent == -1:
-		idx = idxPlus
-	case idxPlus == -1:
-		idx = idxPercent
-	case idxPercent > idxPlus:
-		idx = idxPlus
-	default:
-		idx = idxPercent
+	if len(src) < 32 {
+		i := 0
+		for i+8 <= len(src) {
+			w := loadWord(src[i:])
+			if m := matchByteMask(w, '%') | matchByteMask(w, '+'); m != 0 {
+				return decodeArgAppendSlow(dst, src, i+(bits.TrailingZeros64(m)>>3))
+			}
+			i += 8
+		}
+		for ; i < len(src); i++ {
+			if c := src[i]; c == '%' || c == '+' {
+				return decodeArgAppendSlow(dst, src, i)
+			}
+		}
+		return append(dst, src...)
 	}
-	return decodeArgAppendAt(dst, src, idx)
+
+	idxPercent := bytes.IndexByte(src, '%')
+	if idxPercent < 0 {
+		if idxPlus := bytes.IndexByte(src, '+'); idxPlus >= 0 {
+			return decodeArgAppendSlow(dst, src, idxPlus)
+		}
+		return append(dst, src...)
+	}
+	if idxPercent > 0 {
+		if idxPercent <= 8 {
+			if m := matchByteMask(loadWord(src), '+'); m != 0 {
+				if idxPlus := bits.TrailingZeros64(m) >> 3; idxPlus < idxPercent {
+					return decodeArgAppendSlow(dst, src, idxPlus)
+				}
+			}
+		} else if idxPlus := bytes.IndexByte(src[:idxPercent], '+'); idxPlus >= 0 {
+			return decodeArgAppendSlow(dst, src, idxPlus)
+		}
+	}
+	return decodeArgAppendSlow(dst, src, idxPercent)
 }
 
 // decodeArgAppendAt is decodeArgAppend for a src whose first '%' or '+' is
 // known to be at idx, or which has none if idx is negative.
+// The slow path is kept out of line so the plain-text fast path inlines into
+// argsScanner.next.
 func decodeArgAppendAt(dst, src []byte, idx int) []byte {
-	if idx < 0 {
+	if idx < 0 || idx >= len(src) {
 		// fast path: src doesn't contain encoded chars
 		return append(dst, src...)
 	}
+	return decodeArgAppendSlow(dst, src, idx)
+}
 
-	dst = append(dst, src[:idx]...)
+// decodeArgAppendSlow requires 0 <= idx < len(src) with src[idx] being '%' or '+'.
+func decodeArgAppendSlow(dst, src []byte, idx int) []byte {
+	n := uint(len(src))
+	origLen := uint(len(dst))
+	if uint(cap(dst))-origLen < n {
+		dst = slices.Grow(dst, int(n))
+	}
+	out := dst[origLen : origLen+n : origLen+n]
+	uidx := uint(idx)
+	if uidx > 0 {
+		copy(out, src[:uidx])
+	}
+	w := uidx
+	i := uidx
 
-	// slow path
-	for i := uint(idx); i < uint(len(src)); i++ {
+	for i < n {
 		c := src[i]
-		switch c {
-		case '%':
-			end := i + 3
-			if end > uint(len(src)) {
-				return append(dst, src[i:]...)
+		if c == '%' {
+			if i+2 >= n {
+				w += uint(copy(out[w:], src[i:]))
+				return dst[:origLen+w]
 			}
-			chunk := src[i:end]
-			x2 := hex2intTable[chunk[2]]
-			x1 := hex2intTable[chunk[1]]
-			if x1 == 16 || x2 == 16 {
-				dst = append(dst, '%')
+			x2 := hex2intTable[src[i+2]]
+			x1 := hex2intTable[src[i+1]]
+			if x1|x2 >= 16 {
+				out[w] = '%'
+				w++
+				i++
 			} else {
-				dst = append(dst, x1<<4|x2)
-				i += 2
+				out[w] = x1<<4 | x2
+				w++
+				i += 3
 			}
-		case '+':
-			dst = append(dst, ' ')
-		default:
-			dst = append(dst, c)
+			continue
+		}
+		// Copy a short literal run scalar first so closely spaced escapes
+		// (< 8 bytes apart) never pay word-loop setup overhead.
+		start := i
+		for i < n {
+			c = src[i]
+			if c == '%' {
+				break
+			}
+			if c == '+' {
+				c = ' '
+			}
+			out[w] = c
+			w++
+			i++
+			if i-start == 4 {
+				for i+8 <= n {
+					word := loadWord(src[i:])
+					if matchByteMask(word, '%') != 0 {
+						break
+					}
+					storeWord(out[w:], replacePlusWord(word))
+					w += 8
+					i += 8
+				}
+				break
+			}
 		}
 	}
-	return dst
+	return dst[:origLen+w]
 }
 
 // decodeArgAppendNoPlus is almost identical to decodeArgAppend, but it doesn't
