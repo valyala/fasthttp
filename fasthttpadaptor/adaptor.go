@@ -589,10 +589,11 @@ func (b *requestBody) Read(p []byte) (int, error) {
 // the response, and the RequestCtx may be another request's before a Write
 // that began with its bytes has returned. For the same reason no such Write
 // is made with the lock held, which detach takes at that Flush. A copy is
-// written as it is, and so is all of it to the request's own writer.
+// written as it is, and so is all of it to a destination that can't flush
+// the response, see writesDirectly.
 func (b *requestBody) WriteTo(w io.Writer) (int64, error) {
-	if dst, ok := w.(*writer); ok && &dst.body == b {
-		if n, done, err := b.writeToResponse(dst); done {
+	if b.writesDirectly(w) {
+		if n, done, err := b.writeDirectly(w); done {
 			return n, err
 		}
 	}
@@ -657,12 +658,29 @@ func (b *requestBody) WriteTo(w io.Writer) (int64, error) {
 // errInvalidWrite is returned for a Write that returned an impossible count.
 var errInvalidWrite = errors.New("invalid write result")
 
-// writeToResponse writes the bytes that are still the RequestCtx's to the
-// response writer of their request, from where they are and in one Write, so
-// that the writer's buffer grows once. That Write copies them and flushes
-// nothing, and a Flush on another goroutine waits in detach until it has.
-// done is false if the bytes aren't the RequestCtx's any more.
-func (b *requestBody) writeToResponse(dst *writer) (written int64, done bool, err error) {
+// writesDirectly reports whether w is written the bytes that are still the
+// RequestCtx's from where they are: the response writer of their request,
+// and what keeps the bytes it is given in memory or drops them. Such a
+// Write copies them at most, and neither flushes the response nor waits
+// for anything. Any other destination may, one that wraps one of these
+// included, and is written a copy.
+func (b *requestBody) writesDirectly(w io.Writer) bool {
+	switch dst := w.(type) {
+	case *writer:
+		return &dst.body == b
+	case *bytes.Buffer, *strings.Builder:
+		return true
+	default:
+		return w == io.Discard
+	}
+}
+
+// writeDirectly writes the bytes that are still the RequestCtx's to dst from
+// where they are and in one Write, so that a buffer they are written to
+// grows once, the response's or the handler's, and nothing is copied to be
+// discarded. A Flush on another goroutine waits in detach until that Write
+// has returned. done is false if the bytes aren't the RequestCtx's any more.
+func (b *requestBody) writeDirectly(dst io.Writer) (written int64, done bool, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.own || b.hijacked {

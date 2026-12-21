@@ -1048,84 +1048,117 @@ func TestHandlerStreamClientDisconnect(t *testing.T) {
 func TestHandlerRequestOutlivesFlushedResponse(t *testing.T) {
 	t.Parallel()
 
-	flushed := make(chan struct{})
-	secondRunning := make(chan struct{})
-	firstDone := make(chan struct{})
-	type seen struct {
-		body  string
-		value any
-		err   error
-	}
-	first := make(chan seen, 1)
-	adapted := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/first" {
-			close(secondRunning)
-			<-firstDone
-			return
-		}
-		defer close(firstDone)
-		// Part of the body is read before the response is flushed, the
-		// rest after it.
-		var head [1]byte
-		_, err := io.ReadFull(r.Body, head[:])
-		w.WriteHeader(http.StatusNoContent)
-		w.(http.Flusher).Flush() //nolint:forcetypeassert
-		close(flushed)
-		<-secondRunning
-		rest, restErr := io.ReadAll(r.Body)
-		first <- seen{
-			body:  string(head[:]) + string(rest),
-			value: r.Context().Value("path"),
-			err:   errors.Join(err, restErr),
-		}
-	})
-	s := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
-		ctx.SetUserValue("path", string(ctx.Path()))
-		adapted(ctx)
-	}}
-	ln := fasthttputil.NewInmemoryListener()
-	go s.Serve(ln) //nolint:errcheck
-	defer ln.Close()
+	// The rest of the body is the handler's own whichever way it is read:
+	// a copy into memory, or one that is discarded, takes it from where
+	// it is.
+	for name, readRest := range map[string]func(io.Reader) (string, error){
+		"ReadAll": func(body io.Reader) (string, error) {
+			rest, err := io.ReadAll(body)
+			return string(rest), err
+		},
+		"a copy into a bytes.Buffer": func(body io.Reader) (string, error) {
+			var rest bytes.Buffer
+			_, err := io.Copy(&rest, body)
+			return rest.String(), err
+		},
+		"a copy into a strings.Builder": func(body io.Reader) (string, error) {
+			var rest strings.Builder
+			_, err := io.Copy(&rest, body)
+			return rest.String(), err
+		},
+		"a copy that is discarded": func(body io.Reader) (string, error) {
+			// What is discarded isn't seen: the byte before it is.
+			var next [1]byte
+			if _, err := io.ReadFull(body, next[:]); err != nil {
+				return "", err
+			}
+			n, err := io.Copy(io.Discard, body)
+			return string(next[:]) + strings.Repeat("e", int(n)), err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	c, err := ln.Dial()
-	if err != nil {
-		t.Fatal(err)
+			flushed := make(chan struct{})
+			secondRunning := make(chan struct{})
+			firstDone := make(chan struct{})
+			type seen struct {
+				body  string
+				value any
+				err   error
+			}
+			first := make(chan seen, 1)
+			adapted := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/first" {
+					close(secondRunning)
+					<-firstDone
+					return
+				}
+				defer close(firstDone)
+				// Part of the body is read before the response is flushed, the
+				// rest after it.
+				var head [1]byte
+				_, err := io.ReadFull(r.Body, head[:])
+				w.WriteHeader(http.StatusNoContent)
+				w.(http.Flusher).Flush() //nolint:forcetypeassert
+				close(flushed)
+				<-secondRunning
+				rest, restErr := readRest(r.Body)
+				first <- seen{
+					body:  string(head[:]) + rest,
+					value: r.Context().Value("path"),
+					err:   errors.Join(err, restErr),
+				}
+			})
+			s := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("path", string(ctx.Path()))
+				adapted(ctx)
+			}}
+			ln := fasthttputil.NewInmemoryListener()
+			go s.Serve(ln) //nolint:errcheck
+			defer ln.Close()
+
+			c, err := ln.Dial()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			br := bufio.NewReader(c)
+			if _, err := c.Write([]byte("POST /first HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\none")); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-flushed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Flush didn't return")
+			}
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("reading the first response: %v", err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				t.Fatalf("first status = %d, want 204", resp.StatusCode)
+			}
+			if _, err := c.Write([]byte("POST /second HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\ntwo")); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case got := <-first:
+				if got.err != nil || got.body != "one" || got.value != "/first" {
+					t.Fatalf("with the next request being served, the first handler read the body %q (%v) and the context value %v; want its own: \"one\" and \"/first\"",
+						got.body, got.err, got.value)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the first handler didn't read its request")
+			}
+			resp, err = http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("reading the second response: %v", err)
+			}
+			_ = resp.Body.Close()
+		})
 	}
-	defer c.Close()
-	br := bufio.NewReader(c)
-	if _, err := c.Write([]byte("POST /first HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\none")); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-flushed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Flush didn't return")
-	}
-	resp, err := http.ReadResponse(br, nil)
-	if err != nil {
-		t.Fatalf("reading the first response: %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("first status = %d, want 204", resp.StatusCode)
-	}
-	if _, err := c.Write([]byte("POST /second HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\ntwo")); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case got := <-first:
-		if got.err != nil || got.body != "one" || got.value != "/first" {
-			t.Fatalf("with the next request being served, the first handler read the body %q (%v) and the context value %v; want its own: \"one\" and \"/first\"",
-				got.body, got.err, got.value)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the first handler didn't read its request")
-	}
-	resp, err = http.ReadResponse(br, nil)
-	if err != nil {
-		t.Fatalf("reading the second response: %v", err)
-	}
-	_ = resp.Body.Close()
 }
 
 // A client that goes away ends a flushed response too, and with it the
@@ -1436,12 +1469,13 @@ func TestHandlerRequestBodyWriteToOutlivesFlushedResponse(t *testing.T) {
 func TestHandlerRequestBodyAfterHijack(t *testing.T) {
 	t.Parallel()
 
-	for _, read := range []string{"Read", "WriteTo"} {
+	for _, read := range []string{"Read", "WriteTo", "WriteTo of a strings.Builder", "WriteTo of io.Discard"} {
 		t.Run(read, func(t *testing.T) {
 			t.Parallel()
 
 			type result struct {
 				body string
+				n    int64
 				err  error
 			}
 			rewritten := make(chan struct{})
@@ -1455,13 +1489,21 @@ func TestHandlerRequestBodyAfterHijack(t *testing.T) {
 				defer conn.Close()
 				<-rewritten
 				var body bytes.Buffer
-				if read == "Read" {
+				var n int64
+				switch read {
+				case "Read":
 					// Without the body's WriteTo.
-					_, err = body.ReadFrom(struct{ io.Reader }{r.Body})
-				} else {
-					_, err = io.Copy(&body, r.Body)
+					n, err = body.ReadFrom(struct{ io.Reader }{r.Body})
+				case "WriteTo":
+					n, err = io.Copy(&body, r.Body)
+				case "WriteTo of a strings.Builder":
+					var built strings.Builder
+					n, err = io.Copy(&built, r.Body)
+					body.WriteString(built.String())
+				case "WriteTo of io.Discard":
+					n, err = io.Copy(io.Discard, r.Body)
 				}
-				got <- result{body: body.String(), err: err}
+				got <- result{body: body.String(), n: n, err: err}
 			})
 			s := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
 				adapted(ctx)
@@ -1476,9 +1518,9 @@ func TestHandlerRequestBodyAfterHijack(t *testing.T) {
 			}
 			select {
 			case res := <-got:
-				if res.body != "" || !errors.Is(res.err, http.ErrBodyReadAfterClose) {
-					t.Fatalf("after Hijack the handler read the body %q with the error %v, want nothing and %v",
-						res.body, res.err, http.ErrBodyReadAfterClose)
+				if res.n != 0 || res.body != "" || !errors.Is(res.err, http.ErrBodyReadAfterClose) {
+					t.Fatalf("after Hijack the handler read (%d, %v) and the body %q, want nothing and %v",
+						res.n, res.err, res.body, http.ErrBodyReadAfterClose)
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("the handler didn't read its request")
@@ -1548,6 +1590,194 @@ func TestHandlerRequestBodyWriteToWithHijackInTheLastWrite(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the handler didn't return")
+	}
+}
+
+// A bytes.Buffer can't flush the response, so a copy into it needs nothing in
+// between: it gets what is left of the body in one Write, as it does from a
+// bytes.Reader, and has room for little more than that. Written 32 KiB at a
+// time it doubles its way up, to nearly twice a body of just over 1 MiB.
+// After a Flush what it gets is the handler's own, whatever the RequestCtx
+// holds by then: the cleared body stands for the next request.
+func TestHandlerRequestBodyWriteToBufferLimitsCapacity(t *testing.T) {
+	t.Parallel()
+
+	body := bytes.Repeat([]byte("a"), 1<<20+1)
+	for _, flushed := range []bool{false, true} {
+		var ctx fasthttp.RequestCtx
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI("http://example.com/")
+		ctx.Request.SetBody(body)
+		done := make(chan struct{})
+		reused := make(chan struct{})
+		NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(done)
+			if flushed {
+				w.(http.Flusher).Flush() //nolint:forcetypeassert
+				<-reused
+			}
+			var got bytes.Buffer
+			n, err := io.Copy(&got, r.Body)
+			if n != int64(len(body)) || err != nil || !bytes.Equal(got.Bytes(), body) {
+				t.Errorf("flushed=%v: io.Copy returned (%d, %v) with %d bytes in the buffer, want (%d, nil) and the body",
+					flushed, n, err, got.Len(), len(body))
+			}
+			if limit := len(body) + len(body)/2; got.Cap() >= limit {
+				t.Errorf("flushed=%v: the buffer has room for %d bytes after a copy of %d, want less than %d",
+					flushed, got.Cap(), len(body), limit)
+			}
+		})(&ctx)
+		if flushed {
+			clear(ctx.Request.Body())
+			close(reused)
+		}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("flushed=%v: the handler didn't return", flushed)
+		}
+		if err := ctx.Response.CloseBodyStream(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A copy into memory, or one that is discarded, takes what another one left
+// of the body, to the last byte and in its order whatever its size, and
+// leaves nothing to read. After a Flush it takes that from the handler's own
+// copy of the body.
+func TestHandlerRequestBodyWriteToMemoryAndDiscard(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		size    int
+		flushed bool
+	}{{0, false}, {1, false}, {32 << 10, false}, {32<<10 + 1, false}, {100 << 10, false}, {100 << 10, true}} {
+		size, flushed := tc.size, tc.flushed
+		for _, dst := range []string{"bytes.Buffer", "strings.Builder", "io.Discard"} {
+			name := fmt.Sprintf("%d bytes to %s, flushed=%t", size, dst, flushed)
+			// A piece of the body isn't like the next one.
+			body := make([]byte, 1+size)
+			for i := range body {
+				body[i] = byte(i*7 + i>>15)
+			}
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI("http://example.com/")
+			ctx.Request.SetBody(body)
+			done, reused := make(chan struct{}), make(chan struct{})
+			NewFastHTTPHandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				if n, err := io.Copy(partialWriter{}, r.Body); n != 1 || !errors.Is(err, io.ErrClosedPipe) {
+					t.Errorf("%s: io.Copy returned (%d, %v) first, want (1, %v)", name, n, err, io.ErrClosedPipe)
+				}
+				if flushed {
+					rw.(http.Flusher).Flush() //nolint:forcetypeassert
+					<-reused
+				}
+				var buffer bytes.Buffer
+				var builder strings.Builder
+				w := io.Discard
+				var got func() string
+				switch dst {
+				case "bytes.Buffer":
+					w, got = &buffer, buffer.String
+				case "strings.Builder":
+					w, got = &builder, builder.String
+				}
+				n, err := io.Copy(w, r.Body)
+				if n != int64(size) || err != nil {
+					t.Errorf("%s: io.Copy returned (%d, %v), want (%d, nil)", name, n, err, size)
+				}
+				if got != nil && got() != string(body[1:]) {
+					t.Errorf("%s: io.Copy wrote %d bytes that aren't what was left of the body", name, len(got()))
+				}
+				rest, err := io.ReadAll(r.Body)
+				if len(rest) != 0 || err != nil {
+					t.Errorf("%s: after that copy the body reads as (%d bytes, %v), want nothing", name, len(rest), err)
+				}
+				n, err = io.Copy(w, r.Body)
+				if n != 0 || err != nil {
+					t.Errorf("%s: a second io.Copy returned (%d, %v), want (0, nil)", name, n, err)
+				}
+				if got != nil && got() != string(body[1:]) {
+					t.Errorf("%s: a second io.Copy left %d bytes that aren't what was written", name, len(got()))
+				}
+			})(&ctx)
+			if flushed {
+				clear(ctx.Request.Body())
+				close(reused)
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("%s: the handler didn't return", name)
+				}
+				if err := ctx.Response.CloseBodyStream(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+}
+
+// A Flush on another goroutine returns the RequestCtx to the server, which
+// reads the next request into it: a copy into memory that is under way is
+// done with the bytes by then, and one that begins later has its own. The
+// cleared body stands for that request. The first round's copy begins once
+// the body is cleared, the others' around the Flush.
+func TestHandlerRequestBodyWriteToBufferWithFlushOnAnotherGoroutine(t *testing.T) {
+	t.Parallel()
+
+	body := bytes.Repeat([]byte("abcdefgh"), 1<<17)
+	for i := range 20 {
+		var ctx fasthttp.RequestCtx
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI("http://example.com/")
+		ctx.Request.SetBody(body)
+		done := make(chan struct{})
+		type result struct {
+			n     int64
+			err   error
+			equal bool
+		}
+		reused := make(chan struct{})
+		var got result
+		copied := make(chan result, 1)
+		NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(done)
+			copying := make(chan struct{})
+			go func() {
+				close(copying)
+				if i == 0 {
+					<-reused
+				}
+				var got bytes.Buffer
+				n, err := io.Copy(&got, r.Body)
+				copied <- result{n: n, err: err, equal: bytes.Equal(got.Bytes(), body)}
+			}()
+			<-copying
+			if i != 0 && i%2 == 0 {
+				// Rather into the copy than ahead of it.
+				time.Sleep(10 * time.Microsecond)
+			}
+			w.WriteHeader(http.StatusNoContent)
+			w.(http.Flusher).Flush() //nolint:forcetypeassert
+			got = <-copied
+		})(&ctx)
+		clear(ctx.Request.Body())
+		close(reused)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the handler didn't return")
+		}
+		if got.n != int64(len(body)) || got.err != nil || !got.equal {
+			t.Fatalf("round %d: io.Copy returned (%d, %v), the body copied as it was: %v; want (%d, nil) and the handler's body",
+				i, got.n, got.err, got.equal, len(body))
+		}
+		if err := ctx.Response.CloseBodyStream(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -3508,7 +3738,9 @@ func TestHandlerContextBytesOutliveHijack(t *testing.T) {
 // wrapper that stops after forwarding only part of it.
 func BenchmarkHandlerCopyRequestBody(b *testing.B) {
 	body := bytes.Repeat([]byte("a"), 1<<20)
-	run := func(name string, want int, copyBody func(http.ResponseWriter, io.Reader) (int64, error)) {
+	// want is how much of the body is copied, and response how much of
+	// that to the response.
+	run := func(name string, want, response int, copyBody func(http.ResponseWriter, io.Reader) (int64, error)) {
 		b.Run(name, func(b *testing.B) {
 			var n int64
 			var err, wantErr error
@@ -3528,22 +3760,31 @@ func BenchmarkHandlerCopyRequestBody(b *testing.B) {
 				ctx.Request.SetRequestURI("http://example.com/")
 				ctx.Request.SetBody(body)
 				handler(&ctx)
-				if n != int64(want) || !errors.Is(err, wantErr) || len(ctx.Response.Body()) != want {
-					b.Fatalf("copied (%d, %v) with %d response bytes, want (%d, %v)", n, err, len(ctx.Response.Body()), want, wantErr)
+				if n != int64(want) || !errors.Is(err, wantErr) || len(ctx.Response.Body()) != response {
+					b.Fatalf("copied (%d, %v) with %d response bytes, want (%d, %v) with %d", n, err, len(ctx.Response.Body()), want, wantErr, response)
 				}
 			}
 		})
 	}
-	run("response writer", len(body), func(w http.ResponseWriter, body io.Reader) (int64, error) {
+	run("response writer", len(body), len(body), func(w http.ResponseWriter, body io.Reader) (int64, error) {
 		return io.Copy(w, body)
 	})
-	run("wrapped response writer", len(body), func(w http.ResponseWriter, body io.Reader) (int64, error) {
+	run("wrapped response writer", len(body), len(body), func(w http.ResponseWriter, body io.Reader) (int64, error) {
 		return io.Copy(struct{ http.ResponseWriter }{w}, body)
 	})
-	run("buffered response writer", len(body), bufferedCopy(32<<10))
+	run("buffered response writer", len(body), len(body), bufferedCopy(32<<10))
 	for _, limit := range []int{512, 32<<10 + 1} {
-		run(fmt.Sprintf("stop after %d bytes", limit), limit, func(w http.ResponseWriter, body io.Reader) (int64, error) {
+		run(fmt.Sprintf("stop after %d bytes", limit), limit, limit, func(w http.ResponseWriter, body io.Reader) (int64, error) {
 			return copyUntilStopped(w, body, limit)
 		})
 	}
+	run("bytes.Buffer", len(body), 0, func(_ http.ResponseWriter, body io.Reader) (int64, error) {
+		return io.Copy(new(bytes.Buffer), body)
+	})
+	run("strings.Builder", len(body), 0, func(_ http.ResponseWriter, body io.Reader) (int64, error) {
+		return io.Copy(new(strings.Builder), body)
+	})
+	run("io.Discard", len(body), 0, func(_ http.ResponseWriter, body io.Reader) (int64, error) {
+		return io.Copy(io.Discard, body)
+	})
 }
