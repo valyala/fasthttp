@@ -470,6 +470,10 @@ func (c *Conn) inflate(ctx context.Context, p []byte) (int, error) {
 	}
 	for {
 		n, err := s.fr.Read(p)
+		// The decompressor flushes its output when the source fails; the read has failed all the same.
+		if s.err != nil {
+			return 0, c.fatal(ctx, s.err)
+		}
 		if n > 0 {
 			rd.inflated += n
 			if rd.inflated > c.cfg.maxMessageSize {
@@ -486,8 +490,6 @@ func (c *Conn) inflate(ctx context.Context, p []byte) (int, error) {
 			continue
 		case c.isClosed():
 			return 0, c.closedErr()
-		case s.err != nil:
-			return 0, c.fatal(ctx, s.err)
 		case err == io.EOF && s.more(): // A final block inside the message.
 			s.reset()
 		case err == io.EOF:

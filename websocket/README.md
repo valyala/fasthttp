@@ -75,6 +75,9 @@ return c.Close(ctx, websocket.StatusNormalClosure, "")
 - **Write-only connections.** `CloseRead` reads in the background, so that
   pings are answered and the peer's Close frame is seen. `Ping` checks that
   the peer still answers.
+- **Control frames.** Pings are answered and pongs matched to `Ping` for you;
+  `OnPingReceived` and `OnPongReceived` in the options see each of them
+  while the connection is read.
 - **Origin.** A request with an `Origin` header is accepted only when its host
   and port equal the request's `Host`, unless `AcceptOptions.CheckOrigin`
   decides.
