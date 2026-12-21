@@ -1616,11 +1616,11 @@ func (h *RequestHeader) HasAcceptEncoding(acceptEncoding string) bool {
 // See https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.3 for details.
 func (h *RequestHeader) HasAcceptEncodingBytes(acceptEncoding []byte) bool {
 	// The field may be sent on several lines, which together form one list.
-	// Compare the field name case-insensitively because the header may not
-	// normalize names.
+	// Check exact canonical match first for the fast path, falling back to
+	// case-insensitive comparison when header names are not normalized.
 	found := false
 	for i := range h.h {
-		if !caseInsensitiveCompare(h.h[i].key, strAcceptEncoding) {
+		if !bytes.Equal(h.h[i].key, strAcceptEncoding) && !caseInsensitiveCompare(h.h[i].key, strAcceptEncoding) {
 			continue
 		}
 		if hasAcceptEncodingValue(h.h[i].value, acceptEncoding) {
@@ -1633,7 +1633,8 @@ func (h *RequestHeader) HasAcceptEncodingBytes(acceptEncoding []byte) bool {
 	}
 	for i := range h.trailerH {
 		kv := &h.trailerH[i]
-		if !kv.receivedTrailer && caseInsensitiveCompare(kv.key, strAcceptEncoding) &&
+		if !kv.receivedTrailer &&
+			(bytes.Equal(kv.key, strAcceptEncoding) || caseInsensitiveCompare(kv.key, strAcceptEncoding)) &&
 			hasAcceptEncodingValue(kv.value, acceptEncoding) {
 			return true
 		}
