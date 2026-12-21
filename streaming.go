@@ -147,7 +147,7 @@ func (rs *requestStream) read(p []byte) (int, error) {
 // truncated reports whether a fixed-length body ended before Content-Length
 // bytes of it were read.
 func (rs *requestStream) truncated() bool {
-	return rs.eof && rs.totalBytesRead < rs.contentLength
+	return rs.eof && rs.contentLength >= 0 && rs.totalBytesRead < rs.contentLength
 }
 
 // bodyOverflows reports whether more than limit bytes of a known-length body
