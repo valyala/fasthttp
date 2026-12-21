@@ -7452,6 +7452,94 @@ func TestResponseHeaderDateReturningFromTrailerIsTheLastAdded(t *testing.T) {
 			}
 		})
 	}
+	t.Run("replacement list borrowed from a returning trailer", func(t *testing.T) {
+		t.Parallel()
+
+		const last = "Wed, 04 Jan 2006 15:04:05 GMT"
+		var h ResponseHeader
+		h.DisableNormalizing()
+		h.noDefaultDate = true
+		h.Set("X", "X, Date")
+		h.Set("DATE", "Mon, 02 Jan 2006 15:04:05 GMT")
+		if err := h.AddTrailer("date, Date, X-Names"); err != nil {
+			t.Fatal(err)
+		}
+		h.Add("date", "Tue, 03 Jan 2006 15:04:05 GMT")
+		h.Add("Date", last)
+		h.Add("X-Names", "X, Yyyy")
+		// Moving X can reuse the storage holding the second name.
+		if err := h.SetTrailerBytes(h.PeekTrailer("X-Names")); err != nil {
+			t.Fatal(err)
+		}
+		if got := dates(&h); len(got) != 1 || got[0] != "Date: "+last {
+			t.Fatalf("got %q, want the last Date alone", got)
+		}
+		if got := string(h.Peek(HeaderTrailer)); got != "X, Yyyy" {
+			t.Fatalf("Trailer = %q, want X, Yyyy", got)
+		}
+		if got := string(h.TrailerHeader()); got != "X: X, Date\r\n\r\n" {
+			t.Fatalf("trailer section = %q, want only X", got)
+		}
+	})
+	t.Run("a later Date stays announced alongside a bad name", func(t *testing.T) {
+		t.Parallel()
+
+		var h ResponseHeader
+		h.DisableNormalizing()
+		h.noDefaultDate = true
+		if err := h.AddTrailer("Date, date"); err != nil {
+			t.Fatal(err)
+		}
+		h.Add("Date", "first")
+		h.Add("Date", "returns")
+		h.Add("date", "stays")
+		if err := h.SetTrailer("date, Host"); !errors.Is(err, ErrBadTrailer) {
+			t.Fatalf("SetTrailer returned %v, want ErrBadTrailer", err)
+		}
+		if got := dates(&h); len(got) != 1 || got[0] != "Date: returns" {
+			t.Fatalf("Date fields = %q, want the last value under the withdrawn name", got)
+		}
+		if got := string(h.PeekTrailer("date")); got != "stays" {
+			t.Fatalf("date trailer = %q, want stays", got)
+		}
+	})
+	// The Date that returns takes the place of the one the header section
+	// has, between the fields around that, with its name and its value,
+	// however long that is and whether or not it has one at all.
+	for _, drop := range []string{"Del", "SetTrailer"} {
+		for name, last := range map[string]string{"a long": strings.Repeat("last", 64), "an empty": ""} {
+			t.Run(name+" value added last, withdrawn by "+drop, func(t *testing.T) {
+				t.Parallel()
+
+				var h ResponseHeader
+				h.DisableNormalizing()
+				h.noDefaultDate = true
+				h.Set("X-Before", "1")
+				h.Set("date", "upfront")
+				h.Set("X-After", "2")
+				if err := h.AddTrailer("Date"); err != nil {
+					t.Fatal(err)
+				}
+				h.Add("Date", "first")
+				h.Add("Date", last)
+				if drop == "Del" {
+					h.Del(HeaderTrailer)
+				} else if err := h.SetTrailer("X-Other"); err != nil {
+					t.Fatal(err)
+				}
+				want := "X-Before: 1\r\nDate: " + last + "\r\nX-After: 2\r\n"
+				if got := h.String(); !strings.Contains(got, want) || len(dates(&h)) != 1 {
+					t.Fatalf("the header is written as %q, want its one Date in %q", got, want)
+				}
+				// Reuse both removed fields. Neither can still own the live value.
+				h.Add("X-One", "a")
+				h.Add("X-Two", "b")
+				if got := h.PeekAll("Date"); len(got) != 1 || string(got[0]) != last {
+					t.Fatalf("PeekAll(Date) = %q, want the value that was added last: %q", got, last)
+				}
+			})
+		}
+	}
 	// A Date that is set again takes the place of the first one under its
 	// spelling, and is the last one set even so.
 	for _, drop := range []string{"Del", "SetTrailer", "Del with names normalized again", "SetTrailer with names normalized again"} {

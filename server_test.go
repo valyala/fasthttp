@@ -690,6 +690,10 @@ func TestRequestCtxNotModified(t *testing.T) {
 		// A 304 has no trailer section: a Date in the header section is
 		// its Date, whatever the handler set as a trailer.
 		"Set then AddTrailer of another spelling and Set",
+		// A header with a Date too many, as one read from another server
+		// can be: the 304 has one, the first, however the names are spelled.
+		"two read from a response",
+		"two of different spellings read from a response",
 	} {
 		for _, disableNormalizing := range []bool{false, true} {
 			if strings.Contains(setDate, "another spelling") && !disableNormalizing {
@@ -697,10 +701,28 @@ func TestRequestCtxNotModified(t *testing.T) {
 				continue
 			}
 			for _, noDefaultDate := range []bool{false, true} {
-				testRequestCtxNotModified(t, setDate, disableNormalizing, noDefaultDate)
+				t.Run(fmt.Sprintf("%s/disableNormalizing=%t/noDefaultDate=%t", setDate, disableNormalizing, noDefaultDate), func(t *testing.T) {
+					testRequestCtxNotModified(t, setDate, disableNormalizing, noDefaultDate)
+				})
 			}
 		}
 	}
+	t.Run("empty first Date with two more spellings", func(t *testing.T) {
+		var ctx RequestCtx
+		h := &ctx.Response.Header
+		h.DisableNormalizing()
+		const input = "HTTP/1.1 200 OK\r\ndAte: \r\nVary: Origin\r\nDate: second\r\nVary: Accept-Encoding\r\nDATE: third\r\n\r\n"
+		if err := h.Read(bufio.NewReader(strings.NewReader(input))); err != nil {
+			t.Fatal(err)
+		}
+		ctx.NotModified()
+		h.noDefaultDate = true
+		got := h.String()
+		if !strings.Contains(got, "\r\ndAte: \r\nVary: Origin\r\nVary: Accept-Encoding\r\n") ||
+			strings.Count(strings.ToLower(got), "\r\ndate:") != 1 {
+			t.Fatalf("expected the first Date and both Vary fields, got %q", got)
+		}
+	})
 }
 
 func testRequestCtxNotModified(t *testing.T, setDate string, disableNormalizing, noDefaultDate bool) {
@@ -711,6 +733,15 @@ func testRequestCtxNotModified(t *testing.T, setDate string, disableNormalizing,
 	s := &Server{
 		Handler: func(ctx *RequestCtx) {
 			h := &ctx.Response.Header
+			if second, ok := map[string]string{
+				"two read from a response":                        "date",
+				"two of different spellings read from a response": "DATE",
+			}[setDate]; ok {
+				read := "HTTP/1.1 200 OK\r\ndate: " + date + "\r\n" + second + ": Wed, 30 Nov 2033 15:00:00 GMT\r\nContent-Length: 5\r\n\r\n"
+				if err := h.Read(bufio.NewReader(strings.NewReader(read))); err != nil {
+					t.Errorf("%s: %v", when, err)
+				}
+			}
 			h.Set("x-custom", "foo")
 			h.Set("cache-control", "max-age=60")
 			h.Set("content-location", "/foo.en")

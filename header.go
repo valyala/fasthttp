@@ -738,12 +738,14 @@ func appendTokenOrQuotedString(dst, v []byte) []byte {
 // 5. response control data (e.g., see Section 7.1 of [RFC7231]),
 // 6. determining how to process the payload (e.g., Content-Encoding, Content-Type, Content-Range, and Trailer)
 //
-// A response is written with one Date. One that was set as a trailer is
-// written after the body only where the header has none, which takes
-// NoDefaultDate, and of several the one that was set last is. It returns to
-// the header when its name is no longer announced, by a new list or by
-// Del(HeaderTrailer), and replaces the header's Date. If several return, the
-// one that was set last is kept.
+// A response is written with one of the Dates that were set on its header.
+// One that was set as a trailer is written after the body only with
+// Server.NoDefaultDate and no Date in the header section, and of several
+// only the one that was set last. When its name is no longer announced, by a
+// new list or by Del(HeaderTrailer), it returns to the header section and
+// replaces the Dates there; if several return, the one that was set last is
+// kept. A header that was read with more than one Date field has them all,
+// and is written with them unless the default Date replaces them.
 //
 // With header name normalizing disabled, Date and date are different names,
 // and the order in which their values were set is not recorded. The Date that
@@ -791,11 +793,19 @@ func (h *ResponseHeader) SetTrailerBytes(trailer []byte) error {
 	// value returns over it.
 	h.upfrontServer()
 	var key [len(HeaderDate)]byte
-	var value [dateValueScratch]byte
-	date, dateValue, returns := h.returningDate(trailer, false, key[:0], value[:0])
+	date, returns := h.returningDate(trailer, false, key[:0])
+	if returns {
+		// The rewrite moves values while it reads the list, into the room
+		// of ones that have left their section. A list that is one of
+		// the header's values could change under it, and the Date that
+		// is back afterwards with it: it is read from bufV, which the
+		// rewrite leaves alone.
+		h.bufV = append(h.bufV[:0], trailer...)
+		trailer = h.bufV
+	}
 	err := h.setTrailerBytes(trailer, h.dedicatedServer())
 	if returns {
-		h.setDateField(date, dateValue)
+		h.setReturnedDate(date)
 	}
 	return err
 }
@@ -2365,17 +2375,54 @@ func (h *ResponseHeader) delTrailer() {
 	h.upfrontServer()
 	h.restoreTrailer(h.dedicatedServer())
 	var key [len(HeaderDate)]byte
-	var value [dateValueScratch]byte
-	date, dateValue, returns := h.returningDate(nil, true, key[:0], value[:0])
+	date, returns := h.returningDate(nil, true, key[:0])
 	h.unannounceTrailers()
 	if returns {
-		h.setDateField(date, dateValue)
+		h.setReturnedDate(date)
 	}
 }
 
-// dateValueScratch is room for the value of a Date that returns from the
-// trailer section: an HTTP date is 29 bytes.
-const dateValueScratch = 48
+// setReturnedDate keeps one Date field once the values of the trailer section
+// are back in the header section, see returningDate: the first field that
+// spells Date keeps its place, as setDateField has it, and is named as key
+// spells it, with the value of the last field under that name. That one is
+// the Date that returns: what comes back is put behind what the section
+// holds, in the order of the trailer section for a name. The value changes
+// fields, it isn't copied.
+func (h *ResponseHeader) setReturnedDate(key []byte) {
+	first, last := -1, -1
+	for i := range h.h {
+		if !caseInsensitiveCompare(h.h[i].key, strDate) {
+			continue
+		}
+		if first < 0 {
+			first = i
+		}
+		if bytes.Equal(h.h[i].key, key) {
+			last = i
+		}
+	}
+	if last < 0 {
+		return
+	}
+	kv := &h.h[first]
+	if first != last {
+		kv.key = append(kv.key[:0], key...)
+		kv.value, h.h[last].value = h.h[last].value, kv.value
+	}
+	kv.noValue = false
+	n := first + 1
+	for i := n; i < len(h.h); i++ {
+		if caseInsensitiveCompare(h.h[i].key, strDate) {
+			continue
+		}
+		if n != i {
+			h.h[n], h.h[i] = h.h[i], h.h[n]
+		}
+		n++
+	}
+	h.h = h.h[:n]
+}
 
 // returningDate finds the Date that returns from the trailer section to the
 // header section when trailer announcements are withdrawn: all of them, or
@@ -2387,13 +2434,14 @@ const dateValueScratch = 48
 // see setTrailerDateLast, with one exception: a value that was in the header
 // section and moves to the trailer section when its name is announced goes
 // behind the ones that are there. Whoever withdraws the announcements sets
-// the Date with setDateField once the values are back, whichever order they
+// the Date with setReturnedDate once the values are back, whichever order they
 // came back in.
 //
-// The field is appended to key and value, since the trailer section is
-// rewritten before it is set. returns is false if no Date comes back, which
-// is known without a look at the header section.
-func (h *ResponseHeader) returningDate(trailer []byte, all bool, key, value []byte) (date, dateValue []byte, returns bool) {
+// The field's name is appended to key, since the trailer section is rewritten
+// before the Date is set: its value is found where that puts it, see
+// setReturnedDate. returns is false if no Date comes back, which is known
+// without a look at the header section.
+func (h *ResponseHeader) returningDate(trailer []byte, all bool, key []byte) (date []byte, returns bool) {
 	// Nothing is looked at unless a name that spells Date is announced, and
 	// the values only if one of those goes. The list is read once, however
 	// many values the section holds.
@@ -2405,7 +2453,7 @@ func (h *ResponseHeader) returningDate(trailer []byte, all bool, key, value []by
 		}
 	}
 	if !announced {
-		return nil, nil, false
+		return nil, false
 	}
 	var kept dateSpellings
 	if !all {
@@ -2419,7 +2467,7 @@ func (h *ResponseHeader) returningDate(trailer []byte, all bool, key, value []by
 		}
 	}
 	if !goes {
-		return nil, nil, false
+		return nil, false
 	}
 	for i := len(h.trailerH) - 1; i >= 0; i-- {
 		kv := &h.trailerH[i]
@@ -2430,9 +2478,9 @@ func (h *ResponseHeader) returningDate(trailer []byte, all bool, key, value []by
 			// Still announced: the value stays where it is.
 			continue
 		}
-		return append(key, kv.key...), append(value, kv.value...), true
+		return append(key, kv.key...), true
 	}
-	return nil, nil, false
+	return nil, false
 }
 
 // setSpecialHeader handles special headers and return true when a header is processed.

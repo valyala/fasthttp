@@ -1816,14 +1816,23 @@ func (ctx *RequestCtx) NotModified() {
 	// Closing the body stream may change the headers, so close it before they are picked.
 	resp.closeBodyStream(nil) //nolint:errcheck
 	h := &resp.Header
-	n := 0
+	n, date := 0, false
 	for i := range h.h {
-		if isNotModifiedHeader(h.h[i].key) {
-			if i != n {
-				h.h[n], h.h[i] = h.h[i], h.h[n]
-			}
-			n++
+		key := h.h[i].key
+		if !isNotModifiedHeader(key) {
+			continue
 		}
+		if caseInsensitiveCompare(key, strDate) {
+			// A header that was read with more than one keeps the first.
+			if date {
+				continue
+			}
+			date = true
+		}
+		if i != n {
+			h.h[n], h.h[i] = h.h[i], h.h[n]
+		}
+		n++
 	}
 	disableNormalizing := h.disableNormalizing
 	resp.Reset()

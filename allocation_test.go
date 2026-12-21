@@ -190,6 +190,39 @@ func TestAllocationFSTrimmedSlash(t *testing.T) {
 	}
 }
 
+// Once the header's buffers have grown, a Date that returns from the trailer
+// section to the header section allocates nothing, however long its value
+// is and whether or not another Date goes for it.
+func TestAllocationResponseHeaderDateReturnsFromTrailer(t *testing.T) {
+	for _, n := range []int{29, 49, 1024} {
+		value := string(bytes.Repeat([]byte("a"), n))
+		for _, dates := range []int{1, 2} {
+			var h ResponseHeader
+			set := func() {
+				h.AddTrailer(HeaderDate) //nolint:errcheck
+				if dates == 2 {
+					h.Set(HeaderDate, "Sun, 01 Jan 2006 15:04:05 GMT")
+					h.Add(HeaderDate, value)
+				} else {
+					h.Set(HeaderDate, value)
+				}
+			}
+			for name, f := range map[string]func(){
+				"Del":        func() { set(); h.Del(HeaderTrailer) },
+				"SetTrailer": func() { set(); h.SetTrailer("X-Checksum") }, //nolint:errcheck
+			} {
+				f()
+				if got := h.PeekAll(HeaderDate); len(got) != 1 || string(got[0]) != value {
+					t.Fatalf("%s of the Trailer header with %d Date values: the header has %q, want the %d bytes that were set last", name, dates, got, n)
+				}
+				if allocs := testing.AllocsPerRun(100, f); allocs != 0 {
+					t.Errorf("%s of the Trailer header with %d Date values, the last of %d bytes: expected 0 allocations, got %f", name, dates, n, allocs)
+				}
+			}
+		}
+	}
+}
+
 func TestAllocationHeaderTrailer(t *testing.T) {
 	var resp ResponseHeader
 	if err := resp.SetTrailer("Grpc-Status, Grpc-Message"); err != nil {

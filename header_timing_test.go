@@ -439,3 +439,41 @@ func BenchmarkResponseHeaderSetTrailerKeepsValues(b *testing.B) {
 		b.Fatalf("the header has %d values under the name, want the 1000 it had", got)
 	}
 }
+
+// A Date that is set while its name is announced as a trailer returns to the
+// header section when the announcement is withdrawn, which allocates nothing
+// once the header's buffers have grown: not for an HTTP date, and not for a
+// value longer than a buffer that would be set aside for one.
+func BenchmarkResponseHeaderDateReturnsFromTrailer(b *testing.B) {
+	for _, withdraw := range []string{"Del", "SetTrailer"} {
+		for _, value := range []string{"Mon, 02 Jan 2006 15:04:05 GMT", strings.Repeat("a", 49), strings.Repeat("a", 1024)} {
+			for _, dates := range []int{1, 2} {
+				b.Run(fmt.Sprintf("%s/%d bytes/%d dates", withdraw, len(value), dates), func(b *testing.B) {
+					var h ResponseHeader
+					b.ReportAllocs()
+					for b.Loop() {
+						if err := h.AddTrailer(HeaderDate); err != nil {
+							b.Fatal(err)
+						}
+						// Set, for a header that keeps every value that returns
+						// to start each round with one.
+						if dates == 2 {
+							h.Set(HeaderDate, "Sun, 01 Jan 2006 15:04:05 GMT")
+							h.Add(HeaderDate, value)
+						} else {
+							h.Set(HeaderDate, value)
+						}
+						if withdraw == "Del" {
+							h.Del(HeaderTrailer)
+						} else if err := h.SetTrailer("X-Checksum"); err != nil {
+							b.Fatal(err)
+						}
+					}
+					if got := h.PeekAll(HeaderDate); len(got) == 0 || string(got[len(got)-1]) != value {
+						b.Fatalf("the header has the Date values %q, want the one added last: %q", got, value)
+					}
+				})
+			}
+		}
+	}
+}
