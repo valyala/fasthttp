@@ -487,6 +487,11 @@ func (w *writer) WriteHeader(code int) {
 	if code < 200 && code != http.StatusSwitchingProtocols {
 		return
 	}
+	// As in net/http, the first Write commits the header with the implied
+	// status, so a later status is superfluous.
+	if w.committed {
+		return
+	}
 	if w.statusCode.CompareAndSwap(0, int64(code)) {
 		w.commit()
 	}

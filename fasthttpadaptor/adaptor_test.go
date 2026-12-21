@@ -1010,6 +1010,31 @@ func TestNewFastHTTPHandlerInterimStatusIsNotFinal(t *testing.T) {
 	}
 }
 
+func TestNewFastHTTPHandlerStatusAfterWriteIsIgnored(t *testing.T) {
+	t.Parallel()
+
+	// net/http sends the header with an implied 200 on the first Write and
+	// ignores a WriteHeader call after it.
+	nethttpH := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("partial"))
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+
+	fasthttpH := NewFastHTTPHandler(nethttpH)
+
+	var ctx fasthttp.RequestCtx
+	ctx.Request.SetRequestURI("/test")
+
+	fasthttpH(&ctx)
+
+	if ctx.Response.StatusCode() != fasthttp.StatusOK {
+		t.Fatalf("unexpected status code: %d. Expecting %d", ctx.Response.StatusCode(), fasthttp.StatusOK)
+	}
+	if string(ctx.Response.Body()) != "partial" {
+		t.Fatalf("unexpected body: %q. Expecting %q", ctx.Response.Body(), "partial")
+	}
+}
+
 // A client vanishing mid-stream must not race the request's teardown.
 func TestHandlerStreamClientDisconnect(t *testing.T) {
 	t.Parallel()
