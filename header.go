@@ -838,6 +838,25 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 			}
 		}
 	}
+	if kept < len(h.trailer) && len(h.trailerH) != 0 {
+		// The list is read once more for the names to add, after the
+		// values of the dropped names have left the trailer section. It
+		// may be one of them, as what PeekTrailer returns is: a value
+		// that moves into that section for a new name takes the room it
+		// has left. A value that returns to the header section takes the
+		// room of a field that is gone in the same way, which a Cookie
+		// field is once its cookies were read. So the list is read from
+		// a copy, on the stack if it fits and else in bufK, see
+		// addTrailersIndexed. In bufV it is safe as it is, and nothing
+		// here writes that buffer, which Header returns.
+		var buf [setterStackCopySize]byte
+		if len(trailer) <= len(buf) {
+			trailer = buf[:copy(buf[:], trailer)]
+		} else if len(h.bufV) == 0 || &trailer[0] != &h.bufV[0] {
+			h.bufK = append(h.bufK[:0], trailer...)
+			trailer = h.bufK
+		}
+	}
 	for _, name := range h.trailer[kept:] {
 		if d.value != nil && bytes.Equal(name, d.key) {
 			h.restoreTrailer(d)
@@ -1101,6 +1120,9 @@ func (h *header) addTrailersIndexed(trailer []byte, migrate bool, d dedicated, s
 			err = ErrBadTrailer
 			continue
 		}
+		// The list may be in bufK itself, where setTrailerBytes copies a
+		// long one: a name is no longer than the part of the list that
+		// was read to get it, so it is written ahead of what is left.
 		h.bufK = append(h.bufK[:0], key...)
 		normalizeHeaderKeyValidated(h.bufK, h.disableNormalizing)
 		if set.add(h, h.bufK) && migrate && !h.written {
@@ -4713,9 +4735,9 @@ func normalizeHeaderKey(b []byte, disableNormalizing bool) {
 	normalizeHeaderKeyValidated(b, disableNormalizing)
 }
 
-// setterStackCopySize is the longest argument that SetCanonical and
-// SetMultipartFormBoundaryBytes copy on the stack, and not into a buffer of
-// the header.
+// setterStackCopySize is the longest argument that SetCanonical,
+// SetMultipartFormBoundaryBytes and SetTrailerBytes copy on the stack, and
+// not into a buffer of the header.
 const setterStackCopySize = 64
 
 // sanitizeInvalidHeaderKey keeps delimiters in a name from changing where

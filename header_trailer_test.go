@@ -226,6 +226,58 @@ func BenchmarkHeaderPeekTrailer(b *testing.B) {
 	})
 }
 
+// Replacing the announced set: on a new header every time, for what a first
+// call allocates, and on one header whose names stay or change.
+func BenchmarkHeaderSetTrailer(b *testing.B) {
+	b.Run("fresh header", func(b *testing.B) {
+		list := []byte("Grpc-Status, Grpc-Message")
+		b.ReportAllocs()
+		for b.Loop() {
+			var h ResponseHeader
+			if err := h.AddTrailer("X-Old"); err != nil {
+				b.Fatal(err)
+			}
+			h.Set("X-Old", "v")
+			if err := h.SetTrailerBytes(list); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("the same names", func(b *testing.B) {
+		var h ResponseHeader
+		list := []byte("Grpc-Status, Grpc-Message")
+		if err := h.SetTrailerBytes(list); err != nil {
+			b.Fatal(err)
+		}
+		h.Set("Grpc-Status", "0")
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := h.SetTrailerBytes(list); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("replace and restore", func(b *testing.B) {
+		var h ResponseHeader
+		one, two := []byte("X-Checksum, X-Size"), []byte("X-Size, X-Signature")
+		if err := h.SetTrailerBytes(one); err != nil {
+			b.Fatal(err)
+		}
+		h.Set("X-Checksum", "abcdef0123456789")
+		h.Set("X-Size", "1048576")
+		h.Set("X-Signature", "0123456789abcdef0123456789abcdef")
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := h.SetTrailerBytes(two); err != nil {
+				b.Fatal(err)
+			}
+			if err := h.SetTrailerBytes(one); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
 // A received trailer is chosen by the sender of the body, so it must not
 // stand in for a header a proxy in front of the server deleted.
 func TestRequestTrailerDoesNotFillHeaderGetters(t *testing.T) {
