@@ -939,6 +939,149 @@ func TestRequestHeaderDisableSpecialHeaderCookieMethods(t *testing.T) {
 	}
 }
 
+// The Cookie header that kept fields make is built once for Peek, PeekAll
+// and All, and again when the header's cookies have changed: what they
+// return after a change is the Cookie header that is written then.
+func TestRequestHeaderPeekKeptCookieFieldsAfterChange(t *testing.T) {
+	t.Parallel()
+
+	// check fails unless h is written with the one Cookie header want, or
+	// with none when want is empty, and Peek, PeekAll and All return it.
+	check := func(t *testing.T, when string, h *RequestHeader, want string) {
+		t.Helper()
+		var written, all, yielded []string
+		for line := range strings.SplitSeq(h.String(), "\r\n") {
+			if value, ok := strings.CutPrefix(line, "Cookie: "); ok {
+				written = append(written, value)
+			}
+		}
+		if want != "" {
+			all = []string{want}
+		}
+		for key, value := range h.All() {
+			if string(key) == HeaderCookie {
+				yielded = append(yielded, string(value))
+			}
+		}
+		peek, peekAll := string(h.Peek(HeaderCookie)), fmt.Sprintf("%q", h.PeekAll(HeaderCookie))
+		if peek != want || peekAll != fmt.Sprintf("%q", all) || fmt.Sprintf("%q", yielded) != fmt.Sprintf("%q", all) ||
+			fmt.Sprintf("%q", written) != fmt.Sprintf("%q", all) {
+			t.Fatalf("%s: the header is written with the Cookie headers %q, Peek returns %q, PeekAll %s and All yields %q; want %q",
+				when, written, peek, peekAll, yielded, all)
+		}
+	}
+	// kept returns a header with a collected cookie and two kept fields, one
+	// of which isn't written as it is, read once.
+	kept := func(t *testing.T) *RequestHeader {
+		t.Helper()
+		h := &RequestHeader{}
+		h.SetCookie("id", "7")
+		h.DisableSpecialHeader()
+		h.Add(HeaderCookie, `sid="first"`)
+		h.Add(HeaderCookie, "theme=dark")
+		h.EnableSpecialHeader()
+		check(t, "kept", h, "sid=first; theme=dark; id=7")
+		return h
+	}
+
+	for _, tc := range []struct {
+		name   string
+		change func(h *RequestHeader)
+		want   string
+	}{
+		{"SetCookie of the first field's cookie", func(h *RequestHeader) { h.SetCookie("sid", "second") }, "sid=second; theme=dark; id=7"},
+		{"SetCookie of the second field's cookie", func(h *RequestHeader) { h.SetCookie("theme", "light") }, "sid=first; theme=light; id=7"},
+		{"SetCookie of the collected cookie", func(h *RequestHeader) { h.SetCookie("id", "8") }, "sid=first; theme=dark; id=8"},
+		{"SetCookieBytesKV of a new cookie", func(h *RequestHeader) { h.SetCookieBytesKV([]byte("new"), []byte("1")) }, "sid=first; theme=dark; id=7; new=1"},
+		{"SetCookieBytesK of a part of what was peeked", func(h *RequestHeader) { h.SetCookieBytesK(h.Peek(HeaderCookie)[:3], "third") }, "sid=third; theme=dark; id=7"},
+		{"DelCookie of a field's cookie", func(h *RequestHeader) { h.DelCookie("sid") }, "theme=dark; id=7"},
+		{"DelCookieBytes of the collected cookie", func(h *RequestHeader) { h.DelCookieBytes([]byte("id")) }, "sid=first; theme=dark"},
+		{"DelCookie of every cookie", func(h *RequestHeader) { h.DelCookie("sid"); h.DelCookie("theme"); h.DelCookie("id") }, ""},
+		{"Set of the Cookie header", func(h *RequestHeader) { h.Set(HeaderCookie, "x=1") }, "sid=first; theme=dark; id=7; x=1"},
+		{"Add to the Cookie header", func(h *RequestHeader) { h.AddBytesKV([]byte(HeaderCookie), []byte("y=2; z=3")) }, "sid=first; theme=dark; id=7; y=2; z=3"},
+		{"Del of the Cookie header", func(h *RequestHeader) { h.Del(HeaderCookie) }, ""},
+		{"DelAllCookies", func(h *RequestHeader) { h.DelAllCookies() }, ""},
+		{"a field added with special headers disabled", func(h *RequestHeader) {
+			h.DisableSpecialHeader()
+			h.Add(HeaderCookie, "late=1")
+			h.EnableSpecialHeader()
+		}, "sid=first; theme=dark; late=1; id=7"},
+		{"a field set with special headers disabled", func(h *RequestHeader) {
+			h.DisableSpecialHeader()
+			h.Set(HeaderCookie, "only=1")
+			h.EnableSpecialHeader()
+		}, "only=1; id=7"},
+		{"a field removed with special headers disabled", func(h *RequestHeader) {
+			h.DisableSpecialHeader()
+			h.SetCookie("theme", "light")
+			h.DelCookie("sid")
+			h.EnableSpecialHeader()
+		}, "theme=light; id=7"},
+		{"the Cookie header removed with special headers disabled", func(h *RequestHeader) {
+			h.DisableSpecialHeader()
+			h.Del(HeaderCookie)
+			h.EnableSpecialHeader()
+		}, ""},
+		{"a value longer than the one before, then a shorter one", func(h *RequestHeader) {
+			h.SetCookie("long", strings.Repeat("x", 100))
+			if got := string(h.Peek(HeaderCookie)); got != "sid=first; theme=dark; id=7; long="+strings.Repeat("x", 100) {
+				t.Errorf("Peek(Cookie) = %q with the long cookie", got)
+			}
+			h.DelCookie("long")
+			h.DelCookie("theme")
+		}, "sid=first; id=7"},
+		{"Reset and other fields", func(h *RequestHeader) {
+			h.Reset()
+			h.DisableSpecialHeader()
+			h.Add(HeaderCookie, "a=1;b=2")
+			h.EnableSpecialHeader()
+		}, "a=1; b=2"},
+		{"another request read", func(h *RequestHeader) {
+			const request = "GET / HTTP/1.1\r\nHost: example.com\r\nCookie: c=3; d=4\r\n\r\n"
+			if err := h.Read(bufio.NewReader(strings.NewReader(request))); err != nil {
+				t.Error(err)
+			}
+		}, "c=3; d=4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := kept(t)
+			tc.change(h)
+			check(t, "changed", h, tc.want)
+			// Read again, it is what it was.
+			check(t, "read again", h, tc.want)
+		})
+	}
+
+	// A copy has the Cookie header of what it was copied from, and its own
+	// from then on. Swapped headers have each other's.
+	t.Run("CopyTo and Swap", func(t *testing.T) {
+		t.Parallel()
+
+		src, dst := kept(t), kept(t)
+		src.SetCookie("src", "1")
+		dst.SetCookie("dst", "2")
+		check(t, "the source", src, "sid=first; theme=dark; id=7; src=1")
+		check(t, "the destination", dst, "sid=first; theme=dark; id=7; dst=2")
+		src.CopyTo(dst)
+		check(t, "the copy", dst, "sid=first; theme=dark; id=7; src=1")
+		dst.SetCookie("sid", "copied")
+		check(t, "the copy, changed", dst, "sid=copied; theme=dark; id=7; src=1")
+		check(t, "the source of the changed copy", src, "sid=first; theme=dark; id=7; src=1")
+		src.DelCookie("theme")
+		check(t, "the source, changed", src, "sid=first; id=7; src=1")
+		check(t, "the copy of the changed source", dst, "sid=copied; theme=dark; id=7; src=1")
+
+		src.Swap(dst)
+		check(t, "what was the copy", src, "sid=copied; theme=dark; id=7; src=1")
+		check(t, "what was the source", dst, "sid=first; id=7; src=1")
+		src.SetCookie("id", "8")
+		check(t, "what was the copy, changed", src, "sid=copied; theme=dark; id=8; src=1")
+		check(t, "what was the source, with the other changed", dst, "sid=first; id=7; src=1")
+	})
+}
+
 // Special headers can be switched on and off for a header that has cookies.
 // The switch moves none of them: what the header is written with in one mode
 // is what it is written with when it is back in that mode, and Peek reads the
@@ -1416,33 +1559,68 @@ func TestRequestHeaderDisableSpecialHeaderCookieSwitch(t *testing.T) {
 		})
 	}
 
-	// What Peek returns of a kept field stays what it was when the header
-	// is read and written afterwards: it isn't in a buffer those use.
-	t.Run("a field kept through a switch, peeked at and the header read", func(t *testing.T) {
-		t.Parallel()
+	// What Peek returns of kept fields stays what it was when the header is
+	// read and written afterwards, and so does what Header returned when the
+	// header is read: neither is in a buffer the other uses, be the Cookie
+	// header a field as it is or built of several.
+	for name, fields := range map[string][]string{
+		"a field":                {"sid=first; theme=dark"},
+		"a field that is quoted": {`sid="first"; theme=dark`},
+		"two fields":             {"sid=first", "theme=dark"},
+	} {
+		t.Run(name+" kept through a switch, peeked at and the header read", func(t *testing.T) {
+			t.Parallel()
 
-		var h RequestHeader
-		h.DisableSpecialHeader()
-		h.Add(HeaderCookie, "sid=first; theme=dark")
-		h.Set("X-Other", "1")
-		h.EnableSpecialHeader()
-		peeked := h.Peek(HeaderCookie)
-		all := h.PeekAll(HeaderCookie)
-		if len(all) != 1 {
-			t.Fatalf("PeekAll(Cookie) = %q, want the one Cookie header", all)
-		}
-		// The list is PeekAll's until the next Peek*, the value isn't.
-		value := all[0]
-		_ = h.Header()
-		_ = h.Len()
-		_ = h.Cookie("theme")
-		_ = h.Peek("X-Other")
-		_ = h.PeekKeys()
-		_ = h.String()
-		if string(peeked) != "sid=first; theme=dark" || string(value) != "sid=first; theme=dark" {
-			t.Fatalf("after the header was read, what Peek returned is %q and what PeekAll returned %q", peeked, value)
-		}
-	})
+			const want = "sid=first; theme=dark"
+			var h RequestHeader
+			h.DisableSpecialHeader()
+			for _, field := range fields {
+				h.Add(HeaderCookie, field)
+			}
+			h.Set("X-Other", "1")
+			h.EnableSpecialHeader()
+			peeked := h.Peek(HeaderCookie)
+			all := h.PeekAll(HeaderCookie)
+			if len(all) != 1 {
+				t.Fatalf("PeekAll(Cookie) = %q, want the one Cookie header", all)
+			}
+			// The list is PeekAll's until the next Peek*, the value isn't.
+			value := all[0]
+			_ = h.Header()
+			_ = h.Len()
+			_ = h.Cookie("theme")
+			_ = h.Peek("X-Other")
+			_ = h.PeekKeys()
+			_ = h.String()
+			for key, cookie := range h.All() {
+				if string(key) != HeaderCookie {
+					continue
+				}
+				// Read with the value that is yielded in hand.
+				_ = h.HasAcceptEncoding("br")
+				_ = h.Header()
+				if string(cookie) != want {
+					t.Fatalf("All yields the Cookie header %q once the header was read, want %q", cookie, want)
+				}
+			}
+			if string(peeked) != want || string(value) != want {
+				t.Fatalf("after the header was read, what Peek returned is %q and what PeekAll returned %q", peeked, value)
+			}
+
+			header := h.Header()
+			written := string(header)
+			_ = h.Len()
+			_ = h.PeekKeys()
+			_ = h.Peek(HeaderCookie)
+			_ = h.PeekAll(HeaderCookie)
+			for range h.All() {
+				// Read to the end.
+			}
+			if string(header) != written {
+				t.Fatalf("after the header was read, what Header returned is\n%q, it was\n%q", header, written)
+			}
+		})
+	}
 
 	// Special headers enabled, a header is written with one Cookie header,
 	// whether or not it has collected cookies next to the kept fields and
@@ -1524,6 +1702,19 @@ func TestRequestHeaderDisableSpecialHeaderCookieSwitch(t *testing.T) {
 		h.Set(HeaderCookie, "; ")
 		h.EnableSpecialHeader()
 		check(t, "switched on", &h, "")
+		if got := h.Peek(HeaderCookie); got != nil {
+			t.Fatalf("switched on: Peek(Cookie) = %#v, want nil for no header", got)
+		}
+		// A cookie without a name and a value is one all the same, and
+		// its Cookie header an empty one.
+		h.SetCookie("", "")
+		if got := h.PeekAll(HeaderCookie); len(got) != 1 || len(got[0]) != 0 || !strings.Contains(h.String(), "\r\nCookie: \r\n") {
+			t.Fatalf("with an empty cookie set: PeekAll(Cookie) = %q and the header %q, want one empty Cookie header", got, h.String())
+		}
+		h.DelCookie("")
+		if got := h.Peek(HeaderCookie); got != nil || len(h.PeekAll(HeaderCookie)) != 0 {
+			t.Fatalf("with the empty cookie removed: Peek(Cookie) = %#v and PeekAll(Cookie) = %q, want no header", got, h.PeekAll(HeaderCookie))
+		}
 		if got := h.Len(); got != 0 {
 			t.Fatalf("switched on: Len() = %d, want no header", got)
 		}
@@ -3119,9 +3310,11 @@ func TestHeaderSwapAllFields(t *testing.T) {
 			userAgentSet: true,
 		}
 		// What a header keeps about a Cookie field that special headers
-		// are enabled over is set by doing that.
-		h.h = []argsKV{{key: []byte(HeaderCookie), value: []byte("a=b")}}
+		// are enabled over is set by doing that, and the Cookie header it
+		// builds of a field that isn't written as it is by reading it.
+		h.h = []argsKV{{key: []byte(HeaderCookie), value: []byte(`a="b"`)}}
 		h.EnableSpecialHeader()
+		h.Peek(HeaderCookie)
 		h.disableSpecialHeader, h.cookiesCollected = true, true
 		return h
 	})

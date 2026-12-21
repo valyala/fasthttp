@@ -124,6 +124,11 @@ type RequestHeader struct {
 	cookieFieldsKept bool
 	// userAgentSet tells an empty User-Agent value from none.
 	userAgentSet bool
+
+	// keptCookies is the Cookie header that kept fields make, once one had
+	// to be built for Peek, PeekAll or All, see keptCookieHeader. It is
+	// behind a pointer for the size of the header: few have one.
+	keptCookies *cookieHeader
 }
 
 // SetContentRange sets 'Content-Range: bytes startPos-endPos/contentLength'
@@ -1849,6 +1854,7 @@ func (h *RequestHeader) resetSkipNormalize() {
 	h.cookies = h.cookies[:0]
 	h.cookiesCollected = false
 	h.cookieFieldsKept = false
+	h.dropKeptCookieHeader()
 	h.written = false
 
 	h.rawHeaders = h.rawHeaders[:0]
@@ -1936,6 +1942,7 @@ func (h *RequestHeader) Swap(other *RequestHeader) {
 	h.cookiesCollected, other.cookiesCollected = other.cookiesCollected, h.cookiesCollected
 	h.cookieFieldsKept, other.cookieFieldsKept = other.cookieFieldsKept, h.cookieFieldsKept
 	h.userAgentSet, other.userAgentSet = other.userAgentSet, h.userAgentSet
+	h.keptCookies, other.keptCookies = other.keptCookies, h.keptCookies
 }
 
 // All returns an iterator over key-value pairs in h.
@@ -2164,9 +2171,10 @@ func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 // the kept fields and the collected cookies behind them: the fields are
 // yielded in that header, as AppendBytes writes them, and not on their own.
 func (h *RequestHeader) allMergedCookieFields(yield func(key, value []byte) bool) {
-	h.bufV = h.appendCookies(h.bufV[:0])
+	// Not built in bufV, where Header has what it returned.
+	cookie := h.keptCookieHeader()
 	// Fields without a cookie make no Cookie header.
-	if (len(h.bufV) > 0 || len(h.cookies) > 0) && !yield(strCookie, h.bufV) {
+	if (len(cookie) > 0 || len(h.cookies) > 0) && !yield(strCookie, cookie) {
 		return
 	}
 	for i := range h.h {
@@ -2466,6 +2474,7 @@ func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
 			return true
 		case caseInsensitiveCompare(strCookie, key):
 			h.collectCookies()
+			h.dropKeptCookieHeader()
 			h.cookies = parseRequestCookies(h.cookies, value)
 			return true
 		}
@@ -2660,6 +2669,7 @@ func (h *ResponseHeader) SetCookie(cookie *Cookie) {
 // SetCookie sets 'key: value' cookies.
 func (h *RequestHeader) SetCookie(key, value string) {
 	h.collectCookies()
+	h.dropKeptCookieHeader()
 	// ';' separates cookies in a Cookie header, so strip it like Cookie does.
 	h.bufK = removeSemicolons(initHeaderValueString(h.bufK, key))
 	h.bufV = removeSemicolons(initHeaderValueString(h.bufV, value))
@@ -2760,6 +2770,7 @@ func (h *ResponseHeader) DelCookieBytes(key []byte) {
 // DelCookie removes cookie under the given key.
 func (h *RequestHeader) DelCookie(key string) {
 	h.collectCookies()
+	h.dropKeptCookieHeader()
 	if h.disableSpecialHeader || h.cookieFieldsKept {
 		// The key may be a part of the field it is removed from.
 		h.bufK = append(h.bufK[:0], key...)
@@ -3044,9 +3055,7 @@ func (h *RequestHeader) peek(key []byte) []byte {
 	case HeaderCookie:
 		if !h.disableSpecialHeader && (h.cookiesCollected || h.cookieFieldsKept || len(h.cookies) > 0) {
 			if h.cookieFieldsKept {
-				if field, ok := h.keptCookieField(); ok {
-					return field
-				}
+				return h.keptCookieHeader()
 			}
 			return h.appendCookies(nil)
 		}
@@ -3104,15 +3113,8 @@ func (h *RequestHeader) peekAll(key []byte) [][]byte {
 		}
 	case HeaderCookie:
 		if !h.disableSpecialHeader && (h.cookiesCollected || h.cookieFieldsKept || len(h.cookies) > 0) {
-			var field []byte
-			kept := false
-			if h.cookieFieldsKept {
-				field, kept = h.keptCookieField()
-			}
-			if kept {
-				h.mulHeader = append(h.mulHeader, field)
-			} else if cookie := h.appendCookies(nil); len(cookie) > 0 || len(h.cookies) > 0 {
-				// Fields without a cookie make no Cookie header.
+			// Fields without a cookie make no Cookie header.
+			if cookie := h.peek(key); len(cookie) > 0 || len(h.cookies) > 0 {
 				h.mulHeader = append(h.mulHeader, cookie)
 			}
 		} else {
@@ -4713,6 +4715,8 @@ func (h *RequestHeader) hasFieldCookie(name []byte) bool {
 // if there are any. Without one the header's cookies are the collected ones
 // alone, as they are in a header that was never switched.
 func (h *RequestHeader) keepCookieFields() {
+	// The fields may have changed while special headers were disabled.
+	h.dropKeptCookieHeader()
 	switch has := h.hasCookieField(); {
 	case !has && h.cookieFieldsKept:
 		h.cookiesCollected, h.cookieFieldsKept = true, false
@@ -4779,6 +4783,57 @@ func (h *RequestHeader) appendCookies(dst []byte) []byte {
 		dst = append(dst, ';', ' ')
 	}
 	return appendRequestCookieBytes(dst, h.cookies)
+}
+
+// cookieHeader holds the value of the Cookie header that special headers make
+// of kept fields and the collected cookies behind them. Peek, PeekAll and All
+// return that value, which has to be built unless one field is all of it, see
+// keptCookieField. It is built once and stays the header's own until the
+// cookies change: nothing else the header is asked for writes over it, as
+// would be the case in bufV, and no call builds it anew.
+type cookieHeader struct {
+	value []byte
+	// valid says that value is what the header's cookies make now. It is
+	// dropped where a cookie is set or removed, where the Cookie header is
+	// set or added to, and in keepCookieFields, which is where fields come
+	// to be kept and where they go: that covers what is done to them with
+	// special headers disabled, when the value isn't looked at. A field
+	// isn't collected while it is kept, so reading changes nothing.
+	valid bool
+	// initial is where a short value is built, in the one allocation.
+	initial [32]byte
+}
+
+// dropKeptCookieHeader has the Cookie header built again when it is asked
+// for, in the room it has.
+func (h *RequestHeader) dropKeptCookieHeader() {
+	if c := h.keptCookies; c != nil {
+		c.valid = false
+	}
+}
+
+// keptCookieHeader returns the value of the Cookie header of a header with
+// kept fields, as appendCookies writes it, and nil if they have no cookie
+// and none is collected. The value is a field's or the header's own, and
+// valid until the header's cookies change.
+func (h *RequestHeader) keptCookieHeader() []byte {
+	c := h.keptCookies
+	if c == nil {
+		if field, ok := h.keptCookieField(); ok {
+			return field
+		}
+		c = new(cookieHeader)
+		c.value = c.initial[:0]
+		h.keptCookies = c
+	}
+	if !c.valid {
+		c.value = h.appendCookies(c.value[:0])
+		c.valid = true
+	}
+	if len(c.value) == 0 {
+		return nil
+	}
+	return c.value
 }
 
 // keptCookieField returns the value of the one Cookie field that special

@@ -140,27 +140,83 @@ func TestAllocationsHeaderScanner(t *testing.T) {
 	}
 }
 
-// A Cookie field that special headers are enabled over is peeked at where it
-// is when it is the whole Cookie header as that is written.
+// Peek and PeekAll allocate nothing for the Cookie header of kept fields once
+// it is built, whether it is a field as it is, one that isn't written as it
+// is, or several fields and collected cookies in one value.
 func TestAllocationRequestHeaderPeekKeptCookieField(t *testing.T) {
-	var h RequestHeader
-	h.DisableSpecialHeader()
-	h.Add(HeaderCookie, "sid=first; theme=dark")
-	h.EnableSpecialHeader()
+	long := "long=" + string(bytes.Repeat([]byte("x"), 100))
+	for _, tc := range []struct {
+		name   string
+		fields []string
+		// set is a cookie set once special headers are enabled.
+		set string
+		// want is the Cookie header, empty for none.
+		want string
+	}{
+		{name: "a field as it is written", fields: []string{"sid=first; theme=dark"}, want: "sid=first; theme=dark"},
+		{name: "a quoted value", fields: []string{`sid="first"; theme=dark`}, want: "sid=first; theme=dark"},
+		{name: "no space between the cookies", fields: []string{"sid=first;theme=dark"}, want: "sid=first; theme=dark"},
+		{name: "two fields", fields: []string{"sid=first", "theme=dark"}, want: "sid=first; theme=dark"},
+		{name: "a field and a cookie that is set", fields: []string{`sid="first"; theme=dark`}, set: "extra", want: "sid=first; theme=dark; extra=ok"},
+		{name: "two fields and a long value", fields: []string{"sid=first", long}, want: "sid=first; " + long},
+		{name: "a field without a cookie", fields: []string{"; "}},
+	} {
+		var h RequestHeader
+		h.DisableSpecialHeader()
+		for _, field := range tc.fields {
+			h.Add(HeaderCookie, field)
+		}
+		h.EnableSpecialHeader()
+		if tc.set != "" {
+			h.SetCookie(tc.set, "ok")
+		}
 
-	var peeked []byte
-	if n := testing.AllocsPerRun(100, func() { peeked = h.Peek(HeaderCookie) }); n != 0 {
-		t.Fatalf("Peek(Cookie): expected 0 allocations, got %f", n)
-	}
-	if string(peeked) != "sid=first; theme=dark" {
-		t.Fatalf("Peek(Cookie) = %q", peeked)
-	}
-	var all [][]byte
-	if n := testing.AllocsPerRun(100, func() { all = h.PeekAll(HeaderCookie) }); n != 0 {
-		t.Fatalf("PeekAll(Cookie): expected 0 allocations, got %f", n)
-	}
-	if len(all) != 1 || string(all[0]) != "sid=first; theme=dark" {
-		t.Fatalf("PeekAll(Cookie) = %q", all)
+		var peeked []byte
+		if n := testing.AllocsPerRun(100, func() { peeked = h.Peek(HeaderCookie) }); n != 0 {
+			t.Errorf("%s: Peek(Cookie): expected 0 allocations, got %f", tc.name, n)
+		}
+		if string(peeked) != tc.want {
+			t.Errorf("%s: Peek(Cookie) = %q, want %q", tc.name, peeked, tc.want)
+		}
+		var all [][]byte
+		if n := testing.AllocsPerRun(100, func() { all = h.PeekAll(HeaderCookie) }); n != 0 {
+			t.Errorf("%s: PeekAll(Cookie): expected 0 allocations, got %f", tc.name, n)
+		}
+		if tc.want == "" && len(all) != 0 || tc.want != "" && (len(all) != 1 || string(all[0]) != tc.want) {
+			t.Errorf("%s: PeekAll(Cookie) = %q, want %q", tc.name, all, tc.want)
+		}
+
+		if tc.set != "" {
+			// Nor does building it again after a change, in the room it has.
+			value, next := "ok", "no"
+			if n := testing.AllocsPerRun(100, func() {
+				value, next = next, value
+				h.SetCookie(tc.set, value)
+				_ = h.Peek(HeaderCookie)
+				_ = h.PeekAll(HeaderCookie)
+				_ = h.Len()
+			}); n != 0 {
+				t.Errorf("%s: SetCookie, Peek(Cookie), PeekAll(Cookie) and Len: expected 0 allocations, got %f", tc.name, n)
+			}
+		}
+
+		// Nothing was moved for it: the fields are the ones that were
+		// added, whatever read the header's cookies in between.
+		_ = h.Cookie("sid")
+		_ = h.Len()
+		_ = h.Header()
+		h.DisableSpecialHeader()
+		all = h.PeekAll(HeaderCookie)
+		if len(all) != len(tc.fields) {
+			t.Errorf("%s: with special headers disabled again the header has the Cookie fields %q, want %q", tc.name, all, tc.fields)
+			continue
+		}
+		for i, field := range tc.fields {
+			if string(all[i]) != field {
+				t.Errorf("%s: with special headers disabled again the header has the Cookie fields %q, want %q", tc.name, all, tc.fields)
+				break
+			}
+		}
 	}
 }
 
