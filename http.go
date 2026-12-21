@@ -607,10 +607,15 @@ func (req *Request) bodyBytes() []byte {
 	if req.bodyStream != nil {
 		bodyBuf := req.bodyBuffer()
 		bodyBuf.Reset()
-		_, err := copyBodyStream(bodyBuf, req.bodyStream)
+		stream := req.bodyStream
+		_, err := copyBodyStream(bodyBuf, stream)
 		req.closeBodyStream() //nolint:errcheck
 		if err != nil {
-			bodyBuf.SetString(err.Error())
+			// Body and SwapBody cannot return an error. Keep the bytes
+			// received before a premature EOF on a fixed-length request.
+			if rs, ok := stream.(*requestStream); !ok || rs.releaseOnClose || !rs.truncated() {
+				bodyBuf.SetString(err.Error())
+			}
 		}
 	}
 	if req.body == nil {
@@ -1125,23 +1130,15 @@ func (resp *Response) SwapBody(body []byte) []byte {
 // It is forbidden to use the body passed to SwapBody after
 // the function returns.
 func (req *Request) SwapBody(body []byte) []byte {
+	req.resetPostArgs()
 	if req.bodyRaw != nil {
 		req.bufferBodyRaw(0)
 	}
-	bb := req.bodyBuffer()
-
 	if req.bodyStream != nil {
-		bb.Reset()
-		_, err := copyBodyStream(bb, req.bodyStream)
-		req.closeBodyStream() //nolint:errcheck
-		if err != nil {
-			bb.Reset()
-			bb.SetString(err.Error())
-		}
+		req.bodyBytes()
 	}
 
-	req.bodyRaw = nil
-
+	bb := req.bodyBuffer()
 	oldBody := bb.B
 	bb.B = body
 	return oldBody
@@ -1176,6 +1173,9 @@ func (req *Request) Body() []byte {
 //
 // It is safe re-using p after the function returns.
 func (req *Request) AppendBody(p []byte) {
+	if len(p) > 0 {
+		req.resetPostArgs()
+	}
 	req.RemoveMultipartFormFiles()
 	if req.bodyRaw != nil {
 		req.bufferBodyRaw(len(p))
@@ -1186,6 +1186,9 @@ func (req *Request) AppendBody(p []byte) {
 
 // AppendBodyString appends s to request body.
 func (req *Request) AppendBodyString(s string) {
+	if s != "" {
+		req.resetPostArgs()
+	}
 	req.RemoveMultipartFormFiles()
 	if req.bodyRaw != nil {
 		req.bufferBodyRaw(len(s))
@@ -1198,6 +1201,7 @@ func (req *Request) AppendBodyString(s string) {
 //
 // It is safe re-using body argument after the function returns.
 func (req *Request) SetBody(body []byte) {
+	req.resetPostArgs()
 	req.RemoveMultipartFormFiles()
 	req.closeBodyStream() //nolint:errcheck
 	req.bodyBuffer().Set(body)
@@ -1205,6 +1209,7 @@ func (req *Request) SetBody(body []byte) {
 
 // SetBodyString sets request body.
 func (req *Request) SetBodyString(body string) {
+	req.resetPostArgs()
 	req.RemoveMultipartFormFiles()
 	req.closeBodyStream() //nolint:errcheck
 	req.bodyBuffer().SetString(body)
@@ -1212,6 +1217,7 @@ func (req *Request) SetBodyString(body string) {
 
 // ResetBody resets request body.
 func (req *Request) ResetBody() {
+	req.resetPostArgs()
 	req.bodyRaw = nil
 	req.RemoveMultipartFormFiles()
 	req.closeBodyStream() //nolint:errcheck
@@ -1372,6 +1378,11 @@ func (req *Request) PostArgs() *Args {
 	return &req.postArgs
 }
 
+func (req *Request) resetPostArgs() {
+	req.postArgs.Reset()
+	req.parsedPostArgs = false
+}
+
 func (req *Request) parsePostArgs() {
 	if req.parsedPostArgs {
 		return
@@ -1512,12 +1523,6 @@ func (req *Request) MultipartFormWithLimit(maxBodySize int) (*multipart.Form, er
 			if _, drainErr := copyBodyStream(io.Discard, bodyStream); drainErr != nil {
 				err = drainErr
 			}
-		}
-		if rs, ok := req.bodyStream.(*requestStream); ok && err == nil && rs.truncated() {
-			// The peer stopped sending before Content-Length was reached. A
-			// request stream reports that as a plain io.EOF, which the drain
-			// above takes for the end of the body.
-			err = io.ErrUnexpectedEOF
 		}
 		if lr != nil && lr.N <= 0 {
 			err = ErrBodyTooLarge
@@ -1775,16 +1780,12 @@ func (req *Request) releaseBodyOverPoolLimit() {
 func (req *Request) resetFailedBody() {
 	req.releaseBodyOverPoolLimit()
 	req.ResetBody()
-	req.postArgs.Reset()
-	req.parsedPostArgs = false
 }
 
 func (req *Request) resetSkipHeader() {
 	req.ResetBody()
 	req.uri.Reset()
 	req.parsedURI = false
-	req.postArgs.Reset()
-	req.parsedPostArgs = false
 	req.isTLS = false
 }
 
@@ -1973,8 +1974,7 @@ func (req *Request) MayContinue() bool {
 // then ErrBodyTooLarge is returned.
 func (req *Request) ContinueReadBody(r *bufio.Reader, maxBodySize int, preParseMultipartForm ...bool) error {
 	// Args parsed from a body that wasn't read yet (e.g. by ExpectHandler) are stale.
-	req.postArgs.Reset()
-	req.parsedPostArgs = false
+	req.resetPostArgs()
 
 	var err error
 	contentLength := req.Header.ContentLength()
@@ -2025,6 +2025,7 @@ func (req *Request) ContinueReadBody(r *bufio.Reader, maxBodySize int, preParseM
 //
 // If reading the body fails, the body is reset and the header is kept.
 func (req *Request) ReadBody(r *bufio.Reader, contentLength, maxBodySize int) (err error) {
+	req.resetPostArgs()
 	bodyBuf := req.bodyBuffer()
 	bodyBuf.Reset()
 
@@ -2059,8 +2060,7 @@ func (req *Request) ReadBody(r *bufio.Reader, contentLength, maxBodySize int) (e
 // BodyStream, including multipart forms that would otherwise be pre-parsed.
 func (req *Request) ContinueReadBodyStream(r *bufio.Reader, maxBodySize int, preParseMultipartForm ...bool) error {
 	// Args parsed from a body that wasn't read yet (e.g. by ExpectHandler) are stale.
-	req.postArgs.Reset()
-	req.parsedPostArgs = false
+	req.resetPostArgs()
 
 	var err error
 	contentLength := req.Header.ContentLength()
@@ -3863,6 +3863,10 @@ func writeBufferedBodyChunked(w *bufio.Writer, body []byte) error {
 // the given limit.
 var ErrBodyTooLarge = errors.New("fasthttp: body size exceeds the given limit")
 
+var limitedReaderPool = sync.Pool{
+	New: func() any { return new(io.LimitedReader) },
+}
+
 func copyZeroAllocWithLimit(w io.Writer, r io.Reader, maxBodySize int) (int64, error) {
 	if maxBodySize <= 0 {
 		return copyZeroAlloc(w, r)
@@ -3876,18 +3880,16 @@ func copyZeroAllocWithLimit(w io.Writer, r io.Reader, maxBodySize int) (int64, e
 	if limit < math.MaxInt64 {
 		limit++
 	}
-	lr := &io.LimitedReader{
-		R: r,
-		N: limit,
-	}
+	lr := limitedReaderPool.Get().(*io.LimitedReader) //nolint:forcetypeassert
+	lr.R = r
+	lr.N = limit
 	n, err := copyZeroAlloc(w, lr)
-	if err != nil {
-		return n, err
+	if err == nil && lr.N <= 0 {
+		err = ErrBodyTooLarge
 	}
-	if lr.N <= 0 {
-		return n, ErrBodyTooLarge
-	}
-	return n, nil
+	lr.R = nil
+	limitedReaderPool.Put(lr)
+	return n, err
 }
 
 func readBody(r *bufio.Reader, contentLength, maxBodySize int, dst []byte) ([]byte, error) {

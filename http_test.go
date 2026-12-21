@@ -4510,6 +4510,70 @@ func TestRequestPostArgsSuccess(t *testing.T) {
 	testRequestPostArgsSuccess(t, &req, "POST / HTTP/1.1\r\nHost: aaa.com\r\nContent-Type: Application/X-WWW-Form-Urlencoded \t; charset=utf-8\r\nContent-Length: 7\r\n\r\nfoo=bar", 1, "foo=bar")
 }
 
+func TestRequestPostArgsAfterBodyChange(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		change func(*Request)
+		want   string
+	}{
+		{"SetBody", func(r *Request) { r.SetBody([]byte("color=blue")) }, "color=blue"},
+		{"SetBodyString", func(r *Request) { r.SetBodyString("color=blue") }, "color=blue"},
+		{"SetBodyRaw", func(r *Request) { r.SetBodyRaw([]byte("color=blue")) }, "color=blue"},
+		{"SetBodyStream", func(r *Request) { r.SetBodyStream(strings.NewReader("color=blue"), 10) }, "color=blue"},
+		{"SwapBody", func(r *Request) { r.SwapBody([]byte("color=blue")) }, "color=blue"},
+		{"AppendBody", func(r *Request) { r.AppendBody([]byte("&size=M")) }, "color=red&size=M"},
+		{"AppendBodyString", func(r *Request) { r.AppendBodyString("&size=M") }, "color=red&size=M"},
+		{"ResetBody", (*Request).ResetBody, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req Request
+			defer req.Reset()
+			req.Header.SetContentTypeBytes(strPostArgsContentType)
+			req.SetBodyString("color=red")
+			if got := req.PostArgs().String(); got != "color=red" {
+				t.Fatalf("initial post args = %q", got)
+			}
+
+			tc.change(&req)
+			if got := req.PostArgs().String(); got != tc.want {
+				t.Fatalf("post args = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRequestPostArgsAfterReadBody(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	defer req.Reset()
+	req.Header.SetContentTypeBytes(strPostArgsContentType)
+	req.PostArgs()
+
+	const body = "color=blue"
+	if err := req.ReadBody(bufio.NewReader(strings.NewReader(body)), len(body), 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := req.PostArgs().String(); got != body {
+		t.Fatalf("post args = %q, want %q", got, body)
+	}
+}
+
+func TestRequestPostArgsAfterEmptyAppend(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	defer req.Reset()
+	req.PostArgs().Set("color", "red")
+	req.AppendBody(nil)
+	req.AppendBodyString("")
+	if got := req.PostArgs().String(); got != "color=red" {
+		t.Fatalf("empty append changed post args to %q", got)
+	}
+}
+
 func TestRequestPostArgsError(t *testing.T) {
 	t.Parallel()
 
@@ -6848,6 +6912,33 @@ func TestRequestBodyTruncatedStreamKeepsPartialBody(t *testing.T) {
 
 	if body := string(req.Body()); body != "1234" {
 		t.Fatalf("unexpected request body %q; want partial body %q", body, "1234")
+	}
+}
+
+func TestRequestBodyFromTruncatedResponseStream(t *testing.T) {
+	t.Parallel()
+
+	for _, method := range []string{"Body", "SwapBody"} {
+		t.Run(method, func(t *testing.T) {
+			var resp Response
+			resp.StreamBody = true
+			if err := resp.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n123"))); err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Reset()
+
+			var req Request
+			req.SetBodyStream(resp.BodyStream(), resp.Header.ContentLength())
+			var body []byte
+			if method == "Body" {
+				body = req.Body()
+			} else {
+				body = req.SwapBody(nil)
+			}
+			if string(body) != io.ErrUnexpectedEOF.Error() {
+				t.Fatalf("got %q, want %q", body, io.ErrUnexpectedEOF)
+			}
+		})
 	}
 }
 

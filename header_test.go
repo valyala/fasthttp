@@ -7640,3 +7640,90 @@ func TestResponseHeaderDateReturningFromTrailerIsTheLastAdded(t *testing.T) {
 		}
 	})
 }
+
+// Header and TrailerHeader return the header's own buffer. What is taken
+// from it can be passed straight to a setter: the setter reads its argument
+// before it uses that buffer for something else.
+func TestHeaderSetterWithArgumentFromHeader(t *testing.T) {
+	t.Parallel()
+
+	type setter interface {
+		Set(key, value string)
+		Header() []byte
+		Peek(key string) []byte
+		String() string
+		SetBytesK(key []byte, value string)
+		SetCanonical(key, value []byte)
+	}
+	for name, h := range map[string]func() setter{
+		"request":  func() setter { return &RequestHeader{} },
+		"response": func() setter { return &ResponseHeader{} },
+	} {
+		for _, method := range []string{"SetBytesK", "SetCanonical"} {
+			// SetCanonical copies a key on the stack or, past 64 bytes, in
+			// a buffer of the header.
+			for keyName, key := range map[string]string{
+				"short key": "X-Name",
+				"long key":  "X-Name-A" + strings.Repeat("a", 64),
+			} {
+				t.Run(name+"/"+method+"/"+keyName, func(t *testing.T) {
+					t.Parallel()
+
+					h := h()
+					h.Set(key, "first")
+					buf := h.Header()
+					at := bytes.Index(buf, []byte(key+": "))
+					if at < 0 {
+						t.Fatalf("no %s in the header %q", key, buf)
+					}
+					borrowed := buf[at : at+len(key)]
+					// As long as the buffer, so that it is written where
+					// the key is.
+					value := strings.Repeat("y", len(buf))
+					if method == "SetBytesK" {
+						h.SetBytesK(borrowed, value)
+					} else {
+						h.SetCanonical(borrowed, []byte(value))
+					}
+					if got := h.Peek(key); string(got) != value {
+						t.Fatalf("Peek(%s) = %q, want %q; the header is %q", key, got, value, h.String())
+					}
+				})
+			}
+		}
+	}
+
+	// SetMultipartFormBoundaryBytes copies a boundary on the stack or, past
+	// 64 bytes, in a buffer of the header. One that isn't a token is set
+	// in quotes. Each is taken from where the Content-Type is built.
+	for name, boundary := range map[string]string{
+		"short boundary":  "GET",
+		"quoted boundary": "b:b=b",
+		"boundary of 64":  strings.Repeat("b", 64),
+		"boundary of 65":  strings.Repeat("b", 65),
+		"long boundary":   strings.Repeat("b", 129),
+		"long, quoted":    strings.Repeat("b:", 40),
+		"a long method":   strings.Repeat("M", 200),
+	} {
+		t.Run("request/SetMultipartFormBoundaryBytes/"+name, func(t *testing.T) {
+			t.Parallel()
+
+			var h RequestHeader
+			if name == "a long method" {
+				// At the very start of the buffer.
+				h.SetMethod(boundary)
+			}
+			h.Set("X-Name", boundary)
+			buf := h.Header()
+			at := bytes.Index(buf, []byte(boundary))
+			// The Content-Type takes up the start of the buffer.
+			if at < 0 || at > len("multipart/form-data; boundary=") {
+				t.Fatalf("%s is at %d in the header %q", boundary, at, buf)
+			}
+			h.SetMultipartFormBoundaryBytes(buf[at : at+len(boundary)])
+			if got := h.MultipartFormBoundary(); string(got) != boundary {
+				t.Fatalf("MultipartFormBoundary() = %q, want %q", got, boundary)
+			}
+		})
+	}
+}

@@ -564,6 +564,16 @@ func (h *RequestHeader) SetMultipartFormBoundary(boundary string) {
 // where ... is substituted by the given boundary, in quotes if it holds
 // a character that a token can't, such as ':' or '='.
 func (h *RequestHeader) SetMultipartFormBoundaryBytes(boundary []byte) {
+	// The boundary may be a part of bufV, when it is taken from what Header
+	// returned, so it is copied before bufV is written: on the stack when it
+	// fits, and a header whose bufV has room allocates nothing for it.
+	var buf [setterStackCopySize]byte
+	if len(boundary) <= len(buf) {
+		boundary = buf[:copy(buf[:], boundary)]
+	} else {
+		h.bufK = append(h.bufK[:0], boundary...)
+		boundary = h.bufK
+	}
 	b := h.bufV[:0]
 	b = append(b, strMultipartFormData...)
 	b = append(b, ';', ' ')
@@ -2742,8 +2752,9 @@ func (h *ResponseHeader) Set(key, value string) {
 //
 // Use AddBytesK for setting multiple header values under the same key.
 func (h *ResponseHeader) SetBytesK(key []byte, value string) {
-	h.bufV = append(h.bufV[:0], value...)
-	h.SetBytesKV(key, h.bufV)
+	// The key is copied before the value is: it may be a part of what Header
+	// returned, which is the buffer the value goes into.
+	h.SetBytesKV(key, s2b(value))
 }
 
 // SetBytesV sets the given 'key: value' header.
@@ -2785,7 +2796,18 @@ func (h *ResponseHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked response body.
 func (h *ResponseHeader) SetCanonical(key, value []byte) {
-	h.setCanonical(sanitizeCanonicalHeaderKey(&h.bufK, key), value)
+	// The key is copied before the value is, like SetBytesK's: on the stack
+	// when it fits, so that a new header doesn't allocate bufK for it.
+	var buf [setterStackCopySize]byte
+	if len(key) <= len(buf) {
+		key = buf[:copy(buf[:], key)]
+	} else {
+		h.bufK = append(h.bufK[:0], key...)
+		key = h.bufK
+	}
+	// The copy is this call's own: it is sanitized in place.
+	normalizeHeaderKey(key, true)
+	h.setCanonical(key, value)
 }
 
 func (h *ResponseHeader) setCanonical(key, value []byte) {
@@ -3015,8 +3037,9 @@ func (h *RequestHeader) Set(key, value string) {
 //
 // Use AddBytesK for setting multiple header values under the same key.
 func (h *RequestHeader) SetBytesK(key []byte, value string) {
-	h.bufV = append(h.bufV[:0], value...)
-	h.SetBytesKV(key, h.bufV)
+	// The key is copied before the value is: it may be a part of what Header
+	// returned, which is the buffer the value goes into.
+	h.SetBytesKV(key, s2b(value))
 }
 
 // SetBytesV sets the given 'key: value' header.
@@ -3058,7 +3081,18 @@ func (h *RequestHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked request body.
 func (h *RequestHeader) SetCanonical(key, value []byte) {
-	h.setCanonical(sanitizeCanonicalHeaderKey(&h.bufK, key), value)
+	// The key is copied before the value is, like SetBytesK's: on the stack
+	// when it fits, so that a new header doesn't allocate bufK for it.
+	var buf [setterStackCopySize]byte
+	if len(key) <= len(buf) {
+		key = buf[:copy(buf[:], key)]
+	} else {
+		h.bufK = append(h.bufK[:0], key...)
+		key = h.bufK
+	}
+	// The copy is this call's own: it is sanitized in place.
+	normalizeHeaderKey(key, true)
+	h.setCanonical(key, value)
 }
 
 func (h *RequestHeader) setCanonical(key, value []byte) {
@@ -4974,23 +5008,10 @@ func normalizeHeaderKey(b []byte, disableNormalizing bool) {
 	normalizeHeaderKeyValidated(b, disableNormalizing)
 }
 
-// sanitizeCanonicalHeaderKey returns key, or a sanitized copy in *buf if key
-// holds bytes that could change where peers see the header name or line end.
-func sanitizeCanonicalHeaderKey(buf *[]byte, key []byte) []byte {
-	valid := true
-	for _, c := range key {
-		if !validHeaderFieldByte(c) {
-			valid = false
-			break
-		}
-	}
-	if valid {
-		return key
-	}
-	*buf = append((*buf)[:0], key...)
-	sanitizeInvalidHeaderKey(*buf)
-	return *buf
-}
+// setterStackCopySize is the longest argument that SetCanonical and
+// SetMultipartFormBoundaryBytes copy on the stack, and not into a buffer of
+// the header.
+const setterStackCopySize = 64
 
 // sanitizeInvalidHeaderKey keeps delimiters in a name from changing where
 // peers see the header name or line end. Only edge whitespace is structural.

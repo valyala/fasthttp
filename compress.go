@@ -234,12 +234,17 @@ func WriteGunzip(w io.Writer, p []byte) (int, error) {
 }
 
 func writeGunzip(w io.Writer, p []byte, maxBodySize int) (int, error) {
-	r := &byteSliceReader{b: p}
+	f := acquireFlateBuffer(nil, p)
+	defer f.release()
+	return gunzip(w, &f.src, maxBodySize)
+}
+
+func gunzip(w io.Writer, r io.Reader, maxBodySize int) (int, error) {
 	zr, err := acquireGzipReader(r)
 	if err != nil {
 		return 0, err
 	}
-	n, err := copyZeroAllocWithLimit(w, zr, maxBodySize)
+	n, err := copyFlate(w, zr, maxBodySize)
 	releaseGzipReader(zr)
 	nn := int(n)
 	if int64(nn) != n {
@@ -262,9 +267,10 @@ func AppendGunzipBytes(dst, src []byte) ([]byte, error) {
 //
 // If maxBodySize <= 0, then no limit is applied.
 func AppendGunzipBytesWithLimit(dst, src []byte, maxBodySize int) ([]byte, error) {
-	w := &byteSliceWriter{b: dst}
-	_, err := writeGunzip(w, src, maxBodySize)
-	return w.b, err
+	f := acquireFlateBuffer(dst, src)
+	defer f.release()
+	_, err := gunzip(&f.dst, &f.src, maxBodySize)
+	return f.dst.b, err
 }
 
 // AppendDeflateBytesLevel appends deflated src to dst using the given
@@ -438,12 +444,17 @@ func WriteInflate(w io.Writer, p []byte) (int, error) {
 }
 
 func writeInflate(w io.Writer, p []byte, maxBodySize int) (int, error) {
-	r := &byteSliceReader{b: p}
+	f := acquireFlateBuffer(nil, p)
+	defer f.release()
+	return inflate(w, &f.src, maxBodySize)
+}
+
+func inflate(w io.Writer, r io.Reader, maxBodySize int) (int, error) {
 	zr, err := acquireFlateReader(r)
 	if err != nil {
 		return 0, err
 	}
-	n, err := copyZeroAllocWithLimit(w, zr, maxBodySize)
+	n, err := copyFlate(w, zr, maxBodySize)
 	releaseFlateReader(zr)
 	nn := int(n)
 	if int64(nn) != n {
@@ -466,9 +477,60 @@ func AppendInflateBytes(dst, src []byte) ([]byte, error) {
 //
 // If maxBodySize <= 0, then no limit is applied.
 func AppendInflateBytesWithLimit(dst, src []byte, maxBodySize int) ([]byte, error) {
-	w := &byteSliceWriter{b: dst}
-	_, err := writeInflate(w, src, maxBodySize)
-	return w.b, err
+	f := acquireFlateBuffer(dst, src)
+	defer f.release()
+	_, err := inflate(&f.dst, &f.src, maxBodySize)
+	return f.dst.b, err
+}
+
+// Pool the input and output together. The flate decoder has a fast path
+// for *bytes.Reader inputs.
+type flateBuffer struct {
+	src bytes.Reader
+	dst byteSliceWriter
+}
+
+var flateBufferPool = sync.Pool{New: func() any { return new(flateBuffer) }}
+
+func acquireFlateBuffer(dst, src []byte) *flateBuffer {
+	f := flateBufferPool.Get().(*flateBuffer) //nolint:forcetypeassert
+	f.src.Reset(src)
+	f.dst.b = dst
+	return f
+}
+
+func (f *flateBuffer) release() {
+	*f = flateBuffer{}
+	flateBufferPool.Put(f)
+}
+
+// Match flate's largest output chunk to avoid growing dst in small steps.
+var flateScratchPool = sync.Pool{New: func() any { return make([]byte, 64*1024) }}
+
+// copyFlate reads directly into spare destination capacity on the append
+// path, avoiding the checksum and io.MultiWriter allocations in gzip.Reader.WriteTo.
+func copyFlate(w io.Writer, r io.Reader, maxBodySize int) (int64, error) {
+	dst, ok := w.(*byteSliceWriter)
+	if !ok || maxBodySize > 0 {
+		return copyZeroAllocWithLimit(w, r, maxBodySize)
+	}
+
+	start := len(dst.b)
+	var err error
+	for len(dst.b) < cap(dst.b) && err == nil {
+		var n int
+		n, err = r.Read(dst.b[len(dst.b):cap(dst.b)])
+		dst.b = dst.b[:len(dst.b)+n]
+	}
+	switch err {
+	case io.EOF:
+		err = nil
+	case nil:
+		buf := flateScratchPool.Get()
+		_, err = copyBuffer(dst, r, buf.([]byte)) //nolint:forcetypeassert
+		flateScratchPool.Put(buf)
+	}
+	return int64(len(dst.b) - start), err
 }
 
 type byteSliceWriter struct {
