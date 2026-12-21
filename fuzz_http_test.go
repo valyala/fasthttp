@@ -357,8 +357,7 @@ func FuzzBodyStream(f *testing.F) {
 					req.Reset()
 				}
 				if truncated {
-					// Only fixed-length request streams can return EOF after a partial body.
-					if (chunked || response || !streaming) && err == nil {
+					if err == nil {
 						t.Fatalf("accepted truncated body: chunked=%v response=%v streaming=%v", chunked, response, streaming)
 					}
 					continue

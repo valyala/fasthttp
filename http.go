@@ -607,10 +607,15 @@ func (req *Request) bodyBytes() []byte {
 	if req.bodyStream != nil {
 		bodyBuf := req.bodyBuffer()
 		bodyBuf.Reset()
-		_, err := copyBodyStream(bodyBuf, req.bodyStream)
+		stream := req.bodyStream
+		_, err := copyBodyStream(bodyBuf, stream)
 		req.closeBodyStream() //nolint:errcheck
 		if err != nil {
-			bodyBuf.SetString(err.Error())
+			// Body and SwapBody cannot return an error. Keep the bytes
+			// received before a premature EOF on a fixed-length request.
+			if rs, ok := stream.(*requestStream); !ok || rs.releaseOnClose || !rs.truncated() {
+				bodyBuf.SetString(err.Error())
+			}
 		}
 	}
 	if req.body == nil {
@@ -1128,20 +1133,11 @@ func (req *Request) SwapBody(body []byte) []byte {
 	if req.bodyRaw != nil {
 		req.bufferBodyRaw(0)
 	}
-	bb := req.bodyBuffer()
-
 	if req.bodyStream != nil {
-		bb.Reset()
-		_, err := copyBodyStream(bb, req.bodyStream)
-		req.closeBodyStream() //nolint:errcheck
-		if err != nil {
-			bb.Reset()
-			bb.SetString(err.Error())
-		}
+		req.bodyBytes()
 	}
 
-	req.bodyRaw = nil
-
+	bb := req.bodyBuffer()
 	oldBody := bb.B
 	bb.B = body
 	return oldBody
@@ -1512,12 +1508,6 @@ func (req *Request) MultipartFormWithLimit(maxBodySize int) (*multipart.Form, er
 			if _, drainErr := copyBodyStream(io.Discard, bodyStream); drainErr != nil {
 				err = drainErr
 			}
-		}
-		if rs, ok := req.bodyStream.(*requestStream); ok && err == nil && rs.truncated() {
-			// The peer stopped sending before Content-Length was reached. A
-			// request stream reports that as a plain io.EOF, which the drain
-			// above takes for the end of the body.
-			err = io.ErrUnexpectedEOF
 		}
 		if lr != nil && lr.N <= 0 {
 			err = ErrBodyTooLarge

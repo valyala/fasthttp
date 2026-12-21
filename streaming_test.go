@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -298,6 +299,8 @@ func TestRequestStreamStaysAtEOF(t *testing.T) {
 	rs := acquireRequestStream(bb, bufio.NewReader(pr), &h)
 	defer releaseRequestStream(rs)
 
+	// A chunked stream can overflow totalBytesRead after 2 GiB on 32-bit systems.
+	rs.totalBytesRead = math.MaxInt
 	got, err := io.ReadAll(rs)
 	if err != nil {
 		t.Fatalf("unexpected error reading body: %v", err)

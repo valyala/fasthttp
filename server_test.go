@@ -9399,6 +9399,36 @@ func TestIncompleteBodyReturnsUnexpectedEOF(t *testing.T) {
 	}
 }
 
+func TestServerFixedLengthRequestStream(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		body string
+		err  error
+	}{
+		{"123", io.ErrUnexpectedEOF},
+		{"12345", nil},
+	} {
+		rw := &readWriter{}
+		rw.r.WriteString("POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n" + tc.body)
+		var body []byte
+		var err error
+		s := Server{
+			StreamRequestBody:  true,
+			MaxRequestBodySize: 1, // Prefetch only the first byte.
+			Handler: func(ctx *RequestCtx) {
+				body, err = io.ReadAll(ctx.RequestBodyStream())
+			},
+		}
+		if serveErr := s.ServeConn(rw); serveErr != nil {
+			t.Fatal(serveErr)
+		}
+		if string(body) != tc.body || err != tc.err {
+			t.Fatalf("ReadAll returned %q, %v, want %q, %v", body, err, tc.body, tc.err)
+		}
+	}
+}
+
 func TestServerChunkedResponse(t *testing.T) {
 	t.Parallel()
 
