@@ -2600,6 +2600,42 @@ func TestPipelineClientTimeoutMultipartForm(t *testing.T) {
 	}
 }
 
+func TestPipelineClientDeadlineMethodsPreservePostArgs(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, r.Body)
+	}))
+	defer server.Close()
+
+	for _, method := range []string{"DoTimeout", "DoDeadline"} {
+		t.Run(method, func(t *testing.T) {
+			client := PipelineClient{Addr: server.Listener.Addr().String()}
+			var req Request
+			req.KeepBodyBuffer = true
+			req.SetBodyString("color=blue")
+			req.Reset()
+			req.Header.SetMethod(MethodPost)
+			req.SetRequestURI(server.URL)
+			req.PostArgs().Set("color", "red")
+
+			var resp Response
+			var err error
+			if method == "DoTimeout" {
+				err = client.DoTimeout(&req, &resp, time.Second)
+			} else {
+				err = client.DoDeadline(&req, &resp, time.Now().Add(time.Second))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := string(resp.Body()); got != "color=red" {
+				t.Fatalf("server received %q, want color=red", got)
+			}
+		})
+	}
+}
+
 func TestPipelineClientDeadlineMethodsPreserveStreamBody(t *testing.T) {
 	t.Parallel()
 

@@ -1463,8 +1463,6 @@ func doRequestFollowRedirects(
 			}
 			req.Header.dropRedirectBodyHeaders()
 			req.ResetBody()
-			req.postArgs.Reset()
-			req.parsedPostArgs = false
 			// The body is gone for the rest of the chain, so later
 			// body-preserving redirects have nothing left to replay.
 			hasBodyStream = false
@@ -3158,7 +3156,7 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 				rs.clonePrefetchedBytes()
 			}
 		} else {
-			w.reqCopy.SetBody(req.bodyBytes())
+			w.reqCopy.bodyBuffer().Set(req.bodyBytes())
 		}
 	default:
 		swapRequestBody(req, &w.reqCopy)

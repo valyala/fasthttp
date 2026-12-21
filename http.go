@@ -1130,6 +1130,7 @@ func (resp *Response) SwapBody(body []byte) []byte {
 // It is forbidden to use the body passed to SwapBody after
 // the function returns.
 func (req *Request) SwapBody(body []byte) []byte {
+	req.resetPostArgs()
 	if req.bodyRaw != nil {
 		req.bufferBodyRaw(0)
 	}
@@ -1172,6 +1173,9 @@ func (req *Request) Body() []byte {
 //
 // It is safe re-using p after the function returns.
 func (req *Request) AppendBody(p []byte) {
+	if len(p) > 0 {
+		req.resetPostArgs()
+	}
 	req.RemoveMultipartFormFiles()
 	if req.bodyRaw != nil {
 		req.bufferBodyRaw(len(p))
@@ -1182,6 +1186,9 @@ func (req *Request) AppendBody(p []byte) {
 
 // AppendBodyString appends s to request body.
 func (req *Request) AppendBodyString(s string) {
+	if s != "" {
+		req.resetPostArgs()
+	}
 	req.RemoveMultipartFormFiles()
 	if req.bodyRaw != nil {
 		req.bufferBodyRaw(len(s))
@@ -1194,6 +1201,7 @@ func (req *Request) AppendBodyString(s string) {
 //
 // It is safe re-using body argument after the function returns.
 func (req *Request) SetBody(body []byte) {
+	req.resetPostArgs()
 	req.RemoveMultipartFormFiles()
 	req.closeBodyStream() //nolint:errcheck
 	req.bodyBuffer().Set(body)
@@ -1201,6 +1209,7 @@ func (req *Request) SetBody(body []byte) {
 
 // SetBodyString sets request body.
 func (req *Request) SetBodyString(body string) {
+	req.resetPostArgs()
 	req.RemoveMultipartFormFiles()
 	req.closeBodyStream() //nolint:errcheck
 	req.bodyBuffer().SetString(body)
@@ -1208,6 +1217,7 @@ func (req *Request) SetBodyString(body string) {
 
 // ResetBody resets request body.
 func (req *Request) ResetBody() {
+	req.resetPostArgs()
 	req.bodyRaw = nil
 	req.RemoveMultipartFormFiles()
 	req.closeBodyStream() //nolint:errcheck
@@ -1366,6 +1376,11 @@ func (req *Request) parseURI() error {
 func (req *Request) PostArgs() *Args {
 	req.parsePostArgs()
 	return &req.postArgs
+}
+
+func (req *Request) resetPostArgs() {
+	req.postArgs.Reset()
+	req.parsedPostArgs = false
 }
 
 func (req *Request) parsePostArgs() {
@@ -1765,16 +1780,12 @@ func (req *Request) releaseBodyOverPoolLimit() {
 func (req *Request) resetFailedBody() {
 	req.releaseBodyOverPoolLimit()
 	req.ResetBody()
-	req.postArgs.Reset()
-	req.parsedPostArgs = false
 }
 
 func (req *Request) resetSkipHeader() {
 	req.ResetBody()
 	req.uri.Reset()
 	req.parsedURI = false
-	req.postArgs.Reset()
-	req.parsedPostArgs = false
 	req.isTLS = false
 }
 
@@ -1963,8 +1974,7 @@ func (req *Request) MayContinue() bool {
 // then ErrBodyTooLarge is returned.
 func (req *Request) ContinueReadBody(r *bufio.Reader, maxBodySize int, preParseMultipartForm ...bool) error {
 	// Args parsed from a body that wasn't read yet (e.g. by ExpectHandler) are stale.
-	req.postArgs.Reset()
-	req.parsedPostArgs = false
+	req.resetPostArgs()
 
 	var err error
 	contentLength := req.Header.ContentLength()
@@ -2015,6 +2025,7 @@ func (req *Request) ContinueReadBody(r *bufio.Reader, maxBodySize int, preParseM
 //
 // If reading the body fails, the body is reset and the header is kept.
 func (req *Request) ReadBody(r *bufio.Reader, contentLength, maxBodySize int) (err error) {
+	req.resetPostArgs()
 	bodyBuf := req.bodyBuffer()
 	bodyBuf.Reset()
 
@@ -2049,8 +2060,7 @@ func (req *Request) ReadBody(r *bufio.Reader, contentLength, maxBodySize int) (e
 // BodyStream, including multipart forms that would otherwise be pre-parsed.
 func (req *Request) ContinueReadBodyStream(r *bufio.Reader, maxBodySize int, preParseMultipartForm ...bool) error {
 	// Args parsed from a body that wasn't read yet (e.g. by ExpectHandler) are stale.
-	req.postArgs.Reset()
-	req.parsedPostArgs = false
+	req.resetPostArgs()
 
 	var err error
 	contentLength := req.Header.ContentLength()
