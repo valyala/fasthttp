@@ -985,8 +985,13 @@ func (ctx *RequestCtx) tlsConnection() (tlsConn, bool) {
 // tlsFailedAfterHello reports whether the TLS handshake failed once the client's
 // hello had set Version.
 func (ctx *RequestCtx) tlsFailedAfterHello() bool {
-	state := ctx.TLSConnectionState()
-	return state != nil && state.Version != 0 && !state.HandshakeComplete
+	tc, ok := ctx.tlsConnection()
+	if !ok {
+		return false
+	}
+	state := tc.ConnectionState()
+	failed := state.Version != 0 && !state.HandshakeComplete
+	return failed
 }
 
 // IsTLS returns true if the underlying connection is tls.Conn.
