@@ -172,8 +172,14 @@ func (u *URI) SetPasswordBytes(password []byte) {
 // QueryString returns URI query string,
 // i.e. baz=123 of http://aaa.com/foo/bar?baz=123#qwe .
 //
+// Changes made through QueryArgs are reflected, as they are in the
+// query string FullURI and RequestURI write.
+//
 // The returned bytes are valid until the next URI method call.
 func (u *URI) QueryString() []byte {
+	if u.parsedQueryArgs {
+		return u.queryArgs.QueryString()
+	}
 	return u.queryString
 }
 

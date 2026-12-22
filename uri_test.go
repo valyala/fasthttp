@@ -880,6 +880,42 @@ func TestURIWithQuerystringOverride(t *testing.T) {
 	}
 }
 
+func TestURIQueryStringReflectsQueryArgs(t *testing.T) {
+	t.Parallel()
+
+	var u URI
+	if err := u.Parse(nil, []byte("http://example.com/foo?x=1")); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(u.QueryString()); got != "x=1" {
+		t.Fatalf("unexpected query string %q, want %q", got, "x=1")
+	}
+
+	// Changes made through QueryArgs are what FullURI and RequestURI
+	// write, so QueryString must report the same query string instead
+	// of the one the URI was parsed with.
+	u.QueryArgs().Set("x", "2")
+	u.QueryArgs().Add("y", "3")
+	if got := string(u.QueryString()); got != "x=2&y=3" {
+		t.Fatalf("unexpected query string after QueryArgs changes %q, want %q", got, "x=2&y=3")
+	}
+
+	u.QueryArgs().Del("x")
+	u.QueryArgs().Del("y")
+	if got := string(u.QueryString()); got != "" {
+		t.Fatalf("unexpected query string after clearing QueryArgs %q, want empty", got)
+	}
+	if got := string(u.FullURI()); got != "http://example.com/foo" {
+		t.Fatalf("unexpected full URI %q, want %q", got, "http://example.com/foo")
+	}
+
+	// SetQueryString replaces the args again.
+	u.SetQueryString("z=4")
+	if got := string(u.QueryString()); got != "z=4" {
+		t.Fatalf("unexpected query string after SetQueryString %q, want %q", got, "z=4")
+	}
+}
+
 func TestInvalidUrl(t *testing.T) {
 	url := `https://.çèéà@&~!&:=\\/\"'~<>|+-*()[]{}%$;,¥&&$22|||<>< 4ly8lzjmoNx233AXELDtyaFQiiUH-fd8c-CnXUJVYnGIs4Uwr-bptom5GCnWtsGMQxeM2ZhoKE973eKgs2Sjh6RePnyaLpCi6SiNSLevcMoraARrp88L-SgtKqd-XHAtSI8hiPRiXPQmDIA4BGhSgoc0nfn1PoYuGKKmDcZ04tANRc3iz4aF4-A1UrO8bLHTH7MEJvzx.someqa.fr/A/?&QS_BEGIN<&8{b'Ob=p*f> QS_END`
 
