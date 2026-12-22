@@ -478,6 +478,11 @@ func (code invalidStatusCode) Error() string {
 }
 
 func (w *writer) WriteHeader(code int) {
+	// As in net/http, the first Write commits the header with the implied
+	// status, so a later status is ignored, even an invalid one.
+	if w.committed {
+		return
+	}
 	// Allow the same codes as net/http.
 	if code < 100 || code > 999 {
 		panic(invalidStatusCode(code))
@@ -485,11 +490,6 @@ func (w *writer) WriteHeader(code int) {
 	// As in net/http, a 1xx other than 101 is interim and doesn't set the
 	// final status. It isn't sent, which RFC 9110 section 15.2 allows.
 	if code < 200 && code != http.StatusSwitchingProtocols {
-		return
-	}
-	// As in net/http, the first Write commits the header with the implied
-	// status, so a later status is superfluous.
-	if w.committed {
 		return
 	}
 	if w.statusCode.CompareAndSwap(0, int64(code)) {
