@@ -4069,3 +4069,46 @@ func TestFSCompressedFileSuffixesCollisionDropsExtraKeys(t *testing.T) {
 		t.Fatalf("document.txt missing from the directory index:\n%s", ctx.Response.Body())
 	}
 }
+
+func TestFSFilesystemRootDirectory(t *testing.T) {
+	// This test can't run parallel as it changes the working directory.
+	t.Chdir(t.TempDir())
+	const name = "only-in-cwd.txt"
+	if err := os.WriteFile(name, []byte(name), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// "/", or a drive root such as `C:\` on Windows.
+	root := filepath.VolumeName(cwd) + string(filepath.Separator)
+
+	// The index name exists in the working directory only, so the root gets a
+	// generated listing.
+	newHandler := func(fs *FS) RequestHandler {
+		fs.IndexNames = []string{name}
+		fs.GenerateIndexPages = true
+		fs.SkipCache = true
+		return fs.NewRequestHandler()
+	}
+
+	for desc, handler := range map[string]RequestHandler{
+		"root":       newHandler(&FS{Root: root}),
+		"empty root": newHandler(&FS{AllowEmptyRoot: true}),
+		"ServeFile":  func(ctx *RequestCtx) { ServeFile(ctx, root) },
+	} {
+		var ctx RequestCtx
+		var req Request
+		req.SetRequestURI("http://foobar.com/")
+		ctx.Init(&req, nil, TestLogger{t: t})
+		handler(&ctx)
+
+		if sc := ctx.Response.StatusCode(); sc != StatusOK {
+			t.Errorf("%s: unexpected status code %d", desc, sc)
+		}
+		if bytes.Contains(ctx.Response.Body(), []byte(name)) {
+			t.Errorf("%s: served the working directory instead of the root:\n%s", desc, ctx.Response.Body())
+		}
+	}
+}
