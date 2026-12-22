@@ -3051,8 +3051,10 @@ type pipelineWork struct {
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 //
-// A live request body stream owned by Server cannot be sent with this
-// method. The server may drain it after the handler returns.
+// This method rejects live request body streams owned by Server.
+// Don't wrap such a stream in another reader like io.LimitReader.
+// The client can't detect the wrapped stream and may still be reading
+// it after a timeout when the server starts draining it.
 //
 // The client may take ownership of the request body buffer unless Body
 // has returned it or KeepBodyBuffer is set. SetBodyRaw data must remain
@@ -3078,8 +3080,10 @@ func (c *PipelineClient) DoTimeout(req *Request, resp *Response, timeout time.Du
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 //
-// A live request body stream owned by Server cannot be sent with this
-// method. The server may drain it after the handler returns.
+// This method rejects live request body streams owned by Server.
+// Don't wrap such a stream in another reader like io.LimitReader.
+// The client can't detect the wrapped stream and may still be reading
+// it after a timeout when the server starts draining it.
 //
 // The client may take ownership of the request body buffer unless Body
 // has returned it or KeepBodyBuffer is set. SetBodyRaw data must remain
