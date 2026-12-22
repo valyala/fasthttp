@@ -3051,9 +3051,15 @@ type pipelineWork struct {
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 //
-// When KeepBodyBuffer is enabled on req or resp, body data may be copied
-// to preserve caller buffer ownership across timeouts, so enabling
-// KeepBodyBuffer is not necessarily faster for this method.
+// This method rejects live request body streams owned by Server.
+// Don't wrap such a stream in another reader like io.LimitReader.
+// The client can't detect the wrapped stream and may still be reading
+// it after a timeout when the server starts draining it.
+//
+// The client may take ownership of the request body buffer unless Body
+// has returned it or KeepBodyBuffer is set. SetBodyRaw data must remain
+// immutable even after a timeout. Response data may be copied when
+// KeepBodyBuffer is enabled on resp.
 func (c *PipelineClient) DoTimeout(req *Request, resp *Response, timeout time.Duration) error {
 	return c.DoDeadline(req, resp, time.Now().Add(timeout))
 }
@@ -3074,9 +3080,15 @@ func (c *PipelineClient) DoTimeout(req *Request, resp *Response, timeout time.Du
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 //
-// When KeepBodyBuffer is enabled on req or resp, body data may be copied
-// to preserve caller buffer ownership across timeouts, so enabling
-// KeepBodyBuffer is not necessarily faster for this method.
+// This method rejects live request body streams owned by Server.
+// Don't wrap such a stream in another reader like io.LimitReader.
+// The client can't detect the wrapped stream and may still be reading
+// it after a timeout when the server starts draining it.
+//
+// The client may take ownership of the request body buffer unless Body
+// has returned it or KeepBodyBuffer is set. SetBodyRaw data must remain
+// immutable even after a timeout. Response data may be copied when
+// KeepBodyBuffer is enabled on resp.
 func (c *PipelineClient) DoDeadline(req *Request, resp *Response, deadline time.Time) error {
 	return c.getConnClient().DoDeadline(req, resp, deadline)
 }
@@ -3104,6 +3116,10 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 	timeout := time.Until(deadline)
 	if timeout <= 0 {
 		return ErrTimeout
+	}
+	// The worker can outlive the handler that owns the incoming connection.
+	if rs, ok := req.bodyStream.(*requestStream); ok && rs.serverOwned {
+		return errPipelineServerStream
 	}
 	if err := c.ensureTLSConfig(); err != nil {
 		return err
@@ -3140,14 +3156,18 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 	// Make a copy of the request in order to avoid data races on timeouts
 	req.copyToSkipBody(&w.reqCopy)
 	switch {
-	case req.onlyMultipartForm() && req.bodyStream == nil && req.bodyRaw == nil:
+	case req.bodyRaw != nil:
+		// SetBodyRaw requires the caller to keep these bytes immutable.
+		w.reqCopy.bodyRaw = req.bodyRaw
+	case req.onlyMultipartForm() && req.bodyStream == nil:
 		// The caller owns the form's temporary files and can remove them after a timeout.
 		if err := WriteMultipartForm(w.reqCopy.bodyBuffer(), req.multipartForm, req.multipartFormBoundary); err != nil {
 			c.releasePipelineWork(w)
 			return err
 		}
 		w.reqCopy.Header.SetMultipartFormBoundary(req.multipartFormBoundary)
-	case req.KeepBodyBuffer && req.body != nil:
+	case req.body != nil && (req.bodyExposed || req.KeepBodyBuffer || req.serverStream != nil):
+		// The caller or the server may still use this buffer after a timeout.
 		if req.bodyStream != nil {
 			w.reqCopy.bodyStream = req.bodyStream
 			req.bodyStream = nil
@@ -3155,8 +3175,8 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 				rs.header = &w.reqCopy.Header
 				rs.clonePrefetchedBytes()
 			}
-		} else {
-			w.reqCopy.bodyBuffer().Set(req.bodyBytes())
+		} else if len(req.body.B) > 0 {
+			w.reqCopy.bodyBuffer().Set(req.body.B)
 		}
 	default:
 		swapRequestBody(req, &w.reqCopy)
@@ -3800,6 +3820,8 @@ func (c *pipelineConnClient) PendingRequests() int {
 }
 
 var errPipelineConnStopped = errors.New("pipeline connection has been stopped")
+
+var errPipelineServerStream = errors.New("cannot send a server-owned request body stream with a pipeline deadline")
 
 var DefaultTransport RoundTripper = &transport{}
 
