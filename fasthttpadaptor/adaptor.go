@@ -74,22 +74,9 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 //
 // A handler can keep running after Flush or Hijack while the server is done
 // with the RequestCtx and reuses it: a flushed response without a body, or
-// one whose client went away, isn't read to its end. So from Flush or Hijack
-// on the handler has what it reads of its request to itself. After Flush the
-// rest of the request body is a copy. After Hijack the body mustn't be read,
-// as http.Hijacker says, and reading it fails with http.ErrBodyReadAfterClose.
-// After Flush, Value answers for the user values the RequestCtx had at the
-// Flush:
-//
-//   - a []byte value is a copy, since it may be a part of the request, whose
-//     storage goes with the RequestCtx. Any other value is the one that was
-//     set: what it refers to is the application's to keep valid;
-//   - a value that implements io.Closer stays the RequestCtx's, which closes
-//     it when the request is over, or when its user values are reset before
-//     that. Value returns what the RequestCtx has under its key until the
-//     server is done with the response, and nil after that;
-//   - RequestCtxKey likewise returns the RequestCtx until the server is done
-//     with the response, and nil after that.
+// one whose client went away, isn't read to its end. So after Flush the rest
+// of the request body is a copy. After Hijack the body mustn't be read, as
+// http.Hijacker says, and reading it fails with http.ErrBodyReadAfterClose.
 //
 // So it is advisable using this function only for quick net/http -> fasthttp
 // switching. Then manually convert net/http handlers to fasthttp handlers
@@ -274,7 +261,6 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			// whose client is gone. What the handler still reads of the
 			// request is made its own first.
 			w.body.detach()
-			w.requestContext.snapshot(ctx)
 
 			// Signal the writer that streaming is ready so Flush() can return.
 			close(w.streamReady)
@@ -374,9 +360,6 @@ func (b *streamBody) Close() error {
 	defer b.mu.Unlock()
 	if !b.closed {
 		b.closed = true
-		// The server is done with the response, and the RequestCtx may be
-		// another request's from here on.
-		b.w.requestContext.release()
 		releaseWriter(b.w)
 	}
 	return b.err
@@ -414,9 +397,7 @@ const (
 // RequestCtxKey is a context key. It can be used in net/http handlers adapted
 // by NewFastHTTPHandler with Context.Value to access the *fasthttp.RequestCtx
 // the request is served on, until the request is hijacked. The server may
-// reuse the RequestCtx from then on, so Value returns nil instead. It may
-// also reuse it once it is done with a response the handler flushed, which
-// can be before the handler returns: Value returns nil from then on too.
+// reuse the RequestCtx from then on, so Value returns nil instead.
 var RequestCtxKey = &contextKey{"fasthttp-request-ctx"}
 
 // contextKey is a value for use with context.WithValue. It's used as
@@ -433,23 +414,6 @@ type handlerContext struct {
 
 	mu       sync.RWMutex
 	detached *fasthttp.RequestCtx
-	// flushed is set once the response is flushed, with the user values the
-	// RequestCtx had then in values.
-	flushed bool
-	values  []contextValue
-	// released is set once the server is done with the response: it may
-	// reuse the RequestCtx from then on, and has closed what the request
-	// owned, or is about to.
-	released bool
-}
-
-// contextValue is a user value as a flushed handler's context keeps it.
-type contextValue struct {
-	key, value any
-	// closer says that the value implements io.Closer: the RequestCtx owns
-	// it and closes it with the request, or when its user values are reset.
-	// Value reads it from the RequestCtx, and value isn't kept.
-	closer bool
 }
 
 func (c *handlerContext) Value(key any) any {
@@ -459,71 +423,10 @@ func (c *handlerContext) Value(key any) any {
 		return c.detached.Value(key)
 	}
 	if key == RequestCtxKey {
-		if c.released {
-			return nil
-		}
 		// The RequestCtx the writer was acquired with.
 		return c.Context
 	}
-	if !c.flushed {
-		return c.Context.Value(key)
-	}
-	// As the RequestCtx looks a key up: a []byte is the string of its bytes.
-	bytesKey, isBytes := key.([]byte)
-	for i := range c.values {
-		v := &c.values[i]
-		if isBytes {
-			if stored, ok := v.key.(string); !ok || stored != string(bytesKey) {
-				continue
-			}
-		} else if v.key != key {
-			continue
-		}
-		if !v.closer {
-			return v.value
-		}
-		if c.released {
-			return nil
-		}
-		// The RequestCtx is still the request's, and the value is its own:
-		// it is returned for as long as the RequestCtx has it. A middleware
-		// that resets the user values behind the handler has closed it.
-		return c.Context.Value(key)
-	}
-	return nil
-}
-
-// snapshot keeps the user values of ctx for a handler that flushed its
-// response. The server may reuse ctx before the handler returns, and a
-// lookup in it would then find the values of another request. A []byte may
-// be a part of the request, which goes with ctx, and is copied.
-func (c *handlerContext) snapshot(ctx *fasthttp.RequestCtx) {
-	n := 0
-	ctx.VisitUserValuesAll(func(any, any) { n++ })
-	var values []contextValue
-	if n != 0 {
-		values = make([]contextValue, 0, n)
-		ctx.VisitUserValuesAll(func(key, value any) {
-			_, closer := value.(io.Closer)
-			if closer {
-				value = nil
-			} else if b, ok := value.([]byte); ok {
-				value = bytes.Clone(b)
-			}
-			values = append(values, contextValue{key: key, value: value, closer: closer})
-		})
-	}
-	c.mu.Lock()
-	c.flushed, c.values = true, values
-	c.mu.Unlock()
-}
-
-// release records that the server is done with the response, and so with
-// the RequestCtx as this request's.
-func (c *handlerContext) release() {
-	c.mu.Lock()
-	c.released = true
-	c.mu.Unlock()
+	return c.Context.Value(key)
 }
 
 func (c *handlerContext) detach(ctx *fasthttp.RequestCtx) {
@@ -531,14 +434,7 @@ func (c *handlerContext) detach(ctx *fasthttp.RequestCtx) {
 	defer c.mu.Unlock()
 
 	values := new(fasthttp.RequestCtx)
-	ctx.VisitUserValuesAll(func(key, value any) {
-		// A []byte can be a part of the request, whose storage goes with
-		// the RequestCtx: the handler keeps a copy, as after Flush.
-		if b, ok := value.([]byte); ok {
-			value = bytes.Clone(b)
-		}
-		values.SetUserValue(key, value)
-	})
+	ctx.VisitUserValuesAll(values.SetUserValue)
 	// Remove from the original only after visiting it: removal reorders entries.
 	values.VisitUserValuesAll(func(key, value any) {
 		if _, ok := value.(io.Closer); ok {
