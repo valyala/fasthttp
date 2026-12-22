@@ -655,70 +655,83 @@ func decodeArgAppendAt(dst, src []byte, idx int) []byte {
 	return decodeArgAppendSlow(dst, src, idx)
 }
 
-// decodeArgAppendSlow requires 0 <= idx < len(src) with src[idx] being '%' or '+'.
+// decodeArgAppendSlow decodes src starting at idx (0 <= idx < len(src)),
+// reusing dst without growing it unless the decoded output exceeds cap(dst).
 func decodeArgAppendSlow(dst, src []byte, idx int) []byte {
+	if idx > 0 {
+		dst = append(dst, src[:idx]...)
+	}
 	n := uint(len(src))
-	origLen := uint(len(dst))
-	if uint(cap(dst))-origLen < n {
-		dst = slices.Grow(dst, int(n))
-	}
-	out := dst[origLen : origLen+n : origLen+n]
-	uidx := uint(idx)
-	if uidx > 0 {
-		copy(out, src[:uidx])
-	}
-	w := uidx
-	i := uidx
-
-	for i < n {
-		c := src[i]
-		if c == '%' {
-			if i+2 >= n {
-				w += uint(copy(out[w:], src[i:]))
-				return dst[:origLen+w]
+	i := uint(idx)
+	for {
+		out := dst[:cap(dst)]
+		w := uint(len(dst))
+		lim := uint(len(out))
+		for i < n && w < lim {
+			stop := n
+			if rem := lim - w; rem < n-i {
+				stop = i + rem
 			}
-			x2 := hex2intTable[src[i+2]]
-			x1 := hex2intTable[src[i+1]]
-			if x1|x2 >= 16 {
-				out[w] = '%'
-				w++
-				i++
-			} else {
-				out[w] = x1<<4 | x2
-				w++
-				i += 3
-			}
-			continue
-		}
-		// Copy a short literal run scalar first so closely spaced escapes
-		// (< 8 bytes apart) never pay word-loop setup overhead.
-		start := i
-		for i < n {
-			c = src[i]
-			if c == '%' {
-				break
-			}
-			if c == '+' {
-				c = ' '
-			}
-			out[w] = c
-			w++
-			i++
-			if i-start == 4 {
-				for i+8 <= n {
-					word := loadWord(src[i:])
-					if matchByteMask(word, '%') != 0 {
+			for i < stop {
+				c := src[i]
+				if c == '%' {
+					for {
+						if i+2 >= n {
+							return append(out[:w], src[i:]...)
+						}
+						x2 := hex2intTable[src[i+2]]
+						x1 := hex2intTable[src[i+1]]
+						if x1|x2 >= 16 {
+							out[w] = '%'
+							w++
+							i++
+						} else {
+							out[w] = x1<<4 | x2
+							w++
+							i += 3
+						}
+						if i >= stop || src[i] != '%' {
+							break
+						}
+					}
+					continue
+				}
+				// Copy a short literal run scalar first so closely spaced escapes
+				// (< 8 bytes apart) never pay word-loop setup overhead.
+				start := i
+				for i < stop {
+					c = src[i]
+					if c == '%' {
 						break
 					}
-					storeWord(out[w:], replacePlusWord(word))
-					w += 8
-					i += 8
+					if c == '+' {
+						c = ' '
+					}
+					out[w] = c
+					w++
+					i++
+					if i-start == 4 {
+						for i+8 <= stop {
+							word := loadWord(src[i:])
+							if matchByteMask(word, '%') != 0 {
+								break
+							}
+							storeWord(out[w:], replacePlusWord(word))
+							w += 8
+							i += 8
+						}
+						break
+					}
 				}
-				break
 			}
 		}
+		dst = out[:w]
+		if i >= n {
+			return dst
+		}
+		// At least ceil((n-i)/3) decoded bytes remain since every '%XX' yields 1 byte.
+		dst = slices.Grow(dst, int((n-i+2)/3))
 	}
-	return dst[:origLen+w]
 }
 
 // decodeArgAppendNoPlus is almost identical to decodeArgAppend, but it doesn't

@@ -696,11 +696,30 @@ func checkDecodeArgMatchesReference(t *testing.T, src []byte) {
 		t.Fatalf("decoder mutated input slice: got %q, want %q", in, src)
 	}
 
-	// Non-empty dst prefix: both pre-allocated (0 allocs) and tight-cap (forces slices.Grow).
+	// Exact-capacity dst: cap(dst) == len(want) < len(src) must reuse dst
+	// without allocating when the decoded output fits (e.g. %XX shrinkage).
+	exactBuf := make([]byte, 0, len(want))
+	gotExact := decodeArgAppend(exactBuf, in)
+	if !bytes.Equal(gotExact, want) {
+		t.Fatalf("decodeArgAppend(exactCap, %q) = %q, want %q", src, gotExact, want)
+	}
+	if len(want) > 0 && &gotExact[0] != &exactBuf[:1][0] {
+		t.Fatalf("decodeArgAppend(exactCap, %q) reallocated dst despite decoded len %d <= cap %d", src, len(want), cap(exactBuf))
+	}
+
+	// Non-empty dst prefix: pre-allocated, exact-decoded-cap, and tight-cap (forces slices.Grow).
 	prefix := []byte("/p:")
 	wantPref := append(append([]byte(nil), prefix...), want...)
 	if got := decodeArgAppend(append(make([]byte, 0, len(prefix)+len(in)+8), prefix...), in); !bytes.Equal(got, wantPref) {
 		t.Fatalf("decodeArgAppend(prefix, %q) = %q, want %q", src, got, wantPref)
+	}
+	exactPref := append(make([]byte, 0, len(wantPref)), prefix...)
+	gotExactPref := decodeArgAppend(exactPref, in)
+	if !bytes.Equal(gotExactPref, wantPref) {
+		t.Fatalf("decodeArgAppend(exactPref, %q) = %q, want %q", src, gotExactPref, wantPref)
+	}
+	if &gotExactPref[0] != &exactPref[0] {
+		t.Fatalf("decodeArgAppend(exactPref, %q) reallocated dst despite decoded len %d <= cap %d", src, len(wantPref), cap(exactPref))
 	}
 	tightPref := append([]byte(nil), prefix...)
 	tightPref = tightPref[:len(prefix):len(prefix)]
