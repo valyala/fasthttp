@@ -3,6 +3,7 @@ package fasthttpadaptor
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -1038,6 +1039,92 @@ func TestHandlerStreamClientDisconnect(t *testing.T) {
 		buf := make([]byte, 64)
 		_, _ = c.Read(buf)
 		_ = c.Close()
+	}
+}
+
+// closableValue is a user value that the RequestCtx owns.
+type closableValue struct{ closed atomic.Bool }
+
+func (v *closableValue) Close() error {
+	v.closed.Store(true)
+	return nil
+}
+
+// A handler can keep running after Flush or Hijack while the RequestCtx
+// serves another request. What its context returns then is this request's.
+func TestHandlerContextOutlivesRequestCtx(t *testing.T) {
+	t.Parallel()
+
+	for _, hijack := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hijack=%t", hijack), func(t *testing.T) {
+			t.Parallel()
+
+			conn, peer := net.Pipe()
+			defer conn.Close()
+			defer peer.Close()
+			var ctx fasthttp.RequestCtx
+			ctx.Init2(conn, nil, true)
+			ctx.Request.SetRequestURI("http://example.com/")
+			ctx.Request.SetBodyString("one")
+			resource := &closableValue{}
+			ctx.SetUserValue("body", ctx.PostBody())
+			ctx.SetUserValue("path", "/first")
+			ctx.SetUserValue("resource", resource)
+
+			contexts, done := make(chan context.Context, 1), make(chan struct{})
+			defer close(done)
+			NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if hijack {
+					if _, _, err := http.NewResponseController(w).Hijack(); err != nil {
+						t.Error(err)
+					}
+				} else {
+					w.(http.Flusher).Flush() //nolint:forcetypeassert
+				}
+				contexts <- r.Context()
+				<-done
+			})(&ctx)
+			c := <-contexts
+
+			check := func(when string, key, want any) {
+				t.Helper()
+				got := c.Value(key)
+				if b, ok := got.([]byte); ok {
+					got = string(b)
+				}
+				if got != want {
+					t.Errorf("%s: Value(%v) = %v, want %v", when, key, got, want)
+				}
+			}
+			if !hijack {
+				// While the response is sent the RequestCtx is the request's.
+				check("response being sent", RequestCtxKey, &ctx)
+				check("response being sent", "resource", resource)
+				// A middleware can close the values before it is over.
+				ctx.ResetUserValues()
+				if !resource.closed.Load() {
+					t.Error("the value wasn't closed")
+				}
+				check("user values reset", "resource", nil)
+				if err := ctx.Response.CloseBodyStream(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			ctx.Request.SetBodyString("two")
+			ctx.SetUserValue("path", "/second")
+			ctx.SetUserValue("resource", &closableValue{})
+			check("RequestCtx reused", "body", "one")
+			check("RequestCtx reused", []byte("body"), "one")
+			check("RequestCtx reused", "path", "/first")
+			check("RequestCtx reused", RequestCtxKey, nil)
+			if hijack {
+				// The value went to the handler with the connection.
+				check("RequestCtx reused", "resource", resource)
+			} else {
+				check("RequestCtx reused", "resource", nil)
+			}
+		})
 	}
 }
 
