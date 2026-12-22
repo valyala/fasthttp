@@ -2,6 +2,7 @@ package fasthttp
 
 import (
 	"errors"
+	"net"
 	"testing"
 	"time"
 )
@@ -174,4 +175,64 @@ func TestLBClientAddRemoveBeforeFirstRequest(t *testing.T) {
 			t.Fatalf("unexpected error: %v. Expecting %v", err, ErrNoAvailableClients)
 		}
 	})
+}
+
+// deadlineRecorder is a HostClient that records the deadline it is given.
+type deadlineRecorder struct {
+	HostClient
+
+	deadline time.Time
+}
+
+func (c *deadlineRecorder) DoDeadline(req *Request, resp *Response, deadline time.Time) error {
+	c.deadline = deadline
+	return c.HostClient.DoDeadline(req, resp, deadline)
+}
+
+func TestLBClientDoRequestTimeout(t *testing.T) {
+	t.Parallel()
+
+	errDial := errors.New("dial error")
+	for _, tc := range []struct {
+		name                          string
+		requestTimeout, timeout, want time.Duration
+	}{
+		{"longer request timeout", time.Hour, time.Minute, time.Hour},
+		{"shorter request timeout", time.Minute, time.Hour, time.Minute},
+		{"no request timeout", 0, time.Minute, time.Minute},
+		{"negative request timeout", -1, time.Minute, time.Minute},
+		{"no timeout", 0, 0, DefaultLBClientTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			c := &deadlineRecorder{HostClient: HostClient{
+				Addr: "foobar",
+				Dial: func(string) (net.Conn, error) { return nil, errDial },
+			}}
+			lbc := &LBClient{Clients: []BalancingClient{c}, Timeout: tc.timeout}
+
+			var req Request
+			var resp Response
+			req.SetRequestURI("http://foobar/")
+			req.SetTimeout(tc.requestTimeout)
+
+			// A timeout given to an earlier call must not stay on the request.
+			if err := lbc.DoTimeout(&req, &resp, 2*time.Hour); !errors.Is(err, errDial) {
+				t.Fatalf("unexpected error: %v. Expecting %v", err, errDial)
+			}
+			for range 2 {
+				start := time.Now()
+				if err := lbc.Do(&req, &resp); !errors.Is(err, errDial) {
+					t.Fatalf("unexpected error: %v. Expecting %v", err, errDial)
+				}
+				if c.deadline.Before(start.Add(tc.want)) || c.deadline.After(time.Now().Add(tc.want)) {
+					t.Fatalf("unexpected timeout %v. Expecting %v", c.deadline.Sub(start), tc.want)
+				}
+				if got := req.GetTimeOut(); got != tc.requestTimeout {
+					t.Fatalf("unexpected request timeout after the call: %v. Expecting %v", got, tc.requestTimeout)
+				}
+			}
+		})
+	}
 }
