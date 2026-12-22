@@ -124,6 +124,9 @@ type RequestHeader struct {
 	cookieFieldsKept bool
 	// userAgentSet tells an empty User-Agent value from none.
 	userAgentSet bool
+	// keptCookieCheck is what keptCookieField found out about the kept
+	// fields, until the header's cookies change.
+	keptCookieCheck keptCookieCheck
 
 	// keptCookies is the Cookie header that kept fields make, once one had
 	// to be built for Peek, PeekAll or All, see keptCookieHeader. It is
@@ -1942,6 +1945,7 @@ func (h *RequestHeader) Swap(other *RequestHeader) {
 	h.cookiesCollected, other.cookiesCollected = other.cookiesCollected, h.cookiesCollected
 	h.cookieFieldsKept, other.cookieFieldsKept = other.cookieFieldsKept, h.cookieFieldsKept
 	h.userAgentSet, other.userAgentSet = other.userAgentSet, h.userAgentSet
+	h.keptCookieCheck, other.keptCookieCheck = other.keptCookieCheck, h.keptCookieCheck
 	h.keptCookies, other.keptCookies = other.keptCookies, h.keptCookies
 }
 
@@ -4804,9 +4808,20 @@ type cookieHeader struct {
 	initial [32]byte
 }
 
-// dropKeptCookieHeader has the Cookie header built again when it is asked
-// for, in the room it has.
+// keptCookieCheck says whether one kept field is the Cookie header as it is
+// written.
+type keptCookieCheck uint8
+
+const (
+	keptCookieUnchecked keptCookieCheck = iota
+	keptCookieIsHeader
+	keptCookieIsNotHeader
+)
+
+// dropKeptCookieHeader has the kept fields checked again when the Cookie
+// header is asked for, and a value built again in the room it has.
 func (h *RequestHeader) dropKeptCookieHeader() {
+	h.keptCookieCheck = keptCookieUnchecked
 	if c := h.keptCookies; c != nil {
 		c.valid = false
 	}
@@ -4840,8 +4855,20 @@ func (h *RequestHeader) keptCookieHeader() []byte {
 // headers were enabled over when that value is the Cookie header as it is
 // written: there are no collected cookies and no other Cookie field, and
 // reading the field and writing it again would change nothing. Peek returns
-// it as it returns a field that isn't collected, and builds nothing.
+// it as it returns a field that isn't collected, and builds nothing. The
+// field is read once until the header's cookies change.
 func (h *RequestHeader) keptCookieField() ([]byte, bool) {
+	switch h.keptCookieCheck {
+	case keptCookieIsHeader:
+		for i := range h.h {
+			if caseInsensitiveCompare(h.h[i].key, strCookie) {
+				return h.h[i].value, true
+			}
+		}
+	case keptCookieIsNotHeader:
+		return nil, false
+	}
+	h.keptCookieCheck = keptCookieIsNotHeader
 	if !h.cookieFieldsKept || len(h.cookies) > 0 {
 		return nil, false
 	}
@@ -4857,6 +4884,7 @@ func (h *RequestHeader) keptCookieField() ([]byte, bool) {
 	if at < 0 || !requestCookiesAsWritten(h.h[at].value) {
 		return nil, false
 	}
+	h.keptCookieCheck = keptCookieIsHeader
 	return h.h[at].value, true
 }
 

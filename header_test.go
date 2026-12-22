@@ -1054,6 +1054,30 @@ func TestRequestHeaderPeekKeptCookieFieldsAfterChange(t *testing.T) {
 		})
 	}
 
+	// One field that is the Cookie header as it is written is checked once
+	// and returned where it is, until something is changed.
+	t.Run("one field as it is written", func(t *testing.T) {
+		t.Parallel()
+
+		h, other := &RequestHeader{}, &RequestHeader{}
+		h.DisableSpecialHeader()
+		h.Add(HeaderCookie, "sid=first")
+		h.EnableSpecialHeader()
+		check(t, "kept", h, "sid=first")
+		h.CopyTo(other)
+		h.SetCookie("sid", "again")
+		check(t, "with another value", h, "sid=again")
+		check(t, "the copy", other, "sid=first")
+		other.SetCookie("id", "7")
+		check(t, "the copy with another cookie", other, "sid=first; id=7")
+		other.DelCookie("sid")
+		check(t, "the copy without the field's cookie", other, "id=7")
+		h.DisableSpecialHeader()
+		h.Set(HeaderCookie, `sid="second";id=8`)
+		h.EnableSpecialHeader()
+		check(t, "with another field", h, "sid=second; id=8")
+	})
+
 	// A copy has the Cookie header of what it was copied from, and its own
 	// from then on. Swapped headers have each other's.
 	t.Run("CopyTo and Swap", func(t *testing.T) {

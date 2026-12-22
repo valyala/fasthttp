@@ -212,6 +212,23 @@ func BenchmarkRequestHeaderPeekBytesSpecialHeader(b *testing.B) {
 }
 
 // Result: 2.9 ns/op.
+// A Cookie field that special headers were enabled over is read once, and
+// not on every call, however long it is.
+func BenchmarkRequestHeaderPeekKeptCookieField(b *testing.B) {
+	for _, size := range []int{16, 2048} {
+		b.Run(fmt.Sprintf("%d byte value", size), func(b *testing.B) {
+			var h RequestHeader
+			h.DisableSpecialHeader()
+			h.Add(HeaderCookie, "sid="+strings.Repeat("a", size))
+			h.EnableSpecialHeader()
+			b.ReportAllocs()
+			for b.Loop() {
+				h.Peek(HeaderCookie)
+			}
+		})
+	}
+}
+
 func BenchmarkRequestHeaderPeekBytesNonSpecialHeader(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		var h RequestHeader
