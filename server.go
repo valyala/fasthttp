@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -297,6 +298,9 @@ type Server struct {
 	// the full request including body. The connection's read
 	// deadline is reset when the connection opens, or for
 	// keep-alive connections after the first byte has been read.
+	// A TLS handshake gets a ReadTimeout of its own before that.
+	// A new connection that sends nothing before the deadline is
+	// closed without a response.
 	//
 	// By default request read timeout is unlimited.
 	ReadTimeout time.Duration
@@ -976,6 +980,18 @@ func (ctx *RequestCtx) tlsConnection() (tlsConn, bool) {
 	}
 	tc, ok := conn.(tlsConn)
 	return tc, ok
+}
+
+// tlsFailedAfterHello reports whether the TLS handshake failed once the client's
+// hello had set Version.
+func (ctx *RequestCtx) tlsFailedAfterHello() bool {
+	tc, ok := ctx.tlsConnection()
+	if !ok {
+		return false
+	}
+	state := tc.ConnectionState()
+	failed := state.Version != 0 && !state.HandshakeComplete
+	return failed
 }
 
 // IsTLS returns true if the underlying connection is tls.Conn.
@@ -2995,12 +3011,10 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			if err == io.EOF {
 				err = nil
 			} else if nr, ok := err.(ErrNothingRead); ok {
-				if connRequestNum > 1 {
-					// This is not the first request and we haven't read a single byte
-					// of a new request yet. This means it's just a keep-alive connection
-					// closing down either because the remote closed it or because
-					// or a read timeout on our side. Either way just close the connection
-					// and don't return any error response.
+				if connRequestNum > 1 || (isConnReadError(c, nr.error) && !ctx.tlsFailedAfterHello()) {
+					// A keep-alive connection closing, or a new one that was never
+					// used: close it without an error response. A client that sent
+					// its TLS hello did use it, so that failed handshake is reported.
 					err = nil
 				} else {
 					err = nr.error
@@ -3948,6 +3962,24 @@ func (s *Server) writeFastError(w io.Writer, statusCode int, msg string) {
 		"\r\n"+
 		"%s",
 		len(msg), msg)
+}
+
+// isConnReadError reports whether err comes from reading c itself. A tls.Config
+// callback can fail with a read error too, but one with another connection's
+// address, or none.
+func isConnReadError(c net.Conn, err error) bool {
+	opErr, ok := errors.AsType[*net.OpError](err)
+	if !ok || opErr.Op != "read" || opErr.Addr == nil {
+		return false
+	}
+	// Pointer addresses such as *net.TCPAddr are always comparable.
+	// Skip Value.Comparable for them since it can allocate.
+	addr := reflect.ValueOf(opErr.Addr)
+	if addr.Kind() != reflect.Pointer && !addr.Comparable() {
+		return false
+	}
+	sameAddr := opErr.Addr == c.RemoteAddr()
+	return sameAddr
 }
 
 func defaultErrorHandler(ctx *RequestCtx, err error) {

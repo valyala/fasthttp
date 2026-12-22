@@ -7882,52 +7882,283 @@ func TestServerShutdownDeliversFirstRequestHeaderErrorResponse(t *testing.T) {
 	}
 }
 
-// The wait for a first request that never arrives ends in a 408 once
-// ReadTimeout expires; a request sent after that is not served.
-func TestServerFirstRequestAfterReadTimeout(t *testing.T) {
+// A new connection that sends nothing is closed without calling the
+// ErrorHandler. It needs real sockets, whose read errors have an address.
+func TestServerNewConnectionThatSendsNothing(t *testing.T) {
 	t.Parallel()
 
+	certData, keyData, err := GenerateTestCertificate("localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := tls.X509KeyPair(certData, keyData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsConfig := &tls.Config{Certificates: []tls.Certificate{cert}}
+
 	readTimeout := testTimeout(100 * time.Millisecond)
-	accepted := make(chan struct{})
-	s := &Server{
-		Handler:     func(ctx *RequestCtx) { ctx.SetBodyString("ok") },
-		ReadTimeout: readTimeout,
-		ConnState: func(_ net.Conn, st ConnState) {
-			if st == StateNew {
-				close(accepted)
-			}
+	tests := []struct {
+		name            string
+		send            string
+		tls             bool
+		clientHandshake bool
+		reset           bool
+		wantErr         bool
+	}{
+		{name: "plain"},
+		{name: "reset", reset: true},
+		{name: "tls without a hello", tls: true},
+		{name: "tls reset without a hello", tls: true, reset: true},
+		{name: "tls after the handshake", tls: true, clientHandshake: true},
+		{
+			name:    "plain request to tls",
+			tls:     true,
+			send:    "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			wantErr: true,
 		},
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	serveDone := make(chan struct{})
-	go func() { defer close(serveDone); _ = s.Serve(ln) }()
-	defer func() { _ = ln.Close(); <-serveDone }()
+	for _, tt := range tests {
+		for _, reduceMemoryUsage := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/reduceMemoryUsage=%v", tt.name, reduceMemoryUsage), func(t *testing.T) {
+				t.Parallel()
 
-	c, err := net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	// The server arms ReadTimeout once it has accepted the connection.
-	<-accepted
-	if err := c.SetReadDeadline(time.Now().Add(readTimeout + readTimeout/2)); err != nil {
-		t.Fatal(err)
-	}
-	br := bufio.NewReader(c)
-	var resp Response
-	if err := resp.Read(br); err != nil {
-		// Nothing answered the timeout, so the request arrives after it.
-		_ = c.SetReadDeadline(time.Time{})
-		_, _ = c.Write([]byte("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
-		if err := resp.Read(br); err != nil {
-			t.Fatalf("no response on the timed-out connection: %v", err)
+				var handlerErr error
+				s := &Server{
+					ReadTimeout:       readTimeout,
+					ReduceMemoryUsage: reduceMemoryUsage,
+					Handler: func(ctx *RequestCtx) {
+						t.Errorf("unexpected request %s %s", ctx.Method(), ctx.RequestURI())
+					},
+					ErrorHandler: func(ctx *RequestCtx, err error) {
+						handlerErr = err
+						defaultErrorHandler(ctx, err)
+					},
+				}
+
+				c, peer := newTCPConnPair(t)
+				var serverConn net.Conn = c
+				if tt.tls {
+					serverConn = tls.Server(c, tlsConfig)
+				}
+				start := time.Now()
+				served := make(chan error, 1)
+				go func() { served <- s.ServeConn(serverConn) }()
+
+				var client net.Conn = peer
+				if tt.clientHandshake {
+					tlsClient := tls.Client(peer, &tls.Config{InsecureSkipVerify: true})
+					if err := tlsClient.Handshake(); err != nil {
+						t.Fatal(err)
+					}
+					client = tlsClient
+				}
+				if tt.send != "" {
+					if _, err := peer.Write([]byte(tt.send)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tt.reset {
+					resetTCPConn(t, peer)
+				}
+				var serveErr error
+				select {
+				case serveErr = <-served:
+				case <-time.After(testTimeout(5 * time.Second)):
+					t.Fatal("the connection was not closed")
+				}
+
+				// With ReduceMemoryUsage no error from the first byte is reported.
+				if tt.wantErr && !reduceMemoryUsage {
+					if serveErr == nil || handlerErr == nil {
+						t.Fatalf("ServeConn returned %v and the ErrorHandler got %v. Expecting both to report the failed handshake", serveErr, handlerErr)
+					}
+					return
+				}
+				if handlerErr != nil {
+					t.Fatalf("the ErrorHandler got %v for a connection that sent nothing", handlerErr)
+				}
+				if serveErr != nil {
+					t.Fatalf("unexpected error from ServeConn: %v", serveErr)
+				}
+				if tt.reset || tt.wantErr {
+					return
+				}
+				if elapsed := time.Since(start); elapsed < readTimeout {
+					t.Fatalf("the connection was closed after %v, before the ReadTimeout of %v", elapsed, readTimeout)
+				}
+				got, err := io.ReadAll(client)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(got) != 0 {
+					t.Fatalf("unexpected response %q to a connection that sent nothing", got)
+				}
+			})
 		}
 	}
-	if resp.StatusCode() != StatusRequestTimeout {
-		t.Fatalf("status = %d, want %d", resp.StatusCode(), StatusRequestTimeout)
+}
+
+type sliceAddr []byte
+
+func (sliceAddr) Network() string  { return "test" }
+func (a sliceAddr) String() string { return string(a) }
+
+type firstReadErrorConn struct {
+	readWriter
+
+	err *net.OpError
+}
+
+func (c *firstReadErrorConn) Read([]byte) (int, error) { return 0, c.err }
+func (c *firstReadErrorConn) RemoteAddr() net.Addr     { return c.err.Addr }
+
+func TestServerFirstReadTimeoutWithUncomparableAddr(t *testing.T) {
+	t.Parallel()
+
+	addr := sliceAddr("peer")
+	tests := []struct {
+		name string
+		addr net.Addr
+	}{
+		{"slice", addr},
+		{"wrapped slice", struct{ net.Addr }{addr}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var handlerErr error
+			s := &Server{
+				ErrorHandler: func(ctx *RequestCtx, err error) {
+					handlerErr = err
+					defaultErrorHandler(ctx, err)
+				},
+			}
+			timeout := &net.OpError{Op: "read", Net: "test", Addr: tt.addr, Err: os.ErrDeadlineExceeded}
+			c := &firstReadErrorConn{err: timeout}
+			err := s.ServeConn(c)
+			if !errors.Is(err, timeout) {
+				t.Fatalf("ServeConn returned %v, want %v", err, timeout)
+			}
+			if !errors.Is(handlerErr, timeout) {
+				t.Fatalf("ErrorHandler got %v, want %v", handlerErr, timeout)
+			}
+			verifyResponse(t, bufio.NewReader(&c.w), StatusRequestTimeout, string(defaultContentType), "Request timeout")
+		})
+	}
+}
+
+func TestServerReportsCertificateLookupError(t *testing.T) {
+	t.Parallel()
+
+	// What a lookup gets when the connection to its certificate store is reset.
+	lookupConn, store := newTCPConnPair(t)
+	resetTCPConn(t, store)
+	_, errReset := lookupConn.Read(make([]byte, 1))
+	if _, ok := errors.AsType[*net.OpError](errReset); !ok {
+		t.Fatalf("unexpected error from a reset connection: %v", errReset)
+	}
+
+	errTimeout := fmt.Errorf("certificate lookup: %w", context.DeadlineExceeded)
+	errWrappedReset := fmt.Errorf("certificate lookup: %w", errReset)
+	errNoAddr := fmt.Errorf("certificate lookup: %w", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET})
+	tests := []struct {
+		err                error
+		name               string
+		getConfigForClient bool
+		hideTLS            bool // As netutil.LimitListener does.
+	}{
+		{name: "GetCertificate timeout", err: context.DeadlineExceeded},
+		{name: "GetCertificate wrapped timeout", err: errTimeout},
+		{name: "GetCertificate reset", err: errReset},
+		{name: "GetCertificate wrapped reset", err: errWrappedReset},
+		{name: "GetConfigForClient wrapped timeout", err: errTimeout, getConfigForClient: true},
+		{name: "GetConfigForClient reset", err: errReset, getConfigForClient: true},
+		{name: "GetConfigForClient wrapped reset", err: errWrappedReset, getConfigForClient: true},
+		{name: "GetConfigForClient reset without an address", err: errNoAddr, getConfigForClient: true},
+		{name: "hidden GetCertificate wrapped timeout", err: errTimeout, hideTLS: true},
+		{name: "hidden GetCertificate reset", err: errReset, hideTLS: true},
+		{name: "hidden GetCertificate wrapped reset", err: errWrappedReset, hideTLS: true},
+		{name: "hidden GetCertificate reset without an address", err: errNoAddr, hideTLS: true},
+		{name: "hidden GetConfigForClient wrapped reset", err: errWrappedReset, getConfigForClient: true, hideTLS: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var handlerErr error
+			s := &Server{
+				Handler: func(ctx *RequestCtx) {
+					t.Errorf("unexpected request %s %s", ctx.Method(), ctx.RequestURI())
+				},
+				ErrorHandler: func(_ *RequestCtx, err error) {
+					handlerErr = err
+				},
+			}
+
+			tlsConfig := &tls.Config{
+				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+					return nil, tt.err
+				},
+			}
+			if tt.getConfigForClient {
+				tlsConfig = &tls.Config{
+					GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+						return nil, tt.err
+					},
+				}
+			}
+			c, peer := newTCPConnPair(t)
+			var serverConn net.Conn = tls.Server(c, tlsConfig)
+			if tt.hideTLS {
+				serverConn = struct{ net.Conn }{serverConn}
+			}
+			served := make(chan error, 1)
+			go func() { served <- s.ServeConn(serverConn) }()
+
+			if err := tls.Client(peer, &tls.Config{InsecureSkipVerify: true}).Handshake(); err == nil {
+				t.Fatal("expecting the handshake to fail without a certificate")
+			}
+			if err := <-served; !errors.Is(err, tt.err) {
+				t.Fatalf("ServeConn returned %v. Expecting %v", err, tt.err)
+			}
+			if !errors.Is(handlerErr, tt.err) {
+				t.Fatalf("the ErrorHandler got %v. Expecting %v", handlerErr, tt.err)
+			}
+		})
+	}
+}
+
+// newTCPConnPair returns the two ends of a loopback connection.
+func newTCPConnPair(t *testing.T) (server, client *net.TCPConn) {
+	t.Helper()
+
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	client, err = net.DialTCP("tcp4", nil, ln.Addr().(*net.TCPAddr)) //nolint:forcetypeassert
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+	server, err = ln.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	return server, client
+}
+
+// resetTCPConn closes c with a reset instead of a FIN.
+func resetTCPConn(t *testing.T, c *net.TCPConn) {
+	t.Helper()
+
+	if err := c.SetLinger(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
