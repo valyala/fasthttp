@@ -444,6 +444,77 @@ func TestFasthttpProxyHTTPDialerDoesNotProxyLoopback(t *testing.T) {
 	}
 }
 
+func TestMayBeLoopback(t *testing.T) {
+	t.Parallel()
+
+	const proxy = "http://proxy.example.com:3128"
+	proxyFunc := (&httpproxy.Config{HTTPProxy: proxy, HTTPSProxy: proxy}).ProxyFunc()
+
+	tests := []struct {
+		addr   string
+		direct bool // httpproxy doesn't proxy addr
+		may    bool
+	}{
+		{addr: "localhost:80", direct: true, may: true},
+		{addr: "localhost", direct: true, may: true},
+		{addr: "[localhost]:80", direct: true, may: true},
+		{addr: "127.0.0.1:80", direct: true, may: true},
+		{addr: "127.0.0.1", direct: true, may: true},
+		{addr: "127.255.255.254:80", direct: true, may: true},
+		{addr: "[127.0.0.1]:80", direct: true, may: true},
+		{addr: "[::1]:80", direct: true, may: true},
+		{addr: "[::1]", direct: true, may: true},
+		{addr: "::1:80", direct: true, may: true},
+		{addr: "[0:0:0:0:0:0:0:1]:80", direct: true, may: true},
+		{addr: "[::1%lo0]:80", direct: true, may: true},
+		{addr: "[::ffff:127.0.0.1]:80", direct: true, may: true},
+		{addr: "[::FFFF:7f00:1]:80", direct: true, may: true},
+		// Mapped to localhost and 127.0.0.1 by IDNA.
+		{addr: "\uff2c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54:80", direct: true, may: true},
+		{addr: "127\u30020\u30020\u30021:80", direct: true, may: true},
+		{addr: "\uff11\uff12\uff17.0.0.1:80", direct: true, may: true},
+		// Stray brackets.
+		{addr: "example.com]:80", direct: true, may: true},
+		{addr: "[[::1]]:80", direct: true, may: true},
+		{addr: "[fe80::1%]]:80", direct: true, may: true},
+
+		// Left to httpproxy, which proxies them.
+		{addr: "127.example.com:80", may: true},
+		{addr: "127.1:80", may: true},
+		{addr: "b\u00fccher.example:80", may: true},
+		{addr: "example.com:80:80", may: true},
+
+		// httpproxy only matches localhost in lower case and without a dot.
+		{addr: "LOCALHOST:80"},
+		{addr: "localhost.:80"},
+		{addr: "localhost.example.com:80"},
+		{addr: "example.com:80"},
+		{addr: "example.com"},
+		{addr: "128.0.0.1:80"},
+		{addr: "0.0.0.0:80"},
+		{addr: "[::]:80"},
+		{addr: "[2001:db8::1]:443"},
+		{addr: "[fe80::1%lo0]:80"},
+		{addr: "[::ffff:192.0.2.1]:80"},
+		{addr: ":80"},
+		{addr: ""},
+	}
+	for _, tt := range tests {
+		for _, scheme := range []string{httpScheme, httpsScheme} {
+			u, err := proxyFunc(&url.URL{Scheme: scheme, Host: tt.addr})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if direct := u == nil; direct != tt.direct {
+				t.Errorf("%s addr %q: httpproxy dials directly: %t; want %t", scheme, tt.addr, direct, tt.direct)
+			}
+		}
+		if may := mayBeLoopback(tt.addr); may != tt.may {
+			t.Errorf("mayBeLoopback(%q) = %t; want %t", tt.addr, may, tt.may)
+		}
+	}
+}
+
 func TestHTTPProxyDialPreservesBufferedTunnelBytes(t *testing.T) {
 	t.Parallel()
 
