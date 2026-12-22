@@ -440,6 +440,24 @@ func delAllArgs(args []argsKV, key string) []argsKV {
 	return args
 }
 
+func delAllArgsCaseInsensitive(args []argsKV, key []byte) []argsKV {
+	for i := range args {
+		if !caseInsensitiveCompare(args[i].key, key) {
+			continue
+		}
+		write := i
+		for read := i + 1; read < len(args); read++ {
+			if !caseInsensitiveCompare(args[read].key, key) {
+				// Keep the removed entries' buffers available for reuse.
+				args[write], args[read] = args[read], args[write]
+				write++
+			}
+		}
+		return args[:write]
+	}
+	return args
+}
+
 func setArgBytes(h []argsKV, key, value []byte, noValue bool) []argsKV {
 	return setArg(h, b2s(key), b2s(value), noValue)
 }

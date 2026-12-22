@@ -1626,9 +1626,11 @@ func (h *RequestHeader) HasAcceptEncoding(acceptEncoding string) bool {
 // See https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.3 for details.
 func (h *RequestHeader) HasAcceptEncodingBytes(acceptEncoding []byte) bool {
 	// The field may be sent on several lines, which together form one list.
+	// Check exact canonical match first for the fast path, falling back to
+	// case-insensitive comparison when header names are not normalized.
 	found := false
 	for i := range h.h {
-		if !bytes.Equal(h.h[i].key, strAcceptEncoding) {
+		if !bytes.Equal(h.h[i].key, strAcceptEncoding) && !caseInsensitiveCompare(h.h[i].key, strAcceptEncoding) {
 			continue
 		}
 		if hasAcceptEncodingValue(h.h[i].value, acceptEncoding) {
@@ -1636,7 +1638,18 @@ func (h *RequestHeader) HasAcceptEncodingBytes(acceptEncoding []byte) bool {
 		}
 		found = true
 	}
-	return !found && hasAcceptEncodingValue(h.peekHeaderTrailer(strAcceptEncoding), acceptEncoding)
+	if found {
+		return false
+	}
+	for i := range h.trailerH {
+		kv := &h.trailerH[i]
+		if !kv.receivedTrailer &&
+			(bytes.Equal(kv.key, strAcceptEncoding) || caseInsensitiveCompare(kv.key, strAcceptEncoding)) &&
+			hasAcceptEncodingValue(kv.value, acceptEncoding) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasAcceptEncodingValue reports whether the Accept-Encoding field value b
@@ -2274,6 +2287,11 @@ func (h *RequestHeader) del(key []byte) {
 	}
 	h.h = delAllArgs(h.h, b2s(key))
 	h.trailerH = delAllArgs(h.trailerH, b2s(key))
+}
+
+func (h *RequestHeader) delBytesCaseInsensitive(key []byte) {
+	h.h = delAllArgsCaseInsensitive(h.h, key)
+	h.trailerH = delAllArgsCaseInsensitive(h.trailerH, key)
 }
 
 // setSpecialHeader handles special headers and return true when a header is processed.

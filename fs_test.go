@@ -842,42 +842,64 @@ func TestServeFileCompressed(t *testing.T) {
 func TestServeFileUncompressed(t *testing.T) {
 	// This test can't run parallel as files in / might be changed by other tests.
 
-	var ctx RequestCtx
-	ctx.Init(&Request{}, nil, nil)
-
-	var resp Response
-
 	expectedBody, err := getFileContents("/fs.go")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	ctx.Request.SetRequestURI("http://foobar.com/baz")
-	ctx.Request.Header.Set(HeaderAcceptEncoding, "gzip, zstd, br, wompwomp")
-	ServeFileUncompressed(&ctx, "fs.go")
+	for _, tc := range []struct {
+		name  string
+		setup func(*RequestHeader)
+	}{
+		{
+			name: "normalized",
+			setup: func(h *RequestHeader) {
+				h.Set(HeaderAcceptEncoding, "gzip, zstd, br, wompwomp")
+			},
+		},
+		{
+			name: "disable_normalizing",
+			setup: func(h *RequestHeader) {
+				h.DisableNormalizing()
+				h.Add("accept-encoding", "gzip, zstd")
+				h.Add("ACCEPT-ENCODING", "br")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ctx RequestCtx
+			ctx.Init(&Request{}, nil, nil)
 
-	s := ctx.Response.String()
-	br := bufio.NewReader(bytes.NewBufferString(s))
-	if err = resp.Read(br); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp.StatusCode() != StatusOK {
-		t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusOK)
-	}
+			var resp Response
 
-	ce := resp.Header.ContentEncoding()
-	if len(ce) > 0 {
-		t.Fatalf("unexpected 'Content-Encoding': %q. Expecting \"\"", string(ce))
-	}
+			ctx.Request.SetRequestURI("http://foobar.com/baz")
+			tc.setup(&ctx.Request.Header)
+			ServeFileUncompressed(&ctx, "fs.go")
 
-	vary := resp.Header.PeekBytes(strVary)
-	if len(vary) > 0 {
-		t.Fatalf("unexpected 'Vary': %q. Expecting \"\"", string(vary))
-	}
+			s := ctx.Response.String()
+			br := bufio.NewReader(bytes.NewBufferString(s))
+			if err := resp.Read(br); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if resp.StatusCode() != StatusOK {
+				t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusOK)
+			}
 
-	body := resp.Body()
-	if !bytes.Equal(body, expectedBody) {
-		t.Fatalf("unexpected body: len=%d. Expecting len=%d", len(body), len(expectedBody))
+			ce := resp.Header.ContentEncoding()
+			if len(ce) > 0 {
+				t.Fatalf("unexpected 'Content-Encoding': %q. Expecting \"\"", string(ce))
+			}
+
+			vary := resp.Header.PeekBytes(strVary)
+			if len(vary) > 0 {
+				t.Fatalf("unexpected 'Vary': %q. Expecting \"\"", string(vary))
+			}
+
+			body := resp.Body()
+			if !bytes.Equal(body, expectedBody) {
+				t.Fatalf("unexpected body: len=%d. Expecting len=%d", len(body), len(expectedBody))
+			}
+		})
 	}
 }
 

@@ -62,7 +62,7 @@ func ServeFileBytesUncompressed(ctx *RequestCtx, path []byte) {
 // WARNING: if path is based on user input users will be able to request
 // any file on your filesystem! Use fasthttp.FS with a sane Root instead.
 func ServeFileUncompressed(ctx *RequestCtx, path string) {
-	ctx.Request.Header.DelBytes(strAcceptEncoding)
+	ctx.Request.Header.delBytesCaseInsensitive(strAcceptEncoding)
 	ServeFile(ctx, path)
 }
 
