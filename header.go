@@ -846,13 +846,12 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 		// has left. A value that returns to the header section takes the
 		// room of a field that is gone in the same way, which a Cookie
 		// field is once its cookies were read. So the list is read from
-		// a copy, on the stack if it fits and else in bufK, see
-		// addTrailersIndexed. In bufV it is safe as it is, and nothing
-		// here writes that buffer, which Header returns.
+		// a copy, on the stack if it fits. A longer one is copied to
+		// bufK, see addTrailersIndexed, and only if it is in such room.
 		var buf [setterStackCopySize]byte
 		if len(trailer) <= len(buf) {
 			trailer = buf[:copy(buf[:], trailer)]
-		} else if len(h.bufV) == 0 || &trailer[0] != &h.bufV[0] {
+		} else if argsHold(h.trailerH, trailer) || argsHold(h.h, trailer) || (d.value != nil && sharesArray(*d.value, trailer)) {
 			h.bufK = append(h.bufK[:0], trailer...)
 			trailer = h.bufK
 		}
@@ -865,6 +864,18 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 	}
 	h.trailer = h.trailer[:kept]
 	return h.addTrailers(trailer, true, d)
+}
+
+// argsHold reports whether b is in the storage of args, the room that is
+// kept behind them for reuse included.
+func argsHold(args []argsKV, b []byte) bool {
+	args = args[:cap(args)]
+	for i := range args {
+		if sharesArray(args[i].value, b) || sharesArray(args[i].key, b) {
+			return true
+		}
+	}
+	return false
 }
 
 // dropRedirectBodyHeaders removes the framing, trailers and metadata of a

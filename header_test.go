@@ -6294,6 +6294,28 @@ func TestSetTrailerWithListFromCollectedField(t *testing.T) {
 	}
 }
 
+// The storage that Server has of its own is written when its trailer value
+// returns to it, and the list may have been taken from there before.
+func TestSetTrailerWithListFromServer(t *testing.T) {
+	t.Parallel()
+
+	for _, list := range []string{"X-One", "X-One, X-Two" + strings.Repeat("x", 70)} {
+		var h ResponseHeader
+		h.Set(HeaderServer, list)
+		names := h.Peek(HeaderServer)
+		if err := h.AddTrailer(HeaderServer); err != nil {
+			t.Fatal(err)
+		}
+		h.Set(HeaderServer, strings.Repeat("y", len(list)))
+		if err := h.SetTrailerBytes(names); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(h.Peek(HeaderTrailer)); got != list {
+			t.Errorf("the header announces %q, want the list it was given: %q", got, list)
+		}
+	}
+}
+
 // A list longer than what is copied on the stack, with a name that is
 // rejected and one that stays: the others are announced, the error is
 // returned, and what TrailerHeader returned before stays what it was. The

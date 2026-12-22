@@ -2,6 +2,7 @@ package fasthttp
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
@@ -229,20 +230,23 @@ func BenchmarkHeaderPeekTrailer(b *testing.B) {
 // Replacing the announced set: on a new header every time, for what a first
 // call allocates, and on one header whose names stay or change.
 func BenchmarkHeaderSetTrailer(b *testing.B) {
-	b.Run("fresh header", func(b *testing.B) {
-		list := []byte("Grpc-Status, Grpc-Message")
-		b.ReportAllocs()
-		for b.Loop() {
-			var h ResponseHeader
-			if err := h.AddTrailer("X-Old"); err != nil {
-				b.Fatal(err)
+	// On both sides of the length that is copied on the stack.
+	for _, size := range []int{64, 65} {
+		b.Run(fmt.Sprintf("fresh header, %d byte list", size), func(b *testing.B) {
+			list := []byte("X-A," + strings.Repeat(" ", size-len("X-A,X-B")) + "X-B")
+			b.ReportAllocs()
+			for b.Loop() {
+				var h ResponseHeader
+				if err := h.AddTrailer("X-Old"); err != nil {
+					b.Fatal(err)
+				}
+				h.Set("X-Old", "v")
+				if err := h.SetTrailerBytes(list); err != nil {
+					b.Fatal(err)
+				}
 			}
-			h.Set("X-Old", "v")
-			if err := h.SetTrailerBytes(list); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
+		})
+	}
 	b.Run("the same names", func(b *testing.B) {
 		var h ResponseHeader
 		list := []byte("Grpc-Status, Grpc-Message")
