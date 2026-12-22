@@ -12320,6 +12320,77 @@ func TestHostClientDoContext_MultiAddrDialDeadline(t *testing.T) {
 	if attempts[1].remaining <= 0 || attempts[1].remaining > 120*time.Millisecond {
 		t.Fatalf("expected second dial remaining deadline in (0, 120ms], got %v", attempts[1].remaining)
 	}
+
+	t.Run("DoTimeout_FirstDialExhaustsTimeout", func(t *testing.T) {
+		d := &TCPDialer{
+			Concurrency:          1,
+			DisableDNSResolution: true,
+		}
+		// Initialize concurrencyCh before occupying the only dial slot.
+		_, _ = d.DialContext(context.Background(), "127.0.0.1:0")
+
+		var dialAttempts atomic.Int32
+		timeoutClient := &HostClient{
+			Addr:                      "127.0.0.1:1,127.0.0.1:2",
+			MaxIdemponentCallAttempts: 1,
+			Dial: func(addr string) (net.Conn, error) {
+				dialAttempts.Add(1)
+				return d.DialTimeout(addr, 50*time.Millisecond)
+			},
+		}
+
+		// Warm up HostClient address list before occupying the dialer slot.
+		var timeoutReq Request
+		var timeoutResp Response
+		timeoutReq.SetRequestURI("http://example.com/multi-addr-timeout")
+		_ = timeoutClient.Do(&timeoutReq, &timeoutResp)
+		dialAttempts.Store(0)
+
+		d.concurrencyCh <- struct{}{}
+		defer func() { <-d.concurrencyCh }()
+
+		err := timeoutClient.DoTimeout(&timeoutReq, &timeoutResp, 20*time.Millisecond)
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected ErrTimeout, got %v", err)
+		}
+		if errors.Is(err, ErrDialTimeout) {
+			t.Fatalf("expected ErrTimeout rather than ErrDialTimeout, got %v", err)
+		}
+		if got := dialAttempts.Load(); got != 1 {
+			t.Fatalf("expected 1 dial attempt, got %d", got)
+		}
+	})
+
+	t.Run("DoContext_FirstDialExhaustsCallerDeadline", func(t *testing.T) {
+		var dialAttempts atomic.Int32
+		ctxClient := &HostClient{
+			Addr:                      "addr1:80,addr2:80",
+			MaxIdemponentCallAttempts: 1,
+			Dial: func(addr string) (net.Conn, error) {
+				dialAttempts.Add(1)
+				time.Sleep(50 * time.Millisecond)
+				return nil, ErrDialTimeout
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		var ctxReq Request
+		var ctxResp Response
+		ctxReq.SetRequestURI("http://example.com/multi-addr-ctx-timeout")
+
+		err := ctxClient.DoContext(ctx, &ctxReq, &ctxResp)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+		if errors.Is(err, ErrTimeout) || errors.Is(err, ErrDialTimeout) {
+			t.Fatalf("expected context.DeadlineExceeded rather than %v", err)
+		}
+		if got := dialAttempts.Load(); got != 1 {
+			t.Fatalf("expected 1 dial attempt, got %d", got)
+		}
+	})
 }
 
 func TestHostClientDoContext_TLSClientHelloCloseRetries(t *testing.T) {

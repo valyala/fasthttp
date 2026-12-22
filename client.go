@@ -2824,10 +2824,7 @@ func (c *HostClient) dialHostHardContext(
 		if !dialDeadline.IsZero() {
 			attemptDialTimeout = time.Until(dialDeadline)
 			if attemptDialTimeout <= 0 {
-				if err == nil {
-					err = ErrTimeout
-				}
-				break
+				return nil, ErrTimeout
 			}
 		}
 		addr := c.nextAddr()
@@ -4442,8 +4439,10 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 		cc.firstRequest = false
 		if hc.IsTLS && (hasCallerCtx || hc.ReadTimeout > 0 || !writeDeadline.IsZero()) {
 			needHandshake = true
-			if csConn, ok := conn.(interface{ ConnectionState() tls.ConnectionState }); ok {
-				needHandshake = !csConn.ConnectionState().HandshakeComplete
+			if hasCallerCtx || hasCertCallback {
+				if csConn, ok := conn.(interface{ ConnectionState() tls.ConnectionState }); ok {
+					needHandshake = !csConn.ConnectionState().HandshakeComplete
+				}
 			}
 		}
 	}

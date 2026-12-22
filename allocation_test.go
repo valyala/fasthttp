@@ -441,7 +441,52 @@ func TestAllocationClient_FreshTLSDial_WriteTimeout(t *testing.T) {
 		t.Fatalf("Do without timeout allocated more than Do with WriteTimeout on fresh TLS connection: got %f allocs/op without timeout, %f allocs/op with timeout", baseAllocs, timeoutAllocs)
 	}
 
-	// 3. Measure AcquireConn fresh TLS connection allocations with WriteTimeout set
+	// 3. Measure fresh TLS connection allocations with ReadTimeout set and WriteTimeout unset
+	cWithReadTimeout := &HostClient{
+		Addr:        addr,
+		IsTLS:       true,
+		TLSConfig:   clientTLSConfig,
+		ReadTimeout: 5 * time.Second,
+	}
+
+	if err := cWithReadTimeout.Do(req, res); err != nil {
+		t.Fatal(err)
+	}
+
+	readTimeoutAllocs := measureMinAllocs(20, func() {
+		req.Reset()
+		res.Reset()
+		req.SetRequestURI("https://" + addr + "/fresh-tls")
+		req.Header.SetConnectionClose()
+		if err := cWithReadTimeout.Do(req, res); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// 4. Measure fresh TLS connection allocations with DoTimeout and WriteTimeout unset
+	if err := cNoTimeout.DoTimeout(req, res, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	doTimeoutAllocs := measureMinAllocs(20, func() {
+		req.Reset()
+		res.Reset()
+		req.SetRequestURI("https://" + addr + "/fresh-tls")
+		req.Header.SetConnectionClose()
+		if err := cNoTimeout.DoTimeout(req, res, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Logf("fresh TLS allocs/op: base=%v writeTimeout=%v readTimeout=%v doTimeout=%v", baseAllocs, timeoutAllocs, readTimeoutAllocs, doTimeoutAllocs)
+	if readTimeoutAllocs > baseAllocs {
+		t.Fatalf("ReadTimeout without WriteTimeout added allocations on fresh TLS connection: got %f allocs/op with ReadTimeout, baseline was %f allocs/op", readTimeoutAllocs, baseAllocs)
+	}
+	if doTimeoutAllocs > baseAllocs {
+		t.Fatalf("DoTimeout without WriteTimeout added allocations on fresh TLS connection: got %f allocs/op with DoTimeout, baseline was %f allocs/op", doTimeoutAllocs, baseAllocs)
+	}
+
+	// 5. Measure AcquireConn fresh TLS connection allocations with WriteTimeout set
 	cc, err := cNoTimeout.AcquireConn(0, true)
 	if err != nil {
 		t.Fatal(err)
