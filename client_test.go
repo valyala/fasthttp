@@ -12393,6 +12393,226 @@ func TestHostClientDoContext_MultiAddrDialDeadline(t *testing.T) {
 	})
 }
 
+func TestHostClient_TLSConfigLockTimeout(t *testing.T) {
+	t.Parallel()
+
+	waitForPending := func(t *testing.T, client *HostClient) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for client.PendingRequests() == 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for pending request")
+			}
+			runtime.Gosched()
+		}
+	}
+
+	t.Run("DoTimeout_ExpiresWhileWaitingForTLSConfig", func(t *testing.T) {
+		var dialCalls atomic.Int32
+		var gotDialTimeout atomic.Int64
+		client := &HostClient{
+			Addr:                      "example.com:443",
+			IsTLS:                     true,
+			MaxIdemponentCallAttempts: 1,
+			TLSConfig:                 &tls.Config{InsecureSkipVerify: true},
+			DialTimeout: func(addr string, timeout time.Duration) (net.Conn, error) {
+				dialCalls.Add(1)
+				gotDialTimeout.Store(int64(timeout))
+				return nil, ErrDialTimeout
+			},
+		}
+
+		client.tlsConfigMapLock.Lock()
+		errCh := make(chan error, 1)
+		go func() {
+			var req Request
+			var resp Response
+			req.SetRequestURI("https://example.com/tls-lock-timeout")
+			errCh <- client.DoTimeout(&req, &resp, 20*time.Millisecond)
+		}()
+
+		waitForPending(t, client)
+		time.Sleep(50 * time.Millisecond)
+		client.tlsConfigMapLock.Unlock()
+
+		err := <-errCh
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected ErrTimeout, got %v (dialCalls=%d, dialTimeout=%v)", err, dialCalls.Load(), time.Duration(gotDialTimeout.Load()))
+		}
+		if errors.Is(err, ErrDialTimeout) {
+			t.Fatalf("expected ErrTimeout rather than ErrDialTimeout, got %v", err)
+		}
+		if got := dialCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 dial calls, got %d (dialTimeout=%v)", got, time.Duration(gotDialTimeout.Load()))
+		}
+	})
+
+	t.Run("DoContext_DeadlineExpiresWhileWaitingForTLSConfig", func(t *testing.T) {
+		var dialCalls atomic.Int32
+		client := &HostClient{
+			Addr:                      "example.com:443",
+			IsTLS:                     true,
+			MaxIdemponentCallAttempts: 1,
+			TLSConfig:                 &tls.Config{InsecureSkipVerify: true},
+			DialContext: func(ctx context.Context, addr string) (net.Conn, error) {
+				dialCalls.Add(1)
+				return nil, errors.New("unexpected dial")
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		client.tlsConfigMapLock.Lock()
+		errCh := make(chan error, 1)
+		go func() {
+			var req Request
+			var resp Response
+			req.SetRequestURI("https://example.com/tls-lock-ctx-deadline")
+			errCh <- client.DoContext(ctx, &req, &resp)
+		}()
+
+		waitForPending(t, client)
+		time.Sleep(50 * time.Millisecond)
+		client.tlsConfigMapLock.Unlock()
+
+		err := <-errCh
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v (dialCalls=%d)", err, dialCalls.Load())
+		}
+		if errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected context.DeadlineExceeded rather than ErrTimeout, got %v", err)
+		}
+		if got := dialCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 dial calls, got %d", got)
+		}
+	})
+
+	t.Run("DoContext_CanceledWhileWaitingForTLSConfig", func(t *testing.T) {
+		var dialCalls atomic.Int32
+		client := &HostClient{
+			Addr:                      "example.com:443",
+			IsTLS:                     true,
+			MaxIdemponentCallAttempts: 1,
+			TLSConfig:                 &tls.Config{InsecureSkipVerify: true},
+			DialContext: func(ctx context.Context, addr string) (net.Conn, error) {
+				dialCalls.Add(1)
+				return nil, errors.New("unexpected dial")
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+
+		client.tlsConfigMapLock.Lock()
+		errCh := make(chan error, 1)
+		go func() {
+			var req Request
+			var resp Response
+			req.SetRequestURI("https://example.com/tls-lock-ctx-cancel")
+			errCh <- client.DoContext(ctx, &req, &resp)
+		}()
+
+		waitForPending(t, client)
+		cancel()
+		time.Sleep(10 * time.Millisecond)
+		client.tlsConfigMapLock.Unlock()
+
+		err := <-errCh
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v (dialCalls=%d)", err, dialCalls.Load())
+		}
+		if got := dialCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 dial calls, got %d", got)
+		}
+	})
+
+	t.Run("NormalTLSDial", func(t *testing.T) {
+		certData, keyData, err := GenerateTestCertificate("127.0.0.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := tls.X509KeyPair(certData, keyData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverTLSConfig := &tls.Config{
+			Certificates: []tls.Certificate{cert},
+		}
+
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("cannot listen: %v", err)
+		}
+		defer ln.Close()
+
+		tlsLn := tls.NewListener(ln, serverTLSConfig)
+		s := &Server{
+			Handler: func(ctx *RequestCtx) {
+				ctx.SetStatusCode(StatusOK)
+				ctx.SetBodyString("ok")
+			},
+		}
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			_ = s.Serve(tlsLn)
+		}()
+		defer func() {
+			_ = tlsLn.Close()
+			<-serverDone
+		}()
+
+		var timeoutDialCalls atomic.Int32
+		timeoutClient := &HostClient{
+			Addr:      ln.Addr().String(),
+			IsTLS:     true,
+			TLSConfig: &tls.Config{InsecureSkipVerify: true},
+			DialTimeout: func(addr string, timeout time.Duration) (net.Conn, error) {
+				timeoutDialCalls.Add(1)
+				return net.DialTimeout("tcp4", addr, timeout)
+			},
+		}
+		var req Request
+		var resp Response
+		req.SetRequestURI("https://" + ln.Addr().String() + "/ok")
+		if err := timeoutClient.DoTimeout(&req, &resp, 2*time.Second); err != nil {
+			t.Fatalf("DoTimeout failed: %v", err)
+		}
+		if resp.StatusCode() != StatusOK || string(resp.Body()) != "ok" {
+			t.Fatalf("unexpected DoTimeout response: status=%d body=%q", resp.StatusCode(), resp.Body())
+		}
+		if got := timeoutDialCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 DoTimeout dial call, got %d", got)
+		}
+
+		var ctxDialCalls atomic.Int32
+		ctxClient := &HostClient{
+			Addr:      ln.Addr().String(),
+			IsTLS:     true,
+			TLSConfig: &tls.Config{InsecureSkipVerify: true},
+			DialContext: func(ctx context.Context, addr string) (net.Conn, error) {
+				ctxDialCalls.Add(1)
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp4", addr)
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		req.Reset()
+		resp.Reset()
+		req.SetRequestURI("https://" + ln.Addr().String() + "/ok")
+		if err := ctxClient.DoContext(ctx, &req, &resp); err != nil {
+			t.Fatalf("DoContext failed: %v", err)
+		}
+		if resp.StatusCode() != StatusOK || string(resp.Body()) != "ok" {
+			t.Fatalf("unexpected DoContext response: status=%d body=%q", resp.StatusCode(), resp.Body())
+		}
+		if got := ctxDialCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 DoContext dial call, got %d", got)
+		}
+	})
+}
+
 func TestHostClientDoContext_TLSClientHelloCloseRetries(t *testing.T) {
 	t.Parallel()
 
