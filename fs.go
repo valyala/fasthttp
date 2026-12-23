@@ -533,7 +533,8 @@ type FS struct {
 	// Sends a weak ETag header derived from the modification time and size
 	// of the served file if set to true. GET and HEAD requests with a matching
 	// If-None-Match header get '304 Not Modified' responses, other methods
-	// get '412 Precondition Failed'.
+	// get '412 Precondition Failed'. If-Match uses the strong comparison, which
+	// a weak ETag never meets: any value but "*" gets '412 Precondition Failed'.
 	//
 	// Files with an unknown modification time, such as files from embed.FS,
 	// get no ETag, since a size-only tag cannot reliably detect changes.
@@ -1577,6 +1578,13 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		ff = h.cacheManager.SetFileToCache(fileCacheKind, cacheKey, ff)
 	}
 
+	if !h.fileUnchanged(ctx, ff) {
+		ff.decReadersCount()
+		h.resetResponse(ctx)
+		ctx.SetStatusCode(StatusPreconditionFailed)
+		return
+	}
+
 	var notModified bool
 	if ifNoneMatch := ctx.Request.Header.peekAll(strIfNoneMatch); h.generateETag && len(ifNoneMatch) > 0 {
 		// If-Modified-Since is ignored when If-None-Match is present.
@@ -1802,6 +1810,24 @@ func redirectToDir(ctx *RequestCtx, uriSchemeHost, uriPath, uriQuery []byte) {
 	}
 	ctx.RedirectBytes(b.B, StatusFound)
 	bytebufferpool.Put(b)
+}
+
+// fileUnchanged reports whether ff meets the If-Match and If-Unmodified-Since
+// conditions of the request, which apply to every method. If-Match uses the
+// strong comparison and FS only generates weak entity tags, so only "*" matches.
+// Without GenerateETag there is no tag to compare, so any If-Match is met.
+// See https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2
+func (h *fsHandler) fileUnchanged(ctx *RequestCtx, ff *fsFile) bool {
+	if ifMatch := ctx.Request.Header.peekAll(strIfMatch); len(ifMatch) > 0 {
+		// If-Unmodified-Since is ignored when If-Match is present.
+		return !h.generateETag || fsETagMatch(ifMatch, nil)
+	}
+	ifUnmodifiedSince := ctx.Request.Header.peek(strIfUnmodifiedSince)
+	if len(ifUnmodifiedSince) == 0 || !fsModTimeKnown(ff.lastModified) {
+		return true
+	}
+	t, err := ParseHTTPDate(ifUnmodifiedSince)
+	return err != nil || !ff.lastModified.Truncate(time.Second).After(t)
 }
 
 // fsIfRangeMatch reports whether the Range header may be served given

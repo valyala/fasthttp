@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 )
 
@@ -1172,6 +1173,92 @@ func TestFSByteRangeIfRange(t *testing.T) {
 		if !bytes.Equal(resp.Body(), expectedBody) {
 			t.Fatalf("%s: unexpected body: %q. Expecting %q", tc.name, resp.Body(), expectedBody)
 		}
+	}
+}
+
+func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
+	t.Parallel()
+
+	body := []byte("0123456789")
+	mtime := time.Unix(1700000000, 5e8)
+	fsys := fstest.MapFS{
+		"file.txt":   {Data: body, ModTime: mtime},
+		"notime.txt": {Data: body},
+	}
+	etag := fmt.Sprintf(`W/"%x-%x"`, mtime.Unix(), len(body))
+	same := string(AppendHTTPDate(nil, mtime))
+	older := string(AppendHTTPDate(nil, mtime.Add(-time.Hour)))
+	newer := string(AppendHTTPDate(nil, mtime.Add(time.Hour)))
+
+	stop := make(chan struct{})
+	defer close(stop)
+
+	handler := func(generateETag bool) RequestHandler {
+		return (&FS{
+			FS:              fsys,
+			AcceptByteRange: true,
+			GenerateETag:    generateETag,
+			CleanStop:       stop,
+		}).NewRequestHandler()
+	}
+	h, hETag := handler(false), handler(true)
+
+	type headers map[string]string
+	for _, tc := range []struct {
+		name           string
+		h              RequestHandler
+		path           string
+		method         string
+		headers        headers
+		expectedStatus int
+	}{
+		{"same date", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: same}, StatusOK},
+		{"newer date", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: newer}, StatusOK},
+		{"older date", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older}, StatusPreconditionFailed},
+		{"older date with HEAD", h, "/file.txt", MethodHead, headers{HeaderIfUnmodifiedSince: older}, StatusPreconditionFailed},
+		{"older date with POST", h, "/file.txt", MethodPost, headers{HeaderIfUnmodifiedSince: older}, StatusPreconditionFailed},
+		{"malformed date", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: "foo"}, StatusOK},
+		{"unknown modification time", h, "/notime.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older}, StatusOK},
+		{"range with same date", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: same, HeaderRange: "bytes=2-4"}, StatusPartialContent},
+		{"range with older date", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older, HeaderRange: "bytes=2-4"}, StatusPreconditionFailed},
+		{"unsatisfiable range with older date", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older, HeaderRange: "bytes=20-30"}, StatusPreconditionFailed},
+		{"before If-Modified-Since", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older, HeaderIfModifiedSince: newer}, StatusPreconditionFailed},
+		{"If-Modified-Since after a met condition", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: same, HeaderIfModifiedSince: same}, StatusNotModified},
+		{"before If-None-Match", hETag, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older, HeaderIfNoneMatch: etag}, StatusPreconditionFailed},
+
+		{"If-Match any", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: "*"}, StatusOK},
+		{"If-Match any, unknown modification time", hETag, "/notime.txt", MethodGet, headers{HeaderIfMatch: "*"}, StatusOK},
+		{"If-Match weak ETag", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: etag}, StatusPreconditionFailed},
+		{"If-Match strong form of the ETag", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: strings.TrimPrefix(etag, "W/")}, StatusPreconditionFailed},
+		{"If-Match malformed", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: "foo"}, StatusPreconditionFailed},
+		{"If-Match with a range", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`, HeaderRange: "bytes=2-4"}, StatusPreconditionFailed},
+		{"If-Match overrides an older date", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: "*", HeaderIfUnmodifiedSince: older}, StatusOK},
+		{"If-Match overrides the same date", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`, HeaderIfUnmodifiedSince: same}, StatusPreconditionFailed},
+		{"If-Match without GenerateETag", h, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`}, StatusOK},
+		{"If-Match overrides an older date without GenerateETag", h, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`, HeaderIfUnmodifiedSince: older}, StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := testFSETagRequest(t, tc.h, func(req *Request) {
+				req.SetRequestURI(tc.path)
+				req.Header.SetMethod(tc.method)
+				for k, v := range tc.headers {
+					req.Header.Set(k, v)
+				}
+			})
+			if resp.StatusCode() != tc.expectedStatus {
+				t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), tc.expectedStatus)
+			}
+			var expectedBody []byte
+			switch tc.expectedStatus {
+			case StatusOK:
+				expectedBody = body
+			case StatusPartialContent:
+				expectedBody = body[2:5]
+			}
+			if !bytes.Equal(resp.Body(), expectedBody) {
+				t.Fatalf("unexpected body: %q. Expecting %q", resp.Body(), expectedBody)
+			}
+		})
 	}
 }
 
