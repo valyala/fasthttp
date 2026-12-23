@@ -6330,7 +6330,7 @@ func TestSetTrailerWithListFromRemovedField(t *testing.T) {
 		}
 		h.Set("Y-Old", "1")
 		var key []byte
-		for k := range h.All() {
+		for _, k := range h.PeekKeys() {
 			if string(k) == name {
 				key = k
 			}

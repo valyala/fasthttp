@@ -864,37 +864,58 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 	return h.addTrailers(trailer, true, d)
 }
 
-// returnsOver reports whether list is in storage that the values of the names
-// from kept on are written to as they leave the trailer section: a value of d
-// that was given up, or the room behind the header section.
+// returnsOver reports whether list is written over as the values of the names
+// from kept on leave the trailer section: by one that returns to d, or to the
+// room behind the header section.
 func (h *header) returnsOver(list []byte, kept int, d dedicated) bool {
-	if d.value != nil && !*d.set && len(*d.value) == 0 && sharesArray(*d.value, list) {
-		return true
-	}
+	// Most lists are in neither, which is known without a look at what
+	// returns.
+	free := d.value != nil && !*d.set && len(*d.value) == 0
+	inD := free && sharesArray(*d.value, list)
 	room := h.h[len(h.h):min(len(h.h)+len(h.trailerH), cap(h.h))]
-	for i := range room {
-		if !sharesArray(room[i].value, list) && (cap(room[i].key) < len(list) || !sharesArray(room[i].key, list)) {
-			continue
-		}
-		// It is written if more than i values return.
-		for j := range h.trailerH {
-			kv := &h.trailerH[j]
-			if kv.receivedTrailer {
-				continue
-			}
-			for _, name := range h.trailer[kept:] {
-				if bytes.Equal(name, kv.key) {
-					i--
-					break
-				}
-			}
-			if i < 0 {
-				return true
-			}
-		}
+	at := 0
+	for !inD && at < len(room) && !sharesArray(room[at].value, list) &&
+		(cap(room[at].key) < len(list) || !sharesArray(room[at].key, list)) {
+		at++
+	}
+	if !inD && at == len(room) {
 		return false
 	}
+	// The values return name by name, one to d if that is free, see
+	// restoreTrailer, and each other one to the next slot.
+	for _, name := range h.trailer[kept:] {
+		toD := free && bytes.Equal(name, d.key)
+		for i := range h.trailerH {
+			kv := &h.trailerH[i]
+			if kv.receivedTrailer || !bytes.Equal(kv.key, name) {
+				continue
+			}
+			if toD {
+				toD = false
+				if len(kv.value) != 0 {
+					if inD {
+						return writesOver(*d.value, kv.value, list)
+					}
+					continue
+				}
+			}
+			if !inD {
+				if at == 0 {
+					return writesOver(room[0].key, kv.key, list) || writesOver(room[0].value, kv.value, list)
+				}
+				at--
+				room = room[1:]
+			}
+		}
+	}
 	return false
+}
+
+// writesOver reports whether append(dst[:0], src...) changes bytes from the
+// start of list on. A src that dst has no room for goes to an array of its own,
+// and one that returns as it left changes nothing.
+func writesOver(dst, src, list []byte) bool {
+	return len(src) <= cap(dst) && sharesArray(dst[:len(src):len(src)], list) && !bytes.Equal(dst[:len(src)], src)
 }
 
 // dropRedirectBodyHeaders removes the framing, trailers and metadata of a

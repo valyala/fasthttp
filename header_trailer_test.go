@@ -266,6 +266,63 @@ func BenchmarkHeaderSetTrailer(b *testing.B) {
 			}
 		}
 	})
+	// A list that is the header's own, but isn't written over: that of a
+	// Server that stays announced, and of a Cookie field that is gone where
+	// what returns doesn't reach it, or nothing does.
+	b.Run("list from a Server that stays", func(b *testing.B) {
+		server := "Server," + strings.Repeat(" ", 55) + "X-B"
+		b.ReportAllocs()
+		for b.Loop() {
+			var h ResponseHeader
+			h.SetServer(server)
+			list := h.Server()
+			if err := h.AddTrailer("Server, X-Old"); err != nil {
+				b.Fatal(err)
+			}
+			h.Set("X-Old", "v")
+			if err := h.SetTrailerBytes(list); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("list from a Server that returns as it was", func(b *testing.B) {
+		server := "X-A," + strings.Repeat(" ", 58) + "X-B"
+		b.ReportAllocs()
+		for b.Loop() {
+			var h ResponseHeader
+			h.SetServer(server)
+			list := h.Server()
+			if err := h.AddTrailer("Server"); err != nil {
+				b.Fatal(err)
+			}
+			if err := h.SetTrailerBytes(list); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	for _, value := range []string{"", "v", strings.Repeat("v", 200)} {
+		b.Run(fmt.Sprintf("list from a Cookie field, %d bytes return", len(value)), func(b *testing.B) {
+			var h RequestHeader
+			b.ReportAllocs()
+			for b.Loop() {
+				h = RequestHeader{}
+				h.DisableSpecialHeader()
+				h.Add(HeaderCookie, "names=X-A,"+strings.Repeat(" ", 58)+"X-B")
+				h.disableSpecialHeader = false
+				list := h.Peek(HeaderCookie)[len("names="):]
+				h.Cookie("names")
+				if err := h.AddTrailer("X-Old"); err != nil {
+					b.Fatal(err)
+				}
+				if value != "" {
+					h.Set("X-Old", value)
+				}
+				if err := h.SetTrailerBytes(list); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 	b.Run("the same names", func(b *testing.B) {
 		var h ResponseHeader
 		list := []byte("Grpc-Status, Grpc-Message")
