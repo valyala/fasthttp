@@ -776,6 +776,30 @@ func TestClientStreamingDoesNotPreReadFixedLengthBody(t *testing.T) {
 			if err := <-serverDone; err != nil {
 				t.Fatalf("unexpected server error: %v", err)
 			}
+
+			// Only the caller's streaming option should follow resp to another client.
+			limited := HostClient{
+				Addr:                client.Addr,
+				MaxResponseBodySize: 1,
+				Dial: func(string) (net.Conn, error) {
+					return &singleReadConn{s: "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody"}, nil
+				},
+			}
+			t.Cleanup(limited.CloseIdleConnections)
+			defer resp.Reset()
+			err = limited.Do(&req, &resp)
+			if tc.streamResponseBody {
+				if !errors.Is(err, ErrBodyTooLarge) {
+					t.Fatalf("got %v, want %v", err, ErrBodyTooLarge)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !resp.IsBodyStream() || string(resp.Body()) != "body" {
+				t.Fatal("expected the second client to honor Response.StreamBody")
+			}
 		})
 	}
 }
@@ -2576,6 +2600,42 @@ func TestPipelineClientTimeoutMultipartForm(t *testing.T) {
 	}
 }
 
+func TestPipelineClientDeadlineMethodsPreservePostArgs(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, r.Body)
+	}))
+	defer server.Close()
+
+	for _, method := range []string{"DoTimeout", "DoDeadline"} {
+		t.Run(method, func(t *testing.T) {
+			client := PipelineClient{Addr: server.Listener.Addr().String()}
+			var req Request
+			req.KeepBodyBuffer = true
+			req.SetBodyString("color=blue")
+			req.Reset()
+			req.Header.SetMethod(MethodPost)
+			req.SetRequestURI(server.URL)
+			req.PostArgs().Set("color", "red")
+
+			var resp Response
+			var err error
+			if method == "DoTimeout" {
+				err = client.DoTimeout(&req, &resp, time.Second)
+			} else {
+				err = client.DoDeadline(&req, &resp, time.Now().Add(time.Second))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := string(resp.Body()); got != "color=red" {
+				t.Fatalf("server received %q, want color=red", got)
+			}
+		})
+	}
+}
+
 func TestPipelineClientDeadlineMethodsPreserveStreamBody(t *testing.T) {
 	t.Parallel()
 
@@ -2627,12 +2687,19 @@ func TestPipelineClientDeadlineMethodsPreserveStreamBody(t *testing.T) {
 			req.SetRequestURI("http://example.com/")
 			var resp Response
 			resp.StreamBody = true
+			resp.StreamBodyIf = func(*ResponseHeader) bool {
+				t.Error("PipelineClient called StreamBodyIf")
+				return false
+			}
 
 			if err := tc.do(&client, &req, &resp); err != nil {
 				t.Fatalf("request failed: %v", err)
 			}
 			if !resp.StreamBody || !resp.IsBodyStream() {
 				t.Fatalf("stream body setting was lost: enabled=%v, stream=%T", resp.StreamBody, resp.BodyStream())
+			}
+			if resp.StreamBodyIf == nil {
+				t.Fatal("StreamBodyIf was lost")
 			}
 			body, err := io.ReadAll(resp.BodyStream())
 			if err != nil {
@@ -2648,6 +2715,86 @@ func TestPipelineClientDeadlineMethodsPreserveStreamBody(t *testing.T) {
 				t.Fatalf("server failed: %v", err)
 			}
 		})
+	}
+}
+
+func TestPipelineClientUnexposedRequestBody(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, r.Body)
+	}))
+	defer backend.Close()
+	client := PipelineClient{Addr: backend.Listener.Addr().String()}
+	forward := func(req *Request) {
+		t.Helper()
+		var resp Response
+		if err := client.DoTimeout(req, &resp, time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if req.body != nil {
+			t.Error("expected the client to take the unexposed request body")
+		}
+		if got := string(resp.Body()); got != "body" {
+			t.Fatalf("forwarded body = %q, want body", got)
+		}
+	}
+
+	var req Request
+	req.Header.SetMethod(MethodPost)
+	req.SetRequestURI(backend.URL)
+	if req.Body() != nil {
+		t.Fatal("expected a nil body")
+	}
+	req.SetBodyString("body")
+	forward(&req)
+
+	s := Server{Handler: func(ctx *RequestCtx) {
+		forward(&ctx.Request)
+	}}
+	rw := &readWriter{}
+	rw.r.WriteString("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r\nbody")
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPipelineClientRejectsServerRequestStream(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, r.Body)
+	}))
+	defer backend.Close()
+	client := PipelineClient{Addr: backend.Listener.Addr().String()}
+	rw := &readWriter{}
+	rw.r.WriteString("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r\nbody")
+	var resp Response
+	s := Server{
+		StreamRequestBody: true,
+		Handler: func(ctx *RequestCtx) {
+			var req Request
+			ctx.Request.Header.CopyTo(&req.Header)
+			req.SetBodyStream(ctx.RequestBodyStream(), req.Header.ContentLength())
+			if err := client.DoTimeout(&req, nil, time.Second); err != errPipelineServerStream {
+				t.Fatalf("DoTimeout with forwarded stream: got %v, want %v", err, errPipelineServerStream)
+			}
+			if err := client.DoDeadline(&ctx.Request, nil, time.Now().Add(time.Second)); err != errPipelineServerStream {
+				t.Fatalf("DoDeadline with server request: got %v, want %v", err, errPipelineServerStream)
+			}
+
+			// Both rejections must leave the body available for a buffered retry.
+			ctx.PostBody()
+			if err := client.DoTimeout(&ctx.Request, &resp, time.Second); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(resp.Body()); got != "body" {
+		t.Fatalf("forwarded body = %q, want body", got)
 	}
 }
 
@@ -9525,4 +9672,187 @@ func TestClientDoKeepBodyBuffer(t *testing.T) {
 	if resp.body != buf {
 		t.Fatalf("expected resp.body to be reused across requests")
 	}
+}
+
+func TestClientHostClientPinsPendingRequests(t *testing.T) {
+	t.Parallel()
+
+	for _, isTLS := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls=%t", isTLS), func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				c := &Client{
+					MaxIdleConnDuration: time.Second,
+				}
+				host := []byte("example.com")
+				hostMap := func() map[string]*HostClient {
+					if isTLS {
+						return c.ms
+					}
+					return c.m
+				}
+
+				// Creation path must pin pendingClientRequests before mCleaner can evict hc.
+				hc1, err := c.hostClient(host, isTLS)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				t.Cleanup(func() {
+					atomic.StoreInt32(&hc1.pendingClientRequests, 0)
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+				})
+				if got := atomic.LoadInt32(&hc1.pendingClientRequests); got != 1 {
+					t.Fatalf("unexpected pendingClientRequests after create: got %d, want 1", got)
+				}
+
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+
+				c.mLock.RLock()
+				pinned := hostMap()[string(host)]
+				c.mLock.RUnlock()
+				if pinned != hc1 {
+					t.Fatalf("mCleaner evicted active HostClient while request was pending")
+				}
+
+				// RLock fast path must also increment pendingClientRequests under mLock.
+				hc2, err := c.hostClient(host, isTLS)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if hc2 != hc1 {
+					t.Fatalf("expected cached HostClient to be reused")
+				}
+				if got := atomic.LoadInt32(&hc1.pendingClientRequests); got != 2 {
+					t.Fatalf("unexpected pendingClientRequests after cache hit: got %d, want 2", got)
+				}
+
+				// Concurrent callers racing on hostClient must all share and pin hc1.
+				const concurrent = 8
+				var wg sync.WaitGroup
+				for range concurrent {
+					wg.Go(func() {
+						hc, err := c.hostClient(host, isTLS)
+						if err != nil {
+							t.Errorf("unexpected error: %v", err)
+							return
+						}
+						if hc != hc1 {
+							t.Errorf("expected shared HostClient")
+						}
+					})
+				}
+				wg.Wait()
+				if got := atomic.LoadInt32(&hc1.pendingClientRequests); got != 2+concurrent {
+					t.Fatalf("unexpected pendingClientRequests after concurrent hits: got %d, want %d", got, 2+concurrent)
+				}
+
+				// Releasing all but one request keeps hc1 pinned; releasing the last lets mCleaner evict and exit.
+				atomic.AddInt32(&hc1.pendingClientRequests, -(1 + concurrent))
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+
+				c.mLock.RLock()
+				stillPinned := hostMap()[string(host)]
+				c.mLock.RUnlock()
+				if stillPinned != hc1 {
+					t.Fatalf("mCleaner evicted HostClient with 1 pending request remaining")
+				}
+
+				atomic.AddInt32(&hc1.pendingClientRequests, -1)
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+
+				c.mLock.RLock()
+				evicted := hostMap()[string(host)]
+				c.mLock.RUnlock()
+				if evicted != nil {
+					t.Fatalf("expected mCleaner to evict idle HostClient once pending requests reached 0")
+				}
+			})
+		})
+	}
+}
+
+func TestClientHostClientConcurrentCreatePinsPendingRequests(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		c := &Client{
+			MaxIdleConnDuration: time.Second,
+		}
+		host := []byte("example.com")
+		const workers = 16
+		start := make(chan struct{})
+		hcs := make([]*HostClient, workers)
+		errs := make([]error, workers)
+
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Go(func() {
+				<-start
+				hcs[i], errs[i] = c.hostClient(host, false)
+			})
+		}
+		close(start)
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("worker %d unexpected error: %v", i, err)
+			}
+			if hcs[i] != hcs[0] {
+				t.Fatalf("worker %d got distinct HostClient", i)
+			}
+		}
+		hc := hcs[0]
+		t.Cleanup(func() {
+			atomic.StoreInt32(&hc.pendingClientRequests, 0)
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+		})
+		if got := atomic.LoadInt32(&hc.pendingClientRequests); got != workers {
+			t.Fatalf("unexpected pendingClientRequests: got %d, want %d", got, workers)
+		}
+
+		// mCleaner must not evict hc while workers hold references.
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		c.mLock.RLock()
+		pinned := c.m[string(host)]
+		c.mLock.RUnlock()
+		if pinned != hc {
+			t.Fatalf("mCleaner evicted active HostClient during concurrent requests")
+		}
+	})
+}
+
+func TestClientHostClientConfigureErrorDoesNotLeak(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		wantErr := errors.New("configure failed")
+		c := &Client{
+			MaxIdleConnDuration: time.Second,
+			ConfigureClient: func(*HostClient) error {
+				return wantErr
+			},
+		}
+
+		hc, err := c.hostClient([]byte("example.com"), false)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("unexpected error: got %v, want %v", err, wantErr)
+		}
+		if hc != nil {
+			t.Fatalf("expected nil HostClient on ConfigureClient error")
+		}
+		c.mLock.RLock()
+		n := len(c.m)
+		c.mLock.RUnlock()
+		if n != 0 {
+			t.Fatalf("expected empty host map on ConfigureClient error, got %d", n)
+		}
+	})
 }

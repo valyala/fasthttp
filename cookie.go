@@ -2,6 +2,7 @@ package fasthttp
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"slices"
@@ -690,27 +691,33 @@ func requestCookieAt(src, key []byte) (start, end int, ok bool) {
 	return 0, 0, false
 }
 
+// validFieldCookieValue checks a value from cookieScanner. The scanner
+// has already split on semicolons. Use byte searches for long values.
+func validFieldCookieValue(v []byte) bool {
+	if len(v) < 128 {
+		return validCookieValue(v)
+	}
+	return bytes.IndexByte(v, '"') < 0 && bytes.IndexByte(v, '\\') < 0
+}
+
 // requestCookiesAsWritten reports whether src, the value of a Cookie header,
 // is byte for byte what appendRequestCookieBytes writes for the cookies that
 // parseRequestCookies reads from it: reading it and writing it again would
-// change nothing.
-func requestCookiesAsWritten(src []byte) bool {
-	if len(src) == 0 {
-		// No cookie, and no header is written for none.
-		return false
-	}
+// change nothing. The second result reports whether any cookie is usable.
+func requestCookiesAsWritten(src []byte) (asWritten, has bool) {
 	var s cookieScanner
 	s.b = src
 	var k, v []byte
 	for s.nextRaw(&k, &v) {
 		// What isn't read as a cookie isn't written.
-		if len(k) == 0 && len(v) == 0 || !validCookieValue(v) {
-			return false
+		if len(k) == 0 && len(v) == 0 || !validFieldCookieValue(v) {
+			return false, has || hasRequestCookie(s.b)
 		}
+		has = true
 		// The name, as appendRequestCookieBytes writes it.
 		if len(k) > 0 || bytes.IndexByte(v, '=') >= 0 {
 			if !bytes.HasPrefix(src, k) || len(src) == len(k) || src[len(k)] != '=' {
-				return false
+				return false, true
 			}
 			src = src[len(k)+1:]
 		}
@@ -718,24 +725,35 @@ func requestCookiesAsWritten(src []byte) bool {
 		// the condition is that one's.
 		if len(v) > 0 && (v[0] == ' ' || v[len(v)-1] == ' ') && v[len(v)-1] != '\t' && !bytes.ContainsAny(v, "\"\\\t") {
 			if len(src) < len(v)+2 || src[0] != '"' || src[len(v)+1] != '"' || !bytes.Equal(src[1:len(v)+1], v) {
-				return false
+				return false, true
 			}
 			src = src[len(v)+2:]
 		} else {
 			if !bytes.HasPrefix(src, v) {
-				return false
+				return false, true
 			}
 			src = src[len(v):]
 		}
 		// "; " between two cookies, and nothing behind the last.
 		if len(s.b) > 0 {
 			if len(src) < 2 || src[0] != ';' || src[1] != ' ' {
-				return false
+				return false, true
 			}
 			src = src[2:]
 		}
 	}
-	return len(src) == 0
+	return len(src) == 0 && has, has
+}
+
+func hasRequestCookie(src []byte) bool {
+	s := cookieScanner{b: src}
+	var k, v []byte
+	for s.nextRaw(&k, &v) {
+		if (len(k) > 0 || len(v) > 0) && validFieldCookieValue(v) {
+			return true
+		}
+	}
+	return false
 }
 
 type cookieScanner struct {
@@ -894,19 +912,42 @@ func parseCookieExpires(src []byte) (time.Time, error) {
 }
 
 func caseInsensitiveCompare(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if toLowerTable[a[i]] != toLowerTable[b[i]] {
+	return len(a) == len(b) && equalFoldSameLen(a, b)
+}
+
+// equalFoldSameLen reports whether a and b, which are as long as each other,
+// are equal ignoring ASCII case, eight bytes at a time.
+func equalFoldSameLen(a, b []byte) bool {
+	n := len(a)
+	b = b[:n]
+	i := 0
+	for ; i <= n-8; i += 8 {
+		if x, y := loadWord(a[i:i+8]), loadWord(b[i:i+8]); x != y && !foldEqualWords(x, y) {
 			return false
 		}
 	}
-	return true
+	switch {
+	case i == n:
+		return true
+	case n >= 8:
+		// The last eight bytes, overlapping the word before them.
+		x, y := loadWord(a[n-8:]), loadWord(b[n-8:])
+		return x == y || foldEqualWords(x, y)
+	case n >= 4:
+		// Two 4-byte windows that overlap, side by side in one word.
+		x := uint64(binary.LittleEndian.Uint32(a)) | uint64(binary.LittleEndian.Uint32(a[n-4:]))<<32
+		y := uint64(binary.LittleEndian.Uint32(b)) | uint64(binary.LittleEndian.Uint32(b[n-4:]))<<32
+		return x == y || foldEqualWords(x, y)
+	default:
+		// One to three bytes: the first, the middle and the last cover them.
+		x := uint64(a[0]) | uint64(a[n>>1])<<8 | uint64(a[n-1])<<16
+		y := uint64(b[0]) | uint64(b[n>>1])<<8 | uint64(b[n-1])<<16
+		return x == y || foldEqualWords(x, y)
+	}
 }
 
 // caseInsensitiveHasPrefix reports whether b begins with prefix,
 // ignoring ASCII case.
 func caseInsensitiveHasPrefix(b, prefix []byte) bool {
-	return len(b) >= len(prefix) && caseInsensitiveCompare(b[:len(prefix)], prefix)
+	return len(b) >= len(prefix) && equalFoldSameLen(b[:len(prefix)], prefix)
 }

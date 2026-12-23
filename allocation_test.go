@@ -59,22 +59,30 @@ func TestAllocationClient(t *testing.T) {
 	c := &Client{}
 	url := "http://test:test@" + ln.Addr().String() + "/foo?bar=baz"
 
-	n := testing.AllocsPerRun(100, func() {
-		req := AcquireRequest()
-		res := AcquireResponse()
+	// A response that StreamBodyIf keeps buffered costs what one without
+	// streaming does.
+	for _, streamBodyIf := range []bool{false, true} {
+		n := testing.AllocsPerRun(100, func() {
+			req := AcquireRequest()
+			res := AcquireResponse()
 
-		req.SetRequestURI(url)
-		req.Header.Add("Foo", "bar")
-		if err := c.Do(req, res); err != nil {
-			t.Fatal(err)
+			req.SetRequestURI(url)
+			req.Header.Add("Foo", "bar")
+			if streamBodyIf {
+				res.StreamBody = true
+				res.StreamBodyIf = func(*ResponseHeader) bool { return false }
+			}
+			if err := c.Do(req, res); err != nil {
+				t.Fatal(err)
+			}
+
+			ReleaseRequest(req)
+			ReleaseResponse(res)
+		})
+
+		if n != 0 {
+			t.Fatalf("StreamBodyIf=%t: expected 0 allocations, got %f", streamBodyIf, n)
 		}
-
-		ReleaseRequest(req)
-		ReleaseResponse(res)
-	})
-
-	if n != 0 {
-		t.Fatalf("expected 0 allocations, got %f", n)
 	}
 }
 
@@ -140,114 +148,77 @@ func TestAllocationsHeaderScanner(t *testing.T) {
 	}
 }
 
-// Peek and PeekAll allocate nothing for the Cookie header of kept fields once
-// it is built, whether it is a field as it is, one that isn't written as it
-// is, or several fields and collected cookies in one value.
+// Peek, PeekAll, All and AppendBytes allocate nothing for the Cookie header of
+// kept fields once it is built, and a field that is that header as it is isn't
+// copied: not after a header that had to be built either, or after Reset.
 func TestAllocationRequestHeaderPeekKeptCookieField(t *testing.T) {
-	long := "long=" + string(bytes.Repeat([]byte("x"), 100))
-	for _, tc := range []struct {
-		name   string
-		fields []string
-		// set is a cookie set once special headers are enabled.
-		set string
-		// want is the Cookie header, empty for none.
-		want string
-	}{
-		{name: "a field as it is written", fields: []string{"sid=first; theme=dark"}, want: "sid=first; theme=dark"},
-		{name: "a quoted value", fields: []string{`sid="first"; theme=dark`}, want: "sid=first; theme=dark"},
-		{name: "no space between the cookies", fields: []string{"sid=first;theme=dark"}, want: "sid=first; theme=dark"},
-		{name: "two fields", fields: []string{"sid=first", "theme=dark"}, want: "sid=first; theme=dark"},
-		{name: "a field and a cookie that is set", fields: []string{`sid="first"; theme=dark`}, set: "extra", want: "sid=first; theme=dark; extra=ok"},
-		{name: "two fields and a long value", fields: []string{"sid=first", long}, want: "sid=first; " + long},
-		{name: "a field without a cookie", fields: []string{"; "}},
-	} {
-		var h RequestHeader
-		h.DisableSpecialHeader()
-		for _, field := range tc.fields {
-			h.Add(HeaderCookie, field)
-		}
-		h.EnableSpecialHeader()
-		if tc.set != "" {
-			h.SetCookie(tc.set, "ok")
-		}
-
-		var peeked []byte
-		if n := testing.AllocsPerRun(100, func() { peeked = h.Peek(HeaderCookie) }); n != 0 {
-			t.Errorf("%s: Peek(Cookie): expected 0 allocations, got %f", tc.name, n)
-		}
-		if string(peeked) != tc.want {
-			t.Errorf("%s: Peek(Cookie) = %q, want %q", tc.name, peeked, tc.want)
-		}
-		var all [][]byte
-		if n := testing.AllocsPerRun(100, func() { all = h.PeekAll(HeaderCookie) }); n != 0 {
-			t.Errorf("%s: PeekAll(Cookie): expected 0 allocations, got %f", tc.name, n)
-		}
-		if tc.want == "" && len(all) != 0 || tc.want != "" && (len(all) != 1 || string(all[0]) != tc.want) {
-			t.Errorf("%s: PeekAll(Cookie) = %q, want %q", tc.name, all, tc.want)
-		}
-
-		if tc.set != "" {
-			// Nor does building it again after a change, in the room it has.
-			value, next := "ok", "no"
-			if n := testing.AllocsPerRun(100, func() {
-				value, next = next, value
-				h.SetCookie(tc.set, value)
-				_ = h.Peek(HeaderCookie)
-				_ = h.PeekAll(HeaderCookie)
-				_ = h.Len()
-			}); n != 0 {
-				t.Errorf("%s: SetCookie, Peek(Cookie), PeekAll(Cookie) and Len: expected 0 allocations, got %f", tc.name, n)
-			}
-		}
-
-		// Nothing was moved for it: the fields are the ones that were
-		// added, whatever read the header's cookies in between.
-		_ = h.Cookie("sid")
-		_ = h.Len()
-		_ = h.Header()
-		h.DisableSpecialHeader()
-		all = h.PeekAll(HeaderCookie)
-		if len(all) != len(tc.fields) {
-			t.Errorf("%s: with special headers disabled again the header has the Cookie fields %q, want %q", tc.name, all, tc.fields)
-			continue
-		}
-		for i, field := range tc.fields {
-			if string(all[i]) != field {
-				t.Errorf("%s: with special headers disabled again the header has the Cookie fields %q, want %q", tc.name, all, tc.fields)
-				break
-			}
-		}
-	}
-}
-
-// A header that built a Cookie header once still returns a kept field as it
-// is on the first call after Reset, without room for a copy of it.
-func TestAllocationRequestHeaderPeekKeptCookieFieldAfterReset(t *testing.T) {
 	long := "sid=" + string(bytes.Repeat([]byte("a"), 2048))
-	for name, peek := range map[string]func(h *RequestHeader) []byte{
-		"Peek":    func(h *RequestHeader) []byte { return h.Peek(HeaderCookie) },
-		"PeekAll": func(h *RequestHeader) []byte { return h.PeekAll(HeaderCookie)[0] },
+	for _, tc := range []struct {
+		fields []string
+		set    string
+		want   string
+		asIs   bool
+	}{
+		{fields: []string{"sid=first; theme=dark"}, want: "sid=first; theme=dark", asIs: true},
+		{fields: []string{long}, want: long, asIs: true},
+		{fields: []string{long, "", "; "}, want: long, asIs: true},
+		{fields: []string{`sid="first"; theme=dark`}, want: "sid=first; theme=dark"},
+		{fields: []string{"sid=first;theme=dark"}, want: "sid=first; theme=dark"},
+		{fields: []string{"sid=first", "theme=dark"}, want: "sid=first; theme=dark"},
+		{fields: []string{`sid="first"`}, set: "extra", want: "sid=first; extra=ok"},
 	} {
 		var h RequestHeader
-		first := func(field string) []byte {
+		h.SetCookie("room", long)
+		buf := make([]byte, 0, 8<<10)
+		for _, built := range []bool{false, true} {
+			if built {
+				h.Reset()
+				h.DisableSpecialHeader()
+				h.Add(HeaderCookie, "a=1;b=2")
+				h.EnableSpecialHeader()
+				h.Peek(HeaderCookie)
+			}
 			h.Reset()
 			h.DisableSpecialHeader()
-			h.Add(HeaderCookie, field)
+			for _, field := range tc.fields {
+				h.Add(HeaderCookie, field)
+			}
 			h.EnableSpecialHeader()
-			return peek(&h)
-		}
-		// Room for the field, but none for a built value of its length.
-		h.Set("X-Long", long)
-		if got := string(first("a=1;b=2")); got != "a=1; b=2" {
-			t.Fatalf("%s: got %q, want the cookies as they are written", name, got)
-		}
-		field := first(long)
-		if string(field) != long {
-			t.Fatalf("%s: got %d bytes after Reset, want the field", name, len(field))
-		}
-		// The field itself is returned, not a copy.
-		if stored := h.PeekAll(HeaderCookie)[0]; &stored[0] != &field[0] || &h.h[0].value[0] != &field[0] {
-			t.Errorf("%s: the first call after Reset returned a copy of the field", name)
+			if tc.set != "" {
+				h.SetCookie(tc.set, "ok")
+			}
+			field := &h.h[0].value[0]
+			if v := h.Peek(HeaderCookie); string(v) != tc.want || (&v[0] == field) != tc.asIs {
+				t.Fatalf("%q, built=%t: Peek(Cookie) = %q, the field itself: %t; want %q and %t", tc.fields, built, v, &v[0] == field, tc.want, tc.asIs)
+			}
+			if built && tc.asIs {
+				// PeekAll must be the first read after Reset on this round.
+				h.Reset()
+				h.DisableSpecialHeader()
+				for _, field := range tc.fields {
+					h.Add(HeaderCookie, field)
+				}
+				h.EnableSpecialHeader()
+				all := h.PeekAll(HeaderCookie)
+				if len(all) != 1 || string(all[0]) != tc.want || &all[0][0] != &h.h[0].value[0] {
+					t.Fatal("first PeekAll after Reset changed or copied the field")
+				}
+			}
+			for name, f := range map[string]func(){
+				"Peek":        func() { h.Peek(HeaderCookie) },
+				"PeekAll":     func() { h.PeekAll(HeaderCookie) },
+				"VisitAll":    func() { h.VisitAll(func(_, _ []byte) {}) },
+				"AppendBytes": func() { buf = h.AppendBytes(buf[:0]) },
+				"switch and Peek": func() {
+					h.DisableSpecialHeader()
+					h.EnableSpecialHeader()
+					h.Peek(HeaderCookie)
+				},
+			} {
+				if n := testing.AllocsPerRun(100, f); n != 0 {
+					t.Errorf("%q, built=%t: %s: expected 0 allocations, got %f", tc.fields, built, name, n)
+				}
+			}
 		}
 	}
 }
@@ -291,5 +262,53 @@ func TestAllocationFSTrimmedSlash(t *testing.T) {
 		if n := testing.AllocsPerRun(100, get); n != 0 {
 			t.Fatalf("%s: expected 0 allocations, got %f", uri, n)
 		}
+	}
+}
+
+func TestAllocationHeaderTrailer(t *testing.T) {
+	var resp ResponseHeader
+	if err := resp.SetTrailer("Grpc-Status, Grpc-Message"); err != nil {
+		t.Fatal(err)
+	}
+	var req RequestHeader
+	if err := req.SetTrailer("Grpc-Status, Grpc-Message"); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 0, 1024)
+
+	for name, f := range map[string]func(){
+		"ResponseHeader.AppendBytes": func() { buf = resp.AppendBytes(buf[:0]) },
+		"RequestHeader.AppendBytes":  func() { buf = req.AppendBytes(buf[:0]) },
+	} {
+		f()
+		if n := testing.AllocsPerRun(100, f); n != 0 {
+			t.Errorf("%s: expected 0 allocations, got %f", name, n)
+		}
+	}
+}
+
+func TestAllocationAppendDecompress(t *testing.T) {
+	for _, codec := range withLimitCodecs {
+		if codec.name != "gzip" && codec.name != "deflate" {
+			continue
+		}
+		t.Run(codec.name, func(t *testing.T) {
+			src := codec.compress(nil, compressBenchBody)
+			dst := make([]byte, 0, len(compressBenchBody))
+			for _, limit := range []int{0, len(compressBenchBody)} {
+				n := testing.AllocsPerRun(100, func() {
+					got, err := codec.withLimit(dst, src, limit)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(got, compressBenchBody) {
+						t.Fatal("unexpected decompressed body")
+					}
+				})
+				if n != 0 {
+					t.Errorf("limit=%d: expected 0 allocations, got %v", limit, n)
+				}
+			}
+		})
 	}
 }

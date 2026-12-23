@@ -48,13 +48,16 @@ type DialOptions struct {
 	// Zero means 4096.
 	ReadBufferSize int
 
-	// MaxMessageSize, ReadTimeout, WriteTimeout, CompressionMode and
-	// CompressionThreshold work as in [AcceptOptions].
+	// MaxMessageSize, ReadTimeout, WriteTimeout, CompressionMode,
+	// CompressionThreshold, OnPingReceived and OnPongReceived work as in
+	// [AcceptOptions].
 	MaxMessageSize       int
 	ReadTimeout          time.Duration
 	WriteTimeout         time.Duration
 	CompressionMode      CompressionMode
 	CompressionThreshold int
+	OnPingReceived       func(ctx context.Context, payload []byte)
+	OnPongReceived       func(ctx context.Context, payload []byte)
 }
 
 var defaultDialOptions DialOptions
@@ -322,6 +325,8 @@ func handshake(ctx context.Context, nc net.Conn, uri *fasthttp.URI, auth string,
 		readTimeout:    opts.ReadTimeout,
 		writeTimeout:   opts.WriteTimeout,
 		deflate:        deflate,
+		onPing:         opts.OnPingReceived,
+		onPong:         opts.OnPongReceived,
 	}
 	return newConn(nc, br, true, string(subprotocol), cfg), nil
 }

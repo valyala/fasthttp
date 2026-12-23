@@ -2,6 +2,7 @@ package websocket
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1" //nolint:gosec // RFC 6455 mandates SHA-1 for Sec-WebSocket-Accept.
 	"encoding/base64"
 	"errors"
@@ -40,7 +41,8 @@ type AcceptOptions struct {
 	// bound once its operation has started closes the connection: a read with
 	// a Pong to send and a [Conn.Writer] with part of its message sent have.
 	// One that times out before that, while waiting for another call, returns
-	// [os.ErrDeadlineExceeded] and leaves it open. Zero means no bound.
+	// [os.ErrDeadlineExceeded] and leaves it open. A read is stopped only once
+	// a ping or pong callback it runs returns. Zero means no bound.
 	ReadTimeout  time.Duration
 	WriteTimeout time.Duration
 
@@ -52,6 +54,31 @@ type AcceptOptions struct {
 	// [Conn.Writer] message is judged by its first fragment. Zero means 128
 	// bytes with context takeover and 512 without.
 	CompressionThreshold int
+
+	// OnPingReceived and OnPongReceived, when not nil, are called with the
+	// payload of each Ping and each Pong received, unsolicited Pongs included.
+	// They only observe: the package itself answers each Ping and matches each
+	// Pong to [Conn.Ping], before or after the callback. A Ping whose Pong
+	// cannot be sent fails the read and skips OnPingReceived. Control frames are
+	// only seen while the connection is read: a callback runs on the goroutine
+	// reading it, in [Conn.Read], [Conn.Reader] or its reader, [Conn.Close], or
+	// the one [Conn.CloseRead] starts, with the context given to that call,
+	// which Close bounds by its wait. Connections sharing these options call
+	// the callbacks concurrently, each connection one call at a time. Nothing
+	// interrupts a callback: the call waits for it, and so does the release of
+	// an accepted connection when its handler returns, so a callback should
+	// return once ctx or [Conn.Context] is done. A call whose context or
+	// deadline ended meanwhile then fails and closes the connection, as one
+	// cancelled or timed out in the transport does. A callback that panics or
+	// exits its goroutine closes the connection; the panic is not recovered, so
+	// one on the goroutine CloseRead starts ends the program. The payload is
+	// read-only and valid only during the call. Calls that wait for the
+	// goroutine running the callback block until their own context or timeout
+	// ends or the connection closes: a call such as Read, Ping or Close, which
+	// then closes the connection, and a write while that goroutine has a
+	// [Conn.Writer] open.
+	OnPingReceived func(ctx context.Context, payload []byte)
+	OnPongReceived func(ctx context.Context, payload []byte)
 }
 
 var (
@@ -82,9 +109,11 @@ var (
 // fasthttp skips the upgrade while shutting down with
 // [fasthttp.Server.CloseOnShutdown]. The Server's timeouts and Shutdown do not
 // apply to the upgraded connection; use the options here instead. The
-// connection's TCP or Unix socket is closed with the WebSocket connection. A
-// net.Conn of the caller's that hides its socket is closed by fasthttp when
-// handler returns, or with the WebSocket connection under
+// connection's TCP or Unix socket is closed with the WebSocket connection,
+// and so is a connection counted for [fasthttp.Server.MaxConnsPerIP], which
+// gives its place under that limit back. A net.Conn of the caller's that
+// hides its socket and is not counted is closed by fasthttp when handler
+// returns, or with the WebSocket connection under
 // [fasthttp.Server.KeepHijackedConns].
 func Accept(ctx *fasthttp.RequestCtx, opts *AcceptOptions, handler func(*Conn)) error {
 	if opts == nil {
@@ -156,6 +185,8 @@ func Accept(ctx *fasthttp.RequestCtx, opts *AcceptOptions, handler func(*Conn)) 
 		readTimeout:    opts.ReadTimeout,
 		writeTimeout:   opts.WriteTimeout,
 		deflate:        deflate,
+		onPing:         opts.OnPingReceived,
+		onPong:         opts.OnPongReceived,
 	}
 	ctx.Hijack(func(nc net.Conn) {
 		c := newConn(nc, nc, false, subprotocol, cfg)

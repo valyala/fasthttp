@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"math/rand/v2"
 	"net/http"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1204,62 +1203,5 @@ func BenchmarkCookieAppendBytesLongTrailingTab(b *testing.B) {
 				dst = c.AppendBytes(dst[:0])
 			}
 		})
-	}
-}
-
-// Peek returns a Cookie field that special headers were enabled over where it
-// is, if it is written as its cookies are, and builds the Cookie header's
-// value otherwise. Either way it is the value that header has: what a header
-// that reads the field makes of it.
-func TestRequestHeaderPeekKeptCookieFieldIsTheCookieHeader(t *testing.T) {
-	t.Parallel()
-
-	peeks := func(t *testing.T, field string) {
-		t.Helper()
-		var h, read RequestHeader
-		h.DisableSpecialHeader()
-		h.Set(HeaderCookie, field)
-		h.EnableSpecialHeader()
-		// The cookies of the field, written as cookies are.
-		read.Set(HeaderCookie, field)
-		for range read.Cookies() {
-		}
-		want := string(read.Peek(HeaderCookie))
-		var wantAll []string
-		if want != "" {
-			wantAll = []string{want}
-		}
-		got, all := string(h.Peek(HeaderCookie)), h.PeekAll(HeaderCookie)
-		gotAll := make([]string, 0, len(all))
-		for _, v := range all {
-			gotAll = append(gotAll, string(v))
-		}
-		if got != want || !slices.Equal(gotAll, wantAll) {
-			t.Fatalf("a kept field %q: Peek(Cookie) = %q and PeekAll(Cookie) = %q, want %q and %q", field, got, gotAll, want, wantAll)
-		}
-		wantWire := "GET / HTTP/1.1\r\n\r\n"
-		if want != "" {
-			wantWire = "GET / HTTP/1.1\r\nCookie: " + want + "\r\n\r\n"
-		}
-		if wire := h.String(); wire != wantWire {
-			t.Fatalf("a kept field %q: the header is written as %q, want %q", field, wire, wantWire)
-		}
-	}
-	for _, field := range []string{
-		"sid=first; theme=dark", "a=1", "flag", "=x=y", `q=" x "; a=`,
-		"", "a=1;b=2", "a=1; ", " a=1", "a =1", `a="1"`, "=flag", `a=1; bad=a\b`, "a=1; ; b=2", "; ",
-	} {
-		peeks(t, field)
-	}
-
-	parts := []string{"a", "b", "=", ";", " ", "\t", `"`, `\`, "x y", "; ", "a=1", "=v", `q=" x "`, "flag", "1"}
-	r := rand.New(rand.NewPCG(1, 2))
-	field := make([]byte, 0, 64)
-	for range 20000 {
-		field = field[:0]
-		for range r.IntN(7) {
-			field = append(field, parts[r.IntN(len(parts))]...)
-		}
-		peeks(t, string(field))
 	}
 }

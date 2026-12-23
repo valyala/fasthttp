@@ -575,6 +575,16 @@ func (h *RequestHeader) SetMultipartFormBoundary(boundary string) {
 // where ... is substituted by the given boundary, in quotes if it holds
 // a character that a token can't, such as ':' or '='.
 func (h *RequestHeader) SetMultipartFormBoundaryBytes(boundary []byte) {
+	// The boundary may be a part of bufV, when it is taken from what Header
+	// returned, so it is copied before bufV is written: on the stack when it
+	// fits, and a header whose bufV has room allocates nothing for it.
+	var buf [setterStackCopySize]byte
+	if len(boundary) <= len(buf) {
+		boundary = buf[:copy(buf[:], boundary)]
+	} else {
+		h.bufK = append(h.bufK[:0], boundary...)
+		boundary = h.bufK
+	}
 	b := h.bufV[:0]
 	b = append(b, strMultipartFormData...)
 	b = append(b, ';', ' ')
@@ -1628,9 +1638,11 @@ func (h *RequestHeader) HasAcceptEncoding(acceptEncoding string) bool {
 // See https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.3 for details.
 func (h *RequestHeader) HasAcceptEncodingBytes(acceptEncoding []byte) bool {
 	// The field may be sent on several lines, which together form one list.
+	// Check exact canonical match first for the fast path, falling back to
+	// case-insensitive comparison when header names are not normalized.
 	found := false
 	for i := range h.h {
-		if !bytes.Equal(h.h[i].key, strAcceptEncoding) {
+		if !bytes.Equal(h.h[i].key, strAcceptEncoding) && !caseInsensitiveCompare(h.h[i].key, strAcceptEncoding) {
 			continue
 		}
 		if hasAcceptEncodingValue(h.h[i].value, acceptEncoding) {
@@ -1638,7 +1650,18 @@ func (h *RequestHeader) HasAcceptEncodingBytes(acceptEncoding []byte) bool {
 		}
 		found = true
 	}
-	return !found && hasAcceptEncodingValue(h.peekHeaderTrailer(strAcceptEncoding), acceptEncoding)
+	if found {
+		return false
+	}
+	for i := range h.trailerH {
+		kv := &h.trailerH[i]
+		if !kv.receivedTrailer &&
+			(bytes.Equal(kv.key, strAcceptEncoding) || caseInsensitiveCompare(kv.key, strAcceptEncoding)) &&
+			hasAcceptEncodingValue(kv.value, acceptEncoding) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasAcceptEncodingValue reports whether the Accept-Encoding field value b
@@ -1726,7 +1749,7 @@ func (h *RequestHeader) DisableSpecialHeader() bool {
 func (h *RequestHeader) EnableSpecialHeader() bool {
 	orig := h.disableSpecialHeader
 	h.disableSpecialHeader = false
-	if orig {
+	if orig && !h.cookieFieldsKept {
 		// Cookie fields set since special headers were disabled stay
 		// fields, which they still are when special headers are disabled
 		// again: neither the switch moves them nor anything that is done
@@ -1925,6 +1948,8 @@ func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 	dst.disableSpecialHeader = h.disableSpecialHeader
 	dst.cookiesCollected = h.cookiesCollected
 	dst.cookieFieldsKept = h.cookieFieldsKept
+	// The copy has the same fields, but its own storage for a built value.
+	dst.keptCookieCheck = h.keptCookieCheck
 	dst.rawHeaders = append(dst.rawHeaders, h.rawHeaders...)
 }
 
@@ -2125,19 +2150,21 @@ func (h *RequestHeader) VisitAllCookie(f func(key, value []byte)) {
 // behavior and can cause panics.
 func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 	return func(yield func([]byte, []byte) bool) {
-		if host := h.Host(); len(host) > 0 && !yield(strHost, host) {
-			return
-		}
-		if len(h.contentLengthBytes) > 0 && !yield(strContentLength, h.contentLengthBytes) {
-			return
-		}
-
-		if contentType := h.ContentType(); len(contentType) > 0 && !yield(strContentType, contentType) {
-			return
-		}
-
-		if !h.disableSpecialHeader && len(h.userAgent) > 0 && !yield(strUserAgent, h.userAgent) {
-			return
+		// With special headers disabled these live in h.h, as AppendBytes
+		// writes them, and nothing is looked up for them here.
+		if !h.disableSpecialHeader {
+			if host := h.Host(); len(host) > 0 && !yield(strHost, host) {
+				return
+			}
+			if len(h.contentLengthBytes) > 0 && !yield(strContentLength, h.contentLengthBytes) {
+				return
+			}
+			if contentType := h.ContentType(); len(contentType) > 0 && !yield(strContentType, contentType) {
+				return
+			}
+			if len(h.userAgent) > 0 && !yield(strUserAgent, h.userAgent) {
+				return
+			}
 		}
 
 		if len(h.trailer) > 0 && !yield(strTrailer, appendTrailerBytes(nil, h.trailer, strCommaSpace)) {
@@ -2165,7 +2192,9 @@ func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 				return
 			}
 		}
-		if h.ConnectionClose() && !hasConnectionValue(h.h, strClose) && !yield(strConnection, strClose) {
+		// A Connection that isn't a field is written for no request
+		// whose special headers are disabled.
+		if !h.disableSpecialHeader && h.ConnectionClose() && !hasConnectionValue(h.h, strClose) && !yield(strConnection, strClose) {
 			return
 		}
 	}
@@ -2182,7 +2211,7 @@ func (h *RequestHeader) allMergedCookieFields(yield func(key, value []byte) bool
 		return
 	}
 	for i := range h.h {
-		if caseInsensitiveCompare(h.h[i].key, strCookie) {
+		if isCookieKey(h.h[i].key) {
 			continue
 		}
 		if !yield(h.h[i].key, h.h[i].value) {
@@ -2336,9 +2365,14 @@ func (h *RequestHeader) del(key []byte) {
 		h.h = delAllArgs(h.h, b2s(key))
 	}
 	h.trailerH = delAllArgs(h.trailerH, b2s(key))
-	if h.cookieFieldsKept && caseInsensitiveCompare(key, strCookie) {
+	if h.cookieFieldsKept && (string(key) == HeaderCookie || h.disableSpecialHeader && isCookieKey(key)) {
 		h.keepCookieFields()
 	}
+}
+
+func (h *RequestHeader) delBytesCaseInsensitive(key []byte) {
+	h.h = delAllArgsCaseInsensitive(h.h, key)
+	h.trailerH = delAllArgsCaseInsensitive(h.trailerH, key)
 }
 
 // setSpecialHeader handles special headers and return true when a header is processed.
@@ -2445,9 +2479,16 @@ func (h *header) isTrailerKey(key []byte) bool {
 // setSpecialHeader handles special headers and returns true when the header
 // is processed. add selects extend-vs-replace for set-typed headers (Trailer).
 func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
+	if h.disableSpecialHeader {
+		// Re-enabling without an edit can reuse the previous check and value.
+		if h.cookieFieldsKept && caseInsensitiveCompare(key, strCookie) {
+			h.dropKeptCookieHeader()
+		}
+		return false
+	}
 	// The trailer section holds plain values: an announced User-Agent
 	// gathers every value added.
-	if len(key) == 0 || h.disableSpecialHeader || h.isTrailerKey(key) {
+	if len(key) == 0 || h.isTrailerKey(key) {
 		return false
 	}
 
@@ -2478,8 +2519,11 @@ func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
 			return true
 		case caseInsensitiveCompare(strCookie, key):
 			h.collectCookies()
-			h.dropKeptCookieHeader()
+			n := len(h.cookies)
 			h.cookies = parseRequestCookies(h.cookies, value)
+			if len(h.cookies) != n {
+				h.dropKeptCookieHeader()
+			}
 			return true
 		}
 	case 't':
@@ -2599,8 +2643,9 @@ func (h *ResponseHeader) Set(key, value string) {
 //
 // Use AddBytesK for setting multiple header values under the same key.
 func (h *ResponseHeader) SetBytesK(key []byte, value string) {
-	h.bufV = append(h.bufV[:0], value...)
-	h.SetBytesKV(key, h.bufV)
+	// The key is copied before the value is: it may be a part of what Header
+	// returned, which is the buffer the value goes into.
+	h.SetBytesKV(key, s2b(value))
 }
 
 // SetBytesV sets the given 'key: value' header.
@@ -2642,7 +2687,18 @@ func (h *ResponseHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked response body.
 func (h *ResponseHeader) SetCanonical(key, value []byte) {
-	h.setCanonical(sanitizeCanonicalHeaderKey(&h.bufK, key), value)
+	// The key is copied before the value is, like SetBytesK's: on the stack
+	// when it fits, so that a new header doesn't allocate bufK for it.
+	var buf [setterStackCopySize]byte
+	if len(key) <= len(buf) {
+		key = buf[:copy(buf[:], key)]
+	} else {
+		h.bufK = append(h.bufK[:0], key...)
+		key = h.bufK
+	}
+	// The copy is this call's own: it is sanitized in place.
+	normalizeHeaderKey(key, true)
+	h.setCanonical(key, value)
 }
 
 func (h *ResponseHeader) setCanonical(key, value []byte) {
@@ -2774,7 +2830,6 @@ func (h *ResponseHeader) DelCookieBytes(key []byte) {
 // DelCookie removes cookie under the given key.
 func (h *RequestHeader) DelCookie(key string) {
 	h.collectCookies()
-	h.dropKeptCookieHeader()
 	if h.disableSpecialHeader || h.cookieFieldsKept {
 		// The key may be a part of the field it is removed from.
 		h.bufK = append(h.bufK[:0], key...)
@@ -2790,7 +2845,11 @@ func (h *RequestHeader) DelCookie(key string) {
 			return
 		}
 	}
+	n := len(h.cookies)
 	h.cookies = delAllArgs(h.cookies, key)
+	if len(h.cookies) != n {
+		h.dropKeptCookieHeader()
+	}
 }
 
 // DelCookieBytes removes cookie under the given key.
@@ -2890,8 +2949,9 @@ func (h *RequestHeader) Set(key, value string) {
 //
 // Use AddBytesK for setting multiple header values under the same key.
 func (h *RequestHeader) SetBytesK(key []byte, value string) {
-	h.bufV = append(h.bufV[:0], value...)
-	h.SetBytesKV(key, h.bufV)
+	// The key is copied before the value is: it may be a part of what Header
+	// returned, which is the buffer the value goes into.
+	h.SetBytesKV(key, s2b(value))
 }
 
 // SetBytesV sets the given 'key: value' header.
@@ -2933,7 +2993,18 @@ func (h *RequestHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked request body.
 func (h *RequestHeader) SetCanonical(key, value []byte) {
-	h.setCanonical(sanitizeCanonicalHeaderKey(&h.bufK, key), value)
+	// The key is copied before the value is, like SetBytesK's: on the stack
+	// when it fits, so that a new header doesn't allocate bufK for it.
+	var buf [setterStackCopySize]byte
+	if len(key) <= len(buf) {
+		key = buf[:copy(buf[:], key)]
+	} else {
+		h.bufK = append(h.bufK[:0], key...)
+		key = h.bufK
+	}
+	// The copy is this call's own: it is sanitized in place.
+	normalizeHeaderKey(key, true)
+	h.setCanonical(key, value)
 }
 
 func (h *RequestHeader) setCanonical(key, value []byte) {
@@ -3192,6 +3263,23 @@ func (h *ResponseHeader) peekAll(key []byte) [][]byte {
 	return h.mulHeader
 }
 
+// headerLinks returns the values of the Link fields of the header section,
+// in whichever case their names are spelled when names aren't normalized.
+// PeekAll returns those of the trailer section with them: a response read
+// from the wire can have a Link in both. A value that is empty, or nothing
+// but space, is no link and isn't returned.
+//
+// The returned values are valid until the next call of a Peek method.
+func (h *ResponseHeader) headerLinks() [][]byte {
+	h.mulHeader = h.mulHeader[:0]
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strLink) && len(bytes.Trim(h.h[i].value, " \t")) > 0 {
+			h.mulHeader = append(h.mulHeader, h.h[i].value)
+		}
+	}
+	return h.mulHeader
+}
+
 // PeekKeys return all header keys.
 //
 // The returned value is valid until the request is released,
@@ -3279,13 +3367,26 @@ func (h *RequestHeader) CookieBytes(key []byte) []byte {
 // from the Cookie fields that stay fields.
 func (h *RequestHeader) cookieUncollected(key []byte) []byte {
 	h.collectCookies()
+	if h.keptCookieCheck == keptCookieEmpty {
+		return nil
+	}
+	if h.keptCookieCheck >= keptCookieIsHeader {
+		// All segments in the sole contributing field have been validated.
+		field, _ := h.keptCookieField()
+		s := cookieScanner{b: field}
+		var k, v []byte
+		for s.nextRaw(&k, &v) {
+			if bytes.Equal(k, key) {
+				return slices.Clip(v)
+			}
+		}
+		return nil
+	}
 	// The first of the name in the Cookie header, which has the fields'
 	// cookies first.
 	if h.readsCookieFields() {
-		for k, v := range h.fieldCookies {
-			if bytes.Equal(k, key) {
-				return v
-			}
+		if v, ok := h.fieldCookie(key); ok {
+			return v
 		}
 	}
 	if !h.disableSpecialHeader {
@@ -3829,7 +3930,10 @@ func (h *ResponseHeader) AppendBytes(dst []byte) []byte {
 	}
 
 	if len(h.trailer) > 0 {
-		dst = appendHeaderLine(dst, strTrailer, appendTrailerBytes(nil, h.trailer, strCommaSpace))
+		dst = append(dst, strTrailer...)
+		dst = append(dst, ':', ' ')
+		dst = appendTrailerBytes(dst, h.trailer, strCommaSpace)
+		dst = append(dst, '\r', '\n')
 	}
 
 	n := len(h.cookies)
@@ -3951,22 +4055,25 @@ func (h *RequestHeader) AppendBytes(dst []byte) []byte {
 	cookieFields := h.mergesCookieFields()
 	for i, n := 0, len(h.h); i < n; i++ {
 		kv := &h.h[i]
-		if cookieFields && caseInsensitiveCompare(kv.key, strCookie) {
+		if cookieFields && isCookieKey(kv.key) {
 			continue
 		}
 		dst = appendHeaderLine(dst, kv.key, kv.value)
 	}
 
 	if len(h.trailer) > 0 {
-		dst = appendHeaderLine(dst, strTrailer, appendTrailerBytes(nil, h.trailer, strCommaSpace))
+		dst = append(dst, strTrailer...)
+		dst = append(dst, ':', ' ')
+		dst = appendTrailerBytes(dst, h.trailer, strCommaSpace)
+		dst = append(dst, '\r', '\n')
 	}
 
-	if cookies := len(h.cookies) > 0 && !h.disableSpecialHeader; cookies || cookieFields {
+	if cookies := len(h.cookies) > 0 && !h.disableSpecialHeader; cookies || (cookieFields && h.keptCookieCheck != keptCookieEmpty) {
 		line := len(dst)
 		dst = append(dst, strCookie...)
 		dst = append(dst, ':', ' ')
 		value := len(dst)
-		dst = h.appendCookies(dst)
+		dst = h.appendCookieHeader(dst)
 		if cookies || len(dst) > value {
 			dst = append(dst, '\r', '\n')
 		} else {
@@ -4693,11 +4800,17 @@ func (h *RequestHeader) collectCookies() {
 	h.cookiesCollected = true
 }
 
+// isCookieKey reports whether key spells Cookie. It is asked for every field of
+// a header, and most differ in length.
+func isCookieKey(key []byte) bool {
+	return len(key) == len(HeaderCookie) && caseInsensitiveCompare(key, strCookie)
+}
+
 // hasCookieField reports whether the header has a Cookie field, in whichever
 // case its name is spelled.
 func (h *RequestHeader) hasCookieField() bool {
 	for i := range h.h {
-		if caseInsensitiveCompare(h.h[i].key, strCookie) {
+		if isCookieKey(h.h[i].key) {
 			return true
 		}
 	}
@@ -4708,7 +4821,7 @@ func (h *RequestHeader) hasCookieField() bool {
 // which is a name without the space around it, whatever its value is.
 func (h *RequestHeader) hasFieldCookie(name []byte) bool {
 	for i := range h.h {
-		if kv := &h.h[i]; caseInsensitiveCompare(kv.key, strCookie) && requestCookieHas(kv.value, name) {
+		if kv := &h.h[i]; isCookieKey(kv.key) && requestCookieHas(kv.value, name) {
 			return true
 		}
 	}
@@ -4740,14 +4853,14 @@ func (h *RequestHeader) readsCookieFields() bool {
 // while special headers are disabled, as collectCookies would parse them.
 func (h *RequestHeader) fieldCookies(yield func(key, value []byte) bool) {
 	for i := range h.h {
-		if !caseInsensitiveCompare(h.h[i].key, strCookie) {
+		if !isCookieKey(h.h[i].key) {
 			continue
 		}
 		var s cookieScanner
 		s.b = h.h[i].value
 		var key, value []byte
 		for s.nextRaw(&key, &value) {
-			if len(key) == 0 && len(value) == 0 || !validCookieValue(value) {
+			if len(key) == 0 && len(value) == 0 || !validFieldCookieValue(value) {
 				continue
 			}
 			// Both are parts of the field: without room to grow, appending
@@ -4757,6 +4870,39 @@ func (h *RequestHeader) fieldCookies(yield func(key, value []byte) bool) {
 			}
 		}
 	}
+}
+
+// fieldCookie returns the first cookie named key that fieldCookies yields.
+// The values of other cookies aren't looked at.
+func (h *RequestHeader) fieldCookie(key []byte) ([]byte, bool) {
+	for i := range h.h {
+		if !isCookieKey(h.h[i].key) {
+			continue
+		}
+		var s cookieScanner
+		s.b = h.h[i].value
+		var k, v []byte
+		for s.nextRaw(&k, &v) {
+			if bytes.Equal(k, key) && (len(k) != 0 || len(v) != 0) && validFieldCookieValue(v) {
+				return slices.Clip(v), true
+			}
+		}
+	}
+	return nil, false
+}
+
+// appendCookieHeader is appendCookies for a header that is written: what Peek
+// has or would find to return without building it is used as it is.
+func (h *RequestHeader) appendCookieHeader(dst []byte) []byte {
+	if h.mergesCookieFields() {
+		if c := h.keptCookies; c != nil && c.valid {
+			return append(dst, c.value...)
+		}
+		if field, ok := h.keptCookieField(); ok {
+			return append(dst, field...)
+		}
+	}
+	return h.appendCookies(dst)
 }
 
 // appendCookies appends the value of the Cookie header that special headers
@@ -4800,8 +4946,7 @@ type cookieHeader struct {
 	// valid says that value is what the header's cookies make now. It is
 	// dropped where a cookie is set or removed, where the Cookie header is
 	// set or added to, and in keepCookieFields, which is where fields come
-	// to be kept and where they go: that covers what is done to them with
-	// special headers disabled, when the value isn't looked at. A field
+	// to be kept and where they go. Raw Cookie writes invalidate it too. A field
 	// isn't collected while it is kept, so reading changes nothing.
 	valid bool
 	// initial is where a short value is built, in the one allocation.
@@ -4810,12 +4955,15 @@ type cookieHeader struct {
 
 // keptCookieCheck says whether one kept field is the Cookie header as it is
 // written.
-type keptCookieCheck uint8
+type keptCookieCheck uint32
 
 const (
 	keptCookieUnchecked keptCookieCheck = iota
-	keptCookieIsHeader
 	keptCookieIsNotHeader
+	keptCookieEmpty
+	// Add the number of preceding Cookie fields with no usable cookies.
+	// Unrelated header edits can change the slot, but not this ordinal.
+	keptCookieIsHeader
 )
 
 // dropKeptCookieHeader has the kept fields checked again when the Cookie
@@ -4853,21 +5001,22 @@ func (h *RequestHeader) keptCookieHeader() []byte {
 	return c.value
 }
 
-// keptCookieField returns the value of the one Cookie field that special
-// headers were enabled over when that value is the Cookie header as it is
-// written: there are no collected cookies and no other Cookie field, and
-// reading the field and writing it again would change nothing. Peek returns
-// it as it returns a field that isn't collected, and builds nothing. The
-// field is read once until the header's cookies change.
+// keptCookieField returns the sole contributing field if it is already
+// the wire value. Fields without any usable cookies contribute nothing.
 func (h *RequestHeader) keptCookieField() ([]byte, bool) {
-	switch h.keptCookieCheck {
-	case keptCookieIsHeader:
+	switch check := h.keptCookieCheck; {
+	case check >= keptCookieIsHeader:
 		for i := range h.h {
-			if caseInsensitiveCompare(h.h[i].key, strCookie) {
-				return h.h[i].value, true
+			if isCookieKey(h.h[i].key) {
+				if check == keptCookieIsHeader {
+					return h.h[i].value, true
+				}
+				check--
 			}
 		}
-	case keptCookieIsNotHeader:
+	case check == keptCookieEmpty:
+		return nil, true
+	case check == keptCookieIsNotHeader:
 		return nil, false
 	}
 	h.keptCookieCheck = keptCookieIsNotHeader
@@ -4875,18 +5024,36 @@ func (h *RequestHeader) keptCookieField() ([]byte, bool) {
 		return nil, false
 	}
 	at := -1
+	check := keptCookieIsHeader
 	for i := range h.h {
-		if caseInsensitiveCompare(h.h[i].key, strCookie) {
-			if at >= 0 {
+		kv := &h.h[i]
+		if !isCookieKey(kv.key) {
+			continue
+		}
+		if at >= 0 {
+			if hasRequestCookie(kv.value) {
 				return nil, false
 			}
+			continue
+		}
+		asWritten, has := requestCookiesAsWritten(kv.value)
+		switch {
+		case asWritten:
 			at = i
+		case has:
+			return nil, false
+		default:
+			check++
+			if check == 0 {
+				return nil, false
+			}
 		}
 	}
-	if at < 0 || !requestCookiesAsWritten(h.h[at].value) {
-		return nil, false
+	if at < 0 {
+		h.keptCookieCheck = keptCookieEmpty
+		return nil, true
 	}
-	h.keptCookieCheck = keptCookieIsHeader
+	h.keptCookieCheck = check
 	return h.h[at].value, true
 }
 
@@ -4949,7 +5116,7 @@ func (h *RequestHeader) delCollectedCookie(name []byte) {
 func (h *RequestHeader) setFieldCookie(key []byte) bool {
 	for i := range h.h {
 		kv := &h.h[i]
-		if !caseInsensitiveCompare(kv.key, strCookie) {
+		if !isCookieKey(kv.key) {
 			continue
 		}
 		start, end, ok := requestCookieAt(kv.value, key)
@@ -4977,7 +5144,7 @@ func (h *RequestHeader) setFieldCookie(key []byte) bool {
 func (h *RequestHeader) addFieldCookie(key []byte) {
 	last := -1
 	for i := range h.h {
-		if caseInsensitiveCompare(h.h[i].key, strCookie) {
+		if isCookieKey(h.h[i].key) {
 			last = i
 		}
 	}
@@ -4999,7 +5166,7 @@ func (h *RequestHeader) addFieldCookie(key []byte) {
 func (h *RequestHeader) delFieldCookie(key []byte, from int) {
 	n := from
 	for i := from; i < len(h.h); i++ {
-		if kv := &h.h[i]; caseInsensitiveCompare(kv.key, strCookie) {
+		if kv := &h.h[i]; isCookieKey(kv.key) {
 			had := len(kv.value) > 0
 			kv.value = delRequestCookie(kv.value, key)
 			if had && len(kv.value) == 0 {
@@ -5159,23 +5326,10 @@ func normalizeHeaderKey(b []byte, disableNormalizing bool) {
 	normalizeHeaderKeyValidated(b, disableNormalizing)
 }
 
-// sanitizeCanonicalHeaderKey returns key, or a sanitized copy in *buf if key
-// holds bytes that could change where peers see the header name or line end.
-func sanitizeCanonicalHeaderKey(buf *[]byte, key []byte) []byte {
-	valid := true
-	for _, c := range key {
-		if !validHeaderFieldByte(c) {
-			valid = false
-			break
-		}
-	}
-	if valid {
-		return key
-	}
-	*buf = append((*buf)[:0], key...)
-	sanitizeInvalidHeaderKey(*buf)
-	return *buf
-}
+// setterStackCopySize is the longest argument that SetCanonical and
+// SetMultipartFormBoundaryBytes copy on the stack, and not into a buffer of
+// the header.
+const setterStackCopySize = 64
 
 // sanitizeInvalidHeaderKey keeps delimiters in a name from changing where
 // peers see the header name or line end. Only edge whitespace is structural.
@@ -5201,21 +5355,60 @@ func normalizeHeaderKeyValidated(b []byte, disableNormalizing bool) {
 	if disableNormalizing {
 		return
 	}
+	canonicalizeHeaderKey(b, b)
+}
 
-	n := len(b)
-	if n == 0 {
-		return
-	}
-
-	upper := true
-	for i, c := range b {
-		if upper {
-			c = toUpperTable[c]
-		} else {
-			c = toLowerTable[c]
+// canonicalizeHeaderKey writes src to dst in canonical header key form: the
+// first byte and every byte after a '-' upper case, all other bytes lower
+// case. Only ASCII letters change. dst must be at least as long as src, and
+// may be src itself.
+func canonicalizeHeaderKey(dst, src []byte) {
+	n := len(src)
+	dst = dst[:n]
+	switch {
+	case n >= 8:
+		// Eight bytes at a time, and the last eight once more where n isn't
+		// a multiple of eight. That last word is loaded before any store, as
+		// loading bytes that were just stored stalls when dst is src; it
+		// canonicalizes the bytes it shares with the word before it from the
+		// same source bytes, so its store rewrites them unchanged.
+		last := loadWord(src[n-8:])
+		lastAfter := uint64(0)
+		if n == 8 || src[n-9] == '-' {
+			lastAfter = 0x80
 		}
-		upper = c == '-'
-		b[i] = c
+		after := uint64(0x80) // the start of the key upper-cases lane 0
+		for i := 0; i < n-8; i += 8 {
+			w := loadWord(src[i : i+8])
+			storeWord(dst[i:i+8], canonicalHeaderKeyWord(w, after))
+			// Lane 7's byte decides the case of the next word's lane 0.
+			if w>>56 == '-' {
+				after = 0x80
+			} else {
+				after = 0
+			}
+		}
+		storeWord(dst[n-8:], canonicalHeaderKeyWord(last, lastAfter))
+	case n >= 4:
+		// Two 4-byte windows that overlap, side by side in one word whose
+		// lanes past the key are zero and so are left alone.
+		lo := binary.LittleEndian.Uint32(src)
+		hi := binary.LittleEndian.Uint32(src[n-4:])
+		shift := uint(n-4) * 8
+		w := canonicalHeaderKeyWord(uint64(lo)|uint64(hi)<<shift, 0x80)
+		binary.LittleEndian.PutUint32(dst, uint32(w&0xffffffff))
+		binary.LittleEndian.PutUint32(dst[n-4:], uint32(w>>shift&0xffffffff))
+	default:
+		upper := true
+		for i, c := range src {
+			if upper {
+				c = toUpperTable[c]
+			} else {
+				c = toLowerTable[c]
+			}
+			upper = c == '-'
+			dst[i] = c
+		}
 	}
 }
 

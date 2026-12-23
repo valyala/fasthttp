@@ -7,9 +7,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net"
 	"os"
+	"runtime"
+	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -258,11 +262,15 @@ func TestReadDeadlineBoundsPingStream(t *testing.T) {
 }
 
 // A Read whose pong waits behind a blocked write until ReadTimeout passes
-// returns the timeout and closes the connection.
+// returns the timeout, closes the connection and skips OnPingReceived.
 func TestReadTimeoutWithPongBehindWrite(t *testing.T) {
 	srv, _, writes := pipePair(t)
 	ping := frame(opPing, true, []byte("p"))
-	c := newConn(srv, bytes.NewReader(ping), false, "", connConfig{readTimeout: 50 * time.Millisecond})
+	var pinged atomic.Bool
+	c := newConn(srv, bytes.NewReader(ping), false, "", connConfig{
+		readTimeout: 50 * time.Millisecond,
+		onPing:      func(context.Context, []byte) { pinged.Store(true) },
+	})
 	t.Cleanup(func() { _ = c.CloseNow() })
 	writeDone := make(chan error, 1)
 	go func() { writeDone <- c.Write(t.Context(), MessageBinary, []byte("held")) }() // The peer never reads it.
@@ -278,6 +286,9 @@ func TestReadTimeoutWithPongBehindWrite(t *testing.T) {
 	}
 	if len(writes) != 0 {
 		t.Fatal("the pong reached the transport")
+	}
+	if pinged.Load() {
+		t.Fatal("OnPingReceived ran without its pong")
 	}
 }
 
@@ -753,6 +764,361 @@ func TestTruncatedExtendedLength(t *testing.T) {
 			var h [2]byte
 			if _, err := io.ReadFull(cli, h[:]); err != nil || h[0] != 0x80|opClose {
 				t.Fatalf("close reply: %x, %v", h, err)
+			}
+		})
+	}
+}
+
+// The callbacks see the control frames of a message read whole, streamed or
+// discarded, with the context of the call that reads them, and every ping is
+// still answered in order.
+func TestControlCallbacks(t *testing.T) {
+	type ctxKey struct{}
+	var calls []string
+	record := func(op string) func(context.Context, []byte) {
+		return func(ctx context.Context, p []byte) {
+			name, _ := ctx.Value(ctxKey{}).(string)
+			calls = append(calls, op+" "+string(p)+" in "+name)
+		}
+	}
+	c, peer := newRawServer(t, connConfig{onPing: record("ping"), onPong: record("pong")})
+	callCtx := func(name string) context.Context { return context.WithValue(t.Context(), ctxKey{}, name) }
+	expectPong := func(want []byte) {
+		t.Helper()
+		if h, p := peer.recv(); h != 0x80|opPong || !bytes.Equal(p, want) {
+			t.Fatalf("got frame %#x %q, want pong %q", h, p, want)
+		}
+	}
+	peer.send(
+		frame(opPing, true, []byte("p1")),
+		frame(opText, false, []byte("hel")),
+		frame(opPong, true, []byte("unsolicited")),
+		frame(opPing, true, nil),
+		frame(opContinuation, true, []byte("lo")),
+	)
+	if typ, p, err := c.Read(callCtx("Read")); err != nil || typ != MessageText || string(p) != "hello" {
+		t.Fatalf("read: %d %q %v", typ, p, err)
+	}
+	expectPong([]byte("p1"))
+	expectPong([]byte{})
+	long := bytes.Repeat([]byte("x"), maxControlPayload)
+	peer.send(frame(opBinary, false, []byte{1}), frame(opPing, true, long), frame(opContinuation, true, []byte{2}))
+	_, r, err := c.Reader(callCtx("Reader"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(r); err != nil || !bytes.Equal(got, []byte{1, 2}) {
+		t.Fatalf("stream: %v %v", got, err)
+	}
+	expectPong(long)
+	peer.send(frame(opText, false, []byte("ab")), frame(opPing, true, []byte("skipped")), frame(opContinuation, true, []byte("andoned")),
+		frame(opText, true, []byte("next")))
+	if _, r, err = c.Reader(callCtx("abandoned Reader")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, p, err := c.Read(callCtx("next Read")); err != nil || string(p) != "next" {
+		t.Fatalf("read after abandoned reader: %q %v", p, err)
+	}
+	expectPong([]byte("skipped"))
+	want := []string{"ping p1 in Read", "pong unsolicited in Read", "ping  in Read", "ping " + string(long) + " in Reader", "ping skipped in next Read"}
+	if !slices.Equal(calls, want) {
+		t.Fatalf("callbacks: %q, want %q", calls, want)
+	}
+}
+
+// Serving a ping and a pong with the callbacks set allocates nothing.
+func TestControlCallbacksAllocs(t *testing.T) {
+	if raceEnabled {
+		t.Skip("sync.Pool drops entries at random under the race detector")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("the count covers the process, where another test's log line resolves the time zone")
+	}
+	frames := appendFrame(nil, opPing, true, true, []byte("ping"))
+	frames = appendFrame(frames, opPong, true, true, []byte("pong"))
+	frames = appendFrame(frames, opText, true, true, []byte("m"))
+	calls := 0
+	count := func(context.Context, []byte) { calls++ }
+	c := newConn(&fuzzConn{}, &repeatReader{b: frames}, false, "", connConfig{onPing: count, onPong: count})
+	ctx := t.Context()
+	read := func() {
+		if _, p, err := c.Read(ctx); err != nil || string(p) != "m" {
+			t.Fatalf("read: %q %v", p, err)
+		}
+	}
+	if n := testing.AllocsPerRun(1000, read); n > 0 {
+		t.Fatalf("%v allocations per read", n)
+	}
+	if calls != 2*1001 {
+		t.Fatalf("%d callbacks for 1001 reads", calls)
+	}
+}
+
+// A ping during Close's wait is answered after the Close frame; CloseRead
+// serves the callbacks in the background.
+func TestControlCallbacksWhileClosing(t *testing.T) {
+	t.Run("Close", func(t *testing.T) {
+		var pings []string
+		c, peer := newRawServer(t, connConfig{onPing: func(_ context.Context, p []byte) { pings = append(pings, string(p)) }})
+		peer.send(frame(opPing, true, []byte("draining")), frame(opClose, true, appendClosePayload(nil, StatusNormalClosure, "")))
+		if err := c.Close(t.Context(), StatusNormalClosure, ""); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(pings, []string{"draining"}) {
+			t.Fatalf("pings: %q", pings)
+		}
+		peer.expectClose(StatusNormalClosure)
+		if h, p := peer.recv(); h != 0x80|opPong || string(p) != "draining" {
+			t.Fatalf("got frame %#x %q, want the pong", h, p)
+		}
+	})
+	t.Run("CloseRead", func(t *testing.T) {
+		pongs := make(chan string, 1)
+		c, peer := newRawServer(t, connConfig{onPong: func(_ context.Context, p []byte) { pongs <- string(p) }})
+		c.CloseRead(t.Context())
+		peer.send(frame(opPong, true, []byte("background")))
+		if p := receive(t, pongs, "pong callback"); p != "background" {
+			t.Fatalf("pong: %q", p)
+		}
+	})
+}
+
+// A client and a server set up through DialOptions and AcceptOptions see each
+// other's pings and pongs, masked or not.
+func TestControlCallbacksOptions(t *testing.T) {
+	type seen struct{ ping, pong chan []byte }
+	callbacks := func() (seen, func(context.Context, []byte), func(context.Context, []byte)) {
+		s := seen{make(chan []byte, 1), make(chan []byte, 1)}
+		keep := func(ch chan []byte, p []byte) {
+			select {
+			case ch <- bytes.Clone(p):
+			default:
+				t.Errorf("a second control frame %x", p)
+			}
+		}
+		return s, func(_ context.Context, p []byte) { keep(s.ping, p) }, func(_ context.Context, p []byte) { keep(s.pong, p) }
+	}
+	var ao AcceptOptions
+	var do DialOptions
+	srv, onPing, onPong := callbacks()
+	ao.OnPingReceived, ao.OnPongReceived = onPing, onPong
+	cli, onPing, onPong := callbacks()
+	do.OnPingReceived, do.OnPongReceived = onPing, onPong
+	srvGo := make(chan struct{})
+	srvPing := make(chan error, 1)
+	ts := startServer(t, &ao, func(c *Conn) {
+		c.CloseRead(c.Context())
+		select {
+		case <-srvGo:
+			srvPing <- c.Ping(c.Context())
+		case <-c.Context().Done():
+		}
+		<-c.Context().Done()
+	})
+	c := ts.dial(t, &do)
+	c.CloseRead(t.Context())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	// The client pings first, so the server only sees a ping and the client a pong.
+	if err := c.Ping(ctx); err != nil {
+		t.Fatalf("client ping: %v", err)
+	}
+	if p := receive(t, srv.ping, "server ping callback"); !bytes.Equal(p, c.pingPayload[:]) {
+		t.Fatalf("server saw ping %x, client sent %x", p, c.pingPayload)
+	}
+	if p := receive(t, cli.pong, "client pong callback"); !bytes.Equal(p, c.pingPayload[:]) {
+		t.Fatalf("client saw pong %x, sent ping %x", p, c.pingPayload)
+	}
+	if len(srv.pong) != 0 || len(cli.ping) != 0 {
+		t.Fatal("a ping reached a pong callback or a pong a ping callback")
+	}
+	close(srvGo)
+	if err := receive(t, srvPing, "server ping"); err != nil {
+		t.Fatalf("server ping: %v", err)
+	}
+	if p, q := receive(t, cli.ping, "client ping callback"), receive(t, srv.pong, "server pong callback"); len(p) != len(c.pingPayload) || !bytes.Equal(p, q) {
+		t.Fatalf("client saw ping %x, server saw pong %x", p, q)
+	}
+	if len(srv.ping) != 0 || len(cli.pong) != 0 {
+		t.Fatal("a ping reached a pong callback or a pong a ping callback")
+	}
+}
+
+// Close records why its read stopped before it releases the read lock, so a
+// Close waiting for that lock handles no frame after a callback cancelled the
+// first one.
+func TestCloseStopsBeforeReleasingRead(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	second := make(chan struct{})
+	closed := make(chan struct{})
+	var c *Conn
+	var calls atomic.Int32
+	onPing := func(ctx context.Context, _ []byte) {
+		switch calls.Add(1) {
+		case 1:
+			go func() { _ = c.Close(context.WithoutCancel(ctx), StatusNormalClosure, ""); close(closed) }()
+			cancel()
+		case 2:
+			close(second)
+		}
+	}
+	frames := bytes.Join([][]byte{
+		frame(opPing, true, []byte("a")),
+		frame(opPing, true, []byte("b")),
+		frame(opClose, true, appendClosePayload(nil, StatusNormalClosure, "")),
+	}, nil)
+	c = newConn(&fuzzConn{}, bytes.NewReader(frames), false, "", connConfig{onPing: onPing})
+	t.Cleanup(func() { _ = c.CloseNow() })
+	_ = c.Close(stallingCtx{Context: ctx, until: second}, StatusNormalClosure, "")
+	receive(t, closed, "the second Close")
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("%d callbacks, the waiting Close read on after the cancellation", n)
+	}
+	if cause := context.Cause(c.Context()); !errors.Is(cause, context.Canceled) {
+		t.Fatalf("closed with %v", cause)
+	}
+}
+
+// stallingCtx gives other goroutines a moment each time Err reports the
+// cancellation, unless until is closed.
+type stallingCtx struct {
+	context.Context //nolint:containedctx // Overrides Err only.
+
+	until <-chan struct{}
+}
+
+func (x stallingCtx) Err() error {
+	err := x.Context.Err()
+	if err != nil {
+		select {
+		case <-x.until:
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return err
+}
+
+// The Pong and the match for Ping do not wait for the callback: a slow ping
+// callback does not hold back its Pong, and a pong received before Ping sent
+// its ping does not answer it.
+func TestControlCallbacksDoNotDelayProtocol(t *testing.T) {
+	t.Run("ping", func(t *testing.T) {
+		var peer *rawPeer
+		c, peer := newRawServer(t, connConfig{onPing: func(context.Context, []byte) {
+			if h, p := peer.recv(); h != 0x80|opPong || string(p) != "p" {
+				t.Errorf("got frame %#x %q, want the pong", h, p)
+			}
+		}})
+		peer.send(frame(opPing, true, []byte("p")), frame(opText, true, []byte("m")))
+		if _, p, err := c.Read(t.Context()); err != nil || string(p) != "m" {
+			t.Fatalf("read: %q %v", p, err)
+		}
+	})
+	t.Run("pong", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		pingErr := make(chan error, 1)
+		var c *Conn
+		var peer *rawPeer
+		c, peer = newRawServer(t, connConfig{onPong: func(context.Context, []byte) {
+			go func() { pingErr <- c.Ping(ctx) }()
+			if h, _ := peer.recv(); h != 0x80|opPing {
+				t.Errorf("got frame %#x, want the ping", h)
+			}
+		}})
+		first := []byte{0, 0, 0, 0, 0, 0, 0, 1} // The payload of the first Ping.
+		peer.send(frame(opPong, true, first), frame(opText, true, []byte("m")))
+		if _, p, err := c.Read(t.Context()); err != nil || string(p) != "m" {
+			t.Fatalf("read: %q %v", p, err)
+		}
+		cancel()
+		if err := receive(t, pingErr, "Ping"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ping: %v, want it still waiting for its pong", err)
+		}
+	})
+}
+
+// A ping callback can write a message, which goes out after the Pong.
+func TestControlCallbackWrites(t *testing.T) {
+	var c *Conn
+	var peer *rawPeer
+	c, peer = newRawServer(t, connConfig{onPing: func(ctx context.Context, _ []byte) {
+		if err := c.Write(ctx, MessageText, []byte("seen")); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	}})
+	peer.send(frame(opPing, true, []byte("p")), frame(opText, true, []byte("m")))
+	if _, p, err := c.Read(t.Context()); err != nil || string(p) != "m" {
+		t.Fatalf("read: %q %v", p, err)
+	}
+	if h, p := peer.recv(); h != 0x80|opPong || string(p) != "p" {
+		t.Fatalf("got frame %#x %q, want the pong", h, p)
+	}
+	if h, p := peer.recv(); h != 0x80|opText || string(p) != "seen" {
+		t.Fatalf("got frame %#x %q, want the callback's message", h, p)
+	}
+}
+
+// A callback that closes the connection or outlasts its call's context or
+// deadline stops the call once it returns, also with the next frame already
+// buffered and no Pong due.
+func TestControlCallbackStopsCall(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		op    byte
+		act   string
+		close bool
+		want  error
+	}{
+		{name: "pong callback calls CloseNow", op: opPong, act: "close", want: net.ErrClosed},
+		{name: "pong callback outlasts ReadTimeout", op: opPong, act: "late", want: os.ErrDeadlineExceeded},
+		{name: "ping callback outlasts ReadTimeout", op: opPing, act: "late", want: os.ErrDeadlineExceeded},
+		{name: "pong callback cancels the read", op: opPong, act: "cancel", want: context.Canceled},
+		{name: "pong callback cancels Close", op: opPong, act: "cancel", close: true, want: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var c *Conn
+			calls := 0
+			act := func(context.Context, []byte) {
+				calls++
+				switch tc.act {
+				case "close":
+					_ = c.CloseNow()
+				case "late":
+					time.Sleep(time.Until(c.rd.deadline))
+				case "cancel":
+					cancel()
+				}
+			}
+			last := frame(opText, true, []byte("m"))
+			if tc.close {
+				last = frame(opClose, true, appendClosePayload(nil, StatusNormalClosure, ""))
+			}
+			frames := bytes.Join([][]byte{frame(tc.op, true, []byte("a")), frame(tc.op, true, []byte("b")), last}, nil)
+			cfg := connConfig{onPing: act, onPong: act}
+			if tc.act == "late" {
+				cfg.readTimeout = 50 * time.Millisecond
+			}
+			c = newConn(&fuzzConn{}, bytes.NewReader(frames), false, "", cfg)
+			t.Cleanup(func() { _ = c.CloseNow() })
+			if tc.close {
+				if err := c.Close(ctx, StatusNormalClosure, ""); err != nil {
+					t.Fatalf("close: %v", err)
+				}
+			} else if typ, p, err := c.Read(ctx); !errors.Is(err, tc.want) {
+				t.Fatalf("read: %d %q %v", typ, p, err)
+			}
+			if cause := context.Cause(c.Context()); !errors.Is(cause, tc.want) {
+				t.Fatalf("closed with %v, want %v", cause, tc.want)
+			}
+			if calls != 1 {
+				t.Fatalf("%d callbacks, the later ones after the call should have stopped", calls)
 			}
 		})
 	}

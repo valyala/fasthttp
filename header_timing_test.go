@@ -186,6 +186,20 @@ func BenchmarkRequestHeaderCopyTo(b *testing.B) {
 	}
 }
 
+// A boundary is set on a header that has a value: the buffer the Content-Type
+// is built in has room for it, and the header is a new one each time, so the
+// buffers it allocates are counted.
+func BenchmarkRequestHeaderSetMultipartFormBoundaryNewHeader(b *testing.B) {
+	value := strings.Repeat("v", 64)
+	boundary := []byte("0123456789abcdef")
+	b.ReportAllocs()
+	for b.Loop() {
+		var h RequestHeader
+		h.Set("X-Id", value)
+		h.SetMultipartFormBoundaryBytes(boundary)
+	}
+}
+
 func BenchmarkRequestHeaderSwap(b *testing.B) {
 	var h, other RequestHeader
 	if err := h.Read(bufio.NewReader(strings.NewReader(benchBrowserRequestHeader))); err != nil {
@@ -211,24 +225,40 @@ func BenchmarkRequestHeaderPeekBytesSpecialHeader(b *testing.B) {
 	})
 }
 
-// Result: 2.9 ns/op.
-// A Cookie field that special headers were enabled over is read once, and
-// not on every call, however long it is.
-func BenchmarkRequestHeaderPeekKeptCookieField(b *testing.B) {
+// Reading a kept Cookie field, again and again and over a switch or a copy. Each
+// operation has a header of its own, since one can leave a result for the next.
+func BenchmarkRequestHeaderKeptCookieField(b *testing.B) {
 	for _, size := range []int{16, 2048} {
-		b.Run(fmt.Sprintf("%d byte value", size), func(b *testing.B) {
-			var h RequestHeader
-			h.DisableSpecialHeader()
-			h.Add(HeaderCookie, "sid="+strings.Repeat("a", size))
-			h.EnableSpecialHeader()
-			b.ReportAllocs()
-			for b.Loop() {
-				h.Peek(HeaderCookie)
+		for _, quote := range []string{"", `"`} {
+			var h, dst RequestHeader
+			field := "sid=" + quote + strings.Repeat("a", size) + quote
+			for _, op := range []struct {
+				name string
+				f    func()
+			}{
+				{"Peek", func() { h.Peek(HeaderCookie) }},
+				{"Cookie", func() { h.Cookie("sid") }},
+				{"Header", func() { h.Header() }},
+				{"switch and Peek", func() { h.DisableSpecialHeader(); h.EnableSpecialHeader(); h.Peek(HeaderCookie) }},
+				{"CopyTo and Peek", func() { h.CopyTo(&dst); dst.Peek(HeaderCookie) }},
+			} {
+				b.Run(fmt.Sprintf("%d bytes, quoted %t, %s", size, quote != "", op.name), func(b *testing.B) {
+					h.Reset()
+					dst.Reset()
+					h.DisableSpecialHeader()
+					h.Add(HeaderCookie, field)
+					h.EnableSpecialHeader()
+					b.ReportAllocs()
+					for b.Loop() {
+						op.f()
+					}
+				})
 			}
-		})
+		}
 	}
 }
 
+// Result: 2.9 ns/op.
 func BenchmarkRequestHeaderPeekBytesNonSpecialHeader(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		var h RequestHeader
