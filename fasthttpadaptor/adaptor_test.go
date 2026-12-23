@@ -2999,6 +2999,51 @@ func TestHandlerLateNilContentTypeIsIgnored(t *testing.T) {
 	}
 }
 
+// Closing a flushed response reports that the handler panicked, also when the
+// server doesn't read the body.
+func TestHandlerFlushedCloseReportsPanic(t *testing.T) {
+	t.Parallel()
+
+	var ctx fasthttp.RequestCtx
+	ctx.Request.SetRequestURI("http://example.com/")
+	NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = http.NewResponseController(w).Flush()
+		panic(http.ErrAbortHandler)
+	})(&ctx)
+	// The read ends once the panic is recorded.
+	if _, err := io.Copy(io.Discard, ctx.Response.BodyStream()); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("read error = %v, want %v", err, io.ErrUnexpectedEOF)
+	}
+	if err := ctx.Response.CloseBodyStream(); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("close error = %v, want %v", err, io.ErrUnexpectedEOF)
+	}
+}
+
+// Flush a response with and without user values for the handler's context to keep.
+func BenchmarkHandlerFlush(b *testing.B) {
+	handler := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "body")
+		_ = http.NewResponseController(w).Flush()
+	})
+	for _, values := range []int{0, 3} {
+		b.Run(fmt.Sprintf("%d user values", values), func(b *testing.B) {
+			var ctx fasthttp.RequestCtx
+			ctx.Request.SetRequestURI("http://example.com/")
+			for i := range values {
+				ctx.SetUserValue(i, "value")
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.Response.Reset()
+				handler(&ctx)
+				if err := ctx.Response.BodyWriteTo(io.Discard); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // Copy a 1 MiB request body directly, through a wrapper, or through a
 // wrapper that stops after forwarding only part of it.
 func BenchmarkHandlerCopyRequestBody(b *testing.B) {

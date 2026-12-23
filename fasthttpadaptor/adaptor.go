@@ -274,7 +274,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			// whose client is gone. What the handler still reads of the
 			// request is made its own first.
 			w.body.detach()
-			w.requestContext.snapshot(ctx)
+			w.requestContext.snapshot(ctx, w.stream)
 
 			// Signal the writer that streaming is ready so Flush() can return.
 			close(w.streamReady)
@@ -313,10 +313,18 @@ type streamBody struct {
 	pre       []byte // pre-flush bytes, possibly backed by the writer's first buffer until Close
 	w         *writer
 	announced map[string]bool
-	err       error
+	// values are the user values the RequestCtx had at the Flush, for the
+	// handler's context, whose lock guards them and released. They are here
+	// for the Flush not to allocate for them.
+	values    []contextValue
 	trailers  bool // register the trailers at EOF
 	trailered bool
+	failed    bool // the handler didn't return
 	closed    bool
+	// released is set once the server is done with the flushed response: it
+	// may reuse the RequestCtx from then on, and has closed what the request
+	// owned, or is about to.
+	released bool
 }
 
 func (b *streamBody) Read(p []byte) (int, error) {
@@ -359,7 +367,7 @@ func (b *streamBody) fail(ctx *fasthttp.RequestCtx, rec any) {
 	if b.closed {
 		return
 	}
-	b.err = io.ErrUnexpectedEOF
+	b.failed = true
 	if rec != http.ErrAbortHandler {
 		ctx.Logger().Printf("panic in net/http handler: %v", rec)
 	}
@@ -381,7 +389,10 @@ func (b *streamBody) Close() error {
 		b.w.requestContext.release()
 		releaseWriter(b.w)
 	}
-	return b.err
+	if b.failed {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
 }
 
 // CloseWithError reports the handler's exit when CompressHandler's goroutine,
@@ -434,22 +445,10 @@ type handlerContext struct {
 	context.Context //nolint:containedctx // Delegate deadlines and cancellation while overriding Value.
 
 	mu sync.RWMutex
-	// left is set once the response is flushed or the connection hijacked. A
-	// buffered response doesn't pay for it.
-	left *leftContext
-}
-
-// leftContext is what the context of a handler has that can run on without
-// the RequestCtx.
-type leftContext struct {
 	// detached has the user values after Hijack.
 	detached *fasthttp.RequestCtx
-	// values are the user values the RequestCtx had at the Flush.
-	values []contextValue
-	// released is set once the server is done with the flushed response: it
-	// may reuse the RequestCtx from then on, and has closed what the request
-	// owned, or is about to.
-	released bool
+	// flushed has them after Flush.
+	flushed *streamBody
 }
 
 // contextValue is a user value as a flushed handler's context keeps it.
@@ -464,19 +463,19 @@ type contextValue struct {
 func (c *handlerContext) Value(key any) any {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	s := c.left
+	s := c.flushed
 	if key == RequestCtxKey {
-		if s != nil && (s.detached != nil || s.released) {
+		if c.detached != nil || (s != nil && s.released) {
 			return nil
 		}
 		// The RequestCtx the writer was acquired with.
 		return c.Context
 	}
+	if c.detached != nil {
+		return c.detached.Value(key)
+	}
 	if s == nil {
 		return c.Context.Value(key)
-	}
-	if s.detached != nil {
-		return s.detached.Value(key)
 	}
 	// As the RequestCtx looks a key up: a []byte is the string of its bytes.
 	bytesKey, isBytes := key.([]byte)
@@ -507,19 +506,19 @@ func (c *handlerContext) Value(key any) any {
 // Close can look at the context, so the lock isn't held for it.
 func (c *handlerContext) closeDetached() {
 	c.mu.RLock()
-	s := c.left
+	values := c.detached
 	c.mu.RUnlock()
-	if s != nil && s.detached != nil {
-		s.detached.ResetUserValues()
+	if values != nil {
+		values.ResetUserValues()
 	}
 }
 
-// snapshot keeps the user values of ctx for a handler that flushed its
+// snapshot keeps the user values of ctx in b for a handler that flushed its
 // response. The server may reuse ctx before the handler returns, and a
 // lookup in it would then find the values of another request. A []byte that
 // is a part of the request goes with ctx, and is copied. No other is read:
 // the application may be writing to it.
-func (c *handlerContext) snapshot(ctx *fasthttp.RequestCtx) {
+func (c *handlerContext) snapshot(ctx *fasthttp.RequestCtx, b *streamBody) {
 	n := 0
 	ctx.VisitUserValuesAll(func(any, any) { n++ })
 	var values []contextValue
@@ -529,14 +528,15 @@ func (c *handlerContext) snapshot(ctx *fasthttp.RequestCtx) {
 			_, closer := value.(io.Closer)
 			if closer {
 				value = nil
-			} else if b, ok := value.([]byte); ok && ctx.Request.HoldsBytes(b) {
-				value = bytes.Clone(b)
+			} else if v, ok := value.([]byte); ok && ctx.Request.HoldsBytes(v) {
+				value = bytes.Clone(v)
 			}
 			values = append(values, contextValue{key: key, value: value, closer: closer})
 		})
 	}
 	c.mu.Lock()
-	c.left = &leftContext{values: values}
+	b.values = values
+	c.flushed = b
 	c.mu.Unlock()
 }
 
@@ -545,8 +545,8 @@ func (c *handlerContext) snapshot(ctx *fasthttp.RequestCtx) {
 func (c *handlerContext) release() {
 	c.mu.Lock()
 	// A buffered response with trailers is a stream without a Flush.
-	if c.left != nil {
-		c.left.released = true
+	if c.flushed != nil {
+		c.flushed.released = true
 	}
 	c.mu.Unlock()
 }
@@ -569,7 +569,7 @@ func (c *handlerContext) detach(ctx *fasthttp.RequestCtx) {
 			ctx.RemoveUserValue(key)
 		}
 	})
-	c.left = &leftContext{detached: values}
+	c.detached = values
 }
 
 // requestBody is the body an adapted handler reads. It starts out as the
