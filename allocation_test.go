@@ -220,6 +220,38 @@ func TestAllocationRequestHeaderPeekKeptCookieField(t *testing.T) {
 	}
 }
 
+// A header that built a Cookie header once still returns a kept field as it
+// is on the first call after Reset, without room for a copy of it.
+func TestAllocationRequestHeaderPeekKeptCookieFieldAfterReset(t *testing.T) {
+	long := "sid=" + string(bytes.Repeat([]byte("a"), 2048))
+	for name, peek := range map[string]func(h *RequestHeader) []byte{
+		"Peek":    func(h *RequestHeader) []byte { return h.Peek(HeaderCookie) },
+		"PeekAll": func(h *RequestHeader) []byte { return h.PeekAll(HeaderCookie)[0] },
+	} {
+		var h RequestHeader
+		first := func(field string) []byte {
+			h.Reset()
+			h.DisableSpecialHeader()
+			h.Add(HeaderCookie, field)
+			h.EnableSpecialHeader()
+			return peek(&h)
+		}
+		// Room for the field, but none for a built value of its length.
+		h.Set("X-Long", long)
+		if got := string(first("a=1;b=2")); got != "a=1; b=2" {
+			t.Fatalf("%s: got %q, want the cookies as they are written", name, got)
+		}
+		field := first(long)
+		if string(field) != long {
+			t.Fatalf("%s: got %d bytes after Reset, want the field", name, len(field))
+		}
+		// The field itself is returned, not a copy.
+		if stored := h.PeekAll(HeaderCookie)[0]; &stored[0] != &field[0] || &h.h[0].value[0] != &field[0] {
+			t.Errorf("%s: the first call after Reset returned a copy of the field", name)
+		}
+	}
+}
+
 func TestAllocationFSTrimmedSlash(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "docs"), 0o755); err != nil {

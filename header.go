@@ -4833,15 +4833,17 @@ func (h *RequestHeader) dropKeptCookieHeader() {
 // valid until the header's cookies change.
 func (h *RequestHeader) keptCookieHeader() []byte {
 	c := h.keptCookies
-	if c == nil {
+	if c == nil || !c.valid {
+		// A field that can be returned as it is needs no value built,
+		// whether or not the header has built one before.
 		if field, ok := h.keptCookieField(); ok {
 			return field
 		}
-		c = new(cookieHeader)
-		c.value = c.initial[:0]
-		h.keptCookies = c
-	}
-	if !c.valid {
+		if c == nil {
+			c = new(cookieHeader)
+			c.value = c.initial[:0]
+			h.keptCookies = c
+		}
 		c.value = h.appendCookies(c.value[:0])
 		c.valid = true
 	}
