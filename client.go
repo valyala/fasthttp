@@ -2819,13 +2819,6 @@ func (c *HostClient) dialHostHardContext(
 		if ctxErr := contextErr(ctx); ctxErr != nil {
 			return nil, ctxErr
 		}
-		attemptDialTimeout := dialTimeout
-		if !dialDeadline.IsZero() {
-			attemptDialTimeout = time.Until(dialDeadline)
-			if attemptDialTimeout <= 0 {
-				return nil, ErrTimeout
-			}
-		}
 		addr := c.nextAddr()
 		var tlsConfig *tls.Config
 		if c.IsTLS {
@@ -2833,6 +2826,16 @@ func (c *HostClient) dialHostHardContext(
 			if err != nil {
 				n--
 				continue
+			}
+			if ctxErr := contextErr(ctx); ctxErr != nil {
+				return nil, ctxErr
+			}
+		}
+		attemptDialTimeout := dialTimeout
+		if !dialDeadline.IsZero() {
+			attemptDialTimeout = time.Until(dialDeadline)
+			if attemptDialTimeout <= 0 {
+				return nil, ErrTimeout
 			}
 		}
 		conn, err = dialAddrContext(
