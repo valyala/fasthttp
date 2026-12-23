@@ -15,6 +15,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1011,6 +1012,37 @@ func TestNewFastHTTPHandlerInterimStatusIsNotFinal(t *testing.T) {
 	}
 }
 
+func TestNewFastHTTPHandlerStatusAfterWriteIsIgnored(t *testing.T) {
+	t.Parallel()
+
+	// net/http sends the header with an implied 200 on the first Write and
+	// ignores a WriteHeader call after it, even one with an invalid code.
+	for _, code := range []int{http.StatusInternalServerError, http.StatusEarlyHints, 99, 1000} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			t.Parallel()
+
+			nethttpH := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte("partial"))
+				w.WriteHeader(code)
+			})
+
+			fasthttpH := NewFastHTTPHandler(nethttpH)
+
+			var ctx fasthttp.RequestCtx
+			ctx.Request.SetRequestURI("/test")
+
+			fasthttpH(&ctx)
+
+			if ctx.Response.StatusCode() != fasthttp.StatusOK {
+				t.Fatalf("unexpected status code: %d. Expecting %d", ctx.Response.StatusCode(), fasthttp.StatusOK)
+			}
+			if string(ctx.Response.Body()) != "partial" {
+				t.Fatalf("unexpected body: %q. Expecting %q", ctx.Response.Body(), "partial")
+			}
+		})
+	}
+}
+
 // A client vanishing mid-stream must not race the request's teardown.
 func TestHandlerStreamClientDisconnect(t *testing.T) {
 	t.Parallel()
@@ -1042,6 +1074,281 @@ func TestHandlerStreamClientDisconnect(t *testing.T) {
 	}
 }
 
+// writerFunc is a destination whose Write is the function.
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// serveBody runs h for a request with body. If h flushes the response or
+// hijacks the connection it runs on when the server is done with the
+// RequestCtx: the request's buffer is cleared then, as the next request
+// would overwrite it, and reused is closed.
+func serveBody(t *testing.T, body []byte, h func(w http.ResponseWriter, r *http.Request, reused <-chan struct{})) {
+	t.Helper()
+
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	var ctx fasthttp.RequestCtx
+	ctx.Init2(conn, nil, true)
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	ctx.Request.SetRequestURI("http://example.com/")
+	ctx.Request.SetBody(body)
+	reused, done := make(chan struct{}), make(chan struct{})
+	NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		h(w, r, reused)
+	})(&ctx)
+	clear(ctx.Request.Body())
+	close(reused)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler didn't return")
+	}
+	if err := ctx.Response.CloseBodyStream(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// leaveRequest has the server done with the request by a Flush or a Hijack.
+func leaveRequest(w http.ResponseWriter, by string) error {
+	if by == "Flush" {
+		return http.NewResponseController(w).Flush()
+	}
+	_, _, err := http.NewResponseController(w).Hijack()
+	return err
+}
+
+// testBody has different contents in every 32 KiB, so that a piece that is
+// missing, repeated or out of order shows.
+func testBody(size int) []byte {
+	body := make([]byte, size)
+	for i := range body {
+		body[i] = byte(i*7 + i>>15 + 1)
+	}
+	return body
+}
+
+// What a failed copy left of the body is the handler's own after Flush, and
+// can't be read after Hijack, whichever way it is read.
+func TestHandlerRequestBodyOutlivesRequestCtx(t *testing.T) {
+	t.Parallel()
+
+	body := testBody(1<<20 + 2)
+	for _, by := range []string{"", "Flush", "Hijack"} {
+		for _, dst := range []string{"Read", "bytes.Buffer", "strings.Builder", "io.Discard"} {
+			t.Run(by+"/"+dst, func(t *testing.T) {
+				t.Parallel()
+
+				serveBody(t, body, func(w http.ResponseWriter, r *http.Request, reused <-chan struct{}) {
+					n, err := io.Copy(writerFunc(func([]byte) (int, error) { return 1, io.ErrClosedPipe }), r.Body)
+					if n != 1 || !errors.Is(err, io.ErrClosedPipe) {
+						t.Errorf("the first copy returned (%d, %v), want (1, %v)", n, err, io.ErrClosedPipe)
+					}
+					want, wantErr := string(body[1:]), error(nil)
+					if by != "" {
+						if err := leaveRequest(w, by); err != nil {
+							t.Error(err)
+						}
+						<-reused
+					}
+					if by == "Hijack" {
+						want, wantErr = "", http.ErrBodyReadAfterClose
+					}
+					var buffer bytes.Buffer
+					var builder strings.Builder
+					got := buffer.String
+					switch dst {
+					case "Read":
+						n, err = buffer.ReadFrom(struct{ io.Reader }{r.Body})
+					case "bytes.Buffer":
+						n, err = io.Copy(&buffer, r.Body)
+						// In pieces it would grow to nearly twice the body.
+						if buffer.Cap() > len(body)*3/2 {
+							t.Errorf("the buffer has room for %d bytes", buffer.Cap())
+						}
+					case "strings.Builder":
+						n, err = io.Copy(&builder, r.Body)
+						got = builder.String
+					case "io.Discard":
+						n, err = io.Copy(io.Discard, r.Body)
+						got = func() string { return want }
+					}
+					if n != int64(len(want)) || !errors.Is(err, wantErr) || got() != want {
+						t.Errorf("read (%d, %v), the rest of the body: %t; want (%d, %v)", n, err, got() == want, len(want), wantErr)
+					}
+				})
+			})
+		}
+	}
+}
+
+// The destination of a copy can be what ends the request. The bytes it was
+// given stay the body's until its Write returns, and the copy succeeds.
+func TestHandlerRequestBodyWriteToOutlivesRequestCtx(t *testing.T) {
+	t.Parallel()
+
+	for _, by := range []string{"Flush", "Hijack"} {
+		serveBody(t, []byte("abcdef"), func(w http.ResponseWriter, r *http.Request, reused <-chan struct{}) {
+			var got string
+			n, err := io.Copy(writerFunc(func(p []byte) (int, error) {
+				err := leaveRequest(w, by)
+				<-reused
+				got = string(p)
+				return len(p), err
+			}), r.Body)
+			if n != 6 || err != nil || got != "abcdef" {
+				t.Errorf("%s: io.Copy returned (%d, %v) and wrote %q, want (6, nil) and the body", by, n, err, got)
+			}
+		})
+	}
+}
+
+// A Flush on another goroutine waits for a copy into memory that is reading
+// the RequestCtx's bytes.
+func TestHandlerRequestBodyWriteToDuringFlush(t *testing.T) {
+	t.Parallel()
+
+	body := testBody(1 << 20)
+	for range 20 {
+		serveBody(t, body, func(w http.ResponseWriter, r *http.Request, _ <-chan struct{}) {
+			copying, copied := make(chan struct{}), make(chan struct{})
+			var got bytes.Buffer
+			go func() {
+				defer close(copied)
+				close(copying)
+				_, _ = io.Copy(&got, r.Body)
+			}()
+			<-copying
+			time.Sleep(10 * time.Microsecond)
+			w.(http.Flusher).Flush() //nolint:forcetypeassert
+			<-copied
+			if !bytes.Equal(got.Bytes(), body) {
+				t.Error("the copy isn't the handler's body")
+			}
+		})
+	}
+}
+
+// A copy of a body with nothing left writes nothing: a Write of no bytes
+// would commit the response's header.
+func TestHandlerRequestBodyWriteToOfNothing(t *testing.T) {
+	t.Parallel()
+
+	var ctx fasthttp.RequestCtx
+	ctx.Request.SetRequestURI("http://example.com/")
+	NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if n, err := io.Copy(w, r.Body); n != 0 || err != nil {
+			t.Errorf("io.Copy returned (%d, %v), want (0, nil)", n, err)
+		}
+		// No type is sent if that is said before the header is committed.
+		w.Header()["Content-Type"] = nil
+		_, _ = w.Write([]byte("hello"))
+	})(&ctx)
+	if got := ctx.Response.Header.ContentType(); len(got) != 0 {
+		t.Fatalf("Content-Type = %q, want none: the copy committed the header", got)
+	}
+}
+
+func bufferedCopy(size int) func(w http.ResponseWriter, body io.Reader) (int64, error) {
+	return func(w http.ResponseWriter, body io.Reader) (int64, error) {
+		bw := bufio.NewWriterSize(w, size)
+		n, err := io.Copy(bw, body)
+		return n, errors.Join(err, bw.Flush())
+	}
+}
+
+// copyUntilStopped passes on the first limit bytes and fails at that point.
+func copyUntilStopped(w io.Writer, body io.Reader, limit int) (int64, error) {
+	return io.Copy(writerFunc(func(p []byte) (int, error) {
+		n, err := w.Write(p[:min(len(p), limit)])
+		limit -= n
+		if err == nil && limit == 0 {
+			err = io.ErrShortWrite
+		}
+		return n, err
+	}), body)
+}
+
+// A body copied through a wrapper of the response writer arrives in pieces.
+// They make neither the writer's buffer grow nor room for what a wrapper
+// doesn't pass on.
+func TestHandlerRequestBodyWriteToThroughWrapper(t *testing.T) {
+	t.Parallel()
+
+	body := testBody(1 << 20)
+	large := bytes.Repeat([]byte("p"), 64<<10+1)
+	stop := func(limit int) func(http.ResponseWriter, io.Reader) (int64, error) {
+		return func(w http.ResponseWriter, body io.Reader) (int64, error) {
+			n, err := copyUntilStopped(w, body, limit)
+			if !errors.Is(err, io.ErrShortWrite) {
+				return n, fmt.Errorf("the copy returned %w, want %w", err, io.ErrShortWrite)
+			}
+			return n, nil
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		copyBody func(w http.ResponseWriter, body io.Reader) (int64, error)
+		want     []byte
+		// room is how far the writer's buffer may grow, 0 if it isn't
+		// looked at.
+		room int
+	}{
+		{"embedded", func(w http.ResponseWriter, body io.Reader) (int64, error) {
+			return io.Copy(struct{ http.ResponseWriter }{w}, body)
+		}, body, 32 << 10},
+		{"buffered", bufferedCopy(4 << 10), body, 32 << 10},
+		// The last of it is written behind the copy.
+		{"buffered, 100 KiB", bufferedCopy(100 << 10), body, 32 << 10},
+		{"stopped", stop(512), body[:512], 32 << 10},
+		{"stopped behind the first buffer", stop(32<<10 + 1), body[:32<<10+1], 32 << 10},
+		{"flushed on the way, between other writes", func(w http.ResponseWriter, body io.Reader) (int64, error) {
+			_, _ = w.Write(large)
+			writes := 0
+			n, err := io.Copy(writerFunc(func(p []byte) (int, error) {
+				writes++
+				if writes == 4 {
+					w.(http.Flusher).Flush() //nolint:forcetypeassert
+				}
+				return w.Write(p)
+			}), body)
+			_, _ = w.Write([]byte("end"))
+			return n, err
+		}, bytes.Join([][]byte{large, body, []byte("end")}, nil), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI("http://example.com/")
+			ctx.Request.SetBody(body)
+			// Not a large buffer of another test.
+			ctx.Response.SwapBody(make([]byte, 0, 1))
+			done := make(chan struct{})
+			NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				if _, err := tc.copyBody(w, r.Body); err != nil {
+					t.Error(err)
+				}
+				if room := cap(w.(*writer).responseBody); tc.room != 0 && room > tc.room { //nolint:forcetypeassert
+					t.Errorf("the writer's buffer grew to %d bytes, want at most %d", room, tc.room)
+				}
+			})(&ctx)
+			got := ctx.Response.Body()
+			<-done
+			if !bytes.Equal(got, tc.want) {
+				t.Errorf("the response has %d bytes that aren't the %d written", len(got), len(tc.want))
+			}
+			if tc.room != 0 && cap(got) > 2*len(tc.want) {
+				t.Errorf("the response has room for %d bytes, want about %d", cap(got), len(tc.want))
+			}
+		})
+	}
+}
+
 // closableValue is a user value that the RequestCtx owns.
 type closableValue struct{ closed atomic.Bool }
 
@@ -1070,6 +1377,22 @@ func TestHandlerContextOutlivesRequestCtx(t *testing.T) {
 			ctx.SetUserValue("body", ctx.PostBody())
 			ctx.SetUserValue("path", "/first")
 			ctx.SetUserValue("resource", resource)
+			// The application's own is neither copied nor read: it is being
+			// written to.
+			scratch := make([]byte, 1)
+			ctx.SetUserValue("scratch", scratch)
+			stop, stopped := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(stopped)
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						scratch[0]++
+					}
+				}
+			}()
 
 			contexts, done := make(chan context.Context, 1), make(chan struct{})
 			defer close(done)
@@ -1085,6 +1408,11 @@ func TestHandlerContextOutlivesRequestCtx(t *testing.T) {
 				<-done
 			})(&ctx)
 			c := <-contexts
+			close(stop)
+			<-stopped
+			if got, _ := c.Value("scratch").([]byte); len(got) != 1 || &got[0] != &scratch[0] {
+				t.Error("the application's []byte was copied")
+			}
 
 			check := func(when string, key, want any) {
 				t.Helper()
@@ -2669,4 +2997,59 @@ func TestHandlerLateNilContentTypeIsIgnored(t *testing.T) {
 			t.Errorf("%s: net/http sent Content-Type %q, want %q", tc.name, std, want)
 		}
 	}
+}
+
+// Copy a 1 MiB request body directly, through a wrapper, or through a
+// wrapper that stops after forwarding only part of it.
+func BenchmarkHandlerCopyRequestBody(b *testing.B) {
+	body := bytes.Repeat([]byte("a"), 1<<20)
+	// want is how much of the body is copied, and response how much of
+	// that to the response.
+	run := func(name string, want, response int, copyBody func(http.ResponseWriter, io.Reader) (int64, error)) {
+		b.Run(name, func(b *testing.B) {
+			var n int64
+			var err, wantErr error
+			if want < len(body) {
+				wantErr = io.ErrShortWrite
+			}
+			handler := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n, err = copyBody(w, r.Body)
+			})
+			var ctx fasthttp.RequestCtx
+			b.ReportAllocs()
+			b.SetBytes(int64(want))
+			for b.Loop() {
+				ctx.Request.Reset()
+				ctx.Response.Reset()
+				ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+				ctx.Request.SetRequestURI("http://example.com/")
+				ctx.Request.SetBody(body)
+				handler(&ctx)
+				if n != int64(want) || !errors.Is(err, wantErr) || len(ctx.Response.Body()) != response {
+					b.Fatalf("copied (%d, %v) with %d response bytes, want (%d, %v) with %d", n, err, len(ctx.Response.Body()), want, wantErr, response)
+				}
+			}
+		})
+	}
+	run("response writer", len(body), len(body), func(w http.ResponseWriter, body io.Reader) (int64, error) {
+		return io.Copy(w, body)
+	})
+	run("wrapped response writer", len(body), len(body), func(w http.ResponseWriter, body io.Reader) (int64, error) {
+		return io.Copy(struct{ http.ResponseWriter }{w}, body)
+	})
+	run("buffered response writer", len(body), len(body), bufferedCopy(32<<10))
+	for _, limit := range []int{512, 32<<10 + 1} {
+		run(fmt.Sprintf("stop after %d bytes", limit), limit, limit, func(w http.ResponseWriter, body io.Reader) (int64, error) {
+			return copyUntilStopped(w, body, limit)
+		})
+	}
+	run("bytes.Buffer", len(body), 0, func(_ http.ResponseWriter, body io.Reader) (int64, error) {
+		return io.Copy(new(bytes.Buffer), body)
+	})
+	run("strings.Builder", len(body), 0, func(_ http.ResponseWriter, body io.Reader) (int64, error) {
+		return io.Copy(new(strings.Builder), body)
+	})
+	run("io.Discard", len(body), 0, func(_ http.ResponseWriter, body io.Reader) (int64, error) {
+		return io.Copy(io.Discard, body)
+	})
 }

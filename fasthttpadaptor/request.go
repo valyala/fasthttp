@@ -30,6 +30,17 @@ import (
 // adapted handlers calling http.ResponseController.SetReadDeadline cannot
 // control the upload timeout for the incoming request body.
 func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) error {
+	body, err := convertRequest(ctx, r, forServer)
+	if err != nil {
+		return err
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return nil
+}
+
+// convertRequest is ConvertRequest without r.Body: it returns the bytes of
+// the body, which still belong to ctx, for the caller to make one of.
+func convertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) ([]byte, error) {
 	body := ctx.PostBody()
 	// Share one allocation for the strings that would otherwise refer to
 	// buffers reused by ctx on the next request.
@@ -72,7 +83,7 @@ func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) e
 
 	rURL, err := url.ParseRequestURI(target)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if authorityForm {
 		rURL.Scheme = ""
@@ -107,7 +118,6 @@ func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) e
 		r.Host = copyString(ctx.Host())
 	}
 	r.TLS = ctx.TLSConnectionState()
-	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.URL = rURL
 
 	if forServer {
@@ -161,7 +171,7 @@ func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) e
 		}
 	}
 
-	return nil
+	return body, nil
 }
 
 // ConvertNetHTTPRequestToFastHTTPRequest converts an http.Request to a

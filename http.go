@@ -893,7 +893,7 @@ func (req *Request) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
 		return req.Body(), nil
 	case caseInsensitiveCompare(ce, strDeflate):
 		decode = req.BodyInflateWithLimit
-	case caseInsensitiveCompare(ce, strGzip):
+	case caseInsensitiveCompare(ce, strGzip) || caseInsensitiveCompare(ce, strXGzip):
 		decode = req.BodyGunzipWithLimit
 	case caseInsensitiveCompare(ce, strBr):
 		decode = req.BodyUnbrotliWithLimit
@@ -942,7 +942,7 @@ func (resp *Response) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error)
 		return resp.Body(), nil
 	case caseInsensitiveCompare(ce, strDeflate):
 		decode = resp.BodyInflateWithLimit
-	case caseInsensitiveCompare(ce, strGzip):
+	case caseInsensitiveCompare(ce, strGzip) || caseInsensitiveCompare(ce, strXGzip):
 		decode = resp.BodyGunzipWithLimit
 	case caseInsensitiveCompare(ce, strBr):
 		decode = resp.BodyUnbrotliWithLimit
@@ -1505,7 +1505,7 @@ func (req *Request) MultipartFormWithLimit(maxBodySize int) (*multipart.Form, er
 	if req.bodyStream != nil {
 		bodyStream := req.bodyStream
 		var lr *io.LimitedReader
-		if caseInsensitiveCompare(ce, strGzip) {
+		if caseInsensitiveCompare(ce, strGzip) || caseInsensitiveCompare(ce, strXGzip) {
 			if bodyStream, err = gzip.NewReader(bodyStream); err != nil {
 				return nil, fmt.Errorf("cannot gunzip request body: %w", err)
 			}
@@ -1552,7 +1552,7 @@ func (req *Request) MultipartFormWithLimit(maxBodySize int) (*multipart.Form, er
 		}
 	} else {
 		body := req.bodyBytes()
-		if caseInsensitiveCompare(ce, strGzip) {
+		if caseInsensitiveCompare(ce, strGzip) || caseInsensitiveCompare(ce, strXGzip) {
 			if body, err = gunzipData(body, maxBodySize); err != nil {
 				return nil, fmt.Errorf("cannot gunzip request body: %w", err)
 			}
