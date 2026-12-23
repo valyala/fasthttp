@@ -840,18 +840,16 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 	}
 	if kept < len(h.trailer) && len(h.trailerH) != 0 {
 		// The list is read once more for the names to add, after the
-		// values of the dropped names have left the trailer section. It
-		// may be one of them, as what PeekTrailer returns is: a value
-		// that moves into that section for a new name takes the room it
-		// has left. A value that returns to the header section takes the
-		// room of a field that is gone in the same way, which a Cookie
-		// field is once its cookies were read. So the list is read from
-		// a copy, on the stack if it fits. A longer one is copied to
-		// bufK, see addTrailersIndexed, and only if it is in such room.
+		// values of the dropped names are back in the header section or
+		// in d. They take the room of what is gone from there, and the
+		// list may be in it: a Cookie field is, once its cookies were
+		// read. So it is read from a copy, on the stack if it fits. A
+		// longer one is copied to bufK, see addTrailersIndexed, and only
+		// if it is in room that is taken.
 		var buf [setterStackCopySize]byte
 		if len(trailer) <= len(buf) {
 			trailer = buf[:copy(buf[:], trailer)]
-		} else if argsHold(h.trailerH, trailer) || argsHold(h.h, trailer) || (d.value != nil && sharesArray(*d.value, trailer)) {
+		} else if h.returnsOver(trailer, kept, d) {
 			h.bufK = append(h.bufK[:0], trailer...)
 			trailer = h.bufK
 		}
@@ -866,14 +864,35 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 	return h.addTrailers(trailer, true, d)
 }
 
-// argsHold reports whether b is in the storage of args, the room that is
-// kept behind them for reuse included.
-func argsHold(args []argsKV, b []byte) bool {
-	args = args[:cap(args)]
-	for i := range args {
-		if sharesArray(args[i].value, b) || sharesArray(args[i].key, b) {
-			return true
+// returnsOver reports whether list is in storage that the values of the names
+// from kept on are written to as they leave the trailer section: a value of d
+// that was given up, or the room behind the header section.
+func (h *header) returnsOver(list []byte, kept int, d dedicated) bool {
+	if d.value != nil && !*d.set && len(*d.value) == 0 && sharesArray(*d.value, list) {
+		return true
+	}
+	room := h.h[len(h.h):min(len(h.h)+len(h.trailerH), cap(h.h))]
+	for i := range room {
+		if !sharesArray(room[i].value, list) && (cap(room[i].key) < len(list) || !sharesArray(room[i].key, list)) {
+			continue
 		}
+		// It is written if more than i values return.
+		for j := range h.trailerH {
+			kv := &h.trailerH[j]
+			if kv.receivedTrailer {
+				continue
+			}
+			for _, name := range h.trailer[kept:] {
+				if bytes.Equal(name, kv.key) {
+					i--
+					break
+				}
+			}
+			if i < 0 {
+				return true
+			}
+		}
+		return false
 	}
 	return false
 }
@@ -1119,6 +1138,7 @@ func (h *header) addTrailers(trailer []byte, migrate bool, d dedicated) error {
 // header parse can share one across every Trailer field of a message instead
 // of building one per field.
 func (h *header) addTrailersIndexed(trailer []byte, migrate bool, d dedicated, set *trailerSet) (err error) {
+	start := len(h.trailer)
 	for i := -1; i+1 < len(trailer); {
 		trailer = trailer[i+1:]
 		i = bytes.IndexByte(trailer, ',')
@@ -1136,13 +1156,21 @@ func (h *header) addTrailersIndexed(trailer []byte, migrate bool, d dedicated, s
 		// was read to get it, so it is written ahead of what is left.
 		h.bufK = append(h.bufK[:0], key...)
 		normalizeHeaderKeyValidated(h.bufK, h.disableNormalizing)
-		if set.add(h, h.bufK) && migrate && !h.written {
-			// The dedicated value is written before the header store's.
-			if d.value != nil && bytes.Equal(h.bufK, d.key) {
-				h.migrateTrailer(d)
-			}
-			h.h, h.trailerH = moveArgs(h.h, h.trailerH, h.bufK)
+		set.add(h, h.bufK)
+	}
+	if !migrate || h.written {
+		return err
+	}
+
+	// The values move once the list is read: it may be a value that has left
+	// the trailer section, as what PeekTrailer returned is once its name is
+	// dropped, and they take the room of those.
+	for _, name := range h.trailer[start:] {
+		// The dedicated value is written before the header store's.
+		if d.value != nil && bytes.Equal(name, d.key) {
+			h.migrateTrailer(d)
 		}
+		h.h, h.trailerH = moveArgs(h.h, h.trailerH, name)
 	}
 
 	return err

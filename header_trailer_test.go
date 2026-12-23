@@ -247,6 +247,25 @@ func BenchmarkHeaderSetTrailer(b *testing.B) {
 			}
 		})
 	}
+	// A header keeps the room of the fields it once had.
+	b.Run("reset header that had 512 fields, 65 byte list", func(b *testing.B) {
+		list := []byte("X-A," + strings.Repeat(" ", 65-len("X-A,X-B")) + "X-B")
+		var h ResponseHeader
+		for i := range 512 {
+			h.Set(fmt.Sprintf("X-Field-%d", i), "v")
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			h.Reset()
+			if err := h.AddTrailer("X-Old"); err != nil {
+				b.Fatal(err)
+			}
+			h.Set("X-Old", "v")
+			if err := h.SetTrailerBytes(list); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 	b.Run("the same names", func(b *testing.B) {
 		var h ResponseHeader
 		list := []byte("Grpc-Status, Grpc-Message")

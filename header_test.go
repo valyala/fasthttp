@@ -6274,22 +6274,73 @@ func TestSetTrailerWithListFromCollectedField(t *testing.T) {
 		"X-One" + strings.Repeat("x", 70),
 		"X-One, X-Two, X-Three, X-Four" + strings.Repeat("x", 50),
 	} {
-		raw := "GET / HTTP/1.1\r\nHost: example.com\r\nCookie: names=" + list + "\r\nTrailer: X-Old\r\n\r\n"
+		raw := "GET / HTTP/1.1\r\nHost: example.com\r\nCookie: names=" + list + "\r\nX-Gone: 1\r\nTrailer: X-Old, X-Older\r\n\r\n"
 		var h RequestHeader
 		if err := h.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
 			t.Fatal(err)
 		}
 		// As long as the field, so that it fits where the field is.
 		h.Set("X-Old", "names="+strings.Repeat("y", len(list)))
+		h.Set("X-Older", "names="+strings.Repeat("z", len(list)))
 		_, names, _ := bytes.Cut(h.Peek(HeaderCookie), []byte("="))
 		if got := string(h.Cookie("names")); got != list || string(names) != list {
 			t.Fatalf("the cookie is %q and the list taken from the field %q, want %q", got, names, list)
 		}
+		// The room of this one is taken first, the Cookie field's second.
+		h.Del("X-Gone")
 		if err := h.SetTrailerBytes(names); err != nil {
 			t.Fatal(err)
 		}
 		if got := string(h.Peek(HeaderTrailer)); got != list {
 			t.Errorf("the header announces %q, want the list it was given: %q", got, list)
+		}
+	}
+}
+
+// The list can also be what a removed trailer had for a value, or the name of a
+// removed field: values that move, and their names, take the room of both.
+func TestSetTrailerWithListFromRemovedField(t *testing.T) {
+	t.Parallel()
+
+	const list = "X-A,X-B"
+	for name, set := range map[string]func(h *ResponseHeader, list []byte) error{
+		"SetTrailerBytes": (*ResponseHeader).SetTrailerBytes,
+		"AddTrailerBytes": (*ResponseHeader).AddTrailerBytes,
+	} {
+		var h ResponseHeader
+		h.Set("X-A", "zzzzzzz")
+		if err := h.AddTrailer("X-Names"); err != nil {
+			t.Fatal(err)
+		}
+		h.Set("X-Names", list)
+		names := h.PeekTrailer("X-Names")
+		h.Del("X-Names")
+		if err := set(&h, names); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(h.Peek(HeaderTrailer)); !strings.HasSuffix(got, "X-A, X-B") {
+			t.Errorf("%s: the header announces %q, want the names of %q", name, got, list)
+		}
+	}
+	for _, name := range []string{"X-Name", "X-Name" + strings.Repeat("a", 70)} {
+		var h ResponseHeader
+		h.Set(name, "1")
+		if err := h.AddTrailer("Y-Old"); err != nil {
+			t.Fatal(err)
+		}
+		h.Set("Y-Old", "1")
+		var key []byte
+		for k := range h.All() {
+			if string(k) == name {
+				key = k
+			}
+		}
+		h.Del(name)
+		if err := h.SetTrailerBytes(key); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(h.Peek(HeaderTrailer)); got != name {
+			t.Errorf("the header announces %q, want the name it was given: %q", got, name)
 		}
 	}
 }
