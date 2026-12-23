@@ -14,6 +14,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1007,6 +1008,37 @@ func TestNewFastHTTPHandlerInterimStatusIsNotFinal(t *testing.T) {
 	}
 	if string(ctx.Response.Header.Peek("X-Final")) != "1" {
 		t.Fatalf("header set after the interim status is missing")
+	}
+}
+
+func TestNewFastHTTPHandlerStatusAfterWriteIsIgnored(t *testing.T) {
+	t.Parallel()
+
+	// net/http sends the header with an implied 200 on the first Write and
+	// ignores a WriteHeader call after it, even one with an invalid code.
+	for _, code := range []int{http.StatusInternalServerError, http.StatusEarlyHints, 99, 1000} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			t.Parallel()
+
+			nethttpH := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte("partial"))
+				w.WriteHeader(code)
+			})
+
+			fasthttpH := NewFastHTTPHandler(nethttpH)
+
+			var ctx fasthttp.RequestCtx
+			ctx.Request.SetRequestURI("/test")
+
+			fasthttpH(&ctx)
+
+			if ctx.Response.StatusCode() != fasthttp.StatusOK {
+				t.Fatalf("unexpected status code: %d. Expecting %d", ctx.Response.StatusCode(), fasthttp.StatusOK)
+			}
+			if string(ctx.Response.Body()) != "partial" {
+				t.Fatalf("unexpected body: %q. Expecting %q", ctx.Response.Body(), "partial")
+			}
+		})
 	}
 }
 

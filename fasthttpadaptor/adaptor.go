@@ -478,6 +478,11 @@ func (code invalidStatusCode) Error() string {
 }
 
 func (w *writer) WriteHeader(code int) {
+	// As in net/http, the first Write commits the header with the implied
+	// status, so a later status is ignored, even an invalid one.
+	if w.committed {
+		return
+	}
 	// Allow the same codes as net/http.
 	if code < 100 || code > 999 {
 		panic(invalidStatusCode(code))
