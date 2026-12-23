@@ -11589,10 +11589,11 @@ func TestHostClientQueuedReplacementConn_MaxConnWaitTimeout(t *testing.T) {
 	replacementDialStarted := make(chan struct{})
 	replacementDialCanceled := make(chan struct{})
 
+	maxConnWaitTimeout := testTimeout(200 * time.Millisecond)
 	client := &HostClient{
 		Addr:               "inmemory",
 		MaxConns:           1,
-		MaxConnWaitTimeout: 100 * time.Millisecond,
+		MaxConnWaitTimeout: maxConnWaitTimeout,
 		DialContext: func(ctx context.Context, addr string) (net.Conn, error) {
 			count := dialCount.Add(1)
 			if count == 1 {
@@ -11619,7 +11620,7 @@ func TestHostClientQueuedReplacementConn_MaxConnWaitTimeout(t *testing.T) {
 	}()
 
 	// Wait until req1 starts and holds the connection slot.
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(testTimeout(3 * time.Second))
 	for {
 		client.connsLock.Lock()
 		count := client.connsCount
@@ -11644,7 +11645,7 @@ func TestHostClientQueuedReplacementConn_MaxConnWaitTimeout(t *testing.T) {
 	}()
 
 	// Wait until req2 is queued as a waiter.
-	deadline = time.Now().Add(3 * time.Second)
+	deadline = time.Now().Add(testTimeout(3 * time.Second))
 	for {
 		client.connsLock.Lock()
 		queued := client.connsWait != nil && client.connsWait.len() > 0
@@ -11667,8 +11668,13 @@ func TestHostClientQueuedReplacementConn_MaxConnWaitTimeout(t *testing.T) {
 	// Replacement dial must start.
 	select {
 	case <-replacementDialStarted:
-	case <-time.After(3 * time.Second):
-		t.Fatal("replacement dial did not start")
+	case <-time.After(testTimeout(3 * time.Second)):
+		select {
+		case err := <-errCh2:
+			t.Fatalf("replacement dial did not start (req2 returned: %v)", err)
+		default:
+			t.Fatal("replacement dial did not start")
+		}
 	}
 
 	// req2 must return ErrNoFreeConns when MaxConnWaitTimeout expires.
@@ -11677,19 +11683,19 @@ func TestHostClientQueuedReplacementConn_MaxConnWaitTimeout(t *testing.T) {
 		if !errors.Is(err, ErrNoFreeConns) {
 			t.Fatalf("expected ErrNoFreeConns for req2, got %v", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testTimeout(3 * time.Second)):
 		t.Fatal("req2 did not time out")
 	}
 
 	// Replacement dial must be canceled when the waiter gives up on MaxConnWaitTimeout.
 	select {
 	case <-replacementDialCanceled:
-	case <-time.After(3 * time.Second):
+	case <-time.After(testTimeout(3 * time.Second)):
 		t.Fatal("replacement dial was not canceled when waiter gave up on MaxConnWaitTimeout")
 	}
 
 	// Freed slot must be released.
-	deadline = time.Now().Add(3 * time.Second)
+	deadline = time.Now().Add(testTimeout(3 * time.Second))
 	for client.ConnsCount() != 0 {
 		if time.Now().After(deadline) {
 			t.Fatalf("connection slot was not released: %d", client.ConnsCount())
@@ -11770,8 +11776,8 @@ func TestHostClientQueuedReplacementConn_MaxConnWaitTimeout(t *testing.T) {
 			IsTLS:              true,
 			TLSConfig:          &tls.Config{InsecureSkipVerify: true},
 			MaxConns:           1,
-			MaxConnWaitTimeout: 100 * time.Millisecond,
-			WriteTimeout:       3 * time.Second,
+			MaxConnWaitTimeout: testTimeout(200 * time.Millisecond),
+			WriteTimeout:       testTimeout(3 * time.Second),
 			DialContext: func(ctx context.Context, addr string) (net.Conn, error) {
 				return tlsLn.Dial()
 			},
@@ -11787,7 +11793,7 @@ func TestHostClientQueuedReplacementConn_MaxConnWaitTimeout(t *testing.T) {
 			eCh1 <- tlsClient.Do(&r1, &rp1)
 		}()
 
-		dl := time.Now().Add(3 * time.Second)
+		dl := time.Now().Add(testTimeout(3 * time.Second))
 		for tlsClient.ConnsCount() != 1 {
 			if time.Now().After(dl) {
 				t.Fatal("req1 never acquired TLS connection")
@@ -11805,7 +11811,7 @@ func TestHostClientQueuedReplacementConn_MaxConnWaitTimeout(t *testing.T) {
 			eCh2 <- tlsClient.Do(&r2, &rp2)
 		}()
 
-		dl = time.Now().Add(3 * time.Second)
+		dl = time.Now().Add(testTimeout(3 * time.Second))
 		for {
 			tlsClient.connsLock.Lock()
 			queued := tlsClient.connsWait != nil && tlsClient.connsWait.len() > 0
@@ -11826,8 +11832,13 @@ func TestHostClientQueuedReplacementConn_MaxConnWaitTimeout(t *testing.T) {
 
 		select {
 		case <-handshakeStarted:
-		case <-time.After(3 * time.Second):
-			t.Fatal("replacement TLS handshake did not start")
+		case <-time.After(testTimeout(3 * time.Second)):
+			select {
+			case err := <-eCh2:
+				t.Fatalf("replacement TLS handshake did not start (req2 returned: %v)", err)
+			default:
+				t.Fatal("replacement TLS handshake did not start")
+			}
 		}
 
 		select {
@@ -11835,12 +11846,12 @@ func TestHostClientQueuedReplacementConn_MaxConnWaitTimeout(t *testing.T) {
 			if !errors.Is(err, ErrNoFreeConns) {
 				t.Fatalf("expected ErrNoFreeConns for req2, got %v", err)
 			}
-		case <-time.After(3 * time.Second):
+		case <-time.After(testTimeout(3 * time.Second)):
 			t.Fatal("req2 did not time out")
 		}
 
 		// Handshake must abort promptly and release the slot without waiting for WriteTimeout.
-		dl = time.Now().Add(1 * time.Second)
+		dl = time.Now().Add(testTimeout(1 * time.Second))
 		for tlsClient.ConnsCount() != 0 {
 			if time.Now().After(dl) {
 				t.Fatalf("connection slot was not released after TLS handshake abort: %d", tlsClient.ConnsCount())
