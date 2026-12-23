@@ -412,6 +412,8 @@ func TestFasthttpProxyHTTPDialerDoesNotProxyLoopback(t *testing.T) {
 	t.Setenv("HTTP_PROXY", proxy)
 	t.Setenv("HTTPS_PROXY", proxy)
 	t.Setenv("NO_PROXY", "")
+	t.Setenv("http_proxy", proxy)
+	t.Setenv("https_proxy", proxy)
 	t.Setenv("no_proxy", "")
 
 	tlsDial, err := (&Dialer{}).GetDialFuncForTLS(true, true)
