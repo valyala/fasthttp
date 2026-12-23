@@ -209,7 +209,7 @@ func (c *lbClient) DoDeadline(req *Request, resp *Response, deadline time.Time) 
 	} else {
 		atomic.AddUint64(&c.total, 1)
 	}
-	// The client overwrites the timeout, but LBClient.Do reads it on the next call.
+	// A custom client may overwrite the timeout, but LBClient.Do reads it on the next call.
 	req.timeout = timeout
 	return err
 }

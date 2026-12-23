@@ -236,3 +236,51 @@ func TestLBClientDoRequestTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestLBClientDoAfterClientTimeout(t *testing.T) {
+	t.Parallel()
+
+	errDial := errors.New("dial error")
+	dial := func(string) (net.Conn, error) { return nil, errDial }
+	hc := &HostClient{Addr: "foobar", Dial: dial}
+	client := &Client{Dial: dial}
+	for _, tc := range []struct {
+		do   func(req *Request, resp *Response) error
+		name string
+	}{
+		{name: "HostClient.DoTimeout", do: func(req *Request, resp *Response) error {
+			return hc.DoTimeout(req, resp, time.Hour)
+		}},
+		{name: "HostClient.DoDeadline", do: func(req *Request, resp *Response) error {
+			return hc.DoDeadline(req, resp, time.Now().Add(time.Hour))
+		}},
+		{name: "Client.DoTimeout", do: func(req *Request, resp *Response) error {
+			return client.DoTimeout(req, resp, time.Hour)
+		}},
+		{name: "Client.DoDeadline", do: func(req *Request, resp *Response) error {
+			return client.DoDeadline(req, resp, time.Now().Add(time.Hour))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			c := &deadlineRecorder{HostClient: HostClient{Addr: "foobar", Dial: dial}}
+			lbc := &LBClient{Clients: []BalancingClient{c}, Timeout: time.Minute}
+
+			var req Request
+			var resp Response
+			req.SetRequestURI("http://foobar/")
+			if err := tc.do(&req, &resp); !errors.Is(err, errDial) {
+				t.Fatalf("unexpected error: %v. Expecting %v", err, errDial)
+			}
+
+			start := time.Now()
+			if err := lbc.Do(&req, &resp); !errors.Is(err, errDial) {
+				t.Fatalf("unexpected error: %v. Expecting %v", err, errDial)
+			}
+			if c.deadline.Before(start.Add(time.Minute)) || c.deadline.After(time.Now().Add(time.Minute)) {
+				t.Fatalf("unexpected timeout %v. Expecting %v", c.deadline.Sub(start), time.Minute)
+			}
+		})
+	}
+}
