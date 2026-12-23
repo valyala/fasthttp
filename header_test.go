@@ -744,10 +744,9 @@ func TestRequestHeaderDisableSpecialHeaderCookieMethods(t *testing.T) {
 			}, "Cookie: a=; sid=\" y\"; c=3\r\n",
 		},
 		{
-			"a new cookie goes to the last field", "Cookie: a=1\r\nCookie: b=2\r\nX: 2\r\n",
-			func(h *RequestHeader) { h.SetCookie("c", "3") }, "Cookie: a=1\r\nCookie: b=2; c=3\r\nX: 2\r\n",
+			"a cookie that no field has isn't written", "Cookie: a=1\r\nX: 2\r\n",
+			func(h *RequestHeader) { h.SetCookie("c", "3") }, "Cookie: a=1\r\nX: 2\r\n",
 		},
-		{"or to a new one", "X: 1\r\n", func(h *RequestHeader) { h.SetCookie("a", "1") }, "X: 1\r\nCookie: a=1\r\n"},
 		{
 			"name and value from the field", "Cookie: a=1; b=2\r\n", func(h *RequestHeader) {
 				field := h.Peek(HeaderCookie)
@@ -903,15 +902,40 @@ func TestRequestHeaderDisableSpecialHeaderCookieSwitch(t *testing.T) {
 				h.Add(HeaderCookie, "sid=2")
 				h.SetCookie("b", "3")
 				h.EnableSpecialHeader()
-			}, enabled: "sid=1; sid=2; b=3; sid=old", disabled: []string{"sid=1", "sid=2; b=3"},
+			}, enabled: "sid=1; sid=2; sid=old; b=3", disabled: []string{"sid=1", "sid=2"},
+		},
+		{
+			name: "a field added a second time disabled", fields: []string{"a=1"},
+			change: func(h *RequestHeader) {
+				h.DisableSpecialHeader()
+				h.Add(HeaderCookie, "b=2")
+				h.EnableSpecialHeader()
+			}, enabled: "a=1; b=2", disabled: []string{"a=1", "b=2"},
 		},
 		{
 			name: "SetCookie disabled of one set before", before: func(h *RequestHeader) { h.SetCookie("a", "1"); h.SetCookie("sid", "old") },
 			change: func(h *RequestHeader) {
 				h.DisableSpecialHeader()
-				h.SetCookie("sid ", "new")
+				h.SetCookie("sid", "new")
 				h.EnableSpecialHeader()
-			}, enabled: "sid=new; a=1", disabled: []string{"sid=new"},
+			}, enabled: "a=1; sid=new",
+		},
+		{
+			name: "SetCookie disabled before a field of the name", before: func(h *RequestHeader) {
+				h.DisableSpecialHeader()
+				h.SetCookie("sid", "old")
+				if got := string(h.Cookie("sid")); got != "old" {
+					panic("Cookie(sid) = " + got)
+				}
+			}, fields: []string{"sid=new"}, enabled: "sid=new; sid=old", disabled: []string{"sid=new"},
+		},
+		{
+			name: "SetCookie disabled of a cookie of a field", fields: []string{"sid=1; b=2"},
+			change: func(h *RequestHeader) {
+				h.DisableSpecialHeader()
+				h.SetCookie("sid", "new")
+				h.EnableSpecialHeader()
+			}, enabled: "sid=new; b=2", disabled: []string{"sid=new; b=2"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
