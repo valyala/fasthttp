@@ -1116,6 +1116,8 @@ func TestBodyUncompressedContentEncodingCase(t *testing.T) {
 		encoded  []byte
 	}{
 		{encoding: "GZIP", encoded: AppendGzipBytes(nil, body)},
+		{encoding: "x-gzip", encoded: AppendGzipBytes(nil, body)},
+		{encoding: "X-GZIP", encoded: AppendGzipBytes(nil, body)},
 		{encoding: "Deflate", encoded: AppendDeflateBytes(nil, body)},
 		{encoding: "BR", encoded: AppendBrotliBytes(nil, body)},
 		{encoding: "Zstd", encoded: AppendZstdBytes(nil, body)},
@@ -1288,6 +1290,34 @@ func TestRequestMultipartFormWithLimitGzip(t *testing.T) {
 			t.Fatalf("unexpected values: %d", len(vv))
 		}
 	})
+
+	for _, tc := range []struct {
+		name     string
+		encoding string
+		streamed bool
+	}{
+		{name: "buffered x-gzip", encoding: "x-gzip"},
+		{name: "streamed X-GZIP", encoding: "X-GZIP", streamed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req Request
+			req.Header.SetMultipartFormBoundary(boundary)
+			req.Header.SetContentEncoding(tc.encoding)
+			if tc.streamed {
+				req.SetBodyStream(bytes.NewReader(gzippedBody), len(gzippedBody))
+			} else {
+				req.SetBodyRaw(gzippedBody)
+			}
+			f, err := req.MultipartFormWithLimit(len(formBody))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			defer req.RemoveMultipartFormFiles()
+			if vv := f.Value["foo"]; len(vv) != 1 || vv[0] != strings.Repeat("a", 8*1024) {
+				t.Fatalf("unexpected values: %d", len(vv))
+			}
+		})
+	}
 
 	t.Run("streamed uppercase content-encoding", func(t *testing.T) {
 		var req Request
