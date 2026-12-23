@@ -1367,13 +1367,12 @@ func (h *fsHandler) pathToFilePath(path []byte, hasTrailingSlash bool) string {
 		b.B = append(b.B, path...)
 	}
 
-	filePath := filepath.FromSlash(string(b.B))
 	// normalizeRoot takes the separator off "/" and `C:\`. Without it, "" and
 	// "C:" name the working directory.
-	if filePath == filepath.VolumeName(filePath) {
-		filePath += string(filepath.Separator)
+	if len(filepath.VolumeName(b2s(b.B))) == len(b.B) {
+		b.B = append(b.B, filepath.Separator)
 	}
-	return filePath
+	return filepath.FromSlash(string(b.B))
 }
 
 // Retain the configured path spelling for osRoot.rel, including a leading
