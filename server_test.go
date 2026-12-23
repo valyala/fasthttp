@@ -2009,6 +2009,64 @@ func TestServerServeTLSEmbed(t *testing.T) {
 	}
 }
 
+func TestServerServeTLSGetConfigForClient(t *testing.T) {
+	t.Parallel()
+
+	certData, keyData, err := GenerateTestCertificate("localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := tls.X509KeyPair(certData, keyData)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, serve := range map[string]func(*Server, net.Listener) error{
+		"ServeTLS":      func(s *Server, ln net.Listener) error { return s.ServeTLS(ln, "", "") },
+		"ServeTLSEmbed": func(s *Server, ln net.Listener) error { return s.ServeTLSEmbed(ln, nil, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ln := fasthttputil.NewInmemoryListener()
+			s := &Server{
+				Handler: func(ctx *RequestCtx) {
+					ctx.WriteString("success") //nolint:errcheck
+				},
+				TLSConfig: &tls.Config{
+					GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+						return &tls.Config{Certificates: []tls.Certificate{cert}}, nil
+					},
+				},
+			}
+			serverErr := make(chan error, 1)
+			go func() {
+				serverErr <- serve(s, ln)
+				ln.Close()
+			}()
+
+			c := &HostClient{
+				Addr:      "localhost",
+				IsTLS:     true,
+				TLSConfig: &tls.Config{InsecureSkipVerify: true},
+				Dial:      func(string) (net.Conn, error) { return ln.Dial() },
+			}
+			_, body, err := c.GetTimeout(nil, "https://localhost/", testTimeout(5*time.Second))
+			if err != nil || string(body) != "success" {
+				t.Errorf("unexpected response body %q, error %v", body, err)
+			}
+			ln.Close()
+			if err := <-serverErr; err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+
+			if err := serve(&Server{}, ln); err != errNoCertOrKeyProvided {
+				t.Errorf("unexpected error without a certificate: %v. Expecting %v", err, errNoCertOrKeyProvided)
+			}
+		})
+	}
+}
+
 func TestServerListenAndServeTLSClosesListenerOnCertError(t *testing.T) {
 	// Not parallel on purpose: the test binds a specific address and then
 	// rebinds the same address to verify that the listener allocated by
