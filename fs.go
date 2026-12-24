@@ -1589,7 +1589,7 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	if ifNoneMatch := ctx.Request.Header.peekAll(strIfNoneMatch); h.generateETag && len(ifNoneMatch) > 0 {
 		// If-Modified-Since is ignored when If-None-Match is present.
 		// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3
-		if fsETagMatch(ifNoneMatch, ff.etag) {
+		if fsETagMatch(ifNoneMatch, ff.etag, false) {
 			// Only GET and HEAD get 304, other methods get 412.
 			// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.2
 			if !ctx.IsGet() && !ctx.IsHead() {
@@ -1814,14 +1814,19 @@ func redirectToDir(ctx *RequestCtx, uriSchemeHost, uriPath, uriQuery []byte) {
 
 // fsFileUnchanged reports whether ff meets the If-Match and If-Unmodified-Since
 // conditions of the request, which apply to every method. If-Match uses the
-// strong comparison and FS only generates weak entity tags, if any, so only "*"
-// matches. An empty If-Match is ignored, as in net/http.
+// strong comparison with the ETag of the 200 response: the generated one, which
+// is weak and only matches "*", or else the one already set on the response.
+// An empty If-Match is ignored, as in net/http.
 // See https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2
 func fsFileUnchanged(ctx *RequestCtx, ff *fsFile) bool {
 	ifMatch := ctx.Request.Header.peekAll(strIfMatch)
 	if slices.ContainsFunc(ifMatch, func(v []byte) bool { return len(v) > 0 }) {
 		// If-Unmodified-Since is ignored when If-Match is present.
-		return fsETagMatch(ifMatch, nil)
+		etag := ff.etag
+		if len(etag) == 0 {
+			etag = ctx.Response.Header.Peek(HeaderETag)
+		}
+		return fsETagMatch(ifMatch, etag, true)
 	}
 	ifUnmodifiedSince := ctx.Request.Header.peek(strIfUnmodifiedSince)
 	if len(ifUnmodifiedSince) == 0 || !fsModTimeKnown(ff.lastModified) {
@@ -1870,18 +1875,20 @@ func appendFSETag(dst []byte, lastModified time.Time, size int) []byte {
 	return append(dst, '"')
 }
 
-// fsETagMatch reports whether the given If-None-Match header values match
-// etag using the weak comparison. Multiple header lines are treated the same
-// as a single comma-separated list. The combined field value must be either
-// a lone "*" or a comma-separated list of entity tags. Any malformed value
-// counts as no match.
+// fsETagMatch reports whether the given If-Match or If-None-Match header values
+// match etag using the strong or the weak comparison. Multiple header lines are
+// treated the same as a single comma-separated list. The combined field value
+// must be either a lone "*" or a comma-separated list of entity tags. Any
+// malformed value counts as no match.
 //
-// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.2
-func fsETagMatch(ifNoneMatch [][]byte, etag []byte) bool {
-	etag = trimWeakETagPrefix(etag)
+// See https://www.rfc-editor.org/rfc/rfc9110#section-8.8.3.2
+func fsETagMatch(values [][]byte, etag []byte, strong bool) bool {
+	if !strong {
+		etag = trimWeakETagPrefix(etag)
+	}
 	matched, star := false, false
 	elements := 0
-	for _, v := range ifNoneMatch {
+	for _, v := range values {
 		for {
 			// Empty list elements are allowed.
 			// See https://www.rfc-editor.org/rfc/rfc9110#section-5.6.1.2
@@ -1898,7 +1905,9 @@ func fsETagMatch(ifNoneMatch [][]byte, etag []byte) bool {
 				if !ok {
 					return false
 				}
-				if len(etag) > 0 && bytes.Equal(tag, etag) {
+				// The tag has no weak prefix, so a weak etag never matches it
+				// in the strong comparison.
+				if len(etag) > 0 && bytes.Equal(tag, etag) && (!strong || v[0] != 'W') {
 					matched = true
 				}
 				v = rest

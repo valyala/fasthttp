@@ -1202,6 +1202,13 @@ func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
 		}).NewRequestHandler()
 	}
 	h, hETag := handler(false), handler(true)
+	withETag := func(etag string, next RequestHandler) RequestHandler {
+		return func(ctx *RequestCtx) {
+			ctx.Response.Header.Set(HeaderETag, etag)
+			next(ctx)
+		}
+	}
+	hAppETag, hAppWeakETag := withETag(`"x"`, h), withETag(`W/"x"`, h)
 
 	type headers map[string]string
 	for _, tc := range []struct {
@@ -1237,6 +1244,15 @@ func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
 		{"If-Match without GenerateETag", h, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`}, StatusPreconditionFailed},
 		{"If-Match any without GenerateETag", h, "/file.txt", MethodGet, headers{HeaderIfMatch: "*"}, StatusOK},
 		{"range with If-Match and an older date without GenerateETag", h, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`, HeaderIfUnmodifiedSince: older, HeaderRange: "bytes=5-"}, StatusPreconditionFailed},
+		{"If-Match ETag of the application", hAppETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"x"`}, StatusOK},
+		{"If-Match list with the ETag of the application", hAppETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `W/"x", "y", "x"`}, StatusOK},
+		{"range with If-Match ETag of the application", hAppETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"x"`, HeaderRange: "bytes=2-4"}, StatusPartialContent},
+		{"range with If-Match weak form of the application ETag", hAppETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `W/"x"`, HeaderRange: "bytes=2-4"}, StatusPreconditionFailed},
+		{"range with If-Match other than the application ETag", hAppETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"y"`, HeaderRange: "bytes=2-4"}, StatusPreconditionFailed},
+		{"If-Match weak application ETag", hAppWeakETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `W/"x"`}, StatusPreconditionFailed},
+		{"If-Match strong form of the weak application ETag", hAppWeakETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"x"`}, StatusPreconditionFailed},
+		{"If-Match application ETag replaced by FS", withETag(`"x"`, hETag), "/file.txt", MethodGet, headers{HeaderIfMatch: `"x"`}, StatusPreconditionFailed},
+		{"If-Match application ETag kept with an unknown modification time", withETag(`"x"`, hETag), "/notime.txt", MethodGet, headers{HeaderIfMatch: `"x"`}, StatusOK},
 		{"empty If-Match", h, "/file.txt", MethodGet, headers{HeaderIfMatch: ""}, StatusOK},
 		{"empty If-Match with an older date", h, "/file.txt", MethodGet, headers{HeaderIfMatch: "", HeaderIfUnmodifiedSince: older}, StatusPreconditionFailed},
 	} {
