@@ -6656,6 +6656,78 @@ func TestServerTimeoutHandlerCleanupDoesNotWaitForTheCompressorsClose(t *testing
 	}
 }
 
+func TestTimeoutHandlerNested(t *testing.T) {
+	t.Parallel()
+
+	serverDateOnce.Do(updateServerDate) // Its refresh goroutine must not start inside a bubble.
+	const ms = time.Millisecond
+	for _, tt := range []struct {
+		name         string
+		outer, inner time.Duration
+		before       time.Duration // Until the first call of the inner handler.
+		work         time.Duration // How long each call works.
+		calls        int
+		want         string // The path of the request if empty.
+	}{
+		{name: "no timeout", outer: time.Minute, inner: time.Minute, work: ms, calls: 1},
+		{name: "sequential", outer: time.Minute, inner: time.Minute, work: ms, calls: 2},
+		{name: "inner expires", outer: time.Minute, inner: 10 * ms, work: 15 * ms, calls: 1, want: "inner"},
+		{name: "outer expires", outer: 10 * ms, inner: time.Minute, work: 15 * ms, calls: 1, want: "outer"},
+		{name: "inner expires before outer", outer: 15 * ms, inner: 10 * ms, work: 40 * ms, calls: 2, want: "inner"},
+		{name: "outer expires before inner", outer: 10 * ms, inner: 15 * ms, work: 40 * ms, calls: 1, want: "outer"},
+		{name: "inner starts after outer expired", outer: 10 * ms, inner: 10 * ms, before: 20 * ms, work: 15 * ms, calls: 2, want: "outer"},
+		// The first call signals its completion while the second one waits.
+		{name: "sequential without outer", inner: 10 * ms, work: 15 * ms, calls: 2, want: "inner"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var finished atomic.Int32
+				inner := TimeoutHandler(func(*RequestCtx) { time.Sleep(tt.work) }, tt.inner, "inner")
+				s := &Server{Concurrency: 16}
+				s.Handler = TimeoutHandler(func(ctx *RequestCtx) {
+					path := string(ctx.Path())
+					time.Sleep(tt.before)
+					for range tt.calls {
+						start := time.Now()
+						inner(ctx)
+						if d, want := time.Since(start), min(tt.inner, tt.work); d != want {
+							t.Errorf("the inner handler returned after %v, want %v", d, want)
+						}
+					}
+					ctx.SetBodyString(path)
+					finished.Add(1)
+				}, tt.outer, "outer")
+
+				rw := &readWriter{}
+				rw.r.WriteString("GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\n")
+				if err := s.ServeConn(rw); err != nil {
+					t.Error(err)
+				}
+				br := bufio.NewReader(&rw.w)
+				for _, want := range []string{"/1", "/2"} {
+					if tt.want != "" {
+						want = tt.want
+					}
+					var resp Response
+					if err := resp.Read(br); err != nil {
+						t.Error(err)
+					} else if string(resp.Body()) != want {
+						t.Errorf("got response %q, want %q", resp.Body(), want)
+					}
+				}
+
+				time.Sleep(time.Hour) // Every handler finishes or times out.
+				if n := finished.Load(); n != 2 {
+					t.Errorf("%d outer handlers finished, want 2", n)
+				}
+				if n := len(s.getConcurrencyCh()); n != 0 {
+					t.Errorf("%d concurrency slots still in use", n)
+				}
+			})
+		})
+	}
+}
+
 func TestTimeoutHandlerSuccess(t *testing.T) {
 	t.Parallel()
 
