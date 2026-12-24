@@ -911,11 +911,15 @@ func (h *header) returnsOver(list []byte, kept int, d dedicated) bool {
 	return false
 }
 
-// writesOver reports whether append(dst[:0], src...) changes bytes from the
-// start of list on. A src that dst has no room for goes to an array of its own,
-// and one that returns as it left changes nothing.
+// writesOver reports whether append(dst[:0], src...) changes bytes of list. A
+// src that dst has no room for goes to an array of its own.
 func writesOver(dst, src, list []byte) bool {
-	return len(src) <= cap(dst) && sharesArray(dst[:len(src):len(src)], list) && !bytes.Equal(dst[:len(src)], src)
+	at := offsetInArray(dst, list)
+	if at < 0 || at >= len(src) || len(src) > cap(dst) {
+		return false
+	}
+	n := min(len(src)-at, len(list))
+	return !bytes.Equal(list[:n], src[at:at+n])
 }
 
 // dropRedirectBodyHeaders removes the framing, trailers and metadata of a

@@ -6346,24 +6346,42 @@ func TestSetTrailerWithListFromRemovedField(t *testing.T) {
 }
 
 // The storage that Server has of its own is written when its trailer value
-// returns to it, and the list may have been taken from there before.
+// returns to it, and the list may have been taken from there before. A long
+// list is only copied if that changes it.
 func TestSetTrailerWithListFromServer(t *testing.T) {
 	t.Parallel()
 
-	for _, list := range []string{"X-One", "X-One, X-Two" + strings.Repeat("x", 70)} {
-		var h ResponseHeader
-		h.Set(HeaderServer, list)
-		names := h.Peek(HeaderServer)
-		if err := h.AddTrailer(HeaderServer); err != nil {
-			t.Fatal(err)
-		}
-		h.Set(HeaderServer, strings.Repeat("y", len(list)))
-		if err := h.SetTrailerBytes(names); err != nil {
-			t.Fatal(err)
-		}
-		if got := string(h.Peek(HeaderTrailer)); got != list {
-			t.Errorf("the header announces %q, want the list it was given: %q", got, list)
-		}
+	long := "X-One, X-Two" + strings.Repeat("x", 70)
+	for _, tc := range []struct {
+		name, before, list, returned string
+		changes                      bool
+	}{
+		{"short", "", "X-One", "yyyyy", true},
+		{"long", "", long, strings.Repeat("y", len(long)), true},
+		{"start of the list", "names=", long, "names=Y", true},
+		{"end of the list", "names=", long, "names=" + long[:len(long)-1] + "y", true},
+		{"as it was", "names=", long, "names=" + long, false},
+		{"other prefix", "names=", long, "other=" + long, false},
+		{"prefix only", "names=", long, "other=", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var h ResponseHeader
+			h.Set(HeaderServer, tc.before+tc.list)
+			names := h.Peek(HeaderServer)[len(tc.before):]
+			if err := h.AddTrailer(HeaderServer); err != nil {
+				t.Fatal(err)
+			}
+			h.Set(HeaderServer, tc.returned)
+			if err := h.SetTrailerBytes(names); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(h.Peek(HeaderTrailer)); got != tc.list {
+				t.Errorf("the header announces %q, want the list it was given: %q", got, tc.list)
+			}
+			if !tc.changes && cap(h.bufK) >= len(tc.before+tc.list) {
+				t.Errorf("the key buffer has room for %d bytes, want no copy of the list", cap(h.bufK))
+			}
+		})
 	}
 }
 

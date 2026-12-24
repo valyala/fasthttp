@@ -300,6 +300,23 @@ func BenchmarkHeaderSetTrailer(b *testing.B) {
 			}
 		}
 	})
+	b.Run("list from a Server that returns with another prefix", func(b *testing.B) {
+		list := "X-A," + strings.Repeat(" ", 58) + "X-B"
+		before, after := "before="+list, "afterx="+list
+		b.ReportAllocs()
+		for b.Loop() {
+			var h ResponseHeader
+			h.SetServer(before)
+			names := h.Server()[len("before="):]
+			if err := h.AddTrailer("Server"); err != nil {
+				b.Fatal(err)
+			}
+			h.SetServer(after)
+			if err := h.SetTrailerBytes(names); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 	for _, value := range []string{"", "v", strings.Repeat("v", 200)} {
 		b.Run(fmt.Sprintf("list from a Cookie field, %d bytes return", len(value)), func(b *testing.B) {
 			var h RequestHeader
