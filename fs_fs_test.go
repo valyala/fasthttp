@@ -2096,3 +2096,30 @@ func (f *streamFS) Open(name string) (fs.File, error) {
 	}
 	return struct{ fs.File }{file}, nil
 }
+
+func TestFSFSIndexInDirectoryWithTrailingBackslash(t *testing.T) {
+	t.Parallel()
+
+	handler := (&FS{
+		FS: fstest.MapFS{
+			"docs/index.html":  {Data: []byte("docs")},
+			`docs\/index.html`: {Data: []byte("docs with backslash")},
+		},
+		IndexNames: []string{"index.html"},
+	}).NewRequestHandler()
+
+	for uri, want := range map[string]string{
+		"/docs/":    "docs",
+		"/docs%5C/": "docs with backslash",
+	} {
+		var ctx RequestCtx
+		var req Request
+		req.SetRequestURI("http://foobar.com" + uri)
+		ctx.Init(&req, nil, TestLogger{t: t})
+		handler(&ctx)
+
+		if got := string(ctx.Response.Body()); got != want {
+			t.Errorf("%s: unexpected body %q, expected %q", uri, got, want)
+		}
+	}
+}

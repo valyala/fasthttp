@@ -1367,6 +1367,11 @@ func (h *fsHandler) pathToFilePath(path []byte, hasTrailingSlash bool) string {
 		b.B = append(b.B, path...)
 	}
 
+	// normalizeRoot takes the separator off "/" and `C:\`. Without it, "" and
+	// "C:" name the working directory.
+	if len(filepath.VolumeName(b2s(b.B))) == len(b.B) {
+		b.B = append(b.B, filepath.Separator)
+	}
 	return filepath.FromSlash(string(b.B))
 }
 
@@ -2001,10 +2006,15 @@ func ParseByteRange(byteRange []byte, contentLength int) (startPos, endPos int, 
 }
 
 func (h *fsHandler) openIndexFile(ctx *RequestCtx, dirPath string, mustCompress bool, fileEncoding string) (*fsFile, error) {
+	indexDir := dirPath
+	if _, ok := h.filesystem.(*osFS); ok {
+		// A root directory, such as "/" or `C:\`, ends in a separator.
+		indexDir = strings.TrimSuffix(dirPath, string(filepath.Separator))
+	}
 	for _, indexName := range h.indexNames {
 		indexFilePath := indexName
 		if dirPath != "" {
-			indexFilePath = dirPath + "/" + indexName
+			indexFilePath = indexDir + "/" + indexName
 		}
 
 		ff, err := h.openFSFile(indexFilePath, mustCompress, fileEncoding)
