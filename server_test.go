@@ -1551,6 +1551,92 @@ func TestAcceptConnRetriesDescriptorExhaustion(t *testing.T) {
 	})
 }
 
+// connsListener accepts the given connections and then reports io.EOF.
+type connsListener struct {
+	net.Listener
+
+	conns []net.Conn
+}
+
+func (ln *connsListener) Accept() (net.Conn, error) {
+	if len(ln.conns) == 0 {
+		return nil, io.EOF
+	}
+	c := ln.conns[0]
+	ln.conns = ln.conns[1:]
+	return c, nil
+}
+
+type keepAliveErrorConn struct {
+	readWriter
+
+	keepAliveErr error
+	periodErr    error
+	closed       chan struct{}
+}
+
+func (c *keepAliveErrorConn) SetKeepAlive(bool) error {
+	return c.keepAliveErr
+}
+
+func (c *keepAliveErrorConn) SetKeepAlivePeriod(time.Duration) error {
+	return c.periodErr
+}
+
+func (c *keepAliveErrorConn) Close() error {
+	close(c.closed)
+	return nil
+}
+
+func TestServerTCPKeepaliveErrorKeepsServing(t *testing.T) {
+	t.Parallel()
+
+	for _, logAllErrors := range []bool{false, true} {
+		conns := []*keepAliveErrorConn{
+			{keepAliveErr: errors.New("keepalive failed")},
+			{periodErr: errors.New("period failed")},
+			{},
+		}
+		ln := &connsListener{}
+		for _, c := range conns {
+			c.closed = make(chan struct{})
+			c.r.WriteString("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+			ln.conns = append(ln.conns, c)
+		}
+
+		logger := &testLogger{}
+		s := &Server{
+			Handler:            func(ctx *RequestCtx) { ctx.WriteString("OK") }, //nolint:errcheck
+			TCPKeepalive:       true,
+			TCPKeepalivePeriod: time.Minute,
+			LogAllErrors:       logAllErrors,
+			Logger:             logger,
+		}
+		if err := s.Serve(ln); err != nil {
+			t.Fatalf("a keepalive error stopped the server: %v", err)
+		}
+		for i, c := range conns {
+			select {
+			case <-c.closed:
+			case <-time.After(testTimeout(5 * time.Second)):
+				t.Fatalf("connection %d was not served", i)
+			}
+			if got := c.w.String(); !strings.HasSuffix(got, "\r\n\r\nOK") {
+				t.Fatalf("unexpected response on connection %d: %q", i, got)
+			}
+		}
+
+		logger.lock.Lock()
+		out := logger.out
+		logger.lock.Unlock()
+		for _, msg := range []string{"keepalive failed", "period failed"} {
+			if strings.Contains(out, msg) != logAllErrors {
+				t.Fatalf("unexpected log with LogAllErrors=%v: %q", logAllErrors, out)
+			}
+		}
+	}
+}
+
 type fakeIPListener struct {
 	net.Listener
 }

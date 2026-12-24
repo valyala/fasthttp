@@ -2459,15 +2459,15 @@ func acceptConn(s *Server, ln net.Listener, lastPerIPErrorTime *time.Time) (net.
 		}
 
 		if tc, ok := c.(keepAliveConn); ok && s.TCPKeepalive {
-			if err := tc.SetKeepAlive(s.TCPKeepalive); err != nil {
-				_ = tc.Close()
-				return nil, err
+			err := tc.SetKeepAlive(true)
+			if err == nil && s.TCPKeepalivePeriod > 0 {
+				err = tc.SetKeepAlivePeriod(s.TCPKeepalivePeriod)
 			}
-			if s.TCPKeepalivePeriod > 0 {
-				if err := tc.SetKeepAlivePeriod(s.TCPKeepalivePeriod); err != nil {
-					_ = tc.Close()
-					return nil, err
-				}
+			// The client may already have reset the connection, which makes this
+			// fail on some systems. Serve it anyway, as net/http does. Clients
+			// can cause this at will, so only log it with LogAllErrors.
+			if err != nil && s.LogAllErrors {
+				s.logger().Printf("Cannot configure tcp keep-alive for %q: %v", c.RemoteAddr(), err)
 			}
 		}
 
