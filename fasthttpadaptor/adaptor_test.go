@@ -3,6 +3,7 @@ package fasthttpadaptor
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -1343,6 +1344,113 @@ func TestHandlerRequestBodyWriteToThroughWrapper(t *testing.T) {
 			}
 			if tc.room != 0 && cap(got) > 2*len(tc.want) {
 				t.Errorf("the response has room for %d bytes, want about %d", cap(got), len(tc.want))
+			}
+		})
+	}
+}
+
+// closableValue is a user value that the RequestCtx owns.
+type closableValue struct{ closed atomic.Bool }
+
+func (v *closableValue) Close() error {
+	v.closed.Store(true)
+	return nil
+}
+
+// A handler can keep running after Flush or Hijack while the RequestCtx
+// serves another request. What its context returns then is this request's.
+func TestHandlerContextOutlivesRequestCtx(t *testing.T) {
+	t.Parallel()
+
+	for _, hijack := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hijack=%t", hijack), func(t *testing.T) {
+			t.Parallel()
+
+			conn, peer := net.Pipe()
+			defer conn.Close()
+			defer peer.Close()
+			var ctx fasthttp.RequestCtx
+			ctx.Init2(conn, nil, true)
+			ctx.Request.SetRequestURI("http://example.com/")
+			ctx.Request.SetBodyString("one")
+			resource := &closableValue{}
+			ctx.SetUserValue("body", ctx.PostBody())
+			ctx.SetUserValue("path", "/first")
+			ctx.SetUserValue("resource", resource)
+			// The application's own is neither copied nor read: it is being
+			// written to.
+			scratch := make([]byte, 1)
+			ctx.SetUserValue("scratch", scratch)
+			stop, stopped := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(stopped)
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						scratch[0]++
+					}
+				}
+			}()
+
+			contexts, done := make(chan context.Context, 1), make(chan struct{})
+			defer close(done)
+			NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if hijack {
+					if _, _, err := http.NewResponseController(w).Hijack(); err != nil {
+						t.Error(err)
+					}
+				} else {
+					w.(http.Flusher).Flush() //nolint:forcetypeassert
+				}
+				contexts <- r.Context()
+				<-done
+			})(&ctx)
+			c := <-contexts
+			close(stop)
+			<-stopped
+			if got, _ := c.Value("scratch").([]byte); len(got) != 1 || &got[0] != &scratch[0] {
+				t.Error("the application's []byte was copied")
+			}
+
+			check := func(when string, key, want any) {
+				t.Helper()
+				got := c.Value(key)
+				if b, ok := got.([]byte); ok {
+					got = string(b)
+				}
+				if got != want {
+					t.Errorf("%s: Value(%v) = %v, want %v", when, key, got, want)
+				}
+			}
+			if !hijack {
+				// While the response is sent the RequestCtx is the request's.
+				check("response being sent", RequestCtxKey, &ctx)
+				check("response being sent", "resource", resource)
+				// A middleware can close the values before it is over.
+				ctx.ResetUserValues()
+				if !resource.closed.Load() {
+					t.Error("the value wasn't closed")
+				}
+				check("user values reset", "resource", nil)
+				if err := ctx.Response.CloseBodyStream(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			ctx.Request.SetBodyString("two")
+			ctx.SetUserValue("path", "/second")
+			ctx.SetUserValue("resource", &closableValue{})
+			check("RequestCtx reused", "body", "one")
+			check("RequestCtx reused", []byte("body"), "one")
+			check("RequestCtx reused", "path", "/first")
+			check("RequestCtx reused", RequestCtxKey, nil)
+			if hijack {
+				// The value went to the handler with the connection.
+				check("RequestCtx reused", "resource", resource)
+			} else {
+				check("RequestCtx reused", "resource", nil)
 			}
 		})
 	}
@@ -2888,6 +2996,51 @@ func TestHandlerLateNilContentTypeIsIgnored(t *testing.T) {
 		if !slices.Equal(std, want) {
 			t.Errorf("%s: net/http sent Content-Type %q, want %q", tc.name, std, want)
 		}
+	}
+}
+
+// Closing a flushed response reports that the handler panicked, also when the
+// server doesn't read the body.
+func TestHandlerFlushedCloseReportsPanic(t *testing.T) {
+	t.Parallel()
+
+	var ctx fasthttp.RequestCtx
+	ctx.Request.SetRequestURI("http://example.com/")
+	NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = http.NewResponseController(w).Flush()
+		panic(http.ErrAbortHandler)
+	})(&ctx)
+	// The read ends once the panic is recorded.
+	if _, err := io.Copy(io.Discard, ctx.Response.BodyStream()); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("read error = %v, want %v", err, io.ErrUnexpectedEOF)
+	}
+	if err := ctx.Response.CloseBodyStream(); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("close error = %v, want %v", err, io.ErrUnexpectedEOF)
+	}
+}
+
+// Flush a response with and without user values for the handler's context to keep.
+func BenchmarkHandlerFlush(b *testing.B) {
+	handler := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "body")
+		_ = http.NewResponseController(w).Flush()
+	})
+	for _, values := range []int{0, 3} {
+		b.Run(fmt.Sprintf("%d user values", values), func(b *testing.B) {
+			var ctx fasthttp.RequestCtx
+			ctx.Request.SetRequestURI("http://example.com/")
+			for i := range values {
+				ctx.SetUserValue(i, "value")
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.Response.Reset()
+				handler(&ctx)
+				if err := ctx.Response.BodyWriteTo(io.Discard); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 
