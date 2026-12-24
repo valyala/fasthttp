@@ -395,6 +395,66 @@ func TestHijackRequestContextLifetime(t *testing.T) {
 	}
 }
 
+// The server may be done with the RequestCtx when a handler panics after
+// Hijack: the panic is logged for its own request, without the RequestCtx.
+func TestHandlerPanicAfterHijack(t *testing.T) {
+	const logged = "pipe - GET /ws?u=1 - panic in net/http handler: boom"
+	for _, tc := range []struct {
+		name     string
+		panic    any
+		released bool
+		wantLog  string
+	}{
+		{"connection open", "boom", false, logged},
+		{"RequestCtx reused", "boom", true, logged},
+		{"abort", http.ErrAbortHandler, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var servedCtx *fasthttp.RequestCtx
+				logs := &logRecorder{}
+				doPanic := make(chan struct{})
+				handler := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					conn, _, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer conn.Close()
+					if tc.released {
+						_ = conn.Close()
+					}
+					<-doPanic
+					panic(tc.panic)
+				})
+				s := &fasthttp.Server{
+					Logger: logs,
+					Handler: func(ctx *fasthttp.RequestCtx) {
+						servedCtx = ctx
+						handler(ctx)
+					},
+				}
+				client, server := net.Pipe()
+				defer client.Close()
+				go s.ServeConn(server) //nolint:errcheck
+				if _, err := io.WriteString(client, "GET /ws?u=1 HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if tc.released {
+					// As the server does for the next request.
+					servedCtx.Request.SetRequestURI("/other")
+				}
+				close(doPanic)
+				synctest.Wait()
+				if got := logs.String(); got != tc.wantLog {
+					t.Errorf("server log = %q, want %q", got, tc.wantLog)
+				}
+			})
+		})
+	}
+}
+
 func TestHijackedWriterReleasesEmptyBuffer(t *testing.T) {
 	var ctx fasthttp.RequestCtx
 	w := acquireWriter(&ctx)
@@ -1500,14 +1560,17 @@ func TestHandlerFlushedHeadWithCompression(t *testing.T) {
 func TestHandlerAbortIsQuiet(t *testing.T) {
 	t.Parallel()
 
-	ctx := &fasthttp.RequestCtx{}
-	ctx.Request.Header.SetMethod(fasthttp.MethodGet)
-	ctx.Request.SetRequestURI("/")
-	ctx.Request.Header.SetHost("example.com")
-
+	var req fasthttp.Request
+	req.SetRequestURI("http://example.com/")
+	var ctx fasthttp.RequestCtx
+	var logs logRecorder
+	ctx.Init(&req, nil, &logs)
 	NewFastHTTPHandlerFunc(func(http.ResponseWriter, *http.Request) {
 		panic(http.ErrAbortHandler)
-	})(ctx)
+	})(&ctx)
+	if got := logs.String(); got != "" {
+		t.Fatalf("log = %q for an abort, want none", got)
+	}
 }
 
 // ReverseProxy can relay 099 from an upstream as status code 99.

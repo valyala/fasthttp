@@ -1169,6 +1169,12 @@ func (cl *ctxLogger) Printf(format string, args ...any) {
 	ctxLoggerLock.Unlock()
 }
 
+// Unwrap returns the logger under cl, which doesn't refer to the RequestCtx.
+// It is for fasthttpadaptor, whose handlers can outlive the RequestCtx.
+func (cl *ctxLogger) Unwrap() Logger {
+	return cl.logger
+}
+
 var zeroTCPAddr = &net.TCPAddr{
 	IP: net.IPv4zero,
 }
@@ -2518,7 +2524,8 @@ func (s *Server) rejectConn(c net.Conn, statusCode int, msg string) {
 var defaultLogger = Logger(log.New(os.Stderr, "", log.LstdFlags))
 
 func (s *Server) logger() Logger {
-	if s.Logger != nil {
+	// A RequestCtx that wasn't initialized has no server.
+	if s != nil && s.Logger != nil {
 		return s.Logger
 	}
 	return defaultLogger

@@ -128,7 +128,12 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 						// cuts the connection.
 						w.stream.fail(ctx, rec)
 						_ = w.pw.CloseWithError(io.ErrUnexpectedEOF)
-					} else if rec != http.ErrAbortHandler {
+					} else if rec == http.ErrAbortHandler {
+						// An abort is quiet.
+					} else if values := w.requestContext.detachedValues(); values != nil {
+						// The RequestCtx may be another request's since the Hijack.
+						values.logPanic(req, rec)
+					} else {
 						ctx.Logger().Printf("panic in net/http handler: %v", rec)
 					}
 
@@ -446,9 +451,25 @@ type handlerContext struct {
 
 	mu sync.RWMutex
 	// detached has the user values after Hijack.
-	detached *fasthttp.RequestCtx
+	detached *detachedValues
 	// flushed has them after Flush.
 	flushed *streamBody
+}
+
+// detachedValues is what a handler keeps of the RequestCtx after Hijack.
+type detachedValues struct {
+	fasthttp.RequestCtx // only for its user values
+
+	logger fasthttp.Logger // the server's, for a panic
+}
+
+// logPanic logs a panic of the handler of r, whose strings are copies. It
+// isn't inlined: a larger stack frame in the deferred function that calls it
+// slows down handlers that don't panic.
+//
+//go:noinline
+func (v *detachedValues) logPanic(r *http.Request, rec any) {
+	v.logger.Printf("%s - %s %s - panic in net/http handler: %v", r.RemoteAddr, r.Method, r.RequestURI, rec)
 }
 
 // contextValue is a user value as a flushed handler's context keeps it.
@@ -502,13 +523,18 @@ func (c *handlerContext) Value(key any) any {
 	return nil
 }
 
+// detachedValues returns what the handler kept with a Hijack, or nil if the
+// RequestCtx is still the request's.
+func (c *handlerContext) detachedValues() *detachedValues {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.detached
+}
+
 // closeDetached closes the values that went to the handler with a Hijack. A
 // Close can look at the context, so the lock isn't held for it.
 func (c *handlerContext) closeDetached() {
-	c.mu.RLock()
-	values := c.detached
-	c.mu.RUnlock()
-	if values != nil {
+	if values := c.detachedValues(); values != nil {
 		values.ResetUserValues()
 	}
 }
@@ -555,7 +581,8 @@ func (c *handlerContext) detach(ctx *fasthttp.RequestCtx) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	values := new(fasthttp.RequestCtx)
+	values := new(detachedValues)
+	values.logger = ctx.Logger().(interface{ Unwrap() fasthttp.Logger }).Unwrap() //nolint:forcetypeassert
 	ctx.VisitUserValuesAll(func(key, value any) {
 		// As in snapshot.
 		if b, ok := value.([]byte); ok && ctx.Request.HoldsBytes(b) {
