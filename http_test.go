@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+	"unsafe"
 
 	"github.com/valyala/bytebufferpool"
 )
@@ -4652,6 +4654,75 @@ func TestRequestPostArgsAfterEmptyAppend(t *testing.T) {
 	req.AppendBodyString("")
 	if got := req.PostArgs().String(); got != "color=red" {
 		t.Fatalf("empty append changed post args to %q", got)
+	}
+}
+
+func TestRequestResetPostArgsBuffers(t *testing.T) {
+	t.Parallel()
+
+	const mb = 1 << 20
+	manyArgs := strings.Repeat("a&", mb)
+	largeValue := "a=" + strings.Repeat("x", 4*mb)
+	// The value lands in another arg each time, growing the buffers of all.
+	movingValue := make([]string, 64)
+	for i := range movingValue {
+		movingValue[i] = strings.Repeat("a&", i) + "b=" + strings.Repeat("x", mb/8)
+	}
+	ordinary := strings.Repeat("key=value&", 500)
+
+	tests := []struct {
+		name   string
+		bodies []string
+		copied bool
+		keep   bool
+	}{
+		{name: "many args", bodies: []string{manyArgs}},
+		{name: "many args copied", bodies: []string{manyArgs}, copied: true},
+		{name: "large value", bodies: []string{largeValue}},
+		{name: "large value copied", bodies: []string{largeValue}, copied: true},
+		{name: "moving value", bodies: movingValue},
+		{name: "ordinary", bodies: slices.Repeat([]string{ordinary}, 2*mb/len(ordinary)), keep: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var src, dst Request
+			req := &src
+			if tt.copied {
+				req = &dst
+			}
+			var first *argsKV
+			for _, body := range tt.bodies {
+				src.Header.SetContentTypeBytes(strPostArgsContentType)
+				src.SetBodyString(body)
+				n := src.PostArgs().Len()
+				if tt.copied {
+					src.CopyTo(&dst)
+				}
+				if got := req.PostArgs().Len(); got == 0 || got != n {
+					t.Fatalf("got %d post args, want %d", got, n)
+				}
+				used := &req.postArgs.args[0]
+				if first == nil {
+					first = used
+				}
+				if tt.keep && used != first {
+					t.Fatal("the post args buffers weren't reused")
+				}
+				src.Reset()
+				dst.Reset()
+			}
+
+			args := req.postArgs.args[:cap(req.postArgs.args)]
+			retained := cap(req.postArgs.buf) + len(args)*int(unsafe.Sizeof(argsKV{}))
+			for _, kv := range args {
+				retained += cap(kv.key) + cap(kv.value)
+			}
+			if retained > 3*mb {
+				t.Fatalf("Reset kept %d bytes of post args buffers", retained)
+			}
+		})
 	}
 }
 
