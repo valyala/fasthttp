@@ -1749,11 +1749,13 @@ func (h *fsHandler) resetResponse(ctx *RequestCtx) {
 	hdr.contentLengthBytes = hdr.contentLengthBytes[:0]
 	hdr.h = dropBodyFields(hdr.h)
 	hdr.trailerH = dropBodyFields(hdr.trailerH)
-	n := 0
+	n, local := 0, int(hdr.localTrailers)
 	for i := range hdr.trailer {
 		if !describesBody(hdr.trailer[i]) {
 			hdr.trailer[n], hdr.trailer[i] = hdr.trailer[i], hdr.trailer[n]
 			n++
+		} else if i < local {
+			hdr.localTrailers--
 		}
 	}
 	hdr.trailer = hdr.trailer[:n]

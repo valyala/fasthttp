@@ -5165,6 +5165,16 @@ func TestAddVaryHeaderTrailer(t *testing.T) {
 	if s := h.String(); strings.Contains(s, "\r\nVary:") {
 		t.Fatalf("Vary leaked into the header section: %q", s)
 	}
+
+	// A received trailer doesn't take the place of the header.
+	h.Reset()
+	if err := h.ReadTrailer(bufio.NewReader(strings.NewReader("Vary: Origin\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	h.addVaryBytes([]byte("Accept-Encoding"))
+	if s := h.String(); !strings.Contains(s, "\r\nVary: Accept-Encoding\r\n") {
+		t.Fatalf("header section = %q, want Vary in it", s)
+	}
 }
 
 func TestRequestHeaderExtraWhitespace(t *testing.T) {
@@ -6143,8 +6153,8 @@ func TestSetTrailerThroughGenericSetters(t *testing.T) {
 }
 
 // Replacing the announced set only moves what changes: kept names stay in
-// place, dropped names return to the header section, added names take their
-// values along.
+// place, dropped names return to the header section, added names, those only
+// the peer announced included, take their values along.
 func TestSetTrailerMovesOnlyTheDifference(t *testing.T) {
 	t.Parallel()
 
@@ -6156,23 +6166,25 @@ func TestSetTrailerMovesOnlyTheDifference(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := &resp.Header
-	if err := h.SetTrailer("X-A, X-M"); err != nil {
-		t.Fatal(err)
-	}
-	if got := string(h.TrailerHeader()); got != "X-A: late\r\nX-M: late\r\n\r\n" {
-		t.Fatalf("same set: trailer section = %q", got)
-	}
-	if hdr := string(h.Header()); !strings.Contains(hdr, "X-A: upfront\r\n") || !strings.Contains(hdr, "X-M: upfront\r\n") {
-		t.Fatalf("same set: header section = %q", hdr)
+	for range 2 {
+		if err := h.SetTrailer("X-A, X-M"); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(h.TrailerHeader()); got != "X-A: late\r\nX-M: late\r\nX-A: upfront\r\nX-M: upfront\r\n\r\n" {
+			t.Fatalf("same set: trailer section = %q", got)
+		}
+		if hdr := string(h.Header()); strings.Contains(hdr, "upfront") {
+			t.Fatalf("same set: header section = %q", hdr)
+		}
 	}
 	if err := h.SetTrailer("X-M, X-N"); err != nil {
 		t.Fatal(err)
 	}
-	if got := string(h.TrailerHeader()); got != "X-M: late\r\nX-N: n\r\n\r\n" {
+	if got := string(h.TrailerHeader()); got != "X-M: late\r\nX-M: upfront\r\nX-N: n\r\n\r\n" {
 		t.Fatalf("X-A dropped, X-N added: trailer section = %q", got)
 	}
 	hdr := string(h.Header())
-	for _, want := range []string{"X-A: upfront\r\n", "X-A: late\r\n", "X-M: upfront\r\n"} {
+	for _, want := range []string{"X-A: upfront\r\n", "X-A: late\r\n"} {
 		if !strings.Contains(hdr, want) {
 			t.Fatalf("X-A dropped, X-N added: header section %q lacks %q", hdr, want)
 		}
@@ -6180,8 +6192,8 @@ func TestSetTrailerMovesOnlyTheDifference(t *testing.T) {
 	if strings.Contains(hdr, "X-N: n") {
 		t.Fatalf("X-A dropped, X-N added: header section still carries X-N: %q", hdr)
 	}
-	if got := h.PeekAll("X-M"); len(got) != 2 || string(got[0]) != "upfront" || string(got[1]) != "late" {
-		t.Fatalf("PeekAll(X-M) = %q, want both sections, upfront first", got)
+	if got := h.PeekAll("X-M"); len(got) != 2 || string(got[0]) != "late" || string(got[1]) != "upfront" {
+		t.Fatalf("PeekAll(X-M) = %q, want both values", got)
 	}
 }
 
@@ -6412,7 +6424,7 @@ func TestSetTrailerWithLongListFromReceivedTrailer(t *testing.T) {
 	if string(written) != before {
 		t.Fatalf("what TrailerHeader returned before is %q now, it was %q", written, before)
 	}
-	if got, want := string(h.Peek(HeaderTrailer)), "X-Keep, X-Moved, "+last; got != want {
+	if got, want := string(h.Peek(HeaderTrailer)), "X-Moved, X-Keep, "+last; got != want {
 		t.Fatalf("the header announces %q, want the names of the list but Host: %q", got, want)
 	}
 	if v := h.Peek("X-Names"); v != nil {
@@ -6660,6 +6672,10 @@ func TestUnannounceKeepsRepeatedSpecialTrailers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Only a name announced here collects the values added to it.
+	if err := req.Header.AddTrailer(HeaderUserAgent); err != nil {
+		t.Fatal(err)
+	}
 	req.Header.Add(HeaderUserAgent, "ua1")
 	req.Header.Add(HeaderUserAgent, "ua2")
 	if err := req.Header.SetTrailer("X-Other"); err != nil {
@@ -6690,17 +6706,17 @@ func TestSetTrailerMovesOnlyTheDifferenceForSpecialHeaders(t *testing.T) {
 	if err := h.SetTrailer("Server, X-M"); err != nil {
 		t.Fatal(err)
 	}
-	if got := string(h.TrailerHeader()); got != "Server: late\r\nX-M: late\r\n\r\n" || string(h.Server()) != "upfront" {
+	if got := string(h.TrailerHeader()); got != "Server: late\r\nX-M: late\r\nServer: upfront\r\nX-M: upfront\r\n\r\n" || string(h.Server()) != "late" {
 		t.Fatalf("same set: trailer section = %q, Server() = %q", got, h.Server())
 	}
 	if err := h.SetTrailer("X-M"); err != nil {
 		t.Fatal(err)
 	}
 	hdr := string(h.Header())
-	if string(h.Server()) != "upfront" || !strings.Contains(hdr, "Server: upfront\r\n") || !strings.Contains(hdr, "Server: late\r\n") {
+	if string(h.Server()) != "late" || !strings.Contains(hdr, "Server: upfront\r\n") || !strings.Contains(hdr, "Server: late\r\n") {
 		t.Fatalf("Server dropped: Server() = %q, header section %q", h.Server(), hdr)
 	}
-	if got := string(h.TrailerHeader()); got != "X-M: late\r\n\r\n" {
+	if got := string(h.TrailerHeader()); got != "X-M: late\r\nX-M: upfront\r\n\r\n" {
 		t.Fatalf("Server dropped: trailer section = %q", got)
 	}
 }

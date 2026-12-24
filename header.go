@@ -49,6 +49,11 @@ type header struct {
 	// written is set while a streamed body is written: the header block is
 	// out, so announcing a name then no longer moves its values.
 	written bool
+
+	// localTrailers counts the names at the front of trailer that were
+	// announced here, not by the peer: only those direct setters to the
+	// trailer section.
+	localTrailers uint16
 }
 
 // emptyHeaderBlock reports whether the block after the start line is the
@@ -448,7 +453,7 @@ func (h *ResponseHeader) addVaryBytes(value []byte) {
 		return
 	}
 	section := h.h
-	if h.isTrailerKey(strVary) {
+	if h.isLocalTrailerKey(strVary) {
 		section = h.trailerH
 	}
 	for i := range section {
@@ -517,7 +522,7 @@ func (h *ResponseHeader) SetServer(server string) {
 
 // SetServerBytes sets Server header value.
 func (h *ResponseHeader) SetServerBytes(server []byte) {
-	if h.isTrailerKey(strServer) {
+	if h.isLocalTrailerKey(strServer) {
 		h.trailerH = setArgBytes(h.trailerH, strServer, initHeaderValueBytes(h.bufV[:0], server), argsHasValue)
 		return
 	}
@@ -861,6 +866,7 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 		h.trailerH, h.h = moveArgs(h.trailerH, h.h, name)
 	}
 	h.trailer = h.trailer[:kept]
+	h.localTrailers = 0
 	return h.addTrailers(trailer, true, d)
 }
 
@@ -930,6 +936,7 @@ func (h *RequestHeader) dropRedirectBodyHeaders() {
 	h.contentType = h.contentType[:0]
 	// Del(HeaderTrailer) would move local trailer values into the header section.
 	h.trailer = h.trailer[:0]
+	h.localTrailers = 0
 	h.trailerH = h.trailerH[:0]
 
 	n := 0
@@ -961,6 +968,7 @@ func (h *header) unannounceTrailers() {
 	}
 	h.trailerH = h.trailerH[:0]
 	h.trailer = h.trailer[:0]
+	h.localTrailers = 0
 }
 
 // migrateTrailer moves a special header's value into the trailer section as
@@ -1049,7 +1057,8 @@ func (h *header) addParsedTrailers(trailer []byte, set *trailerSet) error {
 // AddTrailer add Trailer header value for chunked response
 // to indicate which headers will be sent after the body.
 //
-// Use Set to set the trailer header later.
+// Use Set to set the trailer header later. A name that only the peer announced
+// is set as a header.
 //
 // Trailers are only supported with chunked transfer.
 // Trailers allow the sender to include additional headers at the end of chunked messages.
@@ -1163,7 +1172,7 @@ func (h *header) addTrailers(trailer []byte, migrate bool, d dedicated) error {
 // header parse can share one across every Trailer field of a message instead
 // of building one per field.
 func (h *header) addTrailersIndexed(trailer []byte, migrate bool, d dedicated, set *trailerSet) (err error) {
-	start := len(h.trailer)
+	start := h.localTrailers
 	for i := -1; i+1 < len(trailer); {
 		trailer = trailer[i+1:]
 		i = bytes.IndexByte(trailer, ',')
@@ -1182,6 +1191,9 @@ func (h *header) addTrailersIndexed(trailer []byte, migrate bool, d dedicated, s
 		h.bufK = append(h.bufK[:0], key...)
 		normalizeHeaderKeyValidated(h.bufK, h.disableNormalizing)
 		set.add(h, h.bufK)
+		if migrate {
+			h.claimTrailer(h.bufK)
+		}
 	}
 	if !migrate || h.written {
 		return err
@@ -1190,7 +1202,7 @@ func (h *header) addTrailersIndexed(trailer []byte, migrate bool, d dedicated, s
 	// The values move once the list is read: it may be a value that has left
 	// the trailer section, as what PeekTrailer returned is once its name is
 	// dropped, and they take the room of those.
-	for _, name := range h.trailer[start:] {
+	for _, name := range h.trailer[start:h.localTrailers] {
 		// The dedicated value is written before the header store's.
 		if d.value != nil && bytes.Equal(name, d.key) {
 			h.migrateTrailer(d)
@@ -1199,6 +1211,19 @@ func (h *header) addTrailersIndexed(trailer []byte, migrate bool, d dedicated, s
 	}
 
 	return err
+}
+
+// claimTrailer moves a name of the peer's, or one just added, to the local
+// ones, behind those that are local already.
+func (h *header) claimTrailer(key []byte) {
+	n := int(h.localTrailers)
+	for i := n; i < len(h.trailer); i++ {
+		if bytes.Equal(h.trailer[i], key) {
+			h.trailer[n], h.trailer[i] = h.trailer[i], h.trailer[n]
+			h.localTrailers++
+			return
+		}
+	}
 }
 
 // trailerSetMin is the number of names the trailer set must already hold
@@ -1549,7 +1574,7 @@ func (h *RequestHeader) SetUserAgent(userAgent string) {
 
 // SetUserAgentBytes sets User-Agent header value.
 func (h *RequestHeader) SetUserAgentBytes(userAgent []byte) {
-	if !h.disableSpecialHeader && h.isTrailerKey(strUserAgent) {
+	if !h.disableSpecialHeader && h.isLocalTrailerKey(strUserAgent) {
 		h.trailerH = setArgBytes(h.trailerH, strUserAgent, initHeaderValueBytes(h.bufV[:0], userAgent), argsHasValue)
 		return
 	}
@@ -1909,6 +1934,7 @@ func (h *ResponseHeader) resetSkipNormalize() {
 	h.trailerH = h.trailerH[:0]
 	h.cookies = h.cookies[:0]
 	h.trailer = h.trailer[:0]
+	h.localTrailers = 0
 	h.mulHeader = h.mulHeader[:0]
 	h.written = false
 }
@@ -1936,6 +1962,7 @@ func (h *RequestHeader) resetSkipNormalize() {
 	h.userAgent = h.userAgent[:0]
 	h.userAgentSet = false
 	h.trailer = h.trailer[:0]
+	h.localTrailers = 0
 	h.mulHeader = h.mulHeader[:0]
 
 	h.h = h.h[:0]
@@ -1958,6 +1985,7 @@ func (h *header) copyTo(dst *header) {
 	dst.protocol = append(dst.protocol, h.protocol...)
 	dst.contentType = append(dst.contentType, h.contentType...)
 	dst.trailer = copyTrailer(dst.trailer, h.trailer)
+	dst.localTrailers = h.localTrailers
 	dst.cookies = copyArgs(dst.cookies, h.cookies)
 	dst.h = copyArgs(dst.h, h.h)
 	dst.trailerH = copyArgs(dst.trailerH, h.trailerH)
@@ -2386,7 +2414,7 @@ func (h *RequestHeader) delBytesCaseInsensitive(key []byte) {
 func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 	// The trailer section holds plain values: an announced Server gathers
 	// every value added and Date is kept.
-	if len(key) == 0 || h.isTrailerKey(key) {
+	if len(key) == 0 || h.isLocalTrailerKey(key) {
 		return false
 	}
 
@@ -2455,7 +2483,7 @@ func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 
 // setNonSpecial directly put into map i.e. not a basic header.
 func (h *header) setNonSpecial(key, value []byte) {
-	if h.isTrailerKey(key) {
+	if h.isLocalTrailerKey(key) {
 		h.trailerH = setArgBytes(h.trailerH, key, value, argsHasValue)
 		return
 	}
@@ -2465,7 +2493,7 @@ func (h *header) setNonSpecial(key, value []byte) {
 // appendNonSpecial appends a header value; a value under an announced
 // trailer key belongs to the trailer section.
 func (h *header) appendNonSpecial(key, value []byte) {
-	if h.isTrailerKey(key) {
+	if h.isLocalTrailerKey(key) {
 		h.trailerH = appendArgBytes(h.trailerH, key, value, argsHasValue)
 		return
 	}
@@ -2481,12 +2509,22 @@ func (h *header) isTrailerKey(key []byte) bool {
 	return false
 }
 
+// isLocalTrailerKey is isTrailerKey for the names announced here.
+func (h *header) isLocalTrailerKey(key []byte) bool {
+	for _, t := range h.trailer[:h.localTrailers] {
+		if bytes.Equal(t, key) {
+			return true
+		}
+	}
+	return false
+}
+
 // setSpecialHeader handles special headers and returns true when the header
 // is processed. add selects extend-vs-replace for set-typed headers (Trailer).
 func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
 	// The trailer section holds plain values: an announced User-Agent
 	// gathers every value added.
-	if len(key) == 0 || h.disableSpecialHeader || h.isTrailerKey(key) {
+	if len(key) == 0 || h.disableSpecialHeader || h.isLocalTrailerKey(key) {
 		return false
 	}
 

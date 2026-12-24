@@ -1960,7 +1960,9 @@ func TestFSKeepHeadersOnErrorWire(t *testing.T) {
 	t.Run("file headers as trailers", func(t *testing.T) {
 		t.Parallel()
 
+		var h *ResponseHeader
 		s := serve(t, func(resp *Response) {
+			h = &resp.Header
 			if err := resp.Header.SetTrailer("ETag, Last-Modified, X-Trace"); err != nil {
 				t.Fatal(err)
 			}
@@ -1970,6 +1972,12 @@ func TestFSKeepHeadersOnErrorWire(t *testing.T) {
 		})
 		if !strings.Contains(s, "\r\nTrailer: X-Trace\r\n") || !strings.HasSuffix(s, "\r\n0\r\nX-Trace: 1\r\n\r\n") {
 			t.Errorf("want only X-Trace announced and sent:\n%s", s)
+		}
+		// Their names are headers again, X-Trace is still a trailer.
+		h.Set(HeaderETag, `"new"`)
+		h.Set("X-Trace", "2")
+		if got := string(h.TrailerHeader()); got != "X-Trace: 2\r\n\r\n" || !strings.Contains(h.String(), "\r\nEtag: \"new\"\r\n") {
+			t.Errorf("trailer section %q, header section %q, want only X-Trace as a trailer", got, h.String())
 		}
 	})
 
