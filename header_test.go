@@ -7285,3 +7285,26 @@ func TestReadTrailerInFragments(t *testing.T) {
 		}
 	}
 }
+
+func TestReadTrailerMalformedInFragments(t *testing.T) {
+	t.Parallel()
+
+	// The parse error must not depend on how the section was split into reads.
+	for _, wire := range []string{"Bad\r\n", "A: b\r\nBad\r\n", "Bad\r\n\r\n"} {
+		read := func(r io.Reader) error {
+			var h RequestHeader
+			return h.ReadTrailer(bufio.NewReader(r))
+		}
+		whole := read(strings.NewReader(wire))
+		if !errors.Is(whole, errHeaderMissingColon) {
+			t.Fatalf("%q whole: unexpected error %v, want %v", wire, whole, errHeaderMissingColon)
+		}
+		trickled := read(iotest.OneByteReader(strings.NewReader(wire)))
+		if !errors.Is(trickled, errHeaderMissingColon) {
+			t.Fatalf("%q trickled: unexpected error %v, want %v", wire, trickled, errHeaderMissingColon)
+		}
+		if trickled.Error() != whole.Error() {
+			t.Errorf("%q: trickled error %q, whole error %q", wire, trickled, whole)
+		}
+	}
+}

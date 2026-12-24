@@ -3356,7 +3356,7 @@ func (h *header) tryReadTrailer(r *bufio.Reader, n int) error {
 	headersLen, errParse := h.parseTrailer(b)
 	if errParse != nil {
 		h.trailerH, h.trailer = h.trailerH[:committed], h.trailer[:committedKeys]
-		if err == io.EOF {
+		if err == io.EOF && errParse == ErrNeedMore {
 			return err
 		}
 		return headerError("response", err, errParse, b, h.secureErrorLogMessage)
