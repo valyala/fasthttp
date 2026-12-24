@@ -621,3 +621,206 @@ func TestHeaderKeyLanes(t *testing.T) {
 		}
 	})
 }
+
+func TestReplacePlusWord(t *testing.T) {
+	t.Parallel()
+
+	swarTestWords(t, func(word [8]byte, w uint64) {
+		var exp [8]byte
+		for i, c := range word {
+			if c == '+' {
+				exp[i] = ' '
+			} else {
+				exp[i] = c
+			}
+		}
+		var got [8]byte
+		storeWord(got[:], replacePlusWord(w))
+		if got != exp {
+			t.Fatalf("unexpected replacePlusWord(%q): %q. Expecting %q", word[:], got[:], exp[:])
+		}
+	})
+}
+
+// decodeArgRef is the byte-by-byte loop that the word-at-a-time decoder in
+// args.go replaced, kept as its reference.
+func decodeArgRef(dst, src []byte) []byte {
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		switch c {
+		case '%':
+			if i+2 >= len(src) {
+				return append(dst, src[i:]...)
+			}
+			x1 := hex2intTable[src[i+1]]
+			x2 := hex2intTable[src[i+2]]
+			if x1 == 16 || x2 == 16 {
+				dst = append(dst, '%')
+			} else {
+				dst = append(dst, x1<<4|x2)
+				i += 2
+			}
+		case '+':
+			dst = append(dst, ' ')
+		default:
+			dst = append(dst, c)
+		}
+	}
+	return dst
+}
+
+func checkDecodeArgMatchesReference(t *testing.T, src []byte) {
+	t.Helper()
+
+	want := decodeArgRef(nil, src)
+
+	firstIdx := -1
+	for i, c := range src {
+		if c == '%' || c == '+' {
+			firstIdx = i
+			break
+		}
+	}
+
+	// Copy src before passing so fuzz inputs are never mutated and we verify
+	// input immutability when dst != src.
+	in := append([]byte(nil), src...)
+
+	if got := decodeArgAppend(nil, in); !bytes.Equal(got, want) {
+		t.Fatalf("decodeArgAppend(nil, %q) = %q, want %q", src, got, want)
+	}
+	if got := decodeArgAppendAt(nil, in, firstIdx); !bytes.Equal(got, want) {
+		t.Fatalf("decodeArgAppendAt(nil, %q, %d) = %q, want %q", src, firstIdx, got, want)
+	}
+	if !bytes.Equal(in, src) {
+		t.Fatalf("decoder mutated input slice: got %q, want %q", in, src)
+	}
+
+	// Exact-capacity dst: cap(dst) == len(want) < len(src) must reuse dst
+	// without allocating when the decoded output fits (e.g. %XX shrinkage).
+	exactBuf := make([]byte, 0, len(want))
+	gotExact := decodeArgAppend(exactBuf, in)
+	if !bytes.Equal(gotExact, want) {
+		t.Fatalf("decodeArgAppend(exactCap, %q) = %q, want %q", src, gotExact, want)
+	}
+	if len(want) > 0 && &gotExact[0] != &exactBuf[:1][0] {
+		t.Fatalf("decodeArgAppend(exactCap, %q) reallocated dst despite decoded len %d <= cap %d", src, len(want), cap(exactBuf))
+	}
+
+	// Non-empty dst prefix: pre-allocated, exact-decoded-cap, and tight-cap (forces slices.Grow).
+	prefix := []byte("/p:")
+	wantPref := append(append([]byte(nil), prefix...), want...)
+	if got := decodeArgAppend(append(make([]byte, 0, len(prefix)+len(in)+8), prefix...), in); !bytes.Equal(got, wantPref) {
+		t.Fatalf("decodeArgAppend(prefix, %q) = %q, want %q", src, got, wantPref)
+	}
+	exactPref := append(make([]byte, 0, len(wantPref)), prefix...)
+	gotExactPref := decodeArgAppend(exactPref, in)
+	if !bytes.Equal(gotExactPref, wantPref) {
+		t.Fatalf("decodeArgAppend(exactPref, %q) = %q, want %q", src, gotExactPref, wantPref)
+	}
+	if &gotExactPref[0] != &exactPref[0] {
+		t.Fatalf("decodeArgAppend(exactPref, %q) reallocated dst despite decoded len %d <= cap %d", src, len(wantPref), cap(exactPref))
+	}
+	tightPref := append([]byte(nil), prefix...)
+	tightPref = tightPref[:len(prefix):len(prefix)]
+	if got := decodeArgAppend(tightPref, in); !bytes.Equal(got, wantPref) {
+		t.Fatalf("decodeArgAppend(tightPrefix, %q) = %q, want %q", src, got, wantPref)
+	}
+
+	// In-place decoding (dst aliases src[:0]).
+	inPlace := append([]byte(nil), src...)
+	if got := decodeArgAppend(inPlace[:0], inPlace); !bytes.Equal(got, want) {
+		t.Fatalf("in-place decodeArgAppend(%q) = %q, want %q", src, got, want)
+	}
+	inPlace = append(inPlace[:0], src...)
+	if got := decodeArgAppendAt(inPlace[:0], inPlace, firstIdx); !bytes.Equal(got, want) {
+		t.Fatalf("in-place decodeArgAppendAt(%q, %d) = %q, want %q", src, firstIdx, got, want)
+	}
+
+	// Prefix-aliased overlap: dst = buf[:k], src = buf[k:].
+	if len(src) > 0 {
+		for _, k := range []int{1, 3} {
+			buf := make([]byte, k+len(src))
+			for j := range k {
+				buf[j] = '/'
+			}
+			copy(buf[k:], src)
+			wantAlias := append(append([]byte(nil), buf[:k]...), want...)
+			if got := decodeArgAppend(buf[:k], buf[k:]); !bytes.Equal(got, wantAlias) {
+				t.Fatalf("prefix-alias(k=%d) decodeArgAppend(%q) = %q, want %q", k, src, got, wantAlias)
+			}
+		}
+	}
+}
+
+// swarDecodeAlphabet weighs '%' and '+' so random samples exercise escape runs
+// and boundary positions heavily.
+const swarDecodeAlphabet = "ab09AFaf%+/%20+z\x00\xff"
+
+func TestDecodeArgMatchesReference(t *testing.T) {
+	t.Parallel()
+
+	// Exact nil preservation on empty inputs.
+	if got := decodeArgAppend(nil, nil); got != nil {
+		t.Fatalf("decodeArgAppend(nil, nil) = %#v, want nil", got)
+	}
+	if got := decodeArgAppend(nil, []byte{}); got != nil {
+		t.Fatalf("decodeArgAppend(nil, []byte{}) = %#v, want nil", got)
+	}
+	if got := decodeArgAppendAt(nil, []byte("abc"), 3); string(got) != "abc" {
+		t.Fatalf("decodeArgAppendAt(nil, \"abc\", 3) = %q, want \"abc\"", got)
+	}
+
+	// Deterministic cases covering every branch of decodeArgAppend for len >= 32:
+	// plain ASCII, '+'-only at key offsets, and '%' with/without earlier '+'.
+	longPlain := bytes.Repeat([]byte("abcdefgh"), 6) // 48 B, no '%' or '+'
+	checkDecodeArgMatchesReference(t, longPlain)
+	for _, pos := range []int{0, 1, 7, 8, 9, 31, 32, 47} {
+		b := append([]byte(nil), longPlain...)
+		b[pos] = '+'
+		checkDecodeArgMatchesReference(t, b)
+
+		b2 := append([]byte(nil), longPlain...)
+		b2[pos] = '%'
+		if pos+2 < len(b2) {
+			b2[pos+1], b2[pos+2] = '2', '0'
+		}
+		checkDecodeArgMatchesReference(t, b2)
+
+		if pos > 0 {
+			b3 := append([]byte(nil), b2...)
+			b3[pos-1] = '+'
+			checkDecodeArgMatchesReference(t, b3)
+			b4 := append([]byte(nil), b2...)
+			b4[0] = '+'
+			checkDecodeArgMatchesReference(t, b4)
+		}
+		if pos+3 < len(b2) {
+			b5 := append([]byte(nil), b2...)
+			b5[pos+3] = '+'
+			checkDecodeArgMatchesReference(t, b5)
+		}
+	}
+
+	rnd := rand.New(rand.NewPCG(7, 8))
+	for length := range 48 {
+		for range 80 {
+			b := make([]byte, length)
+			for i := range b {
+				b[i] = swarDecodeAlphabet[rnd.IntN(len(swarDecodeAlphabet))]
+			}
+			checkDecodeArgMatchesReference(t, b)
+		}
+	}
+}
+
+func FuzzDecodeArgMatchesReference(f *testing.F) {
+	f.Add([]byte(""))
+	f.Add([]byte("plain_ascii_string_without_escapes_0123456789"))
+	f.Add([]byte("hello+world%20%3A%2F%2Fexample.com"))
+	f.Add([]byte("%%20%%%2g%g2%2%a%21a%+"))
+	f.Add([]byte("D0%B4%20%D0%B0%D0%B2%D0%BB%D0%B4%D1%84%D1%8B%D0%B0%D0%BE"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		checkDecodeArgMatchesReference(t, data)
+	})
+}

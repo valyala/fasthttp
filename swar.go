@@ -141,6 +141,13 @@ func matchByteMask(w uint64, c byte) uint64 {
 	return ^((x | highBits) - lowBits | x) & highBits
 }
 
+// replacePlusWord returns w with every '+' (0x2b) lane replaced by ' ' (0x20).
+// '+' ^ ' ' is 0x0b, so moving each '+' lane's bit-7 marker down to bit 0 and
+// multiplying by 0x0b flips those lanes in place without branches.
+func replacePlusWord(w uint64) uint64 {
+	return w ^ (matchByteMask(w, '+')>>7)*('+'^' ')
+}
+
 // headerKeyLanes returns a word with bit 7 set in exactly the lanes of w that
 // hold an ASCII letter, a digit or a '-', the bytes nearly every header key
 // is made of.
