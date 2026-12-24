@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -7207,5 +7208,80 @@ func TestHeaderSetterWithArgumentFromHeader(t *testing.T) {
 				t.Fatalf("MultipartFormBoundary() = %q, want %q", got, boundary)
 			}
 		})
+	}
+}
+
+func TestReadTrailerTrickledParseStaysLinear(t *testing.T) {
+	// A peer delivering the trailer section a byte at a time must not make
+	// every retry reparse the whole section. Compare the cost of two sizes
+	// rather than absolute time.
+	wire := func(target int) []byte {
+		w := make([]byte, 0, target+64)
+		for len(w) < target {
+			w = append(w, "X-Trailer-Name: some ordinary trailer value here\r\n"...)
+		}
+		return append(w, "\r\n"...)
+	}
+	read := func(b []byte, iterations int) time.Duration {
+		var h RequestHeader
+		dr := &dripTestReader{data: b}
+		br := bufio.NewReaderSize(dr, 65536)
+		start := time.Now()
+		for range iterations {
+			dr.pos = 0
+			br.Reset(dr)
+			h.Reset()
+			if err := h.ReadTrailer(br); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		}
+		return time.Since(start)
+	}
+	small, large := wire(2048), wire(16384)
+	// Enough iterations for the small case to register on a coarse clock.
+	iterations := 1
+	elapsedSmall := read(small, iterations)
+	for elapsedSmall < 10*time.Millisecond {
+		iterations *= 2
+		elapsedSmall = read(small, iterations)
+	}
+	ratio := float64(read(large, iterations)) / float64(elapsedSmall)
+	// Linear would be 8x for 8x the input; quadratic would be around 64x.
+	if ratio > 24 {
+		t.Errorf("8x the trickled input cost %.1fx the time, expecting roughly linear", ratio)
+	}
+}
+
+func TestReadTrailerInFragments(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		wire string
+		want string
+		ok   bool
+	}{
+		{"\r\n", "", true},
+		{"A: b\r\n\r\n", "b", true},
+		{"A: b\r\n c\r\n\r\n", "b c", true},
+		{"A: b\n\r\n\r\n", "b", true},
+		{"A: b\r\n", "", false},
+		{"Content-Length: 1\r\n\r\n", "", false},
+	} {
+		for name, r := range map[string]io.Reader{
+			"whole":    strings.NewReader(tc.wire),
+			"trickled": iotest.OneByteReader(strings.NewReader(tc.wire)),
+		} {
+			var h RequestHeader
+			br := bufio.NewReader(r)
+			err := h.ReadTrailer(br)
+			if (err == nil) != tc.ok {
+				t.Fatalf("%q %s: unexpected error %v", tc.wire, name, err)
+			}
+			if tc.ok {
+				if got := string(h.PeekTrailer("A")); got != tc.want {
+					t.Errorf("%q %s: A=%q, want %q", tc.wire, name, got, tc.want)
+				}
+			}
+		}
 	}
 }
