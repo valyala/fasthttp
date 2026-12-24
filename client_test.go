@@ -1374,6 +1374,154 @@ func TestPipelineClientClosesAbandonedRequestStream(t *testing.T) {
 	}
 }
 
+func TestPipelineClientPendingRequestsDoesNotStartWorker(t *testing.T) {
+	t.Parallel()
+
+	var dials atomic.Int32
+	var serverWG sync.WaitGroup
+	dialAndServeOnce := func(string) (net.Conn, error) {
+		dials.Add(1)
+		clientConn, serverConn := net.Pipe()
+		serverWG.Go(func() {
+			defer serverConn.Close()
+			var req Request
+			if req.Read(bufio.NewReader(serverConn)) == nil {
+				_, _ = io.WriteString(serverConn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+			}
+		})
+		return clientConn, nil
+	}
+
+	c := &PipelineClient{
+		MaxIdleConnDuration: 10 * time.Millisecond,
+		Logger:              log.New(io.Discard, "", 0),
+		Dial:                dialAndServeOnce,
+	}
+	t.Cleanup(func() {
+		waitPipelineClientStopped(t, c)
+		serverWG.Wait()
+	})
+
+	var req Request
+	var resp Response
+	req.SetRequestURI("http://example.test/")
+	if err := c.DoTimeout(&req, &resp, testTimeout(time.Second)); err != nil {
+		t.Fatalf("initial request failed: %v", err)
+	}
+	if got := string(resp.Body()); got != "OK" {
+		t.Fatalf("body = %q, want OK", got)
+	}
+
+	// Wait for the idle pipeline worker to retire and clear cc.chs.
+	waitPipelineClientStopped(t, c)
+	dialsAfterFirst := dials.Load()
+
+	assertNoActiveChannels := func(step string) {
+		t.Helper()
+		c.connClientsLock.Lock()
+		defer c.connClientsLock.Unlock()
+		for _, cc := range c.connClients {
+			cc.chLock.Lock()
+			active := cc.chs != nil
+			cc.chLock.Unlock()
+			if active {
+				t.Fatalf("%s: expected pipeline worker to stay stopped, but channels were initialized", step)
+			}
+		}
+	}
+
+	// Polling PendingRequests on an idle client (directly or via LBClient)
+	// must not allocate channels, start a pipelineWorker, or dial upstream.
+	if n := c.PendingRequests(); n != 0 {
+		t.Fatalf("PendingRequests = %d, want 0", n)
+	}
+	assertNoActiveChannels("after PendingRequests")
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 100 {
+				if n := c.PendingRequests(); n != 0 {
+					t.Errorf("concurrent PendingRequests = %d, want 0", n)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	assertNoActiveChannels("after concurrent PendingRequests")
+
+	// A rejected call (such as an already-expired timeout) picks a connClient via
+	// PendingRequests and must not restart the retired worker either.
+	if err := c.DoTimeout(&req, &resp, 0); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("DoTimeout(0) = %v, want ErrTimeout", err)
+	}
+	assertNoActiveChannels("after expired DoTimeout")
+
+	if got := dials.Load(); got != dialsAfterFirst {
+		t.Fatalf("Dial called %d times, want %d (spurious dials from PendingRequests)", got, dialsAfterFirst)
+	}
+
+	// Verify PendingRequests still reports queued requests accurately when a worker is active.
+	dialStarted := make(chan struct{})
+	releaseDial := make(chan struct{})
+	var dialOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseDial) }) }
+	var activeWG sync.WaitGroup
+	c2 := &PipelineClient{
+		MaxIdleConnDuration: 10 * time.Millisecond,
+		Logger:              log.New(io.Discard, "", 0),
+		Dial: func(string) (net.Conn, error) {
+			dialOnce.Do(func() { close(dialStarted) })
+			<-releaseDial
+			clientConn, serverConn := net.Pipe()
+			activeWG.Go(func() {
+				defer serverConn.Close()
+				var r Request
+				if r.Read(bufio.NewReader(serverConn)) == nil {
+					_, _ = io.WriteString(serverConn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+				}
+			})
+			return clientConn, nil
+		},
+	}
+	t.Cleanup(func() {
+		release()
+		waitPipelineClientStopped(t, c2)
+		activeWG.Wait()
+	})
+
+	doErr := make(chan error, 1)
+	go func() {
+		var r Request
+		r.SetRequestURI("http://example.test/")
+		doErr <- c2.Do(&r, nil)
+	}()
+
+	select {
+	case <-dialStarted:
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("timed out waiting for dial to start")
+	}
+
+	deadline := time.Now().Add(testTimeout(time.Second))
+	for c2.PendingRequests() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("PendingRequests = %d, want 1 while request is queued", c2.PendingRequests())
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	release()
+	select {
+	case err := <-doErr:
+		if err != nil {
+			t.Fatalf("queued Do failed: %v", err)
+		}
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatal("timed out waiting for queued Do")
+	}
+}
+
 func TestPipelineClientThrottlesDialFailures(t *testing.T) {
 	t.Parallel()
 

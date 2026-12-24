@@ -3810,11 +3810,11 @@ func (c *PipelineClient) PendingRequests() int {
 }
 
 func (c *pipelineConnClient) PendingRequests() int {
-	chs := c.acquirePipelineConnChannels()
-	defer c.releasePipelineConnChannels(chs)
-
 	c.chLock.Lock()
-	n := len(chs.chR) + len(chs.chW)
+	n := 0
+	if c.chs != nil {
+		n = len(c.chs.chR) + len(c.chs.chW)
+	}
 	c.chLock.Unlock()
 	return n
 }
