@@ -467,11 +467,15 @@ func (c *Client) Post(dst []byte, url string, postArgs *Args) (statusCode int, b
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 func (c *Client) DoTimeout(req *Request, resp *Response, timeout time.Duration) error {
-	req.timeout = timeout
-	if req.timeout <= 0 {
+	if timeout <= 0 {
 		return ErrTimeout
 	}
-	return c.Do(req, resp)
+	// The timeout is for this call only, a later Do must not reuse it.
+	requestTimeout := req.timeout
+	req.timeout = timeout
+	err := c.Do(req, resp)
+	req.timeout = requestTimeout
+	return err
 }
 
 // DoDeadline performs the given request and waits for response until
@@ -499,11 +503,7 @@ func (c *Client) DoTimeout(req *Request, resp *Response, timeout time.Duration) 
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 func (c *Client) DoDeadline(req *Request, resp *Response, deadline time.Time) error {
-	req.timeout = time.Until(deadline)
-	if req.timeout <= 0 {
-		return ErrTimeout
-	}
-	return c.Do(req, resp)
+	return c.DoTimeout(req, resp, time.Until(deadline))
 }
 
 // DoRedirects performs the given http request and fills the given http response,
@@ -1745,11 +1745,15 @@ func ReleaseResponse(resp *Response) {
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 func (c *HostClient) DoTimeout(req *Request, resp *Response, timeout time.Duration) error {
-	req.timeout = timeout
-	if req.timeout <= 0 {
+	if timeout <= 0 {
 		return ErrTimeout
 	}
-	return c.Do(req, resp)
+	// The timeout is for this call only, a later Do must not reuse it.
+	requestTimeout := req.timeout
+	req.timeout = timeout
+	err := c.Do(req, resp)
+	req.timeout = requestTimeout
+	return err
 }
 
 // DoDeadline performs the given request and waits for response until
@@ -1772,11 +1776,7 @@ func (c *HostClient) DoTimeout(req *Request, resp *Response, timeout time.Durati
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 func (c *HostClient) DoDeadline(req *Request, resp *Response, deadline time.Time) error {
-	req.timeout = time.Until(deadline)
-	if req.timeout <= 0 {
-		return ErrTimeout
-	}
-	return c.Do(req, resp)
+	return c.DoTimeout(req, resp, time.Until(deadline))
 }
 
 // DoRedirects performs the given http request and fills the given http response,
