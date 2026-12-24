@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
@@ -1875,6 +1876,20 @@ func TestFSCompressTmpFileRemovedOnError(t *testing.T) {
 		if len(entries) != 0 {
 			t.Fatalf("confined=%v: temporary file %q must be removed on compression error", confined, entries[0].Name())
 		}
+
+		// The original is served if a stale copy can't be replaced.
+		if err := os.WriteFile(compressedFilePath, AppendGzipBytes(nil, []byte("stale")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		old := fi.ModTime().Add(-time.Hour)
+		if err := os.Chtimes(compressedFilePath, old, old); err != nil {
+			t.Fatal(err)
+		}
+		_, err = h.compressFileNolock(
+			cache, &errReadFile{fi: fi}, fi, "fs_test.go", compressedFilePath, "gzip")
+		if err != errNoCreatePermission {
+			t.Fatalf("confined=%v: got error %v, want %v", confined, err, errNoCreatePermission)
+		}
 	}
 }
 
@@ -3665,10 +3680,10 @@ func TestFSSharedCompressRoot(t *testing.T) {
 	}
 }
 
-// TestFSRootStaleCompressedFileInRoot checks that a stale precompressed file
-// next to its original in Root is removed from Root when the compressed
-// copies FS writes go to a separate CompressRoot.
-func TestFSRootStaleCompressedFileInRoot(t *testing.T) {
+// TestFSRootStaleCompressedFiles checks that with a separate CompressRoot a
+// stale precompressed file next to its original in Root is removed, and a
+// stale compressed copy in CompressRoot is replaced.
+func TestFSRootStaleCompressedFiles(t *testing.T) {
 	t.Parallel()
 
 	compressible := bytes.Repeat([]byte("compressible-data-"), 1000)
@@ -3681,9 +3696,16 @@ func TestFSRootStaleCompressedFileInRoot(t *testing.T) {
 			"app.js":             compressible,
 			"app.js.fasthttp.gz": AppendGzipBytes(nil, []byte("stale")),
 		})
+		cacheDir := compressedCacheDir(root, compressRoot)
+		cached := filepath.Join(cacheDir, "app.js.fasthttp.gz")
+		fsRootTestWriteFiles(t, cacheDir, map[string][]byte{
+			"app.js.fasthttp.gz": AppendGzipBytes(nil, []byte("stale cache")),
+		})
 		old := time.Now().Add(-time.Hour)
-		if err := os.Chtimes(stale, old, old); err != nil {
-			t.Fatal(err)
+		for _, path := range []string{stale, cached} {
+			if err := os.Chtimes(path, old, old); err != nil {
+				t.Fatal(err)
+			}
 		}
 
 		h := (&FS{
@@ -3703,9 +3725,63 @@ func TestFSRootStaleCompressedFileInRoot(t *testing.T) {
 			t.Errorf("AllowSymlinksOutsideRoot=%v: stale compressed file in Root wasn't removed (stat error %v)",
 				allowSymlinksOutsideRoot, err)
 		}
-		if _, err := os.Stat(filepath.Join(compressedCacheDir(root, compressRoot), "app.js.fasthttp.gz")); err != nil {
-			t.Errorf("AllowSymlinksOutsideRoot=%v: compressed file wasn't written to CompressRoot: %v",
+		if data, err := os.ReadFile(cached); err != nil || string(data) != resp.body {
+			t.Errorf("AllowSymlinksOutsideRoot=%v: compressed file wasn't written to CompressRoot (read error %v)",
 				allowSymlinksOutsideRoot, err)
+		}
+	}
+}
+
+// TestFSStaleCompressedFileInUse checks that requests get the current contents
+// while the stale compressed copy is open elsewhere. Windows may refuse to
+// replace it then, and the original is served.
+func TestFSStaleCompressedFileInUse(t *testing.T) {
+	t.Parallel()
+
+	compressible := bytes.Repeat([]byte("compressible-data-"), 1000)
+	for _, allowSymlinksOutsideRoot := range []bool{false, true} {
+		root, compressRoot := t.TempDir(), t.TempDir()
+		fsRootTestWriteFiles(t, root, map[string][]byte{"app.js": compressible})
+		cacheDir := compressedCacheDir(root, compressRoot)
+		cached := filepath.Join(cacheDir, "app.js.fasthttp.gz")
+		staleData := AppendGzipBytes(nil, []byte("stale cache"))
+		fsRootTestWriteFiles(t, cacheDir, map[string][]byte{"app.js.fasthttp.gz": staleData})
+		old := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(cached, old, old); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(cached)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		h := (&FS{
+			Root:                     root,
+			CompressRoot:             compressRoot,
+			Compress:                 true,
+			SkipCache:                true,
+			AllowSymlinksOutsideRoot: allowSymlinksOutsideRoot,
+		}).NewRequestHandler()
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				resp := fsRootTestGet(t, h, "/app.js", "gzip", "")
+				body, err := []byte(resp.body), error(nil)
+				if resp.contentEncoding == "gzip" {
+					body, err = AppendGunzipBytes(nil, body)
+				}
+				if resp.status != StatusOK || err != nil || !bytes.Equal(body, compressible) {
+					t.Errorf("AllowSymlinksOutsideRoot=%v: status=%d encoding=%q, gunzip error %v, want the current contents",
+						allowSymlinksOutsideRoot, resp.status, resp.contentEncoding, err)
+				}
+			})
+		}
+		wg.Wait()
+
+		data, err := io.ReadAll(f)
+		_ = f.Close()
+		if err != nil || !bytes.Equal(data, staleData) {
+			t.Errorf("AllowSymlinksOutsideRoot=%v: the open stale copy changed (read error %v)", allowSymlinksOutsideRoot, err)
 		}
 	}
 }

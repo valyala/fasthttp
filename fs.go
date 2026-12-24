@@ -2243,14 +2243,27 @@ func (h *fsHandler) compressAndOpenFSFile(filePath, fileEncoding string) (*fsFil
 // in cache, the root of the compressed files, and opens it.
 func (h *fsHandler) compressFileNolock(
 	cache osRoot, f fs.File, fileInfo fs.FileInfo, filePath, compressedFilePath, fileEncoding string,
-) (*fsFile, error) {
+) (_ *fsFile, resultErr error) {
 	// Attempt to open compressed file created by another concurrent
 	// goroutine.
 	// It is safe opening such a file, since the file creation
 	// is guarded by file mutex - see getFileLock call.
 	if cached, err := cache.open(compressedFilePath); err == nil {
-		_ = f.Close()
-		return h.newCompressedFSFile(cached, compressedFilePath, fileEncoding)
+		cachedFile, err := h.newCompressedFSFile(cached, compressedFilePath, fileEncoding)
+		if err != nil || !isCompressedFileStale(fileInfo.ModTime(), cachedFile.lastModified) {
+			_ = f.Close()
+			return cachedFile, err
+		}
+		// The compressed file became stale. Close it, since Windows may refuse
+		// to replace an open file, and re-create it.
+		cachedFile.Release()
+		// If that fails, for example on a read-only filesystem or because the
+		// file is still open elsewhere on Windows, serve the original instead.
+		defer func() {
+			if resultErr != nil {
+				resultErr = errNoCreatePermission
+			}
+		}()
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		_ = f.Close()
 		return nil, fmt.Errorf("cannot open compressed file %q: %w", compressedFilePath, err)
@@ -2461,10 +2474,7 @@ func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding 
 			return nil, errDirIndexRequired
 		}
 
-		// Only re-create the compressed file if there was more than a second between the mod times.
-		// On macOS the gzip seems to truncate the nanoseconds in the mod time causing the original file
-		// to look newer than the gzipped file.
-		if fileInfoOriginal.ModTime().Sub(fileInfo.ModTime()) >= time.Second {
+		if isCompressedFileStale(fileInfoOriginal.ModTime(), fileInfo.ModTime()) {
 			// The compressed file became stale. Re-create it.
 			_ = f.Close()
 			// Only remove it from the OS filesystem. A custom FS.FS is
@@ -2478,6 +2488,15 @@ func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding 
 	}
 
 	return h.newFSFile(f, fileInfo, mustCompress, filePath, fileEncoding)
+}
+
+// isCompressedFileStale reports whether a compressed file is older than its original.
+//
+// Only re-create the compressed file if there was more than a second between the mod times.
+// On macOS the gzip seems to truncate the nanoseconds in the mod time causing the original file
+// to look newer than the gzipped file.
+func isCompressedFileStale(original, compressed time.Time) bool {
+	return original.Sub(compressed) >= time.Second
 }
 
 func (h *fsHandler) newFSFile(f fs.File, fileInfo fs.FileInfo, compressed bool, filePath, fileEncoding string) (*fsFile, error) {
