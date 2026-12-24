@@ -455,6 +455,75 @@ func TestHandlerPanicAfterHijack(t *testing.T) {
 	}
 }
 
+// lateClearConn holds the server's clearing of the deadlines back until the
+// handler has set its own.
+type lateClearConn struct {
+	net.Conn
+
+	handlerDone chan struct{}
+}
+
+func (c *lateClearConn) SetDeadline(t time.Time) error {
+	if t.IsZero() {
+		<-c.handlerDone
+	}
+	return c.Conn.SetDeadline(t)
+}
+
+func TestHijackDeadlines(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		set         func(net.Conn, time.Time) error
+		read, write error
+	}{
+		// The server's own timeouts don't apply to the hijacked connection.
+		{name: "none", set: func(net.Conn, time.Time) error { return nil }},
+		{name: "both", set: net.Conn.SetDeadline, read: os.ErrDeadlineExceeded, write: os.ErrDeadlineExceeded},
+		{name: "read", set: net.Conn.SetReadDeadline, read: os.ErrDeadlineExceeded},
+		{name: "write", set: net.Conn.SetWriteDeadline, write: os.ErrDeadlineExceeded},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := net.Pipe()
+				conn := &lateClearConn{Conn: server, handlerDone: make(chan struct{})}
+				s := &fasthttp.Server{
+					ReadTimeout:  10 * time.Second,
+					WriteTimeout: 10 * time.Second,
+					Handler: NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						c, _, err := http.NewResponseController(w).Hijack()
+						if err != nil {
+							t.Error(err)
+							close(conn.handlerDone)
+							return
+						}
+						defer c.Close()
+						if err := tt.set(c, time.Now().Add(5*time.Second)); err != nil {
+							t.Error(err)
+						}
+						close(conn.handlerDone)
+						b := make([]byte, 1)
+						if _, err := c.Read(b); !errors.Is(err, tt.read) {
+							t.Errorf("Read error = %v, want %v", err, tt.read)
+						}
+						if _, err := c.Write(b); !errors.Is(err, tt.write) {
+							t.Errorf("Write error = %v, want %v", err, tt.write)
+						}
+					}),
+				}
+				go s.ServeConn(conn) //nolint:errcheck
+				if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				// Stay silent until every deadline has passed.
+				time.Sleep(time.Minute)
+				go client.Write([]byte("a")) //nolint:errcheck
+				_, _ = io.Copy(io.Discard, client)
+				_ = client.Close()
+			})
+		})
+	}
+}
+
 func TestHijackedWriterReleasesEmptyBuffer(t *testing.T) {
 	var ctx fasthttp.RequestCtx
 	w := acquireWriter(&ctx)

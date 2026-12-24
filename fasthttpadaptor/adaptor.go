@@ -972,6 +972,47 @@ type wrappedConn struct {
 
 	wg   sync.WaitGroup
 	once sync.Once
+
+	// The server clears the deadlines when it hands the connection over,
+	// which can be after Hijack returned. The ones the handler set are kept
+	// to set them again then.
+	mu            sync.Mutex
+	readDeadline  time.Time
+	writeDeadline time.Time
+}
+
+func (c *wrappedConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.readDeadline, c.writeDeadline = t, t
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *wrappedConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.readDeadline = t
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *wrappedConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.writeDeadline = t
+	return c.Conn.SetWriteDeadline(t)
+}
+
+// restoreDeadlines sets the handler's deadlines again once the server has
+// cleared them. A Read or Write that is already waiting gets them too.
+func (c *wrappedConn) restoreDeadlines() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.readDeadline.IsZero() {
+		_ = c.Conn.SetReadDeadline(c.readDeadline)
+	}
+	if !c.writeDeadline.IsZero() {
+		_ = c.Conn.SetWriteDeadline(c.writeDeadline)
+	}
 }
 
 func (c *wrappedConn) Close() (err error) {
@@ -998,6 +1039,7 @@ func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn := &wrappedConn{Conn: w.ctx.Conn()}
 	conn.wg.Add(1)
 	w.ctx.Hijack(func(net.Conn) {
+		conn.restoreDeadlines()
 		conn.wg.Wait()
 	})
 
