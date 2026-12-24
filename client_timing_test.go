@@ -115,6 +115,65 @@ func BenchmarkClientDoDispatch(b *testing.B) {
 	})
 }
 
+type reusedClientConn struct {
+	fakeClientConn
+
+	addr net.Addr
+}
+
+func (c *reusedClientConn) LocalAddr() net.Addr  { return c.addr }
+func (c *reusedClientConn) RemoteAddr() net.Addr { return c.addr }
+func (c *reusedClientConn) Close() error         { return nil }
+
+// BenchmarkHostClientDoReusedInmemory measures HostClient.Do without a caller
+// context on a reused in-memory connection, exercising acquireConn and RoundTrip.
+func BenchmarkHostClientDoReusedInmemory(b *testing.B) {
+	rawResp := []byte("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok")
+	addr := &net.TCPAddr{IP: []byte{1, 2, 3, 4}, Port: 8765}
+	var dials int
+	hc := &HostClient{
+		Addr:     "example.com:80",
+		MaxConns: 1,
+		Dial: func(_ string) (net.Conn, error) {
+			dials++
+			return &reusedClientConn{
+				fakeClientConn: fakeClientConn{
+					s:  rawResp,
+					ch: make(chan struct{}, 1),
+				},
+				addr: addr,
+			}, nil
+		},
+	}
+
+	var req Request
+	var resp Response
+	req.SetRequestURI("http://example.com/foo")
+	if err := hc.Do(&req, &resp); err != nil {
+		b.Fatalf("unexpected warmup error: %v", err)
+	}
+	if resp.StatusCode() != StatusOK {
+		b.Fatalf("unexpected warmup status code: %d", resp.StatusCode())
+	}
+	if dials != 1 {
+		b.Fatalf("unexpected dial count during warmup: %d", dials)
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := hc.Do(&req, &resp); err != nil {
+			b.Fatalf("unexpected error: %v", err)
+		}
+		if resp.StatusCode() != StatusOK {
+			b.Fatalf("unexpected status code: %d", resp.StatusCode())
+		}
+	}
+	if dials != 1 {
+		b.Fatalf("expected reused connection with 1 dial, got %d", dials)
+	}
+	hc.CloseIdleConnections()
+}
+
 // BenchmarkClientGetIPv6ZoneNoRedirect measures Client.Get for a host with an
 // IPv6 zone when the server doesn't redirect. Only a redirect needs the
 // unescaped initial host, so this shouldn't allocate.

@@ -2040,9 +2040,11 @@ func (c *HostClient) Do(req *Request, resp *Response) error {
 
 	atomic.AddInt32(&c.pendingRequests, 1)
 	for {
-		if ctxErr := contextErr(req.ctx); ctxErr != nil {
-			err = ctxErr
-			break
+		if req.ctx != nil {
+			if ctxErr := contextErr(req.ctx); ctxErr != nil {
+				err = ctxErr
+				break
+			}
 		}
 
 		// If the timeout or deadline was set, we need to update
@@ -2051,22 +2053,25 @@ func (c *HostClient) Do(req *Request, resp *Response) error {
 			remaining := time.Until(deadline)
 			req.timeout = remaining
 			if remaining <= 0 {
-				if ctxErr := contextErr(req.ctx); ctxErr != nil {
-					err = ctxErr
-				} else {
-					err = ErrTimeout
+				err = ErrTimeout
+				if req.ctx != nil {
+					if ctxErr := contextErr(req.ctx); ctxErr != nil {
+						err = ctxErr
+					}
 				}
 				break
 			}
 		}
 
 		retry, err = c.do(req, resp)
-		if ctxErr := contextErr(req.ctx); ctxErr != nil {
-			if resp != nil {
-				_ = resp.closeBodyStream(ctxErr)
+		if req.ctx != nil {
+			if ctxErr := contextErr(req.ctx); ctxErr != nil {
+				if resp != nil {
+					_ = resp.closeBodyStream(ctxErr)
+				}
+				err = ctxErr
+				break
 			}
-			err = ctxErr
-			break
 		}
 		if err == nil || !retry {
 			break
@@ -2302,8 +2307,10 @@ func (c *HostClient) AcquireConn(reqTimeout time.Duration, connectionClose bool)
 func (c *HostClient) acquireConn(
 	ctx context.Context, hasCallerCtx bool, reqTimeout time.Duration, connectionClose bool,
 ) (cc *clientConn, err error) {
-	if ctxErr := contextErr(ctx); ctxErr != nil {
-		return nil, ctxErr
+	if hasCallerCtx {
+		if ctxErr := contextErr(ctx); ctxErr != nil {
+			return nil, ctxErr
+		}
 	}
 	createConn := false
 
@@ -2376,7 +2383,7 @@ func (c *HostClient) acquireConn(
 		c.queueForIdle(w, connectionClose)
 
 		var ctxDone <-chan struct{}
-		if ctx != nil {
+		if hasCallerCtx {
 			ctxDone = ctx.Done()
 		}
 
@@ -2386,8 +2393,10 @@ func (c *HostClient) acquireConn(
 		case <-ctxDone:
 			return nil, ctx.Err()
 		case <-tc.C:
-			if ctxErr := contextErr(ctx); ctxErr != nil {
-				return nil, ctxErr
+			if hasCallerCtx {
+				if ctxErr := contextErr(ctx); ctxErr != nil {
+					return nil, ctxErr
+				}
 			}
 			if timeoutOverridden {
 				return nil, ErrTimeout
@@ -4432,14 +4441,19 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 	}
 	cc, err := hc.acquireConn(acquireCtx, hasCallerCtx, req.timeout, req.ConnectionClose())
 	if err != nil {
-		if ctxErr := contextErr(req.ctx); ctxErr != nil {
-			return false, ctxErr
+		if hasCallerCtx {
+			if ctxErr := contextErr(req.ctx); ctxErr != nil {
+				return false, ctxErr
+			}
 		}
 		return false, err
 	}
 	conn := cc.c
 
-	watcher := startContextWatcher(req.ctx, conn)
+	var watcher *contextWatcher
+	if hasCallerCtx {
+		watcher = startContextWatcher(req.ctx, conn)
+	}
 
 	resp.ParseNetConn(conn)
 
@@ -4471,11 +4485,7 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 			handshakeDeadline = clientDeadline(deadline, hc.ReadTimeout)
 		}
 		if err = cc.handshake(handshakeDeadline); err != nil {
-			watcher.stop()
 			hc.CloseConn(cc)
-			if ctxErr := contextErr(req.ctx); ctxErr != nil {
-				return false, ctxErr
-			}
 			return true, err
 		}
 		needHandshake = false
@@ -4483,10 +4493,14 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 
 	if !writeDeadline.IsZero() || cc.writeDeadlineSet {
 		if err = conn.SetWriteDeadline(writeDeadline); err != nil {
-			watcher.stop()
+			if watcher != nil {
+				watcher.stop()
+			}
 			hc.CloseConn(cc)
-			if ctxErr := contextErr(req.ctx); ctxErr != nil {
-				return false, ctxErr
+			if hasCallerCtx {
+				if ctxErr := contextErr(req.ctx); ctxErr != nil {
+					return false, ctxErr
+				}
 			}
 			return true, err
 		}
@@ -4499,10 +4513,14 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 		}
 		if !deadline.IsZero() {
 			if err = conn.SetReadDeadline(deadline); err != nil {
-				watcher.stop()
+				if watcher != nil {
+					watcher.stop()
+				}
 				hc.CloseConn(cc)
-				if ctxErr := contextErr(req.ctx); ctxErr != nil {
-					return false, ctxErr
+				if hasCallerCtx {
+					if ctxErr := contextErr(req.ctx); ctxErr != nil {
+						return false, ctxErr
+					}
 				}
 				return true, err
 			}
@@ -4541,28 +4559,40 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 						err = ErrTimeout
 					}
 				}
-				watcher.stop()
+				if watcher != nil {
+					watcher.stop()
+				}
 				hc.CloseConn(cc)
-				if ctxErr := contextErr(req.ctx); ctxErr != nil {
-					return false, ctxErr
+				if hasCallerCtx {
+					if ctxErr := contextErr(req.ctx); ctxErr != nil {
+						return false, ctxErr
+					}
 				}
 				return true, err
 			}
 		} else if !handshakeDeadline.IsZero() {
 			if err = cc.handshake(handshakeDeadline); err != nil {
-				watcher.stop()
+				if watcher != nil {
+					watcher.stop()
+				}
 				hc.CloseConn(cc)
-				if ctxErr := contextErr(req.ctx); ctxErr != nil {
-					return false, ctxErr
+				if hasCallerCtx {
+					if ctxErr := contextErr(req.ctx); ctxErr != nil {
+						return false, ctxErr
+					}
 				}
 				return true, err
 			}
 			if !writeDeadline.IsZero() || cc.writeDeadlineSet {
 				if err = conn.SetWriteDeadline(writeDeadline); err != nil {
-					watcher.stop()
+					if watcher != nil {
+						watcher.stop()
+					}
 					hc.CloseConn(cc)
-					if ctxErr := contextErr(req.ctx); ctxErr != nil {
-						return false, ctxErr
+					if hasCallerCtx {
+						if ctxErr := contextErr(req.ctx); ctxErr != nil {
+							return false, ctxErr
+						}
 					}
 					return true, err
 				}
@@ -4595,10 +4625,14 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 	}
 
 	if err != nil {
-		watcher.stop()
+		if watcher != nil {
+			watcher.stop()
+		}
 		hc.CloseConn(cc)
-		if ctxErr := contextErr(req.ctx); ctxErr != nil {
-			return false, ctxErr
+		if hasCallerCtx {
+			if ctxErr := contextErr(req.ctx); ctxErr != nil {
+				return false, ctxErr
+			}
 		}
 		return true, err
 	}
@@ -4606,10 +4640,14 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 	readDeadline := clientDeadline(deadline, hc.ReadTimeout)
 	if !readDeadline.IsZero() || cc.readDeadlineSet {
 		if err = conn.SetReadDeadline(readDeadline); err != nil {
-			watcher.stop()
+			if watcher != nil {
+				watcher.stop()
+			}
 			hc.CloseConn(cc)
-			if ctxErr := contextErr(req.ctx); ctxErr != nil {
-				return false, ctxErr
+			if hasCallerCtx {
+				if ctxErr := contextErr(req.ctx); ctxErr != nil {
+					return false, ctxErr
+				}
 			}
 			return true, err
 		}
@@ -4624,24 +4662,32 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 	br := hc.AcquireReader(conn)
 	err = resp.readLimitBody(br, hc.MaxResponseBodySize, isHead, req.Header.IsConnect(), true)
 	if err != nil {
-		watcher.stop()
+		if watcher != nil {
+			watcher.stop()
+		}
 		_ = resp.closeBodyStream(err)
 		hc.ReleaseReader(br)
 		hc.CloseConn(cc)
-		if ctxErr := contextErr(req.ctx); ctxErr != nil {
-			return false, ctxErr
+		if hasCallerCtx {
+			if ctxErr := contextErr(req.ctx); ctxErr != nil {
+				return false, ctxErr
+			}
 		}
 		// Don't retry in case of ErrBodyTooLarge since we will just get the same again.
 		needRetry := err != ErrBodyTooLarge
 		return needRetry, err
 	}
 
-	if ctxErr := contextErr(req.ctx); ctxErr != nil {
-		watcher.stop()
-		_ = resp.closeBodyStream(ctxErr)
-		hc.ReleaseReader(br)
-		hc.CloseConn(cc)
-		return false, ctxErr
+	if hasCallerCtx {
+		if ctxErr := contextErr(req.ctx); ctxErr != nil {
+			if watcher != nil {
+				watcher.stop()
+			}
+			_ = resp.closeBodyStream(ctxErr)
+			hc.ReleaseReader(br)
+			hc.CloseConn(cc)
+			return false, ctxErr
+		}
 	}
 
 	closeConn := resetConnection || req.ConnectionClose() || resp.ConnectionClose() ||
@@ -4683,7 +4729,7 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 				_ = conn.Close()
 			},
 			release: func(discard bool) {
-				if watcher.stop() {
+				if watcher != nil && watcher.stop() {
 					discard = true
 				}
 				discard = discard || hasSurplus(br)
@@ -4694,7 +4740,10 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 		}
 		return false, nil
 	}
-	watcherClosed := watcher.stop()
+	watcherClosed := false
+	if watcher != nil {
+		watcherClosed = watcher.stop()
+	}
 	surplus := hasSurplus(br)
 	hc.ReleaseReader(br)
 
