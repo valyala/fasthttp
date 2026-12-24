@@ -1234,8 +1234,11 @@ func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
 		{"If-Match with a range", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`, HeaderRange: "bytes=2-4"}, StatusPreconditionFailed},
 		{"If-Match overrides an older date", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: "*", HeaderIfUnmodifiedSince: older}, StatusOK},
 		{"If-Match overrides the same date", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`, HeaderIfUnmodifiedSince: same}, StatusPreconditionFailed},
-		{"If-Match without GenerateETag", h, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`}, StatusOK},
-		{"If-Match overrides an older date without GenerateETag", h, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`, HeaderIfUnmodifiedSince: older}, StatusOK},
+		{"If-Match without GenerateETag", h, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`}, StatusPreconditionFailed},
+		{"If-Match any without GenerateETag", h, "/file.txt", MethodGet, headers{HeaderIfMatch: "*"}, StatusOK},
+		{"range with If-Match and an older date without GenerateETag", h, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`, HeaderIfUnmodifiedSince: older, HeaderRange: "bytes=5-"}, StatusPreconditionFailed},
+		{"empty If-Match", h, "/file.txt", MethodGet, headers{HeaderIfMatch: ""}, StatusOK},
+		{"empty If-Match with an older date", h, "/file.txt", MethodGet, headers{HeaderIfMatch: "", HeaderIfUnmodifiedSince: older}, StatusPreconditionFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := testFSETagRequest(t, tc.h, func(req *Request) {
