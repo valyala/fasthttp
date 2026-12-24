@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/valyala/fasthttp"
 	"golang.org/x/net/http/httpproxy"
@@ -165,6 +167,13 @@ func (d *Dialer) getDialFunc(useEnv bool, scheme string) (fasthttp.DialFunc, err
 			return nil, errors.New("proxy: unknown scheme: " + proxyURL.Scheme)
 		}
 		return func(addr string) (net.Conn, error) {
+			if useEnv && mayBeLoopback(addr) {
+				// Like net/http, a proxy from the environment is not used for
+				// localhost and loopback addresses, even without NO_PROXY.
+				if u, _ := proxyFunc(&url.URL{Scheme: reqURL.Scheme, Host: addr}); u == nil {
+					return d.Dial(network, addr)
+				}
+			}
 			return proxyDialer.Dial(network, addr)
 		}, nil
 	}
@@ -205,6 +214,28 @@ func (d *Dialer) getDialFunc(useEnv bool, scheme string) (fasthttp.DialFunc, err
 		}
 		return proxyDialer.Dial(network, addr)
 	}, nil
+}
+
+// mayBeLoopback reports whether httpproxy could treat addr as localhost or a
+// loopback address, without allocating for a regular host. It may return true
+// for other unusual addresses, so httpproxy still has to make the decision.
+func mayBeLoopback(addr string) bool {
+	// Split off the port and the brackets the way httpproxy does.
+	host := (&url.URL{Host: addr}).Hostname()
+	if host == "localhost" || strings.HasPrefix(host, "127.") {
+		return true
+	}
+	// httpproxy maps a non-ASCII host to ASCII, which can give localhost or a
+	// loopback address, and doesn't proxy a host with stray brackets.
+	if strings.ContainsFunc(host, func(r rune) bool { return r >= utf8.RuneSelf || r == '[' || r == ']' }) {
+		return true
+	}
+	if !strings.Contains(host, ":") {
+		return false
+	}
+	// ParseAddr only allocates for an invalid address or a zone.
+	ip, err := netip.ParseAddr(host)
+	return err != nil || ip.Unmap().IsLoopback()
 }
 
 // Dial is solely for implementing the proxy.Dialer interface.
