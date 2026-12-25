@@ -537,21 +537,37 @@ func TestHijackDeadlines(t *testing.T) {
 	}
 }
 
-type noWriteDeadlineConn struct{ net.Conn }
+// limitedWriteDeadlineConn fails SetWriteDeadline after the first n calls.
+type limitedWriteDeadlineConn struct {
+	net.Conn
 
-func (noWriteDeadlineConn) SetWriteDeadline(time.Time) error { return errors.ErrUnsupported }
+	n int
+}
+
+func (c *limitedWriteDeadlineConn) SetWriteDeadline(t time.Time) error {
+	if c.n == 0 {
+		return errors.ErrUnsupported
+	}
+	c.n--
+	return c.Conn.SetWriteDeadline(t)
+}
 
 // Hijack sends the response held back for a pipelined request before the
-// handler gets the connection, and does so under the server's WriteTimeout.
+// handler gets the connection, and does so under the request's write timeout.
 func TestHijackFlushesPipelinedResponse(t *testing.T) {
 	for _, tc := range []struct {
 		name                  string
 		timeout               time.Duration
+		headerTimeout         time.Duration // WriteTimeout from HeaderReceived
+		deadlines             int           // SetWriteDeadline calls that succeed
 		wantHijack, wantServe error
 	}{
-		{"success", time.Second, nil, nil},
-		{"timeout", time.Second, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded},
-		{"deadline error", 0, errors.ErrUnsupported, io.ErrClosedPipe},
+		{"success", time.Second, 0, 2, nil, nil},
+		{"timeout", time.Second, 0, 2, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded},
+		{"HeaderReceived timeout", time.Hour, time.Second, 2, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded},
+		// Without a timeout there is no deadline to set.
+		{"no timeout", 0, 0, 0, nil, nil},
+		{"deadline error", time.Second, 0, 1, errors.ErrUnsupported, errors.ErrUnsupported},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -580,12 +596,14 @@ func TestHijackFlushesPipelinedResponse(t *testing.T) {
 						ctx.SetBodyString("first")
 					},
 				}
-				client, server := net.Pipe()
-				if errors.Is(tc.wantHijack, errors.ErrUnsupported) {
-					server = noWriteDeadlineConn{server}
+				if tc.headerTimeout > 0 {
+					s.HeaderReceived = func(*fasthttp.RequestHeader) fasthttp.RequestConfig {
+						return fasthttp.RequestConfig{WriteTimeout: tc.headerTimeout}
+					}
 				}
+				client, server := net.Pipe()
 				served := make(chan error, 1)
-				go func() { served <- s.ServeConn(server) }()
+				go func() { served <- s.ServeConn(&limitedWriteDeadlineConn{server, tc.deadlines}) }()
 				if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"+
 					"GET /hijack HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil {
 					t.Fatal(err)

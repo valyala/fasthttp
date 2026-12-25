@@ -787,10 +787,13 @@ type RequestCtx struct {
 	handlerReadDeadlineSet  bool
 	handlerWriteDeadlineSet atomic.Bool
 
-	// The server's writer while it holds back responses to earlier pipelined
-	// requests, and its write timeout, for takeDeadlines. bw is nil otherwise.
-	bw           *bufio.Writer
-	writeTimeout time.Duration
+	// For takeDeadlines: the server's writer if it held back responses to
+	// earlier pipelined requests, and the write timeouts of this request and
+	// of those before it. Only set for a request read while it did, for others
+	// not to pay for it.
+	bw                   *bufio.Writer
+	writeTimeout         time.Duration
+	previousWriteTimeout time.Duration
 
 	// Set by NewVHostPathRewriter when it ends the path with a slash that the
 	// client didn't send, so that FS redirects instead of serving the index.
@@ -943,13 +946,9 @@ func (ctx *RequestCtx) takeDeadlines() error {
 	// Send the responses held back for this pipelined request while the server
 	// still has the write deadline. After an error the server's own flush fails
 	// as well, and it closes the connection.
-	if ctx.bw != nil {
+	if ctx.bw != nil && ctx.bw.Buffered() > 0 {
 		if !ctx.handlerWriteDeadlineSet.Load() {
-			deadline := zeroTime
-			if ctx.writeTimeout > 0 {
-				deadline = time.Now().Add(ctx.writeTimeout)
-			}
-			if err := ctx.c.SetWriteDeadline(deadline); err != nil {
+			if err := startWriteTimeout(ctx.c, ctx.writeTimeout, ctx.previousWriteTimeout); err != nil {
 				return err
 			}
 		}
@@ -1223,6 +1222,9 @@ func (ctx *RequestCtx) resetConn() {
 	ctx.hijackNoResponse = false
 	if ctx.hijackOwnsConn.Load() {
 		ctx.hijackOwnsConn.Store(false)
+	}
+	if ctx.bw != nil {
+		ctx.bw = nil
 	}
 }
 
@@ -3036,6 +3038,9 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 						}
 
 						err = ctx.Request.Header.Read(br)
+					} else {
+						ctx.bw = bw
+						ctx.writeTimeout, ctx.previousWriteTimeout = writeTimeout, previousWriteTimeout
 					}
 				} else {
 					err = ctx.Request.Header.Read(br)
@@ -3088,6 +3093,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 					} else {
 						writeTimeout = s.WriteTimeout
 					}
+					ctx.writeTimeout = writeTimeout
 				}
 
 				if err == nil {
@@ -3260,9 +3266,6 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 
 		// If a client denies a request the handler should not be called
 		if continueReadingRequest {
-			if bw != nil && bw.Buffered() > 0 {
-				ctx.bw, ctx.writeTimeout = bw, writeTimeout
-			}
 			s.Handler(ctx)
 		}
 
@@ -3307,15 +3310,14 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			ctx.Response.SkipBody = true
 		}
 
-		ctx.bw = nil
 		hijackHandler := ctx.hijackHandler
 		ctx.hijackHandler = nil
 		hijackNoResponse := ctx.hijackNoResponse && hijackHandler != nil
 		ctx.hijackNoResponse = false
-		// The handler may already use the connection and its deadlines.
-		tookDeadlines := hijackHandler != nil && ctx.hijackTookDeadlines
 
-		if (writeTimeout > 0 || previousWriteTimeout > 0) && !tookDeadlines {
+		// A handler that took the deadlines may already use the connection.
+		if (writeTimeout > 0 || previousWriteTimeout > 0) &&
+			(hijackHandler == nil || !ctx.hijackTookDeadlines) {
 			ctx.deadlineMu.Lock()
 			switch {
 			case ctx.handlerWriteDeadlineSet.Load():
@@ -3442,9 +3444,9 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 					break
 				}
 				releaseWriter(s, bw)
-				bw = nil
+				bw, ctx.bw = nil, nil
 			}
-			if !tookDeadlines {
+			if !ctx.hijackTookDeadlines {
 				err = c.SetDeadline(zeroTime)
 				if err != nil {
 					break
