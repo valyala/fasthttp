@@ -824,8 +824,10 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 		return h.addTrailers(trailer, true, d)
 	}
 	// Kept names move to the front of the set; the rest is dropped.
-	kept := 0
+	h.localTrailers = 0
+	count := 0
 	for list, i := trailer, -1; i+1 < len(list); {
+		count++
 		list = list[i+1:]
 		i = bytes.IndexByte(list, ',')
 		if i < 0 {
@@ -837,15 +839,10 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 		}
 		h.bufK = append(h.bufK[:0], key...)
 		normalizeHeaderKeyValidated(h.bufK, h.disableNormalizing)
-		for j := kept; j < len(h.trailer); j++ {
-			if bytes.Equal(h.trailer[j], h.bufK) {
-				h.trailer[kept], h.trailer[j] = h.trailer[j], h.trailer[kept]
-				kept++
-				break
-			}
-		}
+		h.claimTrailer(h.bufK)
 	}
-	if kept < len(h.trailer) && len(h.trailerH) != 0 {
+	kept := h.localTrailers
+	if kept != count && kept < len(h.trailer) && len(h.trailerH) != 0 {
 		// The list is read once more for the names to add, after the
 		// values of the dropped names are back in the header section or
 		// in d. They take the room of what is gone from there, and the
@@ -868,6 +865,12 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 		h.trailerH, h.h = moveArgs(h.trailerH, h.h, name)
 	}
 	h.trailer = h.trailer[:kept]
+	// Every list entry matched a distinct name, so there is nothing
+	// left to parse. A received name may still have values to move.
+	if kept == count {
+		h.migrateTrailers(0, d)
+		return nil
+	}
 	h.localTrailers = 0
 	return h.addTrailers(trailer, true, d)
 }
@@ -1197,8 +1200,15 @@ func (h *header) addTrailersIndexed(trailer []byte, migrate bool, d dedicated, s
 			h.claimTrailer(h.bufK)
 		}
 	}
-	if !migrate || h.written {
-		return err
+	if migrate {
+		h.migrateTrailers(start, d)
+	}
+	return err
+}
+
+func (h *header) migrateTrailers(start int, d dedicated) {
+	if h.written {
+		return
 	}
 
 	// The values move once the list is read: it may be a value that has left
@@ -1213,8 +1223,6 @@ func (h *header) addTrailersIndexed(trailer []byte, migrate bool, d dedicated, s
 		h.h, h.trailerH = moveArgs(h.h, h.trailerH, name)
 		moveTailBefore(h.trailerH, received, name)
 	}
-
-	return err
 }
 
 // claimTrailer moves a name of the peer's, or one just added, to the local
