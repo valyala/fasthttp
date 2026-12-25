@@ -22,3 +22,10 @@ var ErrTimedOut = errors.New("hijack: request timed out")
 //
 // It is set by the fasthttp package.
 var TakeDeadlines func(ctx any) error
+
+// Buffered returns a copy of the bytes the server has read from the connection
+// of ctx, which must be a *fasthttp.RequestCtx, past the current request. It
+// returns nil if there are none, or if the request timed out.
+//
+// It is set by the fasthttp package.
+var Buffered func(ctx any) []byte

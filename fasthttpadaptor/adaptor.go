@@ -1161,6 +1161,17 @@ func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return nil, nil, err
 	}
 
+	// As in net/http, the reader starts with what the client sent after the
+	// request and the server has already read.
+	early := hijack.Buffered(w.ctx)
+	var r io.Reader = conn
+	if len(early) > 0 {
+		r = io.MultiReader(bytes.NewReader(early), conn)
+	}
+	bufR := bufio.NewReaderSize(r, max(len(early), 4096))
+	// Have Buffered report them.
+	_, _ = bufR.Peek(len(early))
+
 	bufW := bufio.NewWriter(conn)
 
 	// Write any unflushed body to the hijacked connection buffer.
@@ -1179,7 +1190,7 @@ func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	default:
 	}
 
-	return conn, &bufio.ReadWriter{Reader: bufio.NewReader(conn), Writer: bufW}, nil
+	return conn, &bufio.ReadWriter{Reader: bufR, Writer: bufW}, nil
 }
 
 func (w *writer) Close() error {

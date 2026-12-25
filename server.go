@@ -796,6 +796,10 @@ type RequestCtx struct {
 	writeTimeout         time.Duration
 	previousWriteTimeout time.Duration
 
+	// The server's reader while it holds bytes past the current request, for
+	// buffered. It is nil otherwise.
+	br *bufio.Reader
+
 	// Set by NewVHostPathRewriter when it ends the path with a slash that the
 	// client didn't send, so that FS redirects instead of serving the index.
 	pathRewriteAddedSlash bool
@@ -961,9 +965,12 @@ func (ctx *RequestCtx) Hijack(handler HijackHandler) {
 	}
 }
 
-func init() { //nolint:gochecknoinits // fasthttpadaptor needs the hook
+func init() { //nolint:gochecknoinits // fasthttpadaptor needs the hooks
 	hijack.TakeDeadlines = func(ctx any) error {
 		return ctx.(*RequestCtx).takeDeadlines() //nolint:forcetypeassert
+	}
+	hijack.Buffered = func(ctx any) []byte {
+		return ctx.(*RequestCtx).buffered() //nolint:forcetypeassert
 	}
 }
 
@@ -1002,6 +1009,21 @@ func (ctx *RequestCtx) takeDeadlines() error {
 	ctx.hijackOwnsConn.Store(true)
 	ctx.hijackTookDeadlines = ctx.c.SetDeadline(zeroTime) == nil
 	return nil
+}
+
+// buffered implements hijack.Buffered.
+func (ctx *RequestCtx) buffered() []byte {
+	// After a timeout the server goes on using the reader, but not before it
+	// has held this lock.
+	ctx.deadlineMu.Lock()
+	defer ctx.deadlineMu.Unlock()
+	if ctx.timedOut.Load() || ctx.br == nil {
+		return nil
+	}
+	// The bytes stay in the reader, for the server to serve them as the next
+	// request if the hijack is canceled.
+	b, _ := ctx.br.Peek(ctx.br.Buffered())
+	return bytes.Clone(b)
 }
 
 // HijackSetNoResponse changes the behavior of hijacking a request.
@@ -3307,6 +3329,9 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 
 		// If a client denies a request the handler should not be called
 		if continueReadingRequest {
+			if br != nil && br.Buffered() > 0 {
+				ctx.br = br
+			}
 			s.Handler(ctx)
 		}
 
@@ -3360,6 +3385,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			ctx.Response.SkipBody = true
 		}
 
+		ctx.br = nil
 		hijackHandler := ctx.hijackHandler
 		ctx.hijackHandler = nil
 		hijackNoResponse := ctx.hijackNoResponse && hijackHandler != nil
