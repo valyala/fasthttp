@@ -1436,7 +1436,8 @@ func doRequestFollowRedirects(
 		}
 		// A relative location keeps the userinfo of the current URI, while
 		// an absolute one only has its own, as with url.URL.ResolveReference.
-		if !hasAuthority(location) {
+		newAuthority := hasAuthority(location)
+		if !newAuthority {
 			redirectURI.SetUsernameBytes(req.uri.username)
 			redirectURI.SetPasswordBytes(req.uri.password)
 		}
@@ -1479,6 +1480,11 @@ func doRequestFollowRedirects(
 		// passes req.URI().String() as url, which leaves out the userinfo,
 		// so the first request has to go out with the URI the caller set.
 		req.SetRequestURI(url)
+		// The Host the caller chose is for the server that sent the redirect. As
+		// in net/http, only a relative location keeps it.
+		if req.UseHostHeader && newAuthority {
+			req.Header.SetHostBytes(redirectURI.Host())
+		}
 		if len(redirectURI.username) > 0 {
 			uri := req.URI()
 			uri.SetUsernameBytes(redirectURI.username)

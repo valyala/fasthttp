@@ -112,6 +112,8 @@ type Request struct {
 	forceResponseBodyBuffering bool
 
 	// Use Host header (request.Header.SetHost) instead of the host from SetRequestURI, SetHost, or URI().SetHost
+	//
+	// A followed redirect to a location with a host of its own replaces the Host header with that host.
 	UseHostHeader bool
 
 	// DisableRedirectPathNormalizing disables redirect path normalization when used with DoRedirects.

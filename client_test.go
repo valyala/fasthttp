@@ -5972,6 +5972,55 @@ func TestClientRedirectDropsBodyHeaders(t *testing.T) {
 	}
 }
 
+func TestClientRedirectUseHostHeader(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		location string
+		want     []string
+	}{
+		{"/next", []string{"custom.example", "custom.example"}},
+		{"http://other.example:8080/next", []string{"custom.example", "other.example:8080", "other.example:8080"}},
+		{"//other.example/next", []string{"custom.example", "other.example", "other.example"}},
+	} {
+		t.Run(tt.location, func(t *testing.T) {
+			t.Parallel()
+
+			var hosts []string
+			client := Client{
+				Transport: &TransportMock{wrapperFunc: func(_ *HostClient, req *Request, resp *Response) (bool, error) {
+					bw := bufio.NewWriter(io.Discard)
+					if err := req.Write(bw); err != nil {
+						return false, err
+					}
+					hosts = append(hosts, string(req.Header.Host()))
+					switch {
+					case len(hosts) == 1:
+						resp.Header.SetStatusCode(StatusFound)
+						resp.Header.Set(HeaderLocation, tt.location)
+					case len(hosts) < len(tt.want):
+						resp.Header.SetStatusCode(StatusFound)
+						resp.Header.Set(HeaderLocation, "/last")
+					}
+					return false, nil
+				}},
+			}
+
+			var req Request
+			var resp Response
+			req.SetRequestURI("http://127.0.0.1/start")
+			req.Header.SetHost("custom.example")
+			req.UseHostHeader = true
+			if err := client.DoRedirects(&req, &resp, 16); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(hosts, tt.want) {
+				t.Fatalf("unexpected hosts %q. Expecting %q", hosts, tt.want)
+			}
+		})
+	}
+}
+
 func TestClientRedirectNonHTTPScheme(t *testing.T) {
 	t.Parallel()
 
