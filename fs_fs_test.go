@@ -1468,9 +1468,13 @@ func TestFSFileClosedOnReadHeaderError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
 	file := &seekFile{File: f}
 	h := &fsHandler{compressedFileSuffixes: FSCompressedFileSuffixes}
-	if _, err := h.newCompressedFSFile(file, name, "gzip"); err == nil {
+	if _, err := h.newCompressedFSFile(file, fi, name, "gzip"); err == nil {
 		t.Fatal("expected an error for invalid gzip data")
 	}
 	if file.closes != 1 {

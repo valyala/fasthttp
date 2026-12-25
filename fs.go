@@ -877,6 +877,19 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 		if err != nil {
 			return nil, fmt.Errorf("cannot open already opened file: %w", err)
 		}
+		if ff.inCompressRoot && f != ff.f {
+			// Another handler may have replaced the compressed copy. Read the
+			// version the cached headers describe from ff.f then.
+			fileInfo, err := f.Stat()
+			if err != nil {
+				_ = f.Close()
+				return nil, fmt.Errorf("cannot obtain info for compressed file %q: %w", ff.filename, err)
+			}
+			if fileInfo.Size() != int64(ff.contentLength) || !fileInfo.ModTime().Equal(ff.lastModified) {
+				_ = f.Close()
+				return ff.smallFileReader(), nil
+			}
+		}
 		r = &bigFileReader{
 			f:  f,
 			ff: ff,
@@ -898,6 +911,10 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 // reopen opens the file ff serves once more, in the root it was opened in.
 func (ff *fsFile) reopen() (fs.File, error) {
 	if o, ok := ff.h.filesystem.(*osFS); ok && ff.inCompressRoot {
+		// Without a cache ff has a single reader, which can use ff.f itself.
+		if ff.h.skipCache {
+			return ff.f, nil
+		}
 		f, err := o.compressRoot.open(ff.filename)
 		if err != nil {
 			return nil, err
@@ -2249,14 +2266,19 @@ func (h *fsHandler) compressFileNolock(
 	// It is safe opening such a file, since the file creation
 	// is guarded by file mutex - see getFileLock call.
 	if cached, err := cache.open(compressedFilePath); err == nil {
-		cachedFile, err := h.newCompressedFSFile(cached, compressedFilePath, fileEncoding)
-		if err != nil || !isCompressedFileStale(fileInfo.ModTime(), cachedFile.lastModified) {
+		cachedInfo, err := cached.Stat()
+		if err != nil {
+			_ = cached.Close()
 			_ = f.Close()
-			return cachedFile, err
+			return nil, fmt.Errorf("cannot obtain info for compressed file %q: %w", compressedFilePath, err)
+		}
+		if !isCompressedFileStale(fileInfo.ModTime(), cachedInfo.ModTime()) {
+			_ = f.Close()
+			return h.newCompressedFSFile(cached, cachedInfo, compressedFilePath, fileEncoding)
 		}
 		// The compressed file became stale. Close it, since Windows may refuse
 		// to replace an open file, and re-create it.
-		cachedFile.Release()
+		_ = cached.Close()
 		// If that fails, for example on a read-only filesystem or because the
 		// file is still open elsewhere on Windows, serve the original instead.
 		defer func() {
@@ -2339,7 +2361,12 @@ func (h *fsHandler) compressFileNolock(
 	if err != nil {
 		return nil, fmt.Errorf("cannot open compressed file %q: %w", compressedFilePath, err)
 	}
-	return h.newCompressedFSFile(cached, compressedFilePath, fileEncoding)
+	cachedInfo, err := cached.Stat()
+	if err != nil {
+		_ = cached.Close()
+		return nil, fmt.Errorf("cannot obtain info for compressed file %q: %w", compressedFilePath, err)
+	}
+	return h.newCompressedFSFile(cached, cachedInfo, compressedFilePath, fileEncoding)
 }
 
 // newCompressedFSFileCache use memory cache compressed files.
@@ -2414,12 +2441,7 @@ func (h *fsHandler) newCompressedFSFileCache(f fs.File, fileInfo fs.FileInfo, fi
 }
 
 // newCompressedFSFile uses the compressed copy FS opened from its disk cache.
-func (h *fsHandler) newCompressedFSFile(f fs.File, filePath, fileEncoding string) (*fsFile, error) {
-	fileInfo, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("cannot obtain info for compressed file %q: %w", filePath, err)
-	}
+func (h *fsHandler) newCompressedFSFile(f fs.File, fileInfo fs.FileInfo, filePath, fileEncoding string) (*fsFile, error) {
 	ff, err := h.newFSFile(f, fileInfo, true, filePath, fileEncoding)
 	if err != nil {
 		return nil, err
