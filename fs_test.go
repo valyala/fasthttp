@@ -3830,7 +3830,7 @@ func TestFSStaleCompressedFileInvalid(t *testing.T) {
 
 // TestFSCompressedFileReplacedByOtherHandler checks that a handler keeps
 // serving the version of a big compressed file it has cached after another
-// handler sharing CompressRoot replaced the file with a bigger one.
+// handler replaced the file with a bigger one, and after the file is removed.
 func TestFSCompressedFileReplacedByOtherHandler(t *testing.T) {
 	t.Parallel()
 
@@ -3842,72 +3842,91 @@ func TestFSCompressedFileReplacedByOtherHandler(t *testing.T) {
 	}
 	oldBody := newBody[:len(newBody)/2]
 
-	root, compressRoot := t.TempDir(), t.TempDir()
-	fsRootTestWriteFiles(t, root, map[string][]byte{"big.txt": oldBody})
-	old := time.Now().Add(-time.Hour)
-	if err := os.Chtimes(filepath.Join(root, "big.txt"), old, old); err != nil {
-		t.Fatal(err)
-	}
-	// Closing stop releases the cached files, whose open handles would
-	// otherwise keep t.TempDir cleanup from removing them on Windows.
-	stop := make(chan struct{})
-	defer close(stop)
-	newHandler := func() RequestHandler {
-		return (&FS{Root: root, CompressRoot: compressRoot, Compress: true, CleanStop: stop}).NewRequestHandler()
-	}
-	get := func(h RequestHandler) *Response {
-		var ctx RequestCtx
-		ctx.Init(&Request{}, nil, TestLogger{t: t})
-		ctx.Request.SetRequestURI("/big.txt")
-		ctx.Request.Header.Set(HeaderAcceptEncoding, "gzip")
-		h(&ctx)
-		return &ctx.Response
-	}
-	check := func(resp *Response, want []byte) {
-		t.Helper()
-		var buf bytes.Buffer
-		if _, err := resp.WriteTo(&buf); err != nil {
+	for _, separate := range []bool{true, false} {
+		root := t.TempDir()
+		compressRoot, cacheDir := root, root
+		if separate {
+			compressRoot = t.TempDir()
+			cacheDir = compressedCacheDir(root, compressRoot)
+		}
+		fsRootTestWriteFiles(t, root, map[string][]byte{"big.txt": oldBody})
+		old := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(filepath.Join(root, "big.txt"), old, old); err != nil {
 			t.Fatal(err)
 		}
-		var got Response
-		if err := got.Read(bufio.NewReader(&buf)); err != nil {
+		// Closing stop releases the cached files, whose open handles would
+		// otherwise keep t.TempDir cleanup from removing them on Windows.
+		stop := make(chan struct{})
+		t.Cleanup(func() { close(stop) })
+		newHandler := func() RequestHandler {
+			return (&FS{Root: root, CompressRoot: compressRoot, Compress: true, CleanStop: stop}).NewRequestHandler()
+		}
+		get := func(h RequestHandler) *Response {
+			var ctx RequestCtx
+			ctx.Init(&Request{}, nil, TestLogger{t: t})
+			ctx.Request.SetRequestURI("/big.txt")
+			ctx.Request.Header.Set(HeaderAcceptEncoding, "gzip")
+			h(&ctx)
+			return &ctx.Response
+		}
+		check := func(resp *Response, want []byte) {
+			t.Helper()
+			var buf bytes.Buffer
+			if _, err := resp.WriteTo(&buf); err != nil {
+				t.Fatal(err)
+			}
+			var got Response
+			if err := got.Read(bufio.NewReader(&buf)); err != nil {
+				t.Fatal(err)
+			}
+			body, err := got.BodyUncompressed()
+			if err != nil || !bytes.Equal(body, want) {
+				t.Fatalf("got %d bytes, error %v, want %d bytes", len(body), err, len(want))
+			}
+		}
+
+		if !separate {
+			// Let h1 find the compressed file in Root rather than create it.
+			check(get(newHandler()), oldBody)
+		}
+		h1, h2 := newHandler(), newHandler()
+		inUse := get(h1)
+		if r, ok := inUse.BodyStream().(*bigFileReader); !ok || r.ff.inCompressRoot != separate {
+			t.Fatalf("separate=%v: unexpected body stream %T", separate, inUse.BodyStream())
+		}
+		inUseBody := make([]byte, maxSmallFileSize/2)
+		if _, err := io.ReadFull(inUse.BodyStream(), inUseBody); err != nil {
 			t.Fatal(err)
 		}
-		body, err := got.BodyUncompressed()
-		if err != nil || !bytes.Equal(body, want) {
-			t.Fatalf("got %d bytes, error %v, want %d bytes", len(body), err, len(want))
+
+		fsRootTestWriteFiles(t, root, map[string][]byte{"big.txt": newBody})
+		// Windows may refuse to replace the open copy. The original is served then.
+		check(get(h2), newBody)
+
+		// The first reader is halfway through the file, so h1 needs another one.
+		// That one must not move the offset of the first.
+		check(get(h1), oldBody)
+		inUseBody, err := io.ReadAll(io.MultiReader(bytes.NewReader(inUseBody), inUse.BodyStream()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		inUseBody, err = AppendGunzipBytes(nil, inUseBody)
+		if err != nil || !bytes.Equal(inUseBody, oldBody) {
+			t.Fatalf("got %d bytes, error %v, want %d bytes", len(inUseBody), err, len(oldBody))
+		}
+		if err := inUse.CloseBodyStream(); err != nil {
+			t.Fatal(err)
+		}
+		check(get(h1), oldBody)
+
+		// Windows may refuse to remove the open file. It can be opened again then.
+		inUse = get(h1)
+		_ = os.Remove(filepath.Join(cacheDir, "big.txt.fasthttp.gz"))
+		check(get(h1), oldBody)
+		if err := inUse.CloseBodyStream(); err != nil {
+			t.Fatal(err)
 		}
 	}
-
-	h1, h2 := newHandler(), newHandler()
-	inUse := get(h1)
-	if _, ok := inUse.BodyStream().(*bigFileReader); !ok {
-		t.Fatalf("unexpected body stream %T", inUse.BodyStream())
-	}
-	inUseBody := make([]byte, maxSmallFileSize/2)
-	if _, err := io.ReadFull(inUse.BodyStream(), inUseBody); err != nil {
-		t.Fatal(err)
-	}
-
-	fsRootTestWriteFiles(t, root, map[string][]byte{"big.txt": newBody})
-	// Windows may refuse to replace the open copy. The original is served then.
-	check(get(h2), newBody)
-
-	// The first reader is halfway through the file, so h1 needs another one.
-	// That one must not move the offset of the first.
-	check(get(h1), oldBody)
-	inUseBody, err := io.ReadAll(io.MultiReader(bytes.NewReader(inUseBody), inUse.BodyStream()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	inUseBody, err = AppendGunzipBytes(nil, inUseBody)
-	if err != nil || !bytes.Equal(inUseBody, oldBody) {
-		t.Fatalf("got %d bytes, error %v, want %d bytes", len(inUseBody), err, len(oldBody))
-	}
-	if err := inUse.CloseBodyStream(); err != nil {
-		t.Fatal(err)
-	}
-	check(get(h1), oldBody)
 }
 
 // TestFSStaleCompressedFileInUse checks that requests get the current contents

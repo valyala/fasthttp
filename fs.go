@@ -886,21 +886,20 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 
 	if r == nil {
 		f, err := ff.reopen()
+		if _, ok := ff.f.(io.ReaderAt); ok && ff.compressed {
+			// The compressed file may have been removed, or replaced by another
+			// handler. Read the version the cached headers describe from ff.f then.
+			if err != nil {
+				return ff.smallFileReader(), nil //nolint:nilerr
+			}
+			fileInfo, err := f.Stat()
+			if err != nil || fileInfo.Size() != int64(ff.contentLength) || !fileInfo.ModTime().Equal(ff.lastModified) {
+				_ = f.Close()
+				return ff.smallFileReader(), nil //nolint:nilerr
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("cannot open already opened file: %w", err)
-		}
-		if ff.inCompressRoot {
-			// Another handler may have replaced the compressed copy. Read the
-			// version the cached headers describe from ff.f then.
-			fileInfo, err := f.Stat()
-			if err != nil {
-				_ = f.Close()
-				return nil, fmt.Errorf("cannot obtain info for compressed file %q: %w", ff.filename, err)
-			}
-			if fileInfo.Size() != int64(ff.contentLength) || !fileInfo.ModTime().Equal(ff.lastModified) {
-				_ = f.Close()
-				return ff.smallFileReader(), nil
-			}
 		}
 		r = &bigFileReader{
 			f:  f,
