@@ -2513,9 +2513,6 @@ func tlsServerName(addr string) (string, error) {
 
 func (c *HostClient) nextAddr() string {
 	c.addrsLock.Lock()
-	if c.addrs == nil {
-		c.addrs = strings.Split(c.Addr, ",")
-	}
 	addr := c.addrs[0]
 	if len(c.addrs) > 1 {
 		addr = c.addrs[c.addrIdx%uint32(len(c.addrs))] // #nosec G115
@@ -2531,13 +2528,11 @@ func (c *HostClient) dialHostHard(dialTimeout time.Duration) (conn net.Conn, err
 	// attempt to dial all the available hosts before giving up.
 
 	c.addrsLock.Lock()
+	if c.addrs == nil {
+		c.addrs = strings.Split(c.Addr, ",")
+	}
 	n := len(c.addrs)
 	c.addrsLock.Unlock()
-
-	if n == 0 {
-		// It looks like c.addrs isn't initialized yet.
-		n = 1
-	}
 
 	timeout := c.ReadTimeout + c.WriteTimeout
 	if timeout <= 0 {
