@@ -1049,45 +1049,48 @@ func TestHostClientNegativeTimeout(t *testing.T) {
 func TestDoDeadlineRetry(t *testing.T) {
 	t.Parallel()
 
-	var tries atomic.Int32
-	done := make(chan struct{})
+	// Fake time, as a stalled machine could use up the deadline on the first try.
+	synctest.Test(t, func(t *testing.T) {
+		var tries atomic.Int32
+		done := make(chan struct{})
 
-	ln := fasthttputil.NewInmemoryListener()
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				close(done)
-				break
+		ln := fasthttputil.NewInmemoryListener()
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					close(done)
+					break
+				}
+				tries.Add(1)
+				br := bufio.NewReader(c)
+				(&RequestHeader{}).Read(br)                      //nolint:errcheck
+				(&Request{}).readBodyStream(br, 0, false, false) //nolint:errcheck
+				if tries.Load() == 1 {
+					time.Sleep(time.Millisecond * 10)
+				} else {
+					time.Sleep(time.Millisecond * 200)
+				}
+				c.Close()
 			}
-			tries.Add(1)
-			br := bufio.NewReader(c)
-			(&RequestHeader{}).Read(br)                      //nolint:errcheck
-			(&Request{}).readBodyStream(br, 0, false, false) //nolint:errcheck
-			if tries.Load() == 1 {
-				time.Sleep(time.Millisecond * 10)
-			} else {
-				time.Sleep(time.Millisecond * 200)
-			}
-			c.Close()
+		}()
+		c := &HostClient{
+			Dial: func(addr string) (net.Conn, error) {
+				return ln.Dial()
+			},
 		}
-	}()
-	c := &HostClient{
-		Dial: func(addr string) (net.Conn, error) {
-			return ln.Dial()
-		},
-	}
-	req := AcquireRequest()
-	req.Header.SetMethod(MethodGet)
-	req.SetRequestURI("http://example.com")
-	if err := c.DoDeadline(req, nil, time.Now().Add(time.Millisecond*200)); err != ErrTimeout {
-		t.Fatalf("expected ErrTimeout error got: %+v", err)
-	}
-	ln.Close()
-	<-done
-	if tr := tries.Load(); tr != 2 {
-		t.Fatalf("expected 2 tries got %d", tr)
-	}
+		req := AcquireRequest()
+		req.Header.SetMethod(MethodGet)
+		req.SetRequestURI("http://example.com")
+		if err := c.DoDeadline(req, nil, time.Now().Add(time.Millisecond*200)); err != ErrTimeout {
+			t.Fatalf("expected ErrTimeout error got: %+v", err)
+		}
+		ln.Close()
+		<-done
+		if tr := tries.Load(); tr != 2 {
+			t.Fatalf("expected 2 tries got %d", tr)
+		}
+	})
 }
 
 func TestPipelineClientIssue832(t *testing.T) {
