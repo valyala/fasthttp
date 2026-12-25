@@ -1551,6 +1551,7 @@ func stripSensitiveHeadersOnRedirect(req *Request, initialHost []byte, wasHTTPS 
 
 	h := &req.Header
 	h.cookies = h.cookies[:0]
+	h.rawCookies = h.rawCookies[:0]
 	h.h = stripSensitiveFields(h.h)
 	h.trailerH = stripSensitiveFields(h.trailerH)
 }

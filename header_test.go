@@ -2172,7 +2172,7 @@ func TestHeaderSwapAllFields(t *testing.T) {
 	testHeaderSwapAllFields(t, (*RequestHeader).Swap, func() *RequestHeader {
 		return &RequestHeader{
 			header: header{contentLength: 1}, method: []byte("a"), requestURI: []byte("b"), host: []byte("c"),
-			userAgent: []byte("d"), rawHeaders: []byte("e"), disableSpecialHeader: true, cookiesCollected: true,
+			userAgent: []byte("d"), rawHeaders: []byte("e"), rawCookies: []byte("f"), disableSpecialHeader: true, cookiesCollected: true,
 			userAgentSet: true,
 		}
 	})
@@ -3214,6 +3214,153 @@ func TestRequestHeaderSetCookieSanitizesSemicolons(t *testing.T) {
 	if v := string(h3.Cookie("admin")); v != "" {
 		t.Fatalf("unexpected injected cookie admin=%q in %q", v, header2)
 	}
+}
+
+// readCookieLines reads a request with the given Cookie header lines.
+func readCookieLines(t *testing.T, h *RequestHeader, lines ...string) {
+	t.Helper()
+	s := "GET / HTTP/1.1\r\nHost: example.com\r\n"
+	if len(lines) > 0 {
+		s += "Cookie: " + strings.Join(lines, "\r\nCookie: ") + "\r\n"
+	}
+	if err := h.Read(bufio.NewReader(strings.NewReader(s + "\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// expectCookieLine checks the Cookie header that is written and what the
+// getters return for it. An empty want is no Cookie header.
+func expectCookieLine(t *testing.T, h *RequestHeader, want string) {
+	t.Helper()
+	line := ""
+	if want != "" {
+		line = "Cookie: " + want + "\r\n"
+	}
+	if got, want := h.String(), "GET / HTTP/1.1\r\nHost: example.com\r\n"+line+"\r\n"; got != want {
+		t.Fatalf("unexpected header %q. Expecting %q", got, want)
+	}
+	if got := string(h.Peek(HeaderCookie)); got != want {
+		t.Fatalf("unexpected Peek %q. Expecting %q", got, want)
+	}
+	if got := string(bytes.Join(h.PeekAll(HeaderCookie), []byte("|"))); got != want {
+		t.Fatalf("unexpected PeekAll %q. Expecting %q", got, want)
+	}
+	var got []byte
+	for k, v := range h.All() {
+		if string(k) == HeaderCookie {
+			got = append(got, v...)
+		}
+	}
+	if string(got) != want {
+		t.Fatalf("unexpected cookies in All %q. Expecting %q", got, want)
+	}
+}
+
+func TestRequestHeaderCookieLineKeptAfterRead(t *testing.T) {
+	t.Parallel()
+
+	reads := map[string]func(h *RequestHeader){
+		"Cookie":  func(h *RequestHeader) { h.Cookie("sid") },
+		"missing": func(h *RequestHeader) { h.Cookie("missing") },
+		"Cookies": func(h *RequestHeader) {
+			for range h.Cookies() {
+			}
+		},
+		"All": func(h *RequestHeader) {
+			for range h.All() {
+			}
+		},
+	}
+	tests := []struct {
+		name, want string
+		lines      []string
+	}{
+		{"plain", "sid=1; theme=dark", []string{"sid=1; theme=dark"}},
+		{"quoted", `sid=1; user="me@example.com"`, []string{`sid=1; user="me@example.com"`}},
+		{"double quote", `sid=1; prefs={"theme":"dark"}`, []string{`sid=1; prefs={"theme":"dark"}`}},
+		{"backslash", `sid=1; tags="a\054b"`, []string{`sid=1; tags="a\054b"`}},
+		{"only invalid", `prefs={"theme":"dark"}`, []string{`prefs={"theme":"dark"}`}},
+		{"several lines", `sid=1; a="2"; b=3`, []string{`sid=1; a="2"`, "b=3"}},
+		{"none", "", nil},
+	}
+	for _, tt := range tests {
+		for name, read := range reads {
+			t.Run(tt.name+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				var h RequestHeader
+				readCookieLines(t, &h, tt.lines...)
+				read(&h)
+				expectCookieLine(t, &h, tt.want)
+				read(&h)
+				expectCookieLine(t, &h, tt.want)
+			})
+		}
+	}
+}
+
+func TestRequestHeaderCookieChangeAfterRead(t *testing.T) {
+	t.Parallel()
+
+	const line = `sid=1; user="me"; prefs={"a":1}`
+	tests := []struct {
+		name, want string
+		change     func(h *RequestHeader)
+	}{
+		{"SetCookie replaces", "sid=2; user=me", func(h *RequestHeader) { h.SetCookie("sid", "2") }},
+		{"SetCookie adds", "sid=1; user=me; new=3", func(h *RequestHeader) { h.SetCookie("new", "3") }},
+		{"SetCookie line breaks", "sid=1; user=me; x=1  X-Injected: 1  a=2", func(h *RequestHeader) {
+			h.SetCookie("x", "1\r\nX-Injected: 1; a=2")
+		}},
+		{"DelCookie", "user=me", func(h *RequestHeader) { h.DelCookie("sid") }},
+		// Parsing dropped prefs, which must not be sent after its deletion.
+		{"DelCookie of an invalid one", "sid=1; user=me", func(h *RequestHeader) { h.DelCookie("prefs") }},
+		{"DelAllCookies", "", func(h *RequestHeader) { h.DelAllCookies() }},
+		{"Del", "", func(h *RequestHeader) { h.Del(HeaderCookie) }},
+		{"Add", "sid=1; user=me; b=2", func(h *RequestHeader) { h.Add(HeaderCookie, "b=2") }},
+		{"Add line breaks", "sid=1; user=me; b=2  X-Injected: 1", func(h *RequestHeader) {
+			h.Add(HeaderCookie, "b=2\r\nX-Injected: 1")
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var h RequestHeader
+			readCookieLines(t, &h, line)
+			h.Cookie("sid")
+			tt.change(&h)
+			expectCookieLine(t, &h, tt.want)
+		})
+	}
+}
+
+func TestRequestHeaderCookieLineReuse(t *testing.T) {
+	t.Parallel()
+
+	const line = `sid=1; user="me"`
+	var h, dst RequestHeader
+	readCookieLines(t, &dst, `old="1"`)
+	dst.Cookie("old")
+	readCookieLines(t, &h, line)
+	h.Cookie("sid")
+
+	h.CopyTo(&dst)
+	expectCookieLine(t, &dst, line)
+	h.SetCookie("sid", "2") // the copy is its own
+	expectCookieLine(t, &dst, line)
+	h.CopyTo(&dst)
+	expectCookieLine(t, &dst, "sid=2; user=me")
+
+	readCookieLines(t, &h, line)
+	h.Cookie("sid")
+	h.Reset()
+	h.SetHost("example.com")
+	expectCookieLine(t, &h, "")
+	readCookieLines(t, &h, `new="2"`)
+	h.Cookie("sid")
+	expectCookieLine(t, &h, `new="2"`)
+	readCookieLines(t, &h)
+	h.Cookie("sid")
+	expectCookieLine(t, &h, "")
 }
 
 func TestResponseHeaderSetCookieSanitizesNewLines(t *testing.T) {

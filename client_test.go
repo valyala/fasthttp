@@ -6422,6 +6422,32 @@ func TestClientRedirectStripsMixedCaseCredentials(t *testing.T) {
 	}
 }
 
+func TestClientRedirectStripsReceivedCookies(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	readCookieLines(t, &req.Header, `session="secret"; prefs={"id":"secret"}`)
+	req.Header.Cookie("session")
+	req.SetRequestURI("http://example.com/")
+	client := Client{Transport: &TransportMock{wrapperFunc: func(_ *HostClient, req *Request, resp *Response) (bool, error) {
+		sent := strings.Contains(req.Header.String(), "secret")
+		if string(req.URI().Host()) == "example.com" {
+			if !sent {
+				t.Errorf("no cookies in %q", req.Header.String())
+			}
+			resp.Header.SetStatusCode(StatusFound)
+			resp.Header.Set(HeaderLocation, "http://other.example/")
+		} else if sent {
+			t.Errorf("cookies sent to another host: %q", req.Header.String())
+		}
+		return false, nil
+	}}}
+	var resp Response
+	if err := client.DoRedirects(&req, &resp, 1); err != nil || resp.StatusCode() != StatusOK {
+		t.Fatalf("redirects returned status %d, error %v", resp.StatusCode(), err)
+	}
+}
+
 func TestClientRedirectStripsCredentialsOnHTTPSDowngrade(t *testing.T) {
 	t.Parallel()
 
