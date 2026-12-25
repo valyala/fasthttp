@@ -1841,12 +1841,13 @@ func TestHandlerRequestOutlivesServeHTTP(t *testing.T) {
 	}
 	setRequest("attacker", "/first", resource)
 
-	reused, done := make(chan struct{}), make(chan struct{})
-	NewFastHTTPHandler(http.TimeoutHandler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	started, reused, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	handler := func(r *http.Request) {
 		defer close(done)
 		if _, err := io.ReadFull(r.Body, make([]byte, 1)); err != nil {
 			t.Error(err)
 		}
+		close(started)
 		<-reused
 		if b, err := io.ReadAll(r.Body); len(b) != 0 || err != http.ErrBodyReadAfterClose {
 			t.Errorf("read %q (%v) of the body, want %v", b, err, http.ErrBodyReadAfterClose)
@@ -1862,7 +1863,13 @@ func TestHandlerRequestOutlivesServeHTTP(t *testing.T) {
 				t.Errorf("Value(%v) = %v, want %v", key, got, want)
 			}
 		}
-	}), time.Millisecond, "timeout"))(&ctx)
+	}
+	// Like http.TimeoutHandler, but it only gives up once the handler has started.
+	NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		go handler(r)
+		<-started
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))(&ctx)
 	if got := ctx.Response.StatusCode(); got != http.StatusServiceUnavailable {
 		t.Errorf("status = %d, want %d", got, http.StatusServiceUnavailable)
 	}
