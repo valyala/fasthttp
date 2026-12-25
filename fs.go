@@ -796,6 +796,7 @@ type fsFile struct {
 	etag            []byte
 
 	bigFiles      []*bigFileReader
+	fileReader    *bigFileReader // The reader using f, which only Release closes. Protected by bigFilesLock.
 	contentLength int
 	readersCount  int // Includes one reference while the file is cached.
 
@@ -804,7 +805,7 @@ type fsFile struct {
 	compressed    bool
 
 	// inCompressRoot is set for a compressed copy FS wrote to CompressRoot,
-	// which bigFileReader opens again in CompressRoot rather than in Root.
+	// which reopen opens in CompressRoot rather than in Root.
 	inCompressRoot bool
 
 	// countedInMemory is set while the file counts toward its handler's
@@ -869,11 +870,35 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 	if n > 0 {
 		r = ff.bigFiles[n-1]
 		ff.bigFiles = ff.bigFiles[:n-1]
+	} else if _, ok := ff.f.(io.Seeker); ok && ff.fileReader == nil {
+		r = &bigFileReader{
+			f:  ff.f,
+			ff: ff,
+		}
+		ff.fileReader = r
+		// The check whether a file is compressible moves the offset of a file
+		// that can't seek. Open such a file again.
+		if seekToStart(ff.f) != nil {
+			r = nil
+		}
 	}
 	ff.bigFilesLock.Unlock()
 
 	if r == nil {
 		f, err := ff.reopen()
+		if _, ok := ff.f.(io.ReaderAt); ok && ff.compressed && ff.contentLength >= 0 {
+			// The compressed file may have been removed, or replaced by another
+			// handler. Read the version the cached headers describe from ff.f then.
+			// smallFileReader can't read a file with a negative size until EOF.
+			if err != nil {
+				return ff.smallFileReader(), nil //nolint:nilerr
+			}
+			fileInfo, err := f.Stat()
+			if err != nil || fileInfo.Size() != int64(ff.contentLength) || !fileInfo.ModTime().Equal(ff.lastModified) {
+				_ = f.Close()
+				return ff.smallFileReader(), nil //nolint:nilerr
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("cannot open already opened file: %w", err)
 		}
@@ -927,7 +952,9 @@ func (ff *fsFile) evict() {
 		ff.bigFiles = nil
 		ff.bigFilesLock.Unlock()
 		for _, r := range idle {
-			_ = r.f.Close()
+			if r != ff.fileReader {
+				_ = r.f.Close()
+			}
 		}
 	}
 	ff.decReadersCount()
@@ -978,25 +1005,32 @@ func (r *bigFileReader) Close() error {
 	ff := r.ff
 	defer ff.decReadersCount()
 
-	seeker, ok := r.f.(io.Seeker)
-	if !ok {
-		_ = r.f.Close()
-		return errors.New("must implement seek")
-	}
-	n, err := seeker.Seek(0, io.SeekStart)
-	if err == nil && n != 0 {
-		err = errors.New("bug: seek to start returned (non-zero, nil)")
-	}
+	err := seekToStart(r.f)
 	if err == nil {
 		ff.bigFilesLock.Lock()
-		if ff.cacheBigFiles && len(ff.bigFiles) < maxIdleBigFileReaders {
+		// ff.f stays open anyway, so its reader is kept even if the pool is full.
+		if ff.cacheBigFiles && (len(ff.bigFiles) < maxIdleBigFileReaders || r == ff.fileReader) {
 			ff.bigFiles = append(ff.bigFiles, r)
 			ff.bigFilesLock.Unlock()
 			return nil
 		}
 		ff.bigFilesLock.Unlock()
 	}
-	_ = r.f.Close()
+	if r != ff.fileReader {
+		_ = r.f.Close()
+	}
+	return err
+}
+
+func seekToStart(f fs.File) error {
+	seeker, ok := f.(io.Seeker)
+	if !ok {
+		return errors.New("must implement seek")
+	}
+	n, err := seeker.Seek(0, io.SeekStart)
+	if err == nil && n != 0 {
+		err = errors.New("bug: seek to start returned (non-zero, nil)")
+	}
 	return err
 }
 
@@ -2243,14 +2277,32 @@ func (h *fsHandler) compressAndOpenFSFile(filePath, fileEncoding string) (*fsFil
 // in cache, the root of the compressed files, and opens it.
 func (h *fsHandler) compressFileNolock(
 	cache osRoot, f fs.File, fileInfo fs.FileInfo, filePath, compressedFilePath, fileEncoding string,
-) (*fsFile, error) {
+) (_ *fsFile, resultErr error) {
 	// Attempt to open compressed file created by another concurrent
 	// goroutine.
 	// It is safe opening such a file, since the file creation
 	// is guarded by file mutex - see getFileLock call.
 	if cached, err := cache.open(compressedFilePath); err == nil {
-		_ = f.Close()
-		return h.newCompressedFSFile(cached, compressedFilePath, fileEncoding)
+		cachedInfo, err := cached.Stat()
+		if err != nil {
+			_ = cached.Close()
+			_ = f.Close()
+			return nil, fmt.Errorf("cannot obtain info for compressed file %q: %w", compressedFilePath, err)
+		}
+		if !isCompressedFileStale(fileInfo.ModTime(), cachedInfo.ModTime()) {
+			_ = f.Close()
+			return h.newCompressedFSFile(cached, cachedInfo, compressedFilePath, fileEncoding)
+		}
+		// The compressed file became stale. Close it, since Windows may refuse
+		// to replace an open file, and re-create it.
+		_ = cached.Close()
+		// If that fails, for example on a read-only filesystem or because the
+		// file is still open elsewhere on Windows, serve the original instead.
+		defer func() {
+			if resultErr != nil {
+				resultErr = errNoCreatePermission
+			}
+		}()
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		_ = f.Close()
 		return nil, fmt.Errorf("cannot open compressed file %q: %w", compressedFilePath, err)
@@ -2326,7 +2378,12 @@ func (h *fsHandler) compressFileNolock(
 	if err != nil {
 		return nil, fmt.Errorf("cannot open compressed file %q: %w", compressedFilePath, err)
 	}
-	return h.newCompressedFSFile(cached, compressedFilePath, fileEncoding)
+	cachedInfo, err := cached.Stat()
+	if err != nil {
+		_ = cached.Close()
+		return nil, fmt.Errorf("cannot obtain info for compressed file %q: %w", compressedFilePath, err)
+	}
+	return h.newCompressedFSFile(cached, cachedInfo, compressedFilePath, fileEncoding)
 }
 
 // newCompressedFSFileCache use memory cache compressed files.
@@ -2401,12 +2458,7 @@ func (h *fsHandler) newCompressedFSFileCache(f fs.File, fileInfo fs.FileInfo, fi
 }
 
 // newCompressedFSFile uses the compressed copy FS opened from its disk cache.
-func (h *fsHandler) newCompressedFSFile(f fs.File, filePath, fileEncoding string) (*fsFile, error) {
-	fileInfo, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("cannot obtain info for compressed file %q: %w", filePath, err)
-	}
+func (h *fsHandler) newCompressedFSFile(f fs.File, fileInfo fs.FileInfo, filePath, fileEncoding string) (*fsFile, error) {
 	ff, err := h.newFSFile(f, fileInfo, true, filePath, fileEncoding)
 	if err != nil {
 		return nil, err
@@ -2461,10 +2513,7 @@ func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding 
 			return nil, errDirIndexRequired
 		}
 
-		// Only re-create the compressed file if there was more than a second between the mod times.
-		// On macOS the gzip seems to truncate the nanoseconds in the mod time causing the original file
-		// to look newer than the gzipped file.
-		if fileInfoOriginal.ModTime().Sub(fileInfo.ModTime()) >= time.Second {
+		if isCompressedFileStale(fileInfoOriginal.ModTime(), fileInfo.ModTime()) {
 			// The compressed file became stale. Re-create it.
 			_ = f.Close()
 			// Only remove it from the OS filesystem. A custom FS.FS is
@@ -2478,6 +2527,15 @@ func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding 
 	}
 
 	return h.newFSFile(f, fileInfo, mustCompress, filePath, fileEncoding)
+}
+
+// isCompressedFileStale reports whether a compressed file is older than its original.
+//
+// Only re-create the compressed file if there was more than a second between the mod times.
+// On macOS the gzip seems to truncate the nanoseconds in the mod time causing the original file
+// to look newer than the gzipped file.
+func isCompressedFileStale(original, compressed time.Time) bool {
+	return original.Sub(compressed) >= time.Second
 }
 
 func (h *fsHandler) newFSFile(f fs.File, fileInfo fs.FileInfo, compressed bool, filePath, fileEncoding string) (*fsFile, error) {
