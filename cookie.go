@@ -781,7 +781,13 @@ func parseCookieExpires(src []byte) (time.Time, error) {
 	}
 
 	// Legacy cookie date compatibility used by net/http.
-	return time.Parse("Mon, 02-Jan-2006 15:04:05 MST", s)
+	t, err = time.Parse("Mon, 02-Jan-2006 15:04:05 MST", s)
+	if err == nil {
+		return t, nil
+	}
+
+	// nginx writes a two-digit year, which RFC 6265, section 5.1.1 accepts.
+	return time.Parse("Mon, 02-Jan-06 15:04:05 MST", s)
 }
 
 func caseInsensitiveCompare(a, b []byte) bool {
