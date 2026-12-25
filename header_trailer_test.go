@@ -2,6 +2,7 @@ package fasthttp
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
@@ -222,6 +223,154 @@ func BenchmarkHeaderPeekTrailer(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			h.PeekAllTrailer("x-trailer")
+		}
+	})
+}
+
+// Replacing the announced set: on a new header every time, for what a first
+// call allocates, and on one header whose names stay or change.
+func BenchmarkHeaderSetTrailer(b *testing.B) {
+	// On both sides of the length that is copied on the stack.
+	for _, size := range []int{64, 65} {
+		b.Run(fmt.Sprintf("fresh header, %d byte list", size), func(b *testing.B) {
+			list := []byte("X-A," + strings.Repeat(" ", size-len("X-A,X-B")) + "X-B")
+			b.ReportAllocs()
+			for b.Loop() {
+				var h ResponseHeader
+				if err := h.AddTrailer("X-Old"); err != nil {
+					b.Fatal(err)
+				}
+				h.Set("X-Old", "v")
+				if err := h.SetTrailerBytes(list); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+	// A header keeps the room of the fields it once had.
+	b.Run("reset header that had 512 fields, 65 byte list", func(b *testing.B) {
+		list := []byte("X-A," + strings.Repeat(" ", 65-len("X-A,X-B")) + "X-B")
+		var h ResponseHeader
+		for i := range 512 {
+			h.Set(fmt.Sprintf("X-Field-%d", i), "v")
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			h.Reset()
+			if err := h.AddTrailer("X-Old"); err != nil {
+				b.Fatal(err)
+			}
+			h.Set("X-Old", "v")
+			if err := h.SetTrailerBytes(list); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	// A list that is the header's own, but isn't written over: that of a
+	// Server that stays announced, and of a Cookie field that is gone where
+	// what returns doesn't reach it, or nothing does.
+	b.Run("list from a Server that stays", func(b *testing.B) {
+		server := "Server," + strings.Repeat(" ", 55) + "X-B"
+		b.ReportAllocs()
+		for b.Loop() {
+			var h ResponseHeader
+			h.SetServer(server)
+			list := h.Server()
+			if err := h.AddTrailer("Server, X-Old"); err != nil {
+				b.Fatal(err)
+			}
+			h.Set("X-Old", "v")
+			if err := h.SetTrailerBytes(list); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("list from a Server that returns as it was", func(b *testing.B) {
+		server := "X-A," + strings.Repeat(" ", 58) + "X-B"
+		b.ReportAllocs()
+		for b.Loop() {
+			var h ResponseHeader
+			h.SetServer(server)
+			list := h.Server()
+			if err := h.AddTrailer("Server"); err != nil {
+				b.Fatal(err)
+			}
+			if err := h.SetTrailerBytes(list); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("list from a Server that returns with another prefix", func(b *testing.B) {
+		list := "X-A," + strings.Repeat(" ", 58) + "X-B"
+		before, after := "before="+list, "afterx="+list
+		b.ReportAllocs()
+		for b.Loop() {
+			var h ResponseHeader
+			h.SetServer(before)
+			names := h.Server()[len("before="):]
+			if err := h.AddTrailer("Server"); err != nil {
+				b.Fatal(err)
+			}
+			h.SetServer(after)
+			if err := h.SetTrailerBytes(names); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	for _, value := range []string{"", "v", strings.Repeat("v", 200)} {
+		b.Run(fmt.Sprintf("list from a Cookie field, %d bytes return", len(value)), func(b *testing.B) {
+			var h RequestHeader
+			b.ReportAllocs()
+			for b.Loop() {
+				h = RequestHeader{}
+				h.DisableSpecialHeader()
+				h.Add(HeaderCookie, "names=X-A,"+strings.Repeat(" ", 58)+"X-B")
+				h.disableSpecialHeader = false
+				list := h.Peek(HeaderCookie)[len("names="):]
+				h.Cookie("names")
+				if err := h.AddTrailer("X-Old"); err != nil {
+					b.Fatal(err)
+				}
+				if value != "" {
+					h.Set("X-Old", value)
+				}
+				if err := h.SetTrailerBytes(list); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+	b.Run("the same names", func(b *testing.B) {
+		var h ResponseHeader
+		list := []byte("Grpc-Status, Grpc-Message")
+		if err := h.SetTrailerBytes(list); err != nil {
+			b.Fatal(err)
+		}
+		h.Set("Grpc-Status", "0")
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := h.SetTrailerBytes(list); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("replace and restore", func(b *testing.B) {
+		var h ResponseHeader
+		one, two := []byte("X-Checksum, X-Size"), []byte("X-Size, X-Signature")
+		if err := h.SetTrailerBytes(one); err != nil {
+			b.Fatal(err)
+		}
+		h.Set("X-Checksum", "abcdef0123456789")
+		h.Set("X-Size", "1048576")
+		h.Set("X-Signature", "0123456789abcdef0123456789abcdef")
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := h.SetTrailerBytes(two); err != nil {
+				b.Fatal(err)
+			}
+			if err := h.SetTrailerBytes(one); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 }
