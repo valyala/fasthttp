@@ -4767,8 +4767,12 @@ func TestRequestResetMovingSetPostArgsBuffers(t *testing.T) {
 		if err := req.Write(w); err != nil {
 			t.Fatal(err)
 		}
-		// SetUint must leave the serialized length intact for Reset.
+		// A smaller second write must not hide the first one.
+		req.PostArgs().Reset()
 		req.PostArgs().SetUint("id", i)
+		if err := req.Write(w); err != nil {
+			t.Fatal(err)
+		}
 		req.Reset()
 	}
 	if retained := retainedArgsBytes(&req.postArgs); retained > 3*mb {

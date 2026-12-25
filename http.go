@@ -58,7 +58,7 @@ type Request struct {
 	preParsedFormSize     int // Original body size when preReadMultipartForm parsed the form.
 
 	postArgs     Args
-	postArgsUsed int // Bytes parsed, copied or serialized since the postArgs buffers were last checked.
+	postArgsUsed int // Bytes parsed, copied or written since the postArgs buffers were last checked.
 	userValues   userData
 
 	bodyRaw []byte
@@ -1421,14 +1421,10 @@ const maxRetainedPostArgsBytes = 1 << 20
 //
 // Unused args still own their buffers, so all of them have to be checked. That
 // is only done once enough was used for them to be over the limit. Values set
-// through Args are only counted if the args were serialized, as writing the
-// request does: that leaves at least as many bytes in the QueryString buffer.
+// through Args are only counted when this request is written or was filled by
+// CopyTo. Other calls to QueryString only count by the size of its buffer.
 func (req *Request) releaseLargePostArgs() {
 	a := &req.postArgs
-	if len(a.buf) > 0 {
-		req.postArgsUsed += len(a.buf)
-		a.buf = a.buf[:0]
-	}
 	retained := cap(a.buf) + cap(a.args)*int(unsafe.Sizeof(argsKV{}))
 	if retained <= maxRetainedPostArgsBytes {
 		if req.postArgsUsed <= maxRetainedPostArgsBytes {
@@ -2550,6 +2546,7 @@ func (req *Request) Write(w *bufio.Writer) error {
 
 	if len(body) == 0 {
 		body = req.postArgs.QueryString()
+		req.postArgsUsed += len(body)
 	}
 	hasBody := len(body) != 0 || !req.Header.ignoreBody()
 	chunked := hasBody && len(req.Header.trailer) > 0 && req.Header.IsHTTP11()
