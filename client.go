@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3051,7 +3052,8 @@ type pipelineWork struct {
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 //
-// This method rejects live request body streams owned by Server.
+// This method rejects live request body streams owned by Server unless
+// the incoming request had Content-Length: 0.
 // Don't wrap such a stream in another reader like io.LimitReader.
 // The client can't detect the wrapped stream and may still be reading
 // it after a timeout when the server starts draining it.
@@ -3080,7 +3082,8 @@ func (c *PipelineClient) DoTimeout(req *Request, resp *Response, timeout time.Du
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 //
-// This method rejects live request body streams owned by Server.
+// This method rejects live request body streams owned by Server unless
+// the incoming request had Content-Length: 0.
 // Don't wrap such a stream in another reader like io.LimitReader.
 // The client can't detect the wrapped stream and may still be reading
 // it after a timeout when the server starts draining it.
@@ -3118,7 +3121,9 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 		return ErrTimeout
 	}
 	// The worker can outlive the handler that owns the incoming connection.
-	if rs, ok := req.bodyStream.(*requestStream); ok && rs.serverOwned {
+	rs, _ := req.bodyStream.(*requestStream)
+	serverStream := rs != nil && rs.serverOwned
+	if serverStream && rs.contentLength != 0 {
 		return errPipelineServerStream
 	}
 	if err := c.ensureTLSConfig(); err != nil {
@@ -3156,6 +3161,10 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 	// Make a copy of the request in order to avoid data races on timeouts
 	req.copyToSkipBody(&w.reqCopy)
 	switch {
+	case serverStream:
+		// Keep the empty stream with the server. Use the streaming write path
+		// so that PostArgs can't supply a body in its place.
+		w.reqCopy.bodyStream = http.NoBody
 	case req.bodyRaw != nil:
 		// SetBodyRaw requires the caller to keep these bytes immutable.
 		w.reqCopy.bodyRaw = req.bodyRaw
