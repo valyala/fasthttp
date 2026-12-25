@@ -542,6 +542,10 @@ func resolveTCPAddrs(addr string, dualStack bool, resolver Resolver, deadline ti
 	defer cancel()
 	ipaddrs, err := resolver.LookupIPAddr(ctx, host)
 	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			// The lookup used up the dial timeout. Keep its error, which names the DNS server.
+			return nil, wrapDialWithUpstream(fmt.Errorf("%w: %w", ErrDialTimeout, err), addr)
+		}
 		return nil, err
 	}
 
