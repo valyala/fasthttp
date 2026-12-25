@@ -13312,6 +13312,117 @@ func TestHostClient_TLSHandshakeReadTimeoutWithoutWriteTimeout(t *testing.T) {
 			t.Fatalf("expected ErrTimeout when WriteTimeout is exceeded, got %v", err)
 		}
 	})
+
+	startTLSServer := func(t *testing.T) (addr string, closeFn func()) {
+		t.Helper()
+		certData, keyData, certErr := GenerateTestCertificate("127.0.0.1")
+		if certErr != nil {
+			t.Fatalf("cannot generate test certificate: %v", certErr)
+		}
+		cert, certErr := tls.X509KeyPair(certData, keyData)
+		if certErr != nil {
+			t.Fatalf("cannot load test certificate: %v", certErr)
+		}
+		tlsLnRaw, listenErr := net.Listen("tcp4", "127.0.0.1:0")
+		if listenErr != nil {
+			t.Fatalf("cannot listen: %v", listenErr)
+		}
+		tlsLn := tls.NewListener(tlsLnRaw, &tls.Config{
+			Certificates: []tls.Certificate{cert},
+		})
+		srv := &Server{
+			Handler: func(ctx *RequestCtx) {
+				ctx.SetStatusCode(StatusOK)
+				ctx.SetBodyString("ok")
+			},
+		}
+		srvDone := make(chan struct{})
+		go func() {
+			defer close(srvDone)
+			_ = srv.Serve(tlsLn)
+		}()
+		return tlsLnRaw.Addr().String(), func() {
+			_ = tlsLn.Close()
+			<-srvDone
+		}
+	}
+
+	expiredReadDeadlineDial := func(addr string) (net.Conn, error) {
+		rawConn, dialErr := net.Dial("tcp4", addr)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		if err := rawConn.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+			_ = rawConn.Close()
+			return nil, err
+		}
+		return rawConn, nil
+	}
+
+	t.Run("Do_GetClientCertificate_ExpiredDialReadDeadline", func(t *testing.T) {
+		addr, closeServer := startTLSServer(t)
+		defer closeServer()
+
+		client := &HostClient{
+			Addr:                      addr,
+			IsTLS:                     true,
+			ReadTimeout:               time.Second,
+			WriteTimeout:              0,
+			MaxIdemponentCallAttempts: 1,
+			Dial:                      expiredReadDeadlineDial,
+			TLSConfig: &tls.Config{
+				InsecureSkipVerify: true,
+				GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+					return &tls.Certificate{}, nil
+				},
+			},
+		}
+
+		var req Request
+		var resp Response
+		req.SetRequestURI("https://" + addr + "/expired-dial-read-deadline")
+
+		if err := client.Do(&req, &resp); err != nil {
+			t.Fatalf("expected Do with expired dial read deadline to succeed, got %v", err)
+		}
+		if resp.StatusCode() != StatusOK {
+			t.Fatalf("unexpected status code: %d", resp.StatusCode())
+		}
+		if string(resp.Body()) != "ok" {
+			t.Fatalf("unexpected response body: %q", resp.Body())
+		}
+	})
+
+	t.Run("DoContext_Background_ExpiredDialReadDeadline", func(t *testing.T) {
+		addr, closeServer := startTLSServer(t)
+		defer closeServer()
+
+		client := &HostClient{
+			Addr:                      addr,
+			IsTLS:                     true,
+			ReadTimeout:               0,
+			WriteTimeout:              0,
+			MaxIdemponentCallAttempts: 1,
+			Dial:                      expiredReadDeadlineDial,
+			TLSConfig: &tls.Config{
+				InsecureSkipVerify: true,
+			},
+		}
+
+		var req Request
+		var resp Response
+		req.SetRequestURI("https://" + addr + "/expired-dial-read-deadline-ctx-bg")
+
+		if err := client.DoContext(context.Background(), &req, &resp); err != nil {
+			t.Fatalf("expected DoContext with expired dial read deadline to succeed, got %v", err)
+		}
+		if resp.StatusCode() != StatusOK {
+			t.Fatalf("unexpected status code: %d", resp.StatusCode())
+		}
+		if string(resp.Body()) != "ok" {
+			t.Fatalf("unexpected response body: %q", resp.Body())
+		}
+	})
 }
 
 type delayedReader struct {

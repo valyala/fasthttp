@@ -4495,8 +4495,8 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 		if hc.WriteTimeout == 0 {
 			handshakeDeadline = clientDeadline(deadline, hc.ReadTimeout)
 		}
-		if !deadline.IsZero() {
-			if err = conn.SetReadDeadline(deadline); err != nil {
+		if !handshakeDeadline.IsZero() || cc.readDeadlineSet {
+			if err = conn.SetReadDeadline(handshakeDeadline); err != nil {
 				if watcher != nil {
 					watcher.stop()
 				}
@@ -4508,7 +4508,7 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 				}
 				return true, err
 			}
-			cc.readDeadlineSet = true
+			cc.readDeadlineSet = !handshakeDeadline.IsZero()
 		}
 		if tlsConn, ok := conn.(interface{ HandshakeContext(context.Context) error }); ok {
 			handshakeCtx := req.ctx
