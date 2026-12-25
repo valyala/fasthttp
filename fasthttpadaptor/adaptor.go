@@ -69,16 +69,19 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 // The request's Context wraps the RequestCtx rather than being it: a type
 // assertion to *fasthttp.RequestCtx fails, while Value reads the user values
 // set on the RequestCtx. See RequestCtxKey for the lifetime of the RequestCtx
-// itself. Deadline, Done and Err are the RequestCtx's.
+// itself. Deadline, Done and Err are the RequestCtx's, except that Done of a
+// HEAD request is also closed once its response is sent or ServeHTTP returns.
 // After Hijack, the adapted handler keeps the request's current context values.
 // Ownership of values implementing io.Closer moves to ServeHTTP. They are
 // removed from the fasthttp request and closed when ServeHTTP returns.
 //
 // A handler can keep running after Flush or Hijack while the server is done
-// with the RequestCtx and reuses it: a flushed response without a body, or
-// one whose client went away, isn't read to its end. So after Flush the rest
-// of the request body is a copy. After Hijack the body mustn't be read, as
-// http.Hijacker says, and reading it fails with http.ErrBodyReadAfterClose.
+// with the RequestCtx and reuses it: a flushed response whose client went away
+// isn't read to its end. So after Flush the rest of the request body is a
+// copy. After a flushed response without a body, as to a HEAD request, the
+// server waits for ServeHTTP to return, like net/http. After Hijack the body
+// mustn't be read, as http.Hijacker says, and reading it fails with
+// http.ErrBodyReadAfterClose.
 //
 // After Flush, Value answers for the user values the RequestCtx had then:
 //
@@ -164,6 +167,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 				}
 
 				_ = w.Close()
+				w.requestContext.endHead()
 				if w.hijacked.Load() {
 					w.requestContext.closeDetached()
 				}
@@ -281,17 +285,16 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			// The pipe feeds fasthttp's chunked writer directly, so the
 			// server truncates the response and drops the connection when a
 			// handler exit closes the pipe with an error.
-			w.stream = &streamBody{pre: w.consumePreflush(), w: w, announced: announced, trailers: carry}
+			w.stream = &streamBody{pre: w.consumePreflush(), w: w, announced: announced, trailers: carry, bodiless: bodySkipped(ctx)}
 			ctx.Response.SetBodyStream(w.stream, -1)
 			// Pre-flush bytes carry the headers out. Without any, or with a
 			// body the server skips, flush them alone.
-			ctx.Response.ImmediateHeaderFlush = len(w.stream.pre) == 0 || bodySkipped(ctx)
+			ctx.Response.ImmediateHeaderFlush = len(w.stream.pre) == 0 || w.stream.bodiless
 
 			// The server has the response from here on, and can be done
 			// with it and with the RequestCtx before ServeHTTP returns: a
-			// response without a body isn't read to its end, nor is one
-			// whose client is gone. What the handler still reads of the
-			// request is made its own first.
+			// response whose client is gone isn't read to its end. What the
+			// handler still reads of the request is made its own first.
 			w.body.detach()
 			w.requestContext.snapshot(ctx, w.stream)
 
@@ -339,6 +342,10 @@ type streamBody struct {
 	trailered bool
 	failed    bool // the handler didn't return
 	closed    bool
+	// bodiless is set for a flushed response whose body the server skips. Its
+	// Close waits for the handler, once.
+	bodiless bool
+	wait     sync.Once
 }
 
 func (b *streamBody) Read(p []byte) (int, error) {
@@ -390,9 +397,21 @@ func (b *streamBody) fail(ctx *fasthttp.RequestCtx, rec any) {
 // Close fails further reads before the pre-flush buffer is recycled, since a
 // discarded body may still be read by a compression goroutine, and reports
 // a handler exit the server has not read.
+//
+// The server closes a response without a body as soon as it has sent the
+// header, and could go on to the next request while the handler is running.
+// A client could pile up handlers that way, past the server's limits on
+// connections. So Close waits for the handler, as net/http does.
 func (b *streamBody) Close() error {
 	if b.w.pr != nil {
 		_ = b.w.pr.Close()
+	}
+	if b.bodiless {
+		b.wait.Do(func() {
+			b.w.requestContext.endHead()
+			// The mode after the Flush's is how ServeHTTP ended.
+			<-b.w.modeCh
+		})
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -467,6 +486,57 @@ type handlerContext struct {
 	// the first of its values, for that not to allocate.
 	returned keptValues
 	buf      [4]contextValue
+
+	// For a HEAD request, head is the context of Done and Err. It is set by
+	// the first Done, for other handlers not to pay for it. headEnded is set
+	// once the response is sent or ServeHTTP has returned.
+	isHead    bool
+	headEnded bool
+	head      context.Context //nolint:containedctx // See above.
+	cancel    context.CancelFunc
+}
+
+// Done is the RequestCtx's. For a HEAD request it is also closed once the
+// response is sent or ServeHTTP has returned: a handler that streams until
+// the client is gone would otherwise never end, as it isn't told by its
+// writes if it doesn't check them.
+func (c *handlerContext) Done() <-chan struct{} {
+	if !c.isHead {
+		return c.Context.Done()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.head == nil {
+		c.head, c.cancel = context.WithCancel(c.Context)
+		if c.headEnded {
+			c.cancel()
+		}
+	}
+	return c.head.Done()
+}
+
+func (c *handlerContext) Err() error {
+	if c.isHead {
+		c.mu.RLock()
+		defer c.mu.RUnlock()
+		if c.headEnded {
+			return context.Canceled
+		}
+	}
+	return c.Context.Err()
+}
+
+// endHead ends the context of a HEAD request.
+func (c *handlerContext) endHead() {
+	if !c.isHead {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.headEnded = true
+	if c.cancel != nil {
+		c.cancel()
+	}
 }
 
 // keptValues is what the context of a handler keeps of the user values of a
@@ -846,6 +916,7 @@ type writer struct {
 
 	hijacked atomic.Bool
 
+	// modeCh has room for a Flush and the end of ServeHTTP.
 	modeCh chan int
 
 	streamReady chan struct{}
@@ -856,10 +927,10 @@ type writer struct {
 
 func acquireWriter(ctx *fasthttp.RequestCtx) *writer {
 	return &writer{
-		requestContext: handlerContext{Context: ctx},
+		requestContext: handlerContext{Context: ctx, isHead: ctx.IsHead()},
 		ctx:            ctx,
 		h:              make(http.Header),
-		modeCh:         make(chan int, 1),
+		modeCh:         make(chan int, 2),
 		streamReady:    make(chan struct{}),
 	}
 }

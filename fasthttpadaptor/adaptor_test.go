@@ -1859,6 +1859,84 @@ func TestHandlerFlushedHeadWithCompression(t *testing.T) {
 	wg.Wait()
 }
 
+// A response without a body is sent while the handler that flushed it is still
+// running. Pipelined requests must not pile such handlers up, and one that
+// streams until its context is done must end.
+func TestHandlerFlushedBodilessResponseWaits(t *testing.T) {
+	t.Parallel()
+
+	const requests = 20
+	for _, tc := range []struct {
+		method string
+		status int
+	}{
+		{http.MethodHead, http.StatusOK},
+		{http.MethodGet, http.StatusNoContent},
+	} {
+		for _, compress := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s compress=%t", tc.method, compress), func(t *testing.T) {
+				t.Parallel()
+
+				var running, served atomic.Int32
+				h := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if n := running.Add(1); n != 1 {
+						t.Errorf("%d handlers are running", n)
+					}
+					defer running.Add(-1)
+					w.WriteHeader(tc.status)
+					w.(http.Flusher).Flush() //nolint:forcetypeassert
+					if tc.method == http.MethodHead {
+						<-r.Context().Done()
+						if err := r.Context().Err(); err != context.Canceled {
+							t.Errorf("Err() = %v, want %v", err, context.Canceled)
+						}
+					} else {
+						if err := r.Context().Err(); err != nil {
+							t.Errorf("Err() = %v, want nil", err)
+						}
+						time.Sleep(time.Millisecond)
+					}
+					served.Add(1)
+				})
+				if compress {
+					h = fasthttp.CompressHandler(h)
+				}
+				s := &fasthttp.Server{Handler: h}
+				ln := fasthttputil.NewInmemoryListener()
+				go s.Serve(ln) //nolint:errcheck
+				defer ln.Close()
+
+				c, err := ln.Dial()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				if err := c.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				request := tc.method + " / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n"
+				if _, err := io.WriteString(c, strings.Repeat(request, requests)); err != nil {
+					t.Fatal(err)
+				}
+				br := bufio.NewReader(c)
+				for i := range requests {
+					resp, err := http.ReadResponse(br, &http.Request{Method: tc.method})
+					if err != nil {
+						t.Fatalf("response %d: %v", i, err)
+					}
+					_ = resp.Body.Close()
+					if resp.StatusCode != tc.status {
+						t.Fatalf("response %d: status = %d, want %d", i, resp.StatusCode, tc.status)
+					}
+				}
+				if got := served.Load(); got < requests-1 {
+					t.Errorf("%d handlers returned before the last response, want %d", got, requests-1)
+				}
+			})
+		}
+	}
+}
+
 // panic(http.ErrAbortHandler) gives up on the response without crashing.
 func TestHandlerAbortIsQuiet(t *testing.T) {
 	t.Parallel()
@@ -3499,6 +3577,24 @@ func BenchmarkHandlerBuffered(b *testing.B) {
 				handler(&ctx)
 			}
 		})
+	}
+}
+
+// Flush a response to a HEAD request, which has no body.
+func BenchmarkHandlerFlushHead(b *testing.B) {
+	handler := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = http.NewResponseController(w).Flush()
+	})
+	var ctx fasthttp.RequestCtx
+	ctx.Init(&fasthttp.Request{}, nil, nil)
+	ctx.Request.Header.SetMethod(fasthttp.MethodHead)
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx.Response.Reset()
+		handler(&ctx)
+		if err := ctx.Response.CloseBodyStream(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
