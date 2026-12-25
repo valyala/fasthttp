@@ -811,6 +811,9 @@ type RequestCtx struct {
 // EarlyHints does nothing for HTTP/1.0 requests, since a server must not send
 // a 1xx response to an HTTP/1.0 client (RFC 9110, section 15.2).
 //
+// EarlyHints returns ErrTimeout and sends nothing once the request has timed
+// out, since the server may be sending another response by then.
+//
 // See: https://developer.chrome.com/docs/web-platform/early-hints and
 // https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Link#syntax
 //
@@ -831,6 +834,13 @@ func (ctx *RequestCtx) EarlyHints() error {
 	// trailers: it isn't a hint to send ahead of the response.
 	links := ctx.Response.Header.headerLinks()
 	if len(links) > 0 {
+		// After a timeout the server goes on using the connection, but not
+		// before it has held deadlineMu.
+		ctx.deadlineMu.Lock()
+		defer ctx.deadlineMu.Unlock()
+		if ctx.timedOut.Load() {
+			return ErrTimeout
+		}
 		c := acquireWriter(ctx)
 		defer releaseWriter(ctx.s, c)
 		_, err := c.Write(strEarlyHints)

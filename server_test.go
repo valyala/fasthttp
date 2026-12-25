@@ -4253,6 +4253,68 @@ func TestServerEarlyHintsLinks(t *testing.T) {
 	}
 }
 
+// A handler that calls EarlyHints after its timeout must not write into the
+// response to the next request on the connection.
+func TestServerEarlyHintsAfterTimeout(t *testing.T) {
+	t.Parallel()
+
+	next, done := make(chan struct{}), make(chan error, 1)
+	slow := func(ctx *RequestCtx) {
+		<-next
+		ctx.Response.Header.Add(HeaderLink, "</a.css>; rel=preload")
+		done <- ctx.EarlyHints()
+	}
+	for name, h := range map[string]RequestHandler{
+		"TimeoutHandler": TimeoutHandler(slow, time.Millisecond, "timeout"),
+		"TimeoutError": func(ctx *RequestCtx) {
+			go slow(ctx)
+			ctx.TimeoutError("timeout")
+		},
+	} {
+		s := &Server{Handler: func(ctx *RequestCtx) {
+			if string(ctx.Path()) == "/slow" {
+				h(ctx)
+				return
+			}
+			// The slow handler goes on while this response is sent.
+			ctx.SetBodyStreamWriter(func(w *bufio.Writer) {
+				w.WriteString("one") //nolint:errcheck
+				w.Flush()
+				next <- struct{}{}
+				if err := <-done; err != ErrTimeout {
+					t.Errorf("%s: EarlyHints returned %v, want %v", name, err, ErrTimeout)
+				}
+				w.WriteString("two") //nolint:errcheck
+			})
+		}}
+		ln := fasthttputil.NewInmemoryListener()
+		go s.Serve(ln) //nolint:errcheck
+		c, err := ln.Dial()
+		if err != nil {
+			t.Fatal(err)
+		}
+		br := bufio.NewReader(c)
+		for _, want := range []string{"timeout", "onetwo"} {
+			path := "/"
+			if want == "timeout" {
+				path = "/slow"
+			}
+			if _, err := c.Write([]byte("GET " + path + " HTTP/1.1\r\nHost: a\r\n\r\n")); err != nil {
+				t.Fatal(err)
+			}
+			var resp Response
+			if err := resp.Read(br); err != nil {
+				t.Fatalf("%s: %s: %v", name, path, err)
+			}
+			if got := string(resp.Body()); got != want {
+				t.Fatalf("%s: %s: got body %q, want %q", name, path, got, want)
+			}
+		}
+		_ = c.Close()
+		_ = ln.Close()
+	}
+}
+
 func TestServerEarlyHintsHTTP10(t *testing.T) {
 	t.Parallel()
 
