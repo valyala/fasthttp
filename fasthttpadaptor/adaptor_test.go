@@ -2601,6 +2601,68 @@ func TestHandlerAnnouncedValueWithoutTrailerSection(t *testing.T) {
 	}
 }
 
+// An upstream of a ReverseProxy must not move headers of the gateway to the
+// trailers by announcing their names. As with net/http, they stay headers and
+// the trailers have the final values.
+func TestHandlerAnnouncedTrailerKeepsUpfrontHeader(t *testing.T) {
+	t.Parallel()
+
+	for _, flush := range []bool{false, true} {
+		h := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-Handler", "one")
+			w.Header().Set(fasthttp.HeaderTrailer, "X-Handler, X-Middleware, X-Late, Content-Type")
+			w.Header().Set(fasthttp.HeaderContentType, "text/html")
+			_, _ = w.Write([]byte("body"))
+			if flush {
+				w.(http.Flusher).Flush() //nolint:forcetypeassert
+			}
+			w.Header().Add("X-Handler", "two")
+			w.Header().Set("X-Middleware", "upstream")
+			w.Header().Set("X-Late", "late")
+		})
+		s := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.Header.Set("X-Middleware", "gateway")
+			h(ctx)
+		}}
+		ln := fasthttputil.NewInmemoryListener()
+		go s.Serve(ln) //nolint:errcheck
+
+		c, err := ln.Dial()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Write([]byte("GET / HTTP/1.1\r\nHost: a\r\n\r\n")); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name            string
+			header, trailer []string
+		}{
+			{"X-Handler", []string{"one"}, []string{"one", "two"}},
+			{"X-Middleware", []string{"gateway"}, []string{"upstream"}},
+			{"X-Late", nil, []string{"late"}},
+			{fasthttp.HeaderContentType, []string{"text/html"}, nil},
+		} {
+			if got := resp.Header[tc.name]; !slices.Equal(got, tc.header) {
+				t.Errorf("flush=%v: header %s = %q, want %q", flush, tc.name, got, tc.header)
+			}
+			if got := resp.Trailer[tc.name]; !slices.Equal(got, tc.trailer) {
+				t.Errorf("flush=%v: trailer %s = %q, want %q", flush, tc.name, got, tc.trailer)
+			}
+		}
+		_ = resp.Body.Close()
+		_ = c.Close()
+		_ = ln.Close()
+	}
+}
+
 func TestHandlerTrailersKeepDateAndRepeatedServer(t *testing.T) {
 	t.Parallel()
 
@@ -2698,7 +2760,7 @@ func TestStreamBodyTrailersAfterClose(t *testing.T) {
 		w.Header().Set(fasthttp.HeaderTrailer, "X-Sum")
 		w.Header().Set("X-Sum", "1")
 		w.pr, w.pw = io.Pipe()
-		b := &streamBody{w: w, announced: announceTrailers(&ctx, w.Header()[fasthttp.HeaderTrailer]), trailers: true}
+		b := &streamBody{w: w, announced: frameOf(w.Header()).announce(&ctx, true), trailers: true}
 
 		reading, read := make(chan struct{}), make(chan struct{})
 		go func() {

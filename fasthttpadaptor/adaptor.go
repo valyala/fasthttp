@@ -1166,35 +1166,47 @@ func carriesTrailers(ctx *fasthttp.RequestCtx, f framing) bool {
 }
 
 // announce registers the committed announcement on the response and returns
-// the announced names. Without a trailer section the names keep the values
-// committed with the header, as net/http's header block does, and lose the
-// rest.
+// the announced names. As in net/http's header block, the names keep the
+// values committed with the header, and those a middleware set, as headers.
+// With a trailer section, writeTrailers sends such a name's final values
+// there as well.
 func (f framing) announce(ctx *fasthttp.RequestCtx, carry bool) map[string]bool {
-	announced := announceTrailers(ctx, f.trailer)
+	h := &ctx.Response.Header
 	if !carry {
-		ctx.Response.Header.Del(fasthttp.HeaderTrailer)
-		for name := range announced {
-			for _, v := range f.values[name] {
-				ctx.Response.Header.Add(name, v)
-			}
-		}
-	}
-	return announced
-}
-
-// announceTrailers registers the handler's Trailer header values on the
-// response and returns the names fasthttp accepted; a forbidden name stays a
-// header, as it does in net/http.
-func announceTrailers(ctx *fasthttp.RequestCtx, lists []string) map[string]bool {
-	for _, list := range lists {
-		_ = ctx.Response.Header.AddTrailer(list)
+		h.Del(fasthttp.HeaderTrailer)
 	}
 	var names map[string]bool
-	for _, name := range ctx.Response.Header.PeekTrailerKeys() {
+	for _, name := range h.PeekTrailerKeys() {
 		if names == nil {
 			names = make(map[string]bool)
 		}
 		names[http.CanonicalHeaderKey(string(name))] = true
+	}
+	for _, list := range f.trailer {
+		for name := range strings.SplitSeq(list, ",") {
+			name = http.CanonicalHeaderKey(strings.TrimSpace(name))
+			if names[name] {
+				continue
+			}
+			// Announcing a name moves its header values to the trailers.
+			upfront := !carry || len(f.values[name]) > 0 || len(h.PeekAll(name)) > 0
+			if upfront {
+				// A forbidden name stays a header, as it does in net/http.
+				var scratch fasthttp.ResponseHeader
+				if scratch.AddTrailer(name) != nil {
+					continue
+				}
+			} else if h.AddTrailer(name) != nil {
+				continue
+			}
+			if names == nil {
+				names = make(map[string]bool)
+			}
+			names[name] = true
+			for _, v := range f.values[name] {
+				h.Add(name, v)
+			}
+		}
 	}
 	return names
 }
