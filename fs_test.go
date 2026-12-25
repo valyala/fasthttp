@@ -1350,22 +1350,26 @@ func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
 
 	for _, tc := range []struct {
 		name    string
+		h       RequestHandler
 		headers headers
 		want    int
 	}{
-		{"lowercase If-Match", headers{"if-match": `"other"`}, StatusPreconditionFailed},
-		{"lowercase If-Unmodified-Since", headers{"if-unmodified-since": older}, StatusPreconditionFailed},
-		{"mixed case ETag", headers{HeaderIfMatch: `"x"`}, StatusPartialContent},
-		{"multiple If-Match lines", headers{HeaderIfMatch: `"other"`, "IF-MATCH": `"x"`}, StatusPartialContent},
+		{"lowercase If-Match", h, headers{"if-match": `"other"`}, StatusPreconditionFailed},
+		{"lowercase If-Unmodified-Since", h, headers{"if-unmodified-since": older}, StatusPreconditionFailed},
+		{"lowercase If-Range", h, headers{HeaderRange: "bytes=2-4", "if-range": older}, StatusOK},
+		{"lowercase If-Modified-Since", h, headers{"if-modified-since": same}, StatusNotModified},
+		{"lowercase If-None-Match", hETag, headers{"if-none-match": etag}, StatusNotModified},
+		{"multiple If-None-Match lines", hETag, headers{HeaderIfNoneMatch: `"other"`, "IF-NONE-MATCH": etag}, StatusNotModified},
+		{"mixed case ETag", h, headers{"range": "bytes=2-4", HeaderIfMatch: `"x"`}, StatusPartialContent},
+		{"multiple If-Match lines", h, headers{HeaderRange: "bytes=2-4", HeaderIfMatch: `"other"`, "IF-MATCH": `"x"`}, StatusPartialContent},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := testFSETagRequest(t, func(ctx *RequestCtx) {
 				ctx.Response.Header.DisableNormalizing()
 				ctx.Response.Header.Set("Etag", `"x"`)
-				h(ctx)
+				tc.h(ctx)
 			}, func(req *Request) {
 				req.Header.DisableNormalizing()
-				req.Header.Set(HeaderRange, "bytes=2-4")
 				for k, v := range tc.headers {
 					req.Header.Add(k, v)
 				}

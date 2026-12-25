@@ -1490,7 +1490,7 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	if ctx.IsGet() || ctx.IsHead() {
 		// Range handling is only defined for GET, and HEAD gets the same
 		// headers as GET. See https://www.rfc-editor.org/rfc/rfc9110#section-14.2
-		byteRange = ctx.Request.Header.peek(strRange)
+		byteRange = fsHeader(&ctx.Request.Header, strRange)
 	}
 	if len(byteRange) == 0 && h.compress {
 		switch {
@@ -1624,7 +1624,8 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	}
 
 	var notModified bool
-	if ifNoneMatch := ctx.Request.Header.peekAll(strIfNoneMatch); h.generateETag && len(ifNoneMatch) > 0 {
+	ifNoneMatch, ifModifiedSince := fsConditions(&ctx.Request.Header, strIfNoneMatch, strIfModifiedSince)
+	if h.generateETag && len(ifNoneMatch) > 0 {
 		// If-Modified-Since is ignored when If-None-Match is present.
 		// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3
 		if fsETagMatch(ifNoneMatch, ff.etag, false) {
@@ -1638,10 +1639,11 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 			}
 			notModified = true
 		}
-	} else if (ctx.IsGet() || ctx.IsHead()) && fsModTimeKnown(ff.lastModified) {
+	} else if len(ifModifiedSince) > 0 && (ctx.IsGet() || ctx.IsHead()) && fsModTimeKnown(ff.lastModified) {
 		// If-Modified-Since only applies to GET and HEAD.
 		// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3
-		notModified = !ctx.IfModifiedSince(ff.lastModified)
+		t, err := ParseHTTPDate(ifModifiedSince)
+		notModified = err == nil && !ff.lastModified.Truncate(time.Second).After(t)
 	}
 	if notModified {
 		ctx.NotModified()
@@ -1685,7 +1687,7 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	contentLength := ff.contentLength
 	if h.acceptByteRange {
 		hdr.setNonSpecial(strAcceptRanges, strBytes)
-		if isSingleByteRange(byteRange) && fsIfRangeMatch(ctx.Request.Header.peek(strIfRange), ff.lastModified) {
+		if isSingleByteRange(byteRange) && fsIfRangeMatch(fsHeader(&ctx.Request.Header, strIfRange), ff.lastModified) {
 			startPos, endPos, err := ParseByteRange(byteRange, contentLength)
 			if err != nil {
 				_ = r.(io.Closer).Close() //nolint:forcetypeassert
@@ -1852,6 +1854,44 @@ func redirectToDir(ctx *RequestCtx, uriSchemeHost, uriPath, uriQuery []byte) {
 	bytebufferpool.Put(b)
 }
 
+// fsHeader returns the first matching request field in any spelling,
+// skipping received trailers as RequestHeader.Peek does.
+func fsHeader(h *RequestHeader, key []byte) []byte {
+	for _, fields := range [2][]argsKV{h.h, h.trailerH} {
+		for i := range fields {
+			kv := &fields[i]
+			if !kv.receivedTrailer && caseInsensitiveCompare(kv.key, key) {
+				return kv.value
+			}
+		}
+	}
+	return nil
+}
+
+// fsConditions collects all entity tag fields and the first corresponding
+// date field in one pass, regardless of header normalization.
+func fsConditions(h *RequestHeader, tagKey, dateKey []byte) ([][]byte, []byte) {
+	h.mulHeader = h.mulHeader[:0]
+	var date *argsKV
+	for _, fields := range [2][]argsKV{h.h, h.trailerH} {
+		for i := range fields {
+			kv := &fields[i]
+			if kv.receivedTrailer {
+				continue
+			}
+			if caseInsensitiveCompare(kv.key, tagKey) && (len(kv.value) > 0 || string(tagKey) != HeaderIfMatch) {
+				h.mulHeader = append(h.mulHeader, kv.value)
+			} else if date == nil && caseInsensitiveCompare(kv.key, dateKey) {
+				date = kv
+			}
+		}
+	}
+	if date != nil {
+		return h.mulHeader, date.value
+	}
+	return h.mulHeader, nil
+}
+
 // fsFileUnchanged reports whether ff meets the If-Match and If-Unmodified-Since
 // conditions of the request, which apply to every method. If-Match uses the
 // strong comparison with the ETag of the 200 response: the generated one, which
@@ -1859,36 +1899,19 @@ func redirectToDir(ctx *RequestCtx, uriSchemeHost, uriPath, uriQuery []byte) {
 // An empty If-Match is ignored, as in net/http.
 // See https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2
 func fsFileUnchanged(ctx *RequestCtx, ff *fsFile) bool {
-	// Check both conditions in one pass, regardless of header normalization.
-	// As in RequestHeader.PeekAll, skip received trailers.
-	h := &ctx.Request.Header
-	h.mulHeader = h.mulHeader[:0]
-	var ifUnmodifiedSince *argsKV
-	for _, fields := range [2][]argsKV{h.h, h.trailerH} {
-		for i := range fields {
-			kv := &fields[i]
-			if kv.receivedTrailer {
-				continue
-			}
-			if caseInsensitiveCompare(kv.key, strIfMatch) && len(kv.value) > 0 {
-				h.mulHeader = append(h.mulHeader, kv.value)
-			} else if ifUnmodifiedSince == nil && caseInsensitiveCompare(kv.key, strIfUnmodifiedSince) {
-				ifUnmodifiedSince = kv
-			}
-		}
-	}
-	if len(h.mulHeader) > 0 {
+	ifMatch, ifUnmodifiedSince := fsConditions(&ctx.Request.Header, strIfMatch, strIfUnmodifiedSince)
+	if len(ifMatch) > 0 {
 		// If-Unmodified-Since is ignored when If-Match is present.
 		etag := ff.etag
 		if len(etag) == 0 {
 			etag = fsResponseETag(&ctx.Response.Header)
 		}
-		return fsETagMatch(h.mulHeader, etag, true)
+		return fsETagMatch(ifMatch, etag, true)
 	}
-	if ifUnmodifiedSince == nil || len(ifUnmodifiedSince.value) == 0 || !fsModTimeKnown(ff.lastModified) {
+	if len(ifUnmodifiedSince) == 0 || !fsModTimeKnown(ff.lastModified) {
 		return true
 	}
-	t, err := ParseHTTPDate(ifUnmodifiedSince.value)
+	t, err := ParseHTTPDate(ifUnmodifiedSince)
 	return err != nil || !ff.lastModified.Truncate(time.Second).After(t)
 }
 
