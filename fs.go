@@ -2281,6 +2281,10 @@ const (
 func (h *fsHandler) compressAndOpenFSFile(filePath, fileEncoding string) (*fsFile, error) {
 	f, err := h.filesystem.Open(filePath)
 	if err != nil {
+		// An fs.FS refuses the empty path of its root directory, see openFSFile.
+		if filePath == "" && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrInvalid)) {
+			return nil, errDirIndexRequired
+		}
 		return nil, err
 	}
 

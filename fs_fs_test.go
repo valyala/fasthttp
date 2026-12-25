@@ -2248,3 +2248,63 @@ func TestFSFSIndexInDirectoryWithTrailingBackslash(t *testing.T) {
 		}
 	}
 }
+
+// TestFSFSRootDirectoryCompressed checks that clients which accept compression
+// get the root directory of an fs.FS, whose path is empty, like other clients.
+func TestFSFSRootDirectoryCompressed(t *testing.T) {
+	t.Parallel()
+
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		fsys       fs.FS
+		name       string
+		indexNames []string
+		want       []byte
+	}{
+		// os.DirFS refuses an empty path with fs.ErrInvalid, embed.FS with fs.ErrNotExist.
+		{name: "dir fs index", fsys: dirTestFilesystem, indexNames: []string{"README.md"}, want: readme},
+		{name: "embed fs index", fsys: fsTestFilesystem, indexNames: []string{"README.md"}, want: readme},
+		{name: "embed fs listing", fsys: fsTestFilesystem, want: []byte(`href="/README.md"`)},
+	}
+	for _, tt := range tests {
+		for _, encoding := range []string{"", "gzip", "br", "zstd"} {
+			t.Run(tt.name+"/"+encoding, func(t *testing.T) {
+				t.Parallel()
+
+				h := (&FS{
+					FS:                 tt.fsys,
+					IndexNames:         tt.indexNames,
+					GenerateIndexPages: true,
+					Compress:           true,
+					CompressBrotli:     true,
+					CompressZstd:       true,
+				}).NewRequestHandler()
+
+				var ctx RequestCtx
+				ctx.Init(&Request{}, nil, TestLogger{t: t})
+				ctx.Request.SetRequestURI("http://foobar.com/")
+				ctx.Request.Header.Set(HeaderAcceptEncoding, encoding)
+				h(&ctx)
+
+				resp := readResponseFromCtx(t, &ctx, false)
+				if resp.StatusCode() != StatusOK {
+					t.Fatalf("unexpected status code %d, want %d", resp.StatusCode(), StatusOK)
+				}
+				if got := string(resp.Header.ContentEncoding()); got != encoding {
+					t.Fatalf("unexpected Content-Encoding %q, want %q", got, encoding)
+				}
+				body, err := resp.BodyUncompressed()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Contains(body, tt.want) {
+					t.Fatalf("unexpected body %q, want it to contain %q", body, tt.want)
+				}
+			})
+		}
+	}
+}
