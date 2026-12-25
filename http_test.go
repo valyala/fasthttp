@@ -4749,6 +4749,31 @@ func TestRequestResetSetPostArgsBuffers(t *testing.T) {
 	}
 }
 
+func TestRequestResetMovingSetPostArgsBuffers(t *testing.T) {
+	t.Parallel()
+
+	const mb = 1 << 20
+	value := strings.Repeat("x", mb/8)
+	w := bufio.NewWriter(io.Discard)
+	var req Request
+	for i := range 64 {
+		req.Header.SetMethod(MethodPost)
+		req.SetRequestURI("http://example.com/")
+		// The value lands in another arg each time, growing the buffers of all.
+		for j := range i {
+			req.PostArgs().Set(strconv.Itoa(j), "")
+		}
+		req.PostArgs().Set("value", value)
+		if err := req.Write(w); err != nil {
+			t.Fatal(err)
+		}
+		req.Reset()
+	}
+	if retained := retainedArgsBytes(&req.postArgs); retained > 3*mb {
+		t.Fatalf("Reset kept %d bytes of post args buffers", retained)
+	}
+}
+
 func TestRequestCopyToCountsCopiedPostArgs(t *testing.T) {
 	t.Parallel()
 

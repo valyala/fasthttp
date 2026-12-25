@@ -58,7 +58,7 @@ type Request struct {
 	preParsedFormSize     int // Original body size when preReadMultipartForm parsed the form.
 
 	postArgs     Args
-	postArgsUsed int // Bytes parsed or copied into postArgs since its buffers were last checked.
+	postArgsUsed int // Bytes parsed, copied or serialized since the postArgs buffers were last checked.
 	userValues   userData
 
 	bodyRaw []byte
@@ -1289,11 +1289,9 @@ func (req *Request) copyToSkipBody(dst *Request) {
 	req.uri.CopyTo(&dst.uri)
 	dst.parsedURI = req.parsedURI
 
-	req.postArgs.CopyTo(&dst.postArgs)
-	for i := range req.postArgs.args {
-		kv := &req.postArgs.args[i]
-		dst.postArgsUsed += len(kv.key) + len(kv.value)
-	}
+	var size int
+	dst.postArgs.args, size = copyArgsSize(dst.postArgs.args, req.postArgs.args)
+	dst.postArgsUsed += size
 	dst.parsedPostArgs = req.parsedPostArgs
 	dst.isTLS = req.isTLS
 
@@ -1422,11 +1420,15 @@ const maxRetainedPostArgsBytes = 1 << 20
 // by the read buffer size.
 //
 // Unused args still own their buffers, so all of them have to be checked. That
-// is only done once enough was parsed or copied for them to be over the limit.
-// Values set through Args aren't counted, but QueryString, which writing the
-// request calls, leaves a buffer that is at least as large as all of them.
+// is only done once enough was used for them to be over the limit. Values set
+// through Args are only counted if the args were serialized, as writing the
+// request does: that leaves at least as many bytes in the QueryString buffer.
 func (req *Request) releaseLargePostArgs() {
 	a := &req.postArgs
+	if len(a.buf) > 0 {
+		req.postArgsUsed += len(a.buf)
+		a.buf = a.buf[:0]
+	}
 	retained := cap(a.buf) + cap(a.args)*int(unsafe.Sizeof(argsKV{}))
 	if retained <= maxRetainedPostArgsBytes {
 		if req.postArgsUsed <= maxRetainedPostArgsBytes {
