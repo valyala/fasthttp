@@ -565,3 +565,38 @@ func TestSetReceivedTrailerName(t *testing.T) {
 		}
 	}
 }
+
+// The names announced here are not limited to what 16 bits can count.
+func TestAnnounce65536Trailers(t *testing.T) {
+	t.Parallel()
+
+	var list strings.Builder
+	for i := range 1<<16 - 1 {
+		fmt.Fprintf(&list, "X-%d,", i)
+	}
+	for name, announce := range map[string]func(h trailerValueHeader) error{
+		"one more": func(h trailerValueHeader) error {
+			if err := h.SetTrailer(list.String()); err != nil {
+				return err
+			}
+			return h.AddTrailer("X-Last")
+		},
+		"at once": func(h trailerValueHeader) error {
+			return h.SetTrailer(list.String() + "X-Last")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var h ResponseHeader
+			if err := announce(&h); err != nil {
+				t.Fatal(err)
+			}
+			h.Set("X-0", "first")
+			h.Set("X-Last", "last")
+			if got := string(h.TrailerHeader()); got != "X-0: first\r\nX-Last: last\r\n\r\n" {
+				t.Fatalf("trailer section = %q, want both values", got)
+			}
+		})
+	}
+}

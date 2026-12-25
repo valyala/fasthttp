@@ -38,8 +38,14 @@ type header struct {
 	contentLength int
 
 	// terminatorSearched is how much of the buffered block a retry has
-	// already searched for the terminator without finding it.
-	terminatorSearched int
+	// already searched for the terminator without finding it. A value that
+	// wraps only makes the next search start earlier.
+	terminatorSearched uint32
+
+	// localTrailers counts the names at the front of trailer that were
+	// announced here, not by the peer: only those direct setters to the
+	// trailer section.
+	localTrailers uint32
 
 	disableNormalizing    bool
 	secureErrorLogMessage bool
@@ -50,11 +56,6 @@ type header struct {
 	// written is set while a streamed body is written: the header block is
 	// out, so announcing a name then no longer moves its values.
 	written bool
-
-	// localTrailers counts the names at the front of trailer that were
-	// announced here, not by the peer: only those direct setters to the
-	// trailer section.
-	localTrailers uint16
 }
 
 // emptyHeaderBlock reports whether the block after the start line is the
@@ -66,11 +67,11 @@ func emptyHeaderBlock(b []byte) bool {
 // blockTerminated reports whether b holds the CRLFCRLF ending the header
 // block, searching only what earlier retries have not seen.
 func (h *header) blockTerminated(b []byte) bool {
-	start := max(h.terminatorSearched-len(strCRLFCRLF)+1, 0)
+	start := max(int(h.terminatorSearched)-len(strCRLFCRLF)+1, 0)
 	if bytes.Contains(b[start:], strCRLFCRLF) {
 		return true
 	}
-	h.terminatorSearched = len(b)
+	h.terminatorSearched = uint32(len(b)) // #nosec G115
 	return false
 }
 
@@ -3610,8 +3611,8 @@ func (h *RequestHeader) tryRead(r *bufio.Reader, n int) error {
 			return headerError("request", err, errParse, b, h.secureErrorLogMessage)
 		}
 		block := b[m:]
-		if requestHeaderBlockEnd(block, h.terminatorSearched) == 0 {
-			h.terminatorSearched = len(block)
+		if requestHeaderBlockEnd(block, int(h.terminatorSearched)) == 0 {
+			h.terminatorSearched = uint32(len(block)) // #nosec G115
 			return headerError("request", err, ErrNeedMore, b, h.secureErrorLogMessage)
 		}
 	}
