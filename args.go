@@ -336,8 +336,9 @@ func (a *Args) GetUint(key string) (int, error) {
 
 // SetUint sets uint value for the given key.
 func (a *Args) SetUint(key string, value int) {
-	a.buf = AppendUint(a.buf[:0], value)
-	a.SetBytesV(key, a.buf)
+	// Request.Reset uses len(a.buf) to account for serialized post args.
+	var buf [maxSafeIntDigits + 1]byte
+	a.SetBytesV(key, AppendUint(buf[:0], value))
 }
 
 // SetUintBytes sets uint value for the given key.
