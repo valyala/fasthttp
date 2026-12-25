@@ -1527,7 +1527,7 @@ func (req *Request) MultipartFormWithLimit(maxBodySize int) (*multipart.Form, er
 			if req.body != nil {
 				req.body.Reset()
 			}
-			req.Header.del(strContentEncoding)
+			req.Header.delBytesCaseInsensitive(strContentEncoding)
 		}()
 	}
 
@@ -1537,7 +1537,7 @@ func (req *Request) MultipartFormWithLimit(maxBodySize int) (*multipart.Form, er
 	}
 
 	var err error
-	ce := req.Header.peek(strContentEncoding)
+	ce := req.Header.ContentEncoding()
 
 	if req.bodyStream != nil {
 		bodyStream := req.bodyStream
@@ -1697,7 +1697,7 @@ func (req *Request) preReadMultipartForm(r *bufio.Reader, contentLength int) (re
 
 	// The cheap conditions come first: asking SetBoundary about the empty
 	// boundary of a body that isn't multipart allocates an error each time.
-	if req.multipartFormBoundary == "" || len(req.Header.peek(strContentEncoding)) != 0 ||
+	if req.multipartFormBoundary == "" || len(req.Header.ContentEncoding()) != 0 ||
 		!multipartFormBoundaryWritable(req.multipartFormBoundary) {
 		return false, nil
 	}
@@ -2127,7 +2127,7 @@ func (req *Request) continueReadBodyStream(r *bufio.Reader, maxBodySize int, pre
 		// Keep a small form with a boundary that mime/multipart can't write
 		// again in memory. Larger forms stay on the stream.
 		if contentLength <= defaultMaxInMemoryFileSize && req.multipartFormBoundary != "" &&
-			len(req.Header.peek(strContentEncoding)) == 0 {
+			len(req.Header.ContentEncoding()) == 0 {
 			return req.ReadBody(r, contentLength, maxBodySize)
 		}
 	}
