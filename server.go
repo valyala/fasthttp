@@ -543,6 +543,10 @@ type Server struct {
 // TimeoutErrorWithResponse before the timeout, the client gets that response
 // instead of msg, even if h then doesn't return in time.
 //
+// Once a net/http handler adapted by fasthttpadaptor hijacks the connection,
+// the timeout no longer applies. The wrapper waits for h to return, including
+// any middleware that runs after the adapted handler returns.
+//
 // The returned handler may return StatusTooManyRequests error with the given
 // msg to the client if there are more than Server.Concurrency concurrent
 // handlers h are running at the moment.
@@ -558,6 +562,10 @@ func TimeoutHandler(h RequestHandler, timeout time.Duration, msg string) Request
 // first one that did. If h calls TimeoutError, TimeoutErrorWithCode or
 // TimeoutErrorWithResponse before the timeout, the client gets that response
 // instead of msg, even if h then doesn't return in time.
+//
+// Once a net/http handler adapted by fasthttpadaptor hijacks the connection,
+// the timeout no longer applies. The wrapper waits for h to return, including
+// any middleware that runs after the adapted handler returns.
 //
 // The returned handler may return StatusTooManyRequests error with the given
 // msg to the client if there are more than Server.Concurrency concurrent
