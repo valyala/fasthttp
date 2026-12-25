@@ -351,14 +351,15 @@ func TestHijackRequestContextLifetime(t *testing.T) {
 					Handler: func(ctx *fasthttp.RequestCtx) {
 						servedCtx = ctx
 						ctx.SetUserValue("key", value)
+						if path == "deadline-error" {
+							// Clearing the deadlines will fail.
+							_ = ctx.Conn().Close()
+						}
 						handler(ctx)
 						switch path {
 						case "connection-close":
 							ctx.HijackSetNoResponse(false)
 							ctx.Response.SetConnectionClose()
-						case "deadline-error":
-							// Clearing the deadline during handoff will fail.
-							_ = ctx.Conn().Close()
 						case "canceled":
 							ctx.Hijack(nil)
 						}
@@ -451,6 +452,256 @@ func TestHandlerPanicAfterHijack(t *testing.T) {
 					t.Errorf("server log = %q, want %q", got, tc.wantLog)
 				}
 			})
+		})
+	}
+}
+
+// slowClearConn takes a minute to return from clearing the deadlines once the
+// handler has set its own, to delay the server if it still clears them.
+type slowClearConn struct {
+	net.Conn
+
+	deadlineSet chan struct{}
+}
+
+func (c *slowClearConn) SetDeadline(t time.Time) error {
+	err := c.Conn.SetDeadline(t)
+	select {
+	case <-c.deadlineSet:
+		time.Sleep(time.Minute)
+	default:
+	}
+	return err
+}
+
+func TestHijackDeadlines(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		set         func(net.Conn, time.Time) error
+		read, write error
+	}{
+		// The server's own timeouts don't apply to the hijacked connection.
+		{name: "none", set: func(net.Conn, time.Time) error { return nil }},
+		{name: "both", set: net.Conn.SetDeadline, read: os.ErrDeadlineExceeded, write: os.ErrDeadlineExceeded},
+		{name: "read", set: net.Conn.SetReadDeadline, read: os.ErrDeadlineExceeded},
+		{name: "write", set: net.Conn.SetWriteDeadline, write: os.ErrDeadlineExceeded},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := net.Pipe()
+				deadlineSet := make(chan struct{})
+				adapted := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					// Outlast the server's ReadTimeout.
+					time.Sleep(15 * time.Second)
+					c, _, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Error(err)
+						close(deadlineSet)
+						return
+					}
+					defer c.Close()
+					if err := tt.set(c, time.Now().Add(5*time.Second)); err != nil {
+						t.Error(err)
+					}
+					close(deadlineSet)
+					b := make([]byte, 1)
+					if _, err := c.Read(b); !errors.Is(err, tt.read) {
+						t.Errorf("Read error = %v, want %v", err, tt.read)
+					}
+					if _, err := c.Write(b); !errors.Is(err, tt.write) {
+						t.Errorf("Write error = %v, want %v", err, tt.write)
+					}
+				})
+				s := &fasthttp.Server{
+					ReadTimeout:  10 * time.Second,
+					WriteTimeout: 10 * time.Second,
+					Handler: func(ctx *fasthttp.RequestCtx) {
+						adapted(ctx)
+						// The server takes over after the handler set its deadline.
+						<-deadlineSet
+					},
+				}
+				var wg sync.WaitGroup
+				defer wg.Wait()
+				wg.Go(func() { _ = s.ServeConn(&slowClearConn{Conn: server, deadlineSet: deadlineSet}) })
+				if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				// Send a byte once every deadline has passed, and read only then.
+				time.Sleep(30 * time.Second)
+				go client.Write([]byte("a")) //nolint:errcheck
+				_, _ = io.Copy(io.Discard, client)
+				_ = client.Close()
+			})
+		})
+	}
+}
+
+// limitedWriteDeadlineConn fails SetWriteDeadline after the first n calls.
+type limitedWriteDeadlineConn struct {
+	net.Conn
+
+	n int
+}
+
+func (c *limitedWriteDeadlineConn) SetWriteDeadline(t time.Time) error {
+	if c.n == 0 {
+		return errors.ErrUnsupported
+	}
+	c.n--
+	return c.Conn.SetWriteDeadline(t)
+}
+
+// Hijack sends the response held back for a pipelined request before the
+// handler gets the connection, and does so under the request's write timeout.
+func TestHijackFlushesPipelinedResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		timeout               time.Duration
+		headerTimeout         time.Duration // WriteTimeout from HeaderReceived
+		deadlines             int           // SetWriteDeadline calls that succeed
+		wantHijack, wantServe error
+	}{
+		{"success", time.Second, 0, 2, nil, nil},
+		{"timeout", time.Second, 0, 2, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded},
+		{"HeaderReceived timeout", time.Hour, time.Second, 2, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded},
+		// Without a timeout there is no deadline to set.
+		{"no timeout", 0, 0, 0, nil, nil},
+		{"deadline error", time.Second, 0, 1, errors.ErrUnsupported, errors.ErrUnsupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				hijack := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					c, _, err := http.NewResponseController(w).Hijack()
+					if !errors.Is(err, tc.wantHijack) {
+						t.Errorf("Hijack error = %v, want %v", err, tc.wantHijack)
+					}
+					if err != nil {
+						return
+					}
+					if tc.wantHijack == nil {
+						_, _ = io.WriteString(c, "hijacked")
+					}
+					_ = c.Close()
+				})
+				s := &fasthttp.Server{
+					WriteTimeout:  tc.timeout,
+					NoDefaultDate: true,
+					Logger:        &logRecorder{},
+					Handler: func(ctx *fasthttp.RequestCtx) {
+						if string(ctx.Path()) == "/hijack" {
+							hijack(ctx)
+							return
+						}
+						ctx.SetBodyString("first")
+					},
+				}
+				if tc.headerTimeout > 0 {
+					s.HeaderReceived = func(*fasthttp.RequestHeader) fasthttp.RequestConfig {
+						return fasthttp.RequestConfig{WriteTimeout: tc.headerTimeout}
+					}
+				}
+				client, server := net.Pipe()
+				served := make(chan error, 1)
+				go func() { served <- s.ServeConn(&limitedWriteDeadlineConn{server, tc.deadlines}) }()
+				if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"+
+					"GET /hijack HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				if !errors.Is(tc.wantHijack, os.ErrDeadlineExceeded) {
+					got, err := io.ReadAll(client)
+					if err != nil {
+						t.Error(err)
+					}
+					if tc.wantHijack == nil && !strings.HasSuffix(string(got), "\r\n\r\nfirsthijacked") {
+						t.Errorf("client read %q, want the first response, then the handler's bytes", got)
+					}
+				} else {
+					time.Sleep(10 * time.Second)
+				}
+				// Unblocks a server that has no write deadline.
+				_ = client.Close()
+				if err := <-served; !errors.Is(err, tc.wantServe) {
+					t.Errorf("ServeConn returned %v, want %v", err, tc.wantServe)
+				}
+			})
+		})
+	}
+}
+
+// A timeout handler that expires while Hijack sends the response held back for
+// a pipelined request doesn't answer as well, and Hijack fails once one has
+// answered: the connection has one owner.
+func TestHijackTimeout(t *testing.T) {
+	const timeout = 50 * time.Millisecond
+	for _, tc := range []struct {
+		name       string
+		late       bool // Hijack only after the timeout
+		wantHijack error
+		want       string
+	}{
+		{"during the flush", false, nil, "firsthijacked"},
+		{"before Hijack", true, http.ErrHandlerTimeout, "last"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hijackErr := make(chan error, 1)
+			timedOut := make(chan struct{})
+			hijack := fasthttp.TimeoutHandler(NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.late {
+					<-timedOut
+				}
+				c, _, err := http.NewResponseController(w).Hijack()
+				hijackErr <- err
+				if err == nil {
+					_, _ = io.WriteString(c, "hijacked")
+					_ = c.Close()
+				}
+			}), timeout, "timeout")
+			s := &fasthttp.Server{
+				Handler: func(ctx *fasthttp.RequestCtx) {
+					switch string(ctx.Path()) {
+					case "/hijack":
+						hijack(ctx)
+						close(timedOut)
+					case "/last":
+						ctx.SetConnectionClose()
+						ctx.SetBodyString("last")
+					default:
+						ctx.SetBodyString("first")
+					}
+				},
+			}
+			client, server := net.Pipe()
+			defer client.Close()
+			go s.ServeConn(server) //nolint:errcheck
+			if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"+
+				"GET /hijack HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			// The client doesn't read until the timeout has passed.
+			time.Sleep(3 * timeout)
+			if tc.late {
+				// The connection is still the server's.
+				if err := <-hijackErr; !errors.Is(err, tc.wantHijack) {
+					t.Errorf("Hijack error = %v, want %v", err, tc.wantHijack)
+				}
+				go io.WriteString(client, "GET /last HTTP/1.1\r\nHost: a\r\n\r\n") //nolint:errcheck
+			}
+			got, err := io.ReadAll(client)
+			if err != nil {
+				t.Error(err)
+			}
+			if !strings.HasSuffix(string(got), "\r\n\r\n"+tc.want) || strings.Contains(string(got), " 408 ") != tc.late {
+				t.Errorf("client read %q", got)
+			}
+			if !tc.late {
+				if err := <-hijackErr; !errors.Is(err, tc.wantHijack) {
+					t.Errorf("Hijack error = %v, want %v", err, tc.wantHijack)
+				}
+			}
 		})
 	}
 }

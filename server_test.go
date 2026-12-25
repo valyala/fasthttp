@@ -6082,6 +6082,40 @@ func TestRequestCtxHijackNoResponse(t *testing.T) {
 	}
 }
 
+func TestRequestCtxHijackClearsDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		defer client.Close()
+		hijacked := make(chan error, 1)
+		s := &Server{
+			ReadTimeout:  10 * time.Second,
+			WriteTimeout: 10 * time.Second,
+			Handler: func(ctx *RequestCtx) {
+				_ = ctx.SetReadDeadline(time.Now().Add(time.Second))
+				ctx.HijackSetNoResponse(true)
+				ctx.Hijack(func(c net.Conn) {
+					_, err := io.CopyN(c, c, 1)
+					hijacked <- err
+				})
+			},
+		}
+		go s.ServeConn(server) //nolint:errcheck
+		if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		if _, err := client.Write([]byte("a")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(client, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-hijacked; err != nil {
+			t.Errorf("echo error = %v, want nil", err)
+		}
+	})
+}
+
 func TestRequestCtxNoHijackNoResponse(t *testing.T) {
 	t.Parallel()
 

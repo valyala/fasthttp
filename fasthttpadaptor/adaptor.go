@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/internal/hijack"
 )
 
 // NewFastHTTPHandlerFunc wraps net/http handler func to fasthttp
@@ -1000,6 +1001,17 @@ func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	w.ctx.Hijack(func(net.Conn) {
 		conn.wg.Wait()
 	})
+
+	// As in net/http, the deadlines are the handler's from here on. The server
+	// must not clear them later, when the handler may have set its own.
+	if err := hijack.TakeDeadlines(w.ctx); err != nil {
+		if err == hijack.ErrTimedOut {
+			// The connection is still the server's.
+			return nil, nil, http.ErrHandlerTimeout
+		}
+		_ = conn.Close()
+		return nil, nil, err
+	}
 
 	bufW := bufio.NewWriter(conn)
 

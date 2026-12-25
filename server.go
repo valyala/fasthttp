@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/valyala/fasthttp/internal/hijack"
 )
 
 var errNoCertOrKeyProvided = errors.New("cert or key has not provided")
@@ -541,6 +543,10 @@ type Server struct {
 // TimeoutErrorWithResponse before the timeout, the client gets that response
 // instead of msg, even if h then doesn't return in time.
 //
+// Once a net/http handler adapted by fasthttpadaptor hijacks the connection,
+// the timeout no longer applies. The wrapper waits for h to return, including
+// any middleware that runs after the adapted handler returns.
+//
 // The returned handler may return StatusTooManyRequests error with the given
 // msg to the client if there are more than Server.Concurrency concurrent
 // handlers h are running at the moment.
@@ -556,6 +562,10 @@ func TimeoutHandler(h RequestHandler, timeout time.Duration, msg string) Request
 // first one that did. If h calls TimeoutError, TimeoutErrorWithCode or
 // TimeoutErrorWithResponse before the timeout, the client gets that response
 // instead of msg, even if h then doesn't return in time.
+//
+// Once a net/http handler adapted by fasthttpadaptor hijacks the connection,
+// the timeout no longer applies. The wrapper waits for h to return, including
+// any middleware that runs after the adapted handler returns.
 //
 // The returned handler may return StatusTooManyRequests error with the given
 // msg to the client if there are more than Server.Concurrency concurrent
@@ -602,12 +612,23 @@ func TimeoutWithCodeHandler(h RequestHandler, timeout time.Duration, msg string,
 		select {
 		case <-ch:
 		case <-timer.C:
-			// The server releases the context once h returns.
-			resp := &Response{}
-			ctx.timeoutMessage(resp, msg, statusCode)
-			// A nested handler may time out as well. The first response wins.
-			ctx.timeoutResponse.CompareAndSwap(nil, resp)
-			ctx.timedOut.Store(true)
+			// Either the handler gets the connection from fasthttpadaptor's
+			// Hijack or the server sends the timeout response, not both. This
+			// waits for a Hijack that is sending held back responses.
+			ctx.deadlineMu.Lock()
+			hijacked := ctx.hijackOwnsConn.Load()
+			if !hijacked {
+				// The server releases the context once h returns.
+				resp := &Response{}
+				ctx.timeoutMessage(resp, msg, statusCode)
+				// A nested handler may time out as well. The first response wins.
+				ctx.timeoutResponse.CompareAndSwap(nil, resp)
+				ctx.timedOut.Store(true)
+			}
+			ctx.deadlineMu.Unlock()
+			if hijacked {
+				<-ch
+			}
 		}
 		stopTimer(timer)
 	}
@@ -758,11 +779,21 @@ type RequestCtx struct {
 	connID                  uint64
 	connRequestNum          uint64
 	hijackNoResponse        bool
+	hijackTookDeadlines     bool        // reset by Hijack
+	hijackOwnsConn          atomic.Bool // set by takeDeadlines, reset by Hijack
 	deadlineMu              sync.Mutex
 	timedOut                atomic.Bool
 	handlerDeadlineSet      atomic.Bool
 	handlerReadDeadlineSet  bool
 	handlerWriteDeadlineSet atomic.Bool
+
+	// For takeDeadlines: the server's writer if it held back responses to
+	// earlier pipelined requests, and the write timeouts of this request and
+	// of those before it. Only set for a request read while it did, for others
+	// not to pay for it.
+	bw                   *bufio.Writer
+	writeTimeout         time.Duration
+	previousWriteTimeout time.Duration
 
 	// Set by NewVHostPathRewriter when it ends the path with a slash that the
 	// client didn't send, so that FS redirects instead of serving the index.
@@ -888,6 +919,53 @@ type HijackHandler func(c net.Conn)
 //   - HTTP/2.0 ( https://en.wikipedia.org/wiki/HTTP/2 )
 func (ctx *RequestCtx) Hijack(handler HijackHandler) {
 	ctx.hijackHandler = handler
+	ctx.hijackTookDeadlines = false
+	if ctx.hijackOwnsConn.Load() {
+		ctx.hijackOwnsConn.Store(false)
+	}
+}
+
+func init() { //nolint:gochecknoinits // fasthttpadaptor needs the hook
+	hijack.TakeDeadlines = func(ctx any) error {
+		return ctx.(*RequestCtx).takeDeadlines() //nolint:forcetypeassert
+	}
+}
+
+// takeDeadlines implements hijack.TakeDeadlines.
+func (ctx *RequestCtx) takeDeadlines() error {
+	ctx.deadlineMu.Lock()
+	defer ctx.deadlineMu.Unlock()
+	if ctx.c == nil {
+		return nil
+	}
+	// After a timeout the server goes on using the connection, but not before
+	// it has held deadlineMu.
+	if ctx.timedOut.Load() {
+		return hijack.ErrTimedOut
+	}
+	// Send the responses held back for this pipelined request while the server
+	// still has the write deadline. After an error the server's own flush fails
+	// as well, and it closes the connection.
+	if ctx.bw != nil && ctx.bw.Buffered() > 0 {
+		if !ctx.handlerWriteDeadlineSet.Load() {
+			if err := startWriteTimeout(ctx.c, ctx.writeTimeout, ctx.previousWriteTimeout); err != nil {
+				return err
+			}
+		}
+		if err := ctx.bw.Flush(); err != nil {
+			// The adaptor closes the connection on failure. Let the server
+			// see the flush error instead of setting another deadline on it.
+			ctx.hijackTookDeadlines = true
+			return err
+		}
+		// TimeoutError doesn't wait for the flush, as a timeout handler does.
+		if ctx.timedOut.Load() {
+			return hijack.ErrTimedOut
+		}
+	}
+	ctx.hijackOwnsConn.Store(true)
+	ctx.hijackTookDeadlines = ctx.c.SetDeadline(zeroTime) == nil
+	return nil
 }
 
 // HijackSetNoResponse changes the behavior of hijacking a request.
@@ -1142,6 +1220,12 @@ func (ctx *RequestCtx) resetConn() {
 
 	ctx.hijackHandler = nil
 	ctx.hijackNoResponse = false
+	if ctx.hijackOwnsConn.Load() {
+		ctx.hijackOwnsConn.Store(false)
+	}
+	if ctx.bw != nil {
+		ctx.bw = nil
+	}
 }
 
 type firstByteReader struct {
@@ -2954,6 +3038,9 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 						}
 
 						err = ctx.Request.Header.Read(br)
+					} else {
+						ctx.bw = bw
+						ctx.writeTimeout, ctx.previousWriteTimeout = writeTimeout, previousWriteTimeout
 					}
 				} else {
 					err = ctx.Request.Header.Read(br)
@@ -3006,6 +3093,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 					} else {
 						writeTimeout = s.WriteTimeout
 					}
+					ctx.writeTimeout = writeTimeout
 				}
 
 				if err == nil {
@@ -3227,7 +3315,9 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		hijackNoResponse := ctx.hijackNoResponse && hijackHandler != nil
 		ctx.hijackNoResponse = false
 
-		if writeTimeout > 0 || previousWriteTimeout > 0 {
+		// A handler that took the deadlines may already use the connection.
+		if (writeTimeout > 0 || previousWriteTimeout > 0) &&
+			(hijackHandler == nil || !ctx.hijackTookDeadlines) {
 			ctx.deadlineMu.Lock()
 			switch {
 			case ctx.handlerWriteDeadlineSet.Load():
@@ -3354,11 +3444,13 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 					break
 				}
 				releaseWriter(s, bw)
-				bw = nil
+				bw, ctx.bw = nil, nil
 			}
-			err = c.SetDeadline(zeroTime)
-			if err != nil {
-				break
+			if !ctx.hijackTookDeadlines {
+				err = c.SetDeadline(zeroTime)
+				if err != nil {
+					break
+				}
 			}
 			var hjr io.Reader = c
 			if br != nil {
