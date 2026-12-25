@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -444,17 +445,17 @@ func (h *ResponseHeader) SetContentEncodingBytes(contentEncoding []byte) {
 	h.contentEncoding = initHeaderValueBytes(h.contentEncoding, contentEncoding)
 }
 
-// addVaryBytes adds value to the Vary header if it is not already present.
-// Set would replace every existing Vary line, so the first line in the
-// section Vary is written to (the trailer section once Vary is announced as
-// a trailer) is extended in place and any additional lines are kept.
+// addVaryBytes adds value to the Vary header if it is not already present in
+// the section Vary is written to: the trailer section once Vary is announced
+// as a trailer here. Set would replace every existing Vary line, so the first
+// line in that section is extended in place and any additional lines are kept.
 func (h *ResponseHeader) addVaryBytes(value []byte) {
-	if hasVaryValue(h.h, value) || hasVaryValue(h.trailerH, value) {
-		return
-	}
 	section := h.h
 	if h.isLocalTrailerKey(strVary) {
 		section = h.trailerH
+	}
+	if hasVaryValue(section, value) {
+		return
 	}
 	for i := range section {
 		kv := &section[i]
@@ -1203,11 +1204,13 @@ func (h *header) addTrailersIndexed(trailer []byte, migrate bool, d dedicated, s
 	// the trailer section, as what PeekTrailer returned is once its name is
 	// dropped, and they take the room of those.
 	for _, name := range h.trailer[start:h.localTrailers] {
+		received := len(h.trailerH)
 		// The dedicated value is written before the header store's.
 		if d.value != nil && bytes.Equal(name, d.key) {
 			h.migrateTrailer(d)
 		}
 		h.h, h.trailerH = moveArgs(h.h, h.trailerH, name)
+		moveTailBefore(h.trailerH, received, name)
 	}
 
 	return err
@@ -1309,6 +1312,22 @@ func moveArgs(src, dst []argsKV, key []byte) ([]argsKV, []argsKV) {
 		}
 	}
 	return delAllArgs(src, b2s(key)), dst
+}
+
+// moveTailBefore moves args[n:] in front of the first value under key in
+// args[:n], if there is one, keeping the order of all others.
+func moveTailBefore(args []argsKV, n int, key []byte) {
+	if n == len(args) {
+		return
+	}
+	for i := range args[:n] {
+		if bytes.Equal(args[i].key, key) {
+			slices.Reverse(args[i:n])
+			slices.Reverse(args[n:])
+			slices.Reverse(args[i:])
+			return
+		}
+	}
 }
 
 func isValidTrailerKey(key []byte) bool {
