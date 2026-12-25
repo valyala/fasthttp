@@ -69,8 +69,9 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 // The request's Context wraps the RequestCtx rather than being it: a type
 // assertion to *fasthttp.RequestCtx fails, while Value reads the user values
 // set on the RequestCtx. See RequestCtxKey for the lifetime of the RequestCtx
-// itself. Deadline, Done and Err are the RequestCtx's, except that Done of a
-// HEAD request is also closed once its response is sent or ServeHTTP returns.
+// itself. The context is canceled when the server shuts down or ServeHTTP
+// returns. For a flushed response without a body (such as HEAD, 204 or 304),
+// it is also canceled when the server closes the response stream.
 // After Hijack, the adapted handler keeps the request's current context values.
 // Ownership of values implementing io.Closer moves to ServeHTTP. They are
 // removed from the fasthttp request and closed when ServeHTTP returns.
@@ -119,10 +120,11 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		w := acquireWriter(ctx)
 		w.body.data = body
 		r.Body = &w.body
+		req := r.WithContext(&w.requestContext)
 		// Serve the net/http handler concurrently so we can react to Flush/Hijack.
 		go func() {
-			req := r.WithContext(&w.requestContext)
 			defer func() {
+				w.requestContext.cancel()
 				// The server may reuse the RequestCtx once it is told that
 				// ServeHTTP returned, but the handler can have left something
 				// running that uses the request.
@@ -155,19 +157,18 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 					}
 
 					select {
-					case w.modeCh <- mode:
+					case w.requestContext.modeCh <- mode:
 					default:
 					}
 				} else {
 					// Signal completion if no other mode was selected yet.
 					select {
-					case w.modeCh <- modeDone:
+					case w.requestContext.modeCh <- modeDone:
 					default:
 					}
 				}
 
 				_ = w.Close()
-				w.requestContext.endHead()
 				if w.hijacked.Load() {
 					w.requestContext.closeDetached()
 				}
@@ -177,7 +178,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		}()
 
 		// Decide mode by first event.
-		switch <-w.modeCh {
+		switch w.requestContext.nextMode() {
 		case modeDone:
 			// Buffered, no Flush() nor Hijack().
 			ctx.SetStatusCode(w.status())
@@ -299,7 +300,8 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			w.requestContext.snapshot(ctx, w.stream)
 
 			// Signal the writer that streaming is ready so Flush() can return.
-			close(w.streamReady)
+			w.streaming.Store(true)
+			w.streamReady.Done()
 
 		case modeHijacked:
 			releaseWriter(w)
@@ -408,9 +410,9 @@ func (b *streamBody) Close() error {
 	}
 	if b.bodiless {
 		b.wait.Do(func() {
-			b.w.requestContext.endHead()
+			b.w.requestContext.cancel()
 			// The mode after the Flush's is how ServeHTTP ended.
-			<-b.w.modeCh
+			b.w.requestContext.nextMode()
 		})
 	}
 	b.mu.Lock()
@@ -451,6 +453,7 @@ func acquireBuffer() *buffer {
 
 const (
 	modeDone = iota + 1
+	modeWatchShutdown
 	modeFlushed
 	modeHijacked
 	modePanicked
@@ -475,7 +478,7 @@ func (k *contextKey) String() string { return "fasthttpadaptor context value " +
 
 // Keep contexts derived before Hijack pointing at the same set of values.
 type handlerContext struct {
-	context.Context //nolint:containedctx // Delegate deadlines and cancellation while overriding Value.
+	context.Context //nolint:containedctx // Delegate Deadline and Value to the RequestCtx.
 
 	mu sync.RWMutex
 	// detached has the user values after Hijack.
@@ -487,55 +490,85 @@ type handlerContext struct {
 	returned keptValues
 	buf      [4]contextValue
 
-	// For a HEAD request, head is the context of Done and Err. It is set by
-	// the first Done, for other handlers not to pay for it. headEnded is set
-	// once the response is sent or ServeHTTP has returned.
-	isHead    bool
-	headEnded bool
-	head      context.Context //nolint:containedctx // See above.
-	cancel    context.CancelFunc
+	// Room for the first Done, a Flush or Hijack and the end of ServeHTTP.
+	modeCh   chan int
+	shutdown <-chan struct{}
+	done     chan struct{}
+	canceled bool
 }
 
-// Done is the RequestCtx's. For a HEAD request it is also closed once the
-// response is sent or ServeHTTP has returned: a handler that streams until
-// the client is gone would otherwise never end, as it isn't told by its
-// writes if it doesn't check them.
-func (c *handlerContext) Done() <-chan struct{} {
-	if !c.isHead {
-		return c.Context.Done()
+// Only select on the shared shutdown channel when a handler needs it.
+// Done can race with Flush, so Close also skips the notification.
+func (c *handlerContext) nextMode() int {
+	mode := <-c.modeCh
+	if mode != modeWatchShutdown {
+		return mode
 	}
+	select {
+	case mode = <-c.modeCh:
+		return mode
+	case <-c.shutdown:
+		c.cancel()
+		return <-c.modeCh
+	}
+}
+
+// Done can be called before the handler selects a status that skips the body.
+// Keep the same channel across Flush so Close can wake that handler.
+func (c *handlerContext) Done() <-chan struct{} {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.head == nil {
-		c.head, c.cancel = context.WithCancel(c.Context)
-		if c.headEnded {
-			c.cancel()
+	if c.done == nil {
+		c.done = make(chan struct{})
+		switch {
+		case c.canceled:
+			close(c.done)
+		case c.kept != nil || c.detached != nil:
+			c.watchShutdown()
+		case c.shutdown != nil:
+			c.modeCh <- modeWatchShutdown
 		}
 	}
-	return c.head.Done()
+	return c.done
 }
 
 func (c *handlerContext) Err() error {
-	if c.isHead {
-		c.mu.RLock()
-		defer c.mu.RUnlock()
-		if c.headEnded {
-			return context.Canceled
-		}
+	select {
+	case <-c.shutdown:
+		c.cancel()
+		return context.Canceled
+	default:
 	}
-	return c.Context.Err()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.canceled {
+		return context.Canceled
+	}
+	return nil
 }
 
-// endHead ends the context of a HEAD request.
-func (c *handlerContext) endHead() {
-	if !c.isHead {
-		return
-	}
+func (c *handlerContext) cancel() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.headEnded = true
-	if c.cancel != nil {
-		c.cancel()
+	if !c.canceled {
+		c.canceled = true
+		if c.done != nil {
+			close(c.done)
+		}
+	}
+}
+
+// After Flush or Hijack the adaptor no longer waits for shutdown. Only
+// handlers using Done need a goroutine to keep watching for it.
+func (c *handlerContext) watchShutdown() {
+	if c.done != nil && c.shutdown != nil && !c.canceled {
+		go func() {
+			select {
+			case <-c.shutdown:
+				c.cancel()
+			case <-c.done:
+			}
+		}()
 	}
 }
 
@@ -639,6 +672,7 @@ func (c *handlerContext) snapshot(ctx *fasthttp.RequestCtx, b *streamBody) {
 	b.kept.values = appendUserValues(nil, ctx)
 	c.mu.Lock()
 	c.kept = &b.kept
+	c.watchShutdown()
 	c.mu.Unlock()
 }
 
@@ -709,6 +743,7 @@ func (c *handlerContext) detach(ctx *fasthttp.RequestCtx) {
 		}
 	})
 	c.detached = values
+	c.watchShutdown()
 }
 
 // requestBody is the body an adapted handler reads. It starts out as the
@@ -916,23 +951,25 @@ type writer struct {
 
 	hijacked atomic.Bool
 
-	// modeCh has room for a Flush and the end of ServeHTTP.
-	modeCh chan int
-
-	streamReady chan struct{}
+	// Wait for the first Flush without allocating a channel per request.
+	streamReady sync.WaitGroup
+	streaming   atomic.Bool
 
 	flushOnce sync.Once
 	closeOnce sync.Once
 }
 
 func acquireWriter(ctx *fasthttp.RequestCtx) *writer {
-	return &writer{
-		requestContext: handlerContext{Context: ctx, isHead: ctx.IsHead()},
+	w := &writer{
+		requestContext: handlerContext{Context: ctx, modeCh: make(chan int, 3)},
 		ctx:            ctx,
 		h:              make(http.Header),
-		modeCh:         make(chan int, 2),
-		streamReady:    make(chan struct{}),
 	}
+	// A zero-value RequestCtx has no server.
+	if ctx.Conn() != nil {
+		w.requestContext.shutdown = ctx.Done()
+	}
+	return w
 }
 
 func releaseWriter(w *writer) {
@@ -993,13 +1030,11 @@ func (w *writer) commit() {
 }
 
 func (w *writer) Write(p []byte) (int, error) {
-	select {
-	case <-w.streamReady:
+	if w.streaming.Load() {
 		if w.hijacked.Load() {
 			return len(p), nil
 		}
 		return w.pw.Write(p)
-	default:
 	}
 
 	w.mu.Lock()
@@ -1007,11 +1042,9 @@ func (w *writer) Write(p []byte) (int, error) {
 		w.mu.Unlock()
 		return len(p), nil
 	}
-	select {
-	case <-w.streamReady:
+	if w.streaming.Load() {
 		w.mu.Unlock()
 		return w.pw.Write(p)
-	default:
 	}
 	defer w.mu.Unlock()
 
@@ -1073,13 +1106,14 @@ func (w *writer) Flush() {
 		return
 	}
 	w.flushOnce.Do(func() {
+		w.streamReady.Add(1)
 		w.pr, w.pw = io.Pipe()
 		select {
-		case w.modeCh <- modeFlushed:
+		case w.requestContext.modeCh <- modeFlushed:
 		default:
 		}
 	})
-	<-w.streamReady
+	w.streamReady.Wait()
 }
 
 type wrappedConn struct {
@@ -1141,7 +1175,7 @@ func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	w.body.end()
 	w.requestContext.detach(w.ctx)
 	select {
-	case w.modeCh <- modeHijacked:
+	case w.requestContext.modeCh <- modeHijacked:
 	default:
 	}
 

@@ -1209,7 +1209,7 @@ func TestWriterWriteRechecksStreamingReadyAfterLock(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 	// Flush builds the pipe before it makes streaming ready; do the same here.
 	w.pr, w.pw = io.Pipe()
-	close(w.streamReady)
+	w.streaming.Store(true)
 
 	readCh := make(chan []byte, 1)
 	go func() {
@@ -1859,6 +1859,50 @@ func TestHandlerFlushedHeadWithCompression(t *testing.T) {
 	wg.Wait()
 }
 
+func TestHandlerContextShutdown(t *testing.T) {
+	t.Parallel()
+
+	for _, flush := range []bool{false, true} {
+		t.Run(fmt.Sprintf("flush=%t", flush), func(t *testing.T) {
+			t.Parallel()
+
+			started := make(chan struct{})
+			h := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				done := r.Context().Done()
+				if flush {
+					w.(http.Flusher).Flush() //nolint:forcetypeassert
+				}
+				if err := r.Context().Err(); err != nil {
+					t.Errorf("Err before shutdown = %v", err)
+				}
+				close(started)
+				<-done
+				if err := r.Context().Err(); err != context.Canceled {
+					t.Errorf("Err = %v, want %v", err, context.Canceled)
+				}
+			})
+			s := &fasthttp.Server{Handler: h}
+			ln := fasthttputil.NewInmemoryListener()
+			go s.Serve(ln) //nolint:errcheck
+			defer ln.Close()
+			c, err := ln.Dial()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if _, err := io.WriteString(c, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			<-started
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := s.ShutdownWithContext(ctx); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 // A response without a body is sent while the handler that flushed it is still
 // running. Pipelined requests must not pile such handlers up, and one that
 // streams until its context is done must end.
@@ -1872,9 +1916,10 @@ func TestHandlerFlushedBodilessResponseWaits(t *testing.T) {
 	}{
 		{http.MethodHead, http.StatusOK},
 		{http.MethodGet, http.StatusNoContent},
+		{http.MethodGet, http.StatusNotModified},
 	} {
 		for _, compress := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s compress=%t", tc.method, compress), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s %d compress=%t", tc.method, tc.status, compress), func(t *testing.T) {
 				t.Parallel()
 
 				var running, served atomic.Int32
@@ -1883,18 +1928,20 @@ func TestHandlerFlushedBodilessResponseWaits(t *testing.T) {
 						t.Errorf("%d handlers are running", n)
 					}
 					defer running.Add(-1)
+					var done <-chan struct{}
+					if tc.status != http.StatusNotModified {
+						done = r.Context().Done()
+					}
 					w.WriteHeader(tc.status)
 					w.(http.Flusher).Flush() //nolint:forcetypeassert
-					if tc.method == http.MethodHead {
-						<-r.Context().Done()
-						if err := r.Context().Err(); err != context.Canceled {
-							t.Errorf("Err() = %v, want %v", err, context.Canceled)
-						}
-					} else {
-						if err := r.Context().Err(); err != nil {
-							t.Errorf("Err() = %v, want nil", err)
-						}
-						time.Sleep(time.Millisecond)
+					if done == nil {
+						done = r.Context().Done()
+					} else if done != r.Context().Done() {
+						t.Error("Done changed after Flush")
+					}
+					<-done
+					if err := r.Context().Err(); err != context.Canceled {
+						t.Errorf("Err() = %v, want %v", err, context.Canceled)
 					}
 					served.Add(1)
 				})
