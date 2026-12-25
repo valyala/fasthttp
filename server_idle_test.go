@@ -574,7 +574,8 @@ func TestServerIdleWaitIdleTimeout(t *testing.T) {
 
 	var errorHandlerCalls atomic.Int32
 	s := &Server{
-		IdleTimeout: 50 * time.Millisecond,
+		// Long enough for a stalled runner to send the second request in time.
+		IdleTimeout: testTimeout(500 * time.Millisecond),
 		Handler:     idleTestEcho,
 		ErrorHandler: func(_ *RequestCtx, _ error) {
 			errorHandlerCalls.Add(1)
