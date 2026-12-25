@@ -15,6 +15,7 @@ type trailerValueHeader interface {
 	Peek(string) []byte
 	PeekAll(string) [][]byte
 	SetTrailer(string) error
+	AddTrailer(string) error
 	Set(string, string)
 	Add(string, string)
 	Del(string)
@@ -459,7 +460,7 @@ func TestRequestMixedTrailerValues(t *testing.T) {
 	}
 	h.Add("X-Mixed", "local")
 	h.Set("X-Set", "replacement")
-	if got := h.PeekAllTrailer("X-Mixed"); len(got) != 2 || string(got[0]) != "wire" || string(got[1]) != "local" {
+	if got := h.PeekAllTrailer("X-Mixed"); len(got) != 1 || string(got[0]) != "wire" {
 		t.Fatalf("PeekAllTrailer(X-Mixed) = %q", got)
 	}
 	check := func(h *RequestHeader) {
@@ -490,5 +491,112 @@ func TestRequestMixedTrailerValues(t *testing.T) {
 	h.Set("X-New", "new")
 	if got := string(h.Peek("X-New")); got != "new" {
 		t.Fatalf("Peek(X-New) = %q", got)
+	}
+}
+
+// A name the peer announced or sent as a trailer is still a header to the
+// setters: a value set later replaces the peer's instead of joining the
+// trailer section behind it. What was received is forwarded as it came.
+func TestSetReceivedTrailerName(t *testing.T) {
+	t.Parallel()
+
+	type header interface {
+		trailerValueHeader
+		Header() []byte
+		TrailerHeader() []byte
+	}
+	read := map[string]func(t *testing.T, fields string) header{
+		HeaderUserAgent: func(t *testing.T, fields string) header {
+			var req Request
+			if err := req.Read(bufio.NewReader(strings.NewReader("POST / HTTP/1.1\r\nHost: a\r\n" + fields))); err != nil {
+				t.Fatal(err)
+			}
+			var cp RequestHeader
+			req.Header.CopyTo(&cp)
+			return &cp
+		},
+		HeaderServer: func(t *testing.T, fields string) header {
+			var resp Response
+			if err := resp.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\n" + fields))); err != nil {
+				t.Fatal(err)
+			}
+			var cp ResponseHeader
+			resp.Header.CopyTo(&cp)
+			return &cp
+		},
+	}
+	for special, read := range read {
+		for _, name := range []string{"X-User", special} {
+			announce, section := "Trailer: X-Other, "+name+"\r\n", name+": wire\r\n"
+			for _, wire := range [][2]string{{announce, ""}, {announce, section}, {"", section}} {
+				for _, tc := range []struct {
+					name          string
+					set           func(h header)
+					head, trailer string
+				}{
+					{"nothing", func(header) {}, "old", wire[1]},
+					{"Set", func(h header) { h.Set(name, "new") }, "new", wire[1]},
+					{"Del, Set", func(h header) { h.Del(name); h.Set(name, "new") }, "new", ""},
+					{"Del, Add", func(h header) { h.Del(name); h.Add(name, "new") }, "new", ""},
+					{"AddTrailer of another, Set", func(h header) { _ = h.AddTrailer("X-Sum"); h.Set(name, "new") }, "new", wire[1]},
+					// Announced here as well, the name is a trailer.
+					{"AddTrailer, Set", func(h header) { _ = h.AddTrailer(name); h.Set(name, "new") }, "", name + ": new\r\n"},
+					{"SetTrailer, Set", func(h header) { _ = h.SetTrailer(name); h.Set(name, "new") }, "", name + ": new\r\n"},
+				} {
+					h := read(t, name+": old\r\n"+wire[0]+"Transfer-Encoding: chunked\r\n\r\n0\r\n"+wire[1]+"\r\n")
+					tc.set(h)
+					var head []string
+					for line := range strings.SplitSeq(string(h.Header()), "\r\n") {
+						if v, ok := strings.CutPrefix(line, name+": "); ok {
+							head = append(head, v)
+						}
+					}
+					if got := strings.Join(head, ","); got != tc.head {
+						t.Errorf("%s of %s after %q: header section has %q, want %q", tc.name, name, wire, got, tc.head)
+					}
+					if got := string(h.TrailerHeader()); got != tc.trailer+"\r\n" {
+						t.Errorf("%s of %s after %q: trailer section = %q, want %q", tc.name, name, wire, got, tc.trailer+"\r\n")
+					}
+					if got := string(h.Peek(name)); tc.name != "nothing" && got != "new" {
+						t.Errorf("%s of %s after %q: Peek = %q, want new", tc.name, name, wire, got)
+					}
+				}
+			}
+		}
+	}
+}
+
+// The names announced here are not limited to what 16 bits can count.
+func TestAnnounce65536Trailers(t *testing.T) {
+	t.Parallel()
+
+	var list strings.Builder
+	for i := range 1<<16 - 1 {
+		fmt.Fprintf(&list, "X-%d,", i)
+	}
+	for name, announce := range map[string]func(h trailerValueHeader) error{
+		"one more": func(h trailerValueHeader) error {
+			if err := h.SetTrailer(list.String()); err != nil {
+				return err
+			}
+			return h.AddTrailer("X-Last")
+		},
+		"at once": func(h trailerValueHeader) error {
+			return h.SetTrailer(list.String() + "X-Last")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var h ResponseHeader
+			if err := announce(&h); err != nil {
+				t.Fatal(err)
+			}
+			h.Set("X-0", "first")
+			h.Set("X-Last", "last")
+			if got := string(h.TrailerHeader()); got != "X-0: first\r\nX-Last: last\r\n\r\n" {
+				t.Fatalf("trailer section = %q, want both values", got)
+			}
+		})
 	}
 }
