@@ -26,6 +26,10 @@ import (
 // bufferSize is the size of the buffers of bufferPool.
 const bufferSize = 32 << 10
 
+// smallBufferSize is the size of those of smallBufferPool, with which the
+// server reads a stream.
+const smallBufferSize = 4 << 10
+
 // NewFastHTTPHandlerFunc wraps net/http handler func to fasthttp
 // request handler, so it can be passed to fasthttp server.
 //
@@ -405,6 +409,46 @@ func (b *streamBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// SupportsBodyWriteTo has the server use WriteTo, which sends what Read reads.
+func (b *streamBody) SupportsBodyWriteTo() bool { return true }
+
+// WriteTo reads up to bufferSize at once, where the server reads 4 KiB. It
+// takes a buffer that large only after a read that filled one of 4 KiB: a
+// stream of events would otherwise keep one while it idles.
+func (b *streamBody) WriteTo(dst io.Writer) (int64, error) {
+	var written int64
+	pool := &smallBufferPool
+	buf := pool.Get().(*buffer) //nolint:forcetypeassert
+	defer func() { pool.Put(buf) }()
+	for {
+		n, readErr := b.Read(buf.data[:cap(buf.data)])
+		if n > 0 {
+			nw, err := dst.Write(buf.data[:n])
+			written += int64(nw)
+			if err != nil {
+				return written, err
+			}
+			if nw < n {
+				return written, io.ErrShortWrite
+			}
+		}
+		if readErr == io.EOF {
+			return written, nil
+		}
+		if readErr != nil {
+			return written, readErr
+		}
+		next := &smallBufferPool
+		if n >= smallBufferSize {
+			next = &bufferPool
+		}
+		if next != pool {
+			pool.Put(buf)
+			pool, buf = next, next.Get().(*buffer) //nolint:forcetypeassert
+		}
+	}
+}
+
 // fail records a handler exit while the server still owns the request; a
 // closed stream may belong to a request already released or reused.
 func (b *streamBody) fail(ctx *fasthttp.RequestCtx, rec any) {
@@ -459,8 +503,8 @@ func (b *streamBody) CloseWithError(error) error {
 	return b.Close()
 }
 
-// A buffer holds one chunk of a request in WriteTo or of a buffered
-// response in Write. Only the latter can have more buffers following it.
+// A buffer holds one chunk of a request or of a response. Only one of a
+// buffered response can have more buffers following it.
 type buffer struct {
 	data []byte
 	next *buffer
@@ -468,6 +512,10 @@ type buffer struct {
 
 var bufferPool = sync.Pool{
 	New: func() any { return &buffer{data: make([]byte, 0, bufferSize)} },
+}
+
+var smallBufferPool = sync.Pool{
+	New: func() any { return &buffer{data: make([]byte, 0, smallBufferSize)} },
 }
 
 func acquireBuffer() *buffer {
@@ -970,7 +1018,7 @@ type writer struct {
 
 	pr     *io.PipeReader
 	stream *streamBody
-	pw     *io.PipeWriter
+	pw     *pipeWriter
 
 	// frame is the framing committed with the header, at WriteHeader or the
 	// first Write, when net/http fixes it.
@@ -1223,13 +1271,16 @@ func (w *writer) Flush() {
 		w.commit()
 		w.keepStatus()
 		w.streamReady.Add(1)
-		w.pr, w.pw = io.Pipe()
+		w.pr, w.pw = newPipe()
 		select {
 		case w.requestContext.modeCh <- modeFlushed:
 		default:
 		}
 	})
 	w.streamReady.Wait()
+	if w.pw != nil {
+		w.pw.Flush()
+	}
 }
 
 type wrappedConn struct {

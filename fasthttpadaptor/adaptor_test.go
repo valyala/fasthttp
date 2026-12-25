@@ -1264,7 +1264,7 @@ func TestWriterWriteRechecksStreamingReadyAfterLock(t *testing.T) {
 
 	time.Sleep(10 * time.Millisecond)
 	// Flush builds the pipe before it makes streaming ready; do the same here.
-	w.pr, w.pw = io.Pipe()
+	w.pr, w.pw = newPipe()
 	w.streaming.Store(true)
 
 	readCh := make(chan []byte, 1)
@@ -3110,7 +3110,7 @@ func TestStreamBodyTrailersAfterClose(t *testing.T) {
 		w := acquireWriter(&ctx)
 		w.Header().Set(fasthttp.HeaderTrailer, "X-Sum")
 		w.Header().Set("X-Sum", "1")
-		w.pr, w.pw = io.Pipe()
+		w.pr, w.pw = newPipe()
 		b := &streamBody{w: w, announced: frameOf(w.Header()).announce(&ctx, true), trailers: true}
 
 		reading, read := make(chan struct{}), make(chan struct{})
