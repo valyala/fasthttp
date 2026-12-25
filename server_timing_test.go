@@ -225,6 +225,16 @@ func BenchmarkServerTimeoutError(b *testing.B) {
 	verifyRequestsServed(b, ch)
 }
 
+func BenchmarkTimeoutHandler(b *testing.B) {
+	h := TimeoutHandler(func(*RequestCtx) {}, time.Minute, "timeout")
+	var ctx RequestCtx
+	ctx.s = &Server{}
+	b.ReportAllocs()
+	for b.Loop() {
+		h(&ctx)
+	}
+}
+
 type fakeServerConn struct {
 	net.TCPConn
 

@@ -536,6 +536,11 @@ type Server struct {
 // error with the given msg to the client if h didn't return during
 // the given duration.
 //
+// If nested timeout handlers time out, the client gets the response of the
+// first one that did. If h calls TimeoutError, TimeoutErrorWithCode or
+// TimeoutErrorWithResponse before the timeout, the client gets that response
+// instead of msg, even if h then doesn't return in time.
+//
 // The returned handler may return StatusTooManyRequests error with the given
 // msg to the client if there are more than Server.Concurrency concurrent
 // handlers h are running at the moment.
@@ -546,6 +551,11 @@ func TimeoutHandler(h RequestHandler, timeout time.Duration, msg string) Request
 // TimeoutWithCodeHandler creates RequestHandler, which returns an error with
 // the given msg and status code to the client  if h didn't return during
 // the given duration.
+//
+// If nested timeout handlers time out, the client gets the response of the
+// first one that did. If h calls TimeoutError, TimeoutErrorWithCode or
+// TimeoutErrorWithResponse before the timeout, the client gets that response
+// instead of msg, even if h then doesn't return in time.
 //
 // The returned handler may return StatusTooManyRequests error with the given
 // msg to the client if there are more than Server.Concurrency concurrent
@@ -564,12 +574,18 @@ func TimeoutWithCodeHandler(h RequestHandler, timeout time.Duration, msg string,
 			return
 		}
 
-		ch := ctx.timeoutCh
+		// Only the outermost handler uses the cached channel and timer, a nested
+		// one would take its signal. After a timeout nothing uses them, since the
+		// handler that timed out may still signal the channel.
+		cached := ctx.timeoutHandlers.Add(1) == 1 && ctx.timeoutResponse.Load() == nil
+		var ch chan struct{}
+		var timer *time.Timer
+		if cached {
+			ch, timer = ctx.timeoutCh, ctx.timeoutTimer
+		}
 		if ch == nil {
 			ch = make(chan struct{}, 1)
-			ctx.timeoutCh = ch
 		}
-		ctx.timeoutHandlers.Add(1)
 		go func() {
 			h(ctx)
 			if ctx.dropTimeoutHandlerRef() {
@@ -578,16 +594,22 @@ func TimeoutWithCodeHandler(h RequestHandler, timeout time.Duration, msg string,
 			ch <- struct{}{}
 			<-concurrencyCh
 		}()
-		ctx.timeoutTimer = initTimer(ctx.timeoutTimer, timeout)
+		// Started after the goroutine, so that h doesn't have to wait for it.
+		timer = initTimer(timer, timeout)
+		if cached {
+			ctx.timeoutCh, ctx.timeoutTimer = ch, timer
+		}
 		select {
 		case <-ch:
-		case <-ctx.timeoutTimer.C:
+		case <-timer.C:
 			// The server releases the context once h returns.
 			resp := &Response{}
 			ctx.timeoutMessage(resp, msg, statusCode)
-			ctx.setTimeoutResponse(resp)
+			// A nested handler may time out as well. The first response wins.
+			ctx.timeoutResponse.CompareAndSwap(nil, resp)
+			ctx.timedOut.Store(true)
 		}
-		stopTimer(ctx.timeoutTimer)
+		stopTimer(timer)
 	}
 }
 
@@ -716,7 +738,7 @@ type RequestCtx struct {
 	c net.Conn
 	s *Server
 
-	timeoutResponse *Response
+	timeoutResponse atomic.Pointer[Response]
 	timeoutCh       chan struct{}
 	timeoutTimer    *time.Timer
 	// Counts running TimeoutHandler goroutines. The server also subtracts one
@@ -1110,8 +1132,8 @@ func (ctx *RequestCtx) resetConn() {
 	// ctx might still be in use for context.Done() and context.Err()
 	// which are safe to use as they only use ctx.s and no other value.
 
-	if ctx.timeoutResponse != nil {
-		ctx.timeoutResponse.Reset()
+	if resp := ctx.timeoutResponse.Load(); resp != nil {
+		resp.Reset()
 	}
 
 	if ctx.timeoutTimer != nil {
@@ -2001,11 +2023,7 @@ func (ctx *RequestCtx) TimeoutErrorWithResponse(resp *Response) {
 	resp.CopyTo(respCopy)
 	// The caller may keep using the context after its handler returns.
 	ctx.timeoutRetained.Store(true)
-	ctx.setTimeoutResponse(respCopy)
-}
-
-func (ctx *RequestCtx) setTimeoutResponse(resp *Response) {
-	ctx.timeoutResponse = resp
+	ctx.timeoutResponse.Store(respCopy)
 	ctx.timedOut.Store(true)
 }
 
@@ -3163,7 +3181,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			s.Handler(ctx)
 		}
 
-		timeoutResponse = ctx.timeoutResponse
+		timeoutResponse = ctx.timeoutResponse.Load()
 		if timeoutResponse != nil {
 			// The timed out handler runs in its own goroutine and may still be
 			// reading the streamed body from br, so it cannot be drained here.
@@ -3596,11 +3614,11 @@ func (c *hijackConn) Close() error {
 //
 // This function is intended for custom server implementations.
 func (ctx *RequestCtx) LastTimeoutErrorResponse() *Response {
-	return ctx.timeoutResponse
+	return ctx.timeoutResponse.Load()
 }
 
 func writeResponse(ctx *RequestCtx, w *bufio.Writer) error {
-	if ctx.timeoutResponse != nil {
+	if ctx.timeoutResponse.Load() != nil {
 		return errors.New("cannot write timed out response")
 	}
 	// Server.NoDefaultDate is for every response the server writes. What it
@@ -3904,7 +3922,7 @@ func (fa *fakeAddrer) Close() error {
 }
 
 func (s *Server) releaseCtx(ctx *RequestCtx) {
-	if ctx.timeoutResponse != nil {
+	if ctx.timeoutResponse.Load() != nil {
 		// developer sanity-check
 		panic("BUG: cannot release timed out RequestCtx")
 	}
