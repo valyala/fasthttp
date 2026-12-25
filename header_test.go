@@ -7497,18 +7497,29 @@ func TestReadTrailerTrickledParseStaysLinear(t *testing.T) {
 		return time.Since(start)
 	}
 	small, large := wire(2048), wire(16384)
-	// Enough iterations for the small case to register on a coarse clock.
+	// A busy machine can stall any one run, so compare the fastest of several,
+	// and only fail when more of them don't help. Both sizes read about as many
+	// bytes, so that they take equally long when the cost is linear.
 	iterations := 1
-	elapsedSmall := read(small, iterations)
-	for elapsedSmall < 10*time.Millisecond {
-		iterations *= 2
-		elapsedSmall = read(small, iterations)
+	elapsedSmall, elapsedLarge := time.Hour, time.Hour
+	var ratio float64
+	for round := 1; round <= 20; round++ {
+		elapsedSmall = min(elapsedSmall, read(small, 8*iterations))
+		elapsedLarge = min(elapsedLarge, read(large, iterations))
+		if elapsedSmall < 10*time.Millisecond {
+			// Too short to register on a coarse clock.
+			iterations *= 2
+			elapsedSmall, elapsedLarge = time.Hour, time.Hour
+			round = 0
+			continue
+		}
+		// Linear would be 1x; quadratic would be around 8x.
+		ratio = float64(elapsedLarge) / float64(elapsedSmall)
+		if round >= 5 && ratio <= 3 {
+			return
+		}
 	}
-	ratio := float64(read(large, iterations)) / float64(elapsedSmall)
-	// Linear would be 8x for 8x the input; quadratic would be around 64x.
-	if ratio > 24 {
-		t.Errorf("8x the trickled input cost %.1fx the time, expecting roughly linear", ratio)
-	}
+	t.Errorf("8x the trickled input cost %.1fx the time per byte, expecting roughly linear", ratio)
 }
 
 func TestReadTrailerInFragments(t *testing.T) {
