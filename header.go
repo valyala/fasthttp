@@ -37,15 +37,10 @@ type header struct {
 
 	contentLength int
 
-	// terminatorSearched is how much of the buffered block a retry has
-	// already searched for the terminator without finding it. A value that
-	// wraps only makes the next search start earlier.
-	terminatorSearched uint32
-
 	// localTrailers counts the names at the front of trailer that were
 	// announced here, not by the peer: only those direct setters to the
 	// trailer section.
-	localTrailers uint32
+	localTrailers int
 
 	disableNormalizing    bool
 	secureErrorLogMessage bool
@@ -66,12 +61,17 @@ func emptyHeaderBlock(b []byte) bool {
 
 // blockTerminated reports whether b holds the CRLFCRLF ending the header
 // block, searching only what earlier retries have not seen.
-func (h *header) blockTerminated(b []byte) bool {
-	start := max(int(h.terminatorSearched)-len(strCRLFCRLF)+1, 0)
+func blockTerminated(b []byte, searched *int) bool {
+	// With one new byte, only a newline can complete the terminator.
+	if len(b) == *searched+1 && b[len(b)-1] != '\n' {
+		*searched = len(b)
+		return false
+	}
+	start := max(*searched-len(strCRLFCRLF)+1, 0)
 	if bytes.Contains(b[start:], strCRLFCRLF) {
 		return true
 	}
-	h.terminatorSearched = uint32(len(b)) // #nosec G115
+	*searched = len(b)
 	return false
 }
 
@@ -1220,7 +1220,7 @@ func (h *header) addTrailersIndexed(trailer []byte, migrate bool, d dedicated, s
 // claimTrailer moves a name of the peer's, or one just added, to the local
 // ones, behind those that are local already.
 func (h *header) claimTrailer(key []byte) {
-	n := int(h.localTrailers)
+	n := h.localTrailers
 	for i := n; i < len(h.trailer); i++ {
 		if bytes.Equal(h.trailer[i], key) {
 			h.trailer[n], h.trailer[i] = h.trailer[i], h.trailer[n]
@@ -3369,9 +3369,9 @@ func (h *ResponseHeader) Cookie(cookie *Cookie) bool {
 // io.EOF is returned if r is closed before reading the first header byte.
 func (h *ResponseHeader) Read(r *bufio.Reader) error {
 	n := 1
-	h.terminatorSearched = 0
+	var searched int
 	for {
-		err := h.tryRead(r, n)
+		err := h.tryRead(r, n, &searched)
 		if err == nil {
 			return nil
 		}
@@ -3383,7 +3383,7 @@ func (h *ResponseHeader) Read(r *bufio.Reader) error {
 	}
 }
 
-func (h *ResponseHeader) tryRead(r *bufio.Reader, n int) error {
+func (h *ResponseHeader) tryRead(r *bufio.Reader, n int, searched *int) error {
 	h.resetSkipNormalize()
 	b, err := r.Peek(n)
 	if len(b) == 0 {
@@ -3411,7 +3411,7 @@ func (h *ResponseHeader) tryRead(r *bufio.Reader, n int) error {
 		return fmt.Errorf("error when reading response headers: %w", err)
 	}
 	b = mustPeekBuffered(r)
-	if n > 1 && !h.blockTerminated(b) {
+	if n > 1 && !blockTerminated(b, searched) {
 		// A retry reparses the whole block, so it waits for the terminator;
 		// the status line is still checked as soon as it is complete, and an
 		// empty block is complete at its CRLF.
@@ -3449,9 +3449,9 @@ func (h *RequestHeader) ReadTrailer(r *bufio.Reader) error {
 // io.EOF is returned if r is closed before reading the first byte.
 func (h *header) ReadTrailer(r *bufio.Reader) error {
 	n := 1
-	h.terminatorSearched = 0
+	var searched int
 	for {
-		err := h.tryReadTrailer(r, n)
+		err := h.tryReadTrailer(r, n, &searched)
 		if err == nil {
 			return nil
 		}
@@ -3462,7 +3462,7 @@ func (h *header) ReadTrailer(r *bufio.Reader) error {
 	}
 }
 
-func (h *header) tryReadTrailer(r *bufio.Reader, n int) error {
+func (h *header) tryReadTrailer(r *bufio.Reader, n int, searched *int) error {
 	b, err := r.Peek(n)
 	if len(b) == 0 {
 		// Return ErrTimeout on any timeout.
@@ -3491,7 +3491,7 @@ func (h *header) tryReadTrailer(r *bufio.Reader, n int) error {
 	b = mustPeekBuffered(r)
 	// A retry reparses the whole section, so it waits for the terminator
 	// while more may still arrive. An empty section ends at its CRLF.
-	if n > 1 && err == nil && !emptyHeaderBlock(b) && !h.blockTerminated(b) {
+	if n > 1 && err == nil && !emptyHeaderBlock(b) && !blockTerminated(b, searched) {
 		return ErrNeedMore
 	}
 	// The scanner finalizes fields as it goes, so a retry must not keep the
@@ -3550,9 +3550,9 @@ func (h *RequestHeader) Read(r *bufio.Reader) error {
 // io.EOF is returned if r is closed before reading the first header byte.
 func (h *RequestHeader) readLoop(r *bufio.Reader, waitForMore bool) error {
 	n := 1
-	h.terminatorSearched = 0
+	var searched int
 	for {
-		err := h.tryRead(r, n)
+		err := h.tryRead(r, n, &searched)
 		if err == nil {
 			return nil
 		}
@@ -3564,7 +3564,7 @@ func (h *RequestHeader) readLoop(r *bufio.Reader, waitForMore bool) error {
 	}
 }
 
-func (h *RequestHeader) tryRead(r *bufio.Reader, n int) error {
+func (h *RequestHeader) tryRead(r *bufio.Reader, n int, searched *int) error {
 	h.resetSkipNormalize()
 	if r.Buffered() >= n {
 		headersLen, errParse := h.parse(mustPeekBuffered(r))
@@ -3611,8 +3611,8 @@ func (h *RequestHeader) tryRead(r *bufio.Reader, n int) error {
 			return headerError("request", err, errParse, b, h.secureErrorLogMessage)
 		}
 		block := b[m:]
-		if requestHeaderBlockEnd(block, int(h.terminatorSearched)) == 0 {
-			h.terminatorSearched = uint32(len(block)) // #nosec G115
+		if requestHeaderBlockEnd(block, *searched) == 0 {
+			*searched = len(block)
 			return headerError("request", err, ErrNeedMore, b, h.secureErrorLogMessage)
 		}
 	}
