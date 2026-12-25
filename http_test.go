@@ -4496,6 +4496,7 @@ func TestReadBodyLargeCapacity(t *testing.T) {
 		{"fixed size", false, 0, size},
 		{"chunked", true, 0, size + size/4},
 		{"chunked with a limit", true, size + 1000, size + 1000 + len(strCRLF)},
+		{"chunked with the maximum limit", true, math.MaxInt, size + size/4},
 	} {
 		body := io.LimitReader(markReader{}, size)
 		var b []byte
