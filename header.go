@@ -3391,6 +3391,7 @@ func (h *RequestHeader) ReadTrailer(r *bufio.Reader) error {
 // io.EOF is returned if r is closed before reading the first byte.
 func (h *header) ReadTrailer(r *bufio.Reader) error {
 	n := 1
+	h.terminatorSearched = 0
 	for {
 		err := h.tryReadTrailer(r, n)
 		if err == nil {
@@ -3430,13 +3431,18 @@ func (h *header) tryReadTrailer(r *bufio.Reader, n int) error {
 		return fmt.Errorf("error when reading response trailer: %w", err)
 	}
 	b = mustPeekBuffered(r)
+	// A retry reparses the whole section, so it waits for the terminator
+	// while more may still arrive. An empty section ends at its CRLF.
+	if n > 1 && err == nil && !emptyHeaderBlock(b) && !h.blockTerminated(b) {
+		return ErrNeedMore
+	}
 	// The scanner finalizes fields as it goes, so a retry must not keep the
 	// ones an incomplete parse already appended: it reparses from the start.
 	committed, committedKeys := len(h.trailerH), len(h.trailer)
 	headersLen, errParse := h.parseTrailer(b)
 	if errParse != nil {
 		h.trailerH, h.trailer = h.trailerH[:committed], h.trailer[:committedKeys]
-		if err == io.EOF {
+		if err == io.EOF && errParse == ErrNeedMore {
 			return err
 		}
 		return headerError("response", err, errParse, b, h.secureErrorLogMessage)
