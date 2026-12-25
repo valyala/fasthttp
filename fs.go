@@ -17,7 +17,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1860,21 +1859,49 @@ func redirectToDir(ctx *RequestCtx, uriSchemeHost, uriPath, uriQuery []byte) {
 // An empty If-Match is ignored, as in net/http.
 // See https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2
 func fsFileUnchanged(ctx *RequestCtx, ff *fsFile) bool {
-	ifMatch := ctx.Request.Header.peekAll(strIfMatch)
-	if slices.ContainsFunc(ifMatch, func(v []byte) bool { return len(v) > 0 }) {
+	// Check both conditions in one pass, regardless of header normalization.
+	// As in RequestHeader.PeekAll, skip received trailers.
+	h := &ctx.Request.Header
+	h.mulHeader = h.mulHeader[:0]
+	var ifUnmodifiedSince *argsKV
+	for _, fields := range [2][]argsKV{h.h, h.trailerH} {
+		for i := range fields {
+			kv := &fields[i]
+			if kv.receivedTrailer {
+				continue
+			}
+			if caseInsensitiveCompare(kv.key, strIfMatch) && len(kv.value) > 0 {
+				h.mulHeader = append(h.mulHeader, kv.value)
+			} else if ifUnmodifiedSince == nil && caseInsensitiveCompare(kv.key, strIfUnmodifiedSince) {
+				ifUnmodifiedSince = kv
+			}
+		}
+	}
+	if len(h.mulHeader) > 0 {
 		// If-Unmodified-Since is ignored when If-Match is present.
 		etag := ff.etag
 		if len(etag) == 0 {
-			etag = ctx.Response.Header.Peek(HeaderETag)
+			etag = fsResponseETag(&ctx.Response.Header)
 		}
-		return fsETagMatch(ifMatch, etag, true)
+		return fsETagMatch(h.mulHeader, etag, true)
 	}
-	ifUnmodifiedSince := ctx.Request.Header.peek(strIfUnmodifiedSince)
-	if len(ifUnmodifiedSince) == 0 || !fsModTimeKnown(ff.lastModified) {
+	if ifUnmodifiedSince == nil || len(ifUnmodifiedSince.value) == 0 || !fsModTimeKnown(ff.lastModified) {
 		return true
 	}
-	t, err := ParseHTTPDate(ifUnmodifiedSince)
+	t, err := ParseHTTPDate(ifUnmodifiedSince.value)
 	return err != nil || !ff.lastModified.Truncate(time.Second).After(t)
+}
+
+// fsResponseETag returns the application's ETag in any spelling.
+func fsResponseETag(h *ResponseHeader) []byte {
+	for _, fields := range [2][]argsKV{h.h, h.trailerH} {
+		for i := range fields {
+			if caseInsensitiveCompare(fields[i].key, strETag) {
+				return fields[i].value
+			}
+		}
+	}
+	return nil
 }
 
 // fsIfRangeMatch reports whether the Range header may be served given

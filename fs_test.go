@@ -1347,6 +1347,34 @@ func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
 			}
 		})
 	}
+
+	for _, tc := range []struct {
+		name    string
+		headers headers
+		want    int
+	}{
+		{"lowercase If-Match", headers{"if-match": `"other"`}, StatusPreconditionFailed},
+		{"lowercase If-Unmodified-Since", headers{"if-unmodified-since": older}, StatusPreconditionFailed},
+		{"mixed case ETag", headers{HeaderIfMatch: `"x"`}, StatusPartialContent},
+		{"multiple If-Match lines", headers{HeaderIfMatch: `"other"`, "IF-MATCH": `"x"`}, StatusPartialContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := testFSETagRequest(t, func(ctx *RequestCtx) {
+				ctx.Response.Header.DisableNormalizing()
+				ctx.Response.Header.Set("Etag", `"x"`)
+				h(ctx)
+			}, func(req *Request) {
+				req.Header.DisableNormalizing()
+				req.Header.Set(HeaderRange, "bytes=2-4")
+				for k, v := range tc.headers {
+					req.Header.Add(k, v)
+				}
+			})
+			if resp.StatusCode() != tc.want {
+				t.Fatalf("got status %d, want %d", resp.StatusCode(), tc.want)
+			}
+		})
+	}
 }
 
 func TestFSByteRangeMethods(t *testing.T) {
