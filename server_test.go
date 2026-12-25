@@ -6728,6 +6728,32 @@ func TestTimeoutHandlerNested(t *testing.T) {
 	}
 }
 
+func TestTimeoutHandlerKeepsExplicitTimeoutError(t *testing.T) {
+	t.Parallel()
+
+	serverDateOnce.Do(updateServerDate) // Its refresh goroutine must not start inside a bubble.
+	synctest.Test(t, func(t *testing.T) {
+		s := &Server{
+			Handler: TimeoutWithCodeHandler(func(ctx *RequestCtx) {
+				ctx.TimeoutErrorWithCode("explicit", StatusServiceUnavailable)
+				time.Sleep(time.Minute)
+			}, time.Second, "wrapper", StatusGatewayTimeout),
+		}
+
+		rw := &readWriter{}
+		rw.r.WriteString("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		start := time.Now()
+		if err := s.ServeConn(rw); err != nil {
+			t.Error(err)
+		}
+		if d := time.Since(start); d != time.Second {
+			t.Errorf("the response took %v, want the timeout of %v", d, time.Second)
+		}
+		time.Sleep(time.Minute) // The handler returns.
+		verifyResponse(t, bufio.NewReader(&rw.w), StatusServiceUnavailable, string(defaultContentType), "explicit")
+	})
+}
+
 func TestTimeoutHandlerSuccess(t *testing.T) {
 	t.Parallel()
 

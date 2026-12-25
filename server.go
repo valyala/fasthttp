@@ -536,6 +536,11 @@ type Server struct {
 // error with the given msg to the client if h didn't return during
 // the given duration.
 //
+// If nested timeout handlers time out, the client gets the response of the
+// first one that did. If h calls TimeoutError, TimeoutErrorWithCode or
+// TimeoutErrorWithResponse before the timeout, the client gets that response
+// instead of msg, even if h then doesn't return in time.
+//
 // The returned handler may return StatusTooManyRequests error with the given
 // msg to the client if there are more than Server.Concurrency concurrent
 // handlers h are running at the moment.
@@ -546,6 +551,11 @@ func TimeoutHandler(h RequestHandler, timeout time.Duration, msg string) Request
 // TimeoutWithCodeHandler creates RequestHandler, which returns an error with
 // the given msg and status code to the client  if h didn't return during
 // the given duration.
+//
+// If nested timeout handlers time out, the client gets the response of the
+// first one that did. If h calls TimeoutError, TimeoutErrorWithCode or
+// TimeoutErrorWithResponse before the timeout, the client gets that response
+// instead of msg, even if h then doesn't return in time.
 //
 // The returned handler may return StatusTooManyRequests error with the given
 // msg to the client if there are more than Server.Concurrency concurrent
