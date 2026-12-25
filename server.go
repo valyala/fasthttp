@@ -927,6 +927,9 @@ func (ctx *RequestCtx) takeDeadlines() error {
 			}
 		}
 		if err := ctx.bw.Flush(); err != nil {
+			// The adaptor closes the connection on failure. Let the server
+			// see the flush error instead of setting another deadline on it.
+			ctx.hijackTookDeadlines = true
 			return err
 		}
 	}
