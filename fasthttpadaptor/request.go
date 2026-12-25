@@ -356,7 +356,16 @@ func ConvertNetHTTPRequestToFastHTTPRequest(r *http.Request, req *fasthttp.Reque
 
 	var trailerKeys []string
 	if hasBody {
+	trailers:
 		for k, values := range r.Trailer {
+			// PeekAll is case-sensitive when normalization is disabled.
+			if req.Header.NormalizingDisabled() {
+				for key, vv := range r.Header {
+					if len(vv) > 0 && strings.EqualFold(key, k) {
+						continue trailers
+					}
+				}
+			}
 			if len(req.Header.PeekAll(k)) > 0 || req.Header.AddTrailer(k) != nil {
 				continue
 			}

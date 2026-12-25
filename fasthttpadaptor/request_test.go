@@ -1686,8 +1686,14 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 	t.Run("trailer does not replace a header", func(t *testing.T) {
 		t.Parallel()
 		// The empty value and the key's spelling must not make a difference.
-		for _, tc := range []struct{ key, value string }{
-			{"X-User", "alice"}, {"X-User", ""}, {"x-user", "alice"},
+		for _, tc := range []struct {
+			key, value         string
+			disableNormalizing bool
+		}{
+			{"X-User", "alice", false},
+			{"X-User", "", false},
+			{"x-user", "alice", false},
+			{"x-user", "alice", true},
 		} {
 			httpReq, err := http.ReadRequest(bufio.NewReader(strings.NewReader("POST / HTTP/1.1\r\nHost: a\r\n" +
 				"Transfer-Encoding: chunked\r\nTrailer: X-User, X-Sum\r\n\r\n" +
@@ -1698,6 +1704,9 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 			httpReq.Header = http.Header{tc.key: {tc.value}}
 
 			var req fasthttp.Request
+			if tc.disableNormalizing {
+				req.Header.DisableNormalizing()
+			}
 			ConvertNetHTTPRequestToFastHTTPRequest(httpReq, &req)
 			var buf bytes.Buffer
 			bw := bufio.NewWriter(&buf)
