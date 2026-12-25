@@ -767,6 +767,11 @@ type RequestCtx struct {
 	handlerReadDeadlineSet  bool
 	handlerWriteDeadlineSet atomic.Bool
 
+	// The server's writer while it holds back responses to earlier pipelined
+	// requests, and its write timeout, for takeDeadlines. bw is nil otherwise.
+	bw           *bufio.Writer
+	writeTimeout time.Duration
+
 	// Set by NewVHostPathRewriter when it ends the path with a slash that the
 	// client didn't send, so that FS redirects instead of serving the index.
 	pathRewriteAddedSlash bool
@@ -895,20 +900,38 @@ func (ctx *RequestCtx) Hijack(handler HijackHandler) {
 }
 
 func init() { //nolint:gochecknoinits // fasthttpadaptor needs the hook
-	hijack.TakeDeadlines = func(ctx any) {
-		ctx.(*RequestCtx).takeDeadlines() //nolint:forcetypeassert
+	hijack.TakeDeadlines = func(ctx any) error {
+		return ctx.(*RequestCtx).takeDeadlines() //nolint:forcetypeassert
 	}
 }
 
 // takeDeadlines implements hijack.TakeDeadlines.
-func (ctx *RequestCtx) takeDeadlines() {
+func (ctx *RequestCtx) takeDeadlines() error {
 	ctx.deadlineMu.Lock()
 	defer ctx.deadlineMu.Unlock()
 	// After a timeout the server goes on using the connection.
 	if ctx.c == nil || ctx.timedOut.Load() {
-		return
+		return nil
+	}
+	// Send the responses held back for this pipelined request while the server
+	// still has the write deadline. After an error the server's own flush fails
+	// as well, and it closes the connection.
+	if ctx.bw != nil {
+		if !ctx.handlerWriteDeadlineSet.Load() {
+			deadline := zeroTime
+			if ctx.writeTimeout > 0 {
+				deadline = time.Now().Add(ctx.writeTimeout)
+			}
+			if err := ctx.c.SetWriteDeadline(deadline); err != nil {
+				return err
+			}
+		}
+		if err := ctx.bw.Flush(); err != nil {
+			return err
+		}
 	}
 	ctx.hijackTookDeadlines = ctx.c.SetDeadline(zeroTime) == nil
+	return nil
 }
 
 // HijackSetNoResponse changes the behavior of hijacking a request.
@@ -3199,6 +3222,9 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 
 		// If a client denies a request the handler should not be called
 		if continueReadingRequest {
+			if bw != nil && bw.Buffered() > 0 {
+				ctx.bw, ctx.writeTimeout = bw, writeTimeout
+			}
 			s.Handler(ctx)
 		}
 
@@ -3243,6 +3269,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			ctx.Response.SkipBody = true
 		}
 
+		ctx.bw = nil
 		hijackHandler := ctx.hijackHandler
 		ctx.hijackHandler = nil
 		hijackNoResponse := ctx.hijackNoResponse && hijackHandler != nil

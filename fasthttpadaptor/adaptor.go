@@ -1004,7 +1004,9 @@ func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 
 	// As in net/http, the deadlines are the handler's from here on. The server
 	// must not clear them later, when the handler may have set its own.
-	hijack.TakeDeadlines(w.ctx)
+	if err := hijack.TakeDeadlines(w.ctx); err != nil {
+		return nil, nil, err
+	}
 
 	bufW := bufio.NewWriter(conn)
 

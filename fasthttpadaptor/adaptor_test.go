@@ -537,6 +537,69 @@ func TestHijackDeadlines(t *testing.T) {
 	}
 }
 
+// Hijack sends the response held back for a pipelined request before the
+// handler gets the connection, and does so under the server's WriteTimeout.
+func TestHijackFlushesPipelinedResponse(t *testing.T) {
+	for _, clientReads := range []bool{false, true} {
+		t.Run(fmt.Sprintf("clientReads=%v", clientReads), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var wantErr error
+				if !clientReads {
+					wantErr = os.ErrDeadlineExceeded
+				}
+				hijack := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					c, _, err := http.NewResponseController(w).Hijack()
+					if !errors.Is(err, wantErr) {
+						t.Errorf("Hijack error = %v, want %v", err, wantErr)
+					}
+					if err != nil {
+						return
+					}
+					if clientReads {
+						_, _ = io.WriteString(c, "hijacked")
+					}
+					_ = c.Close()
+				})
+				s := &fasthttp.Server{
+					WriteTimeout:  time.Second,
+					NoDefaultDate: true,
+					Logger:        &logRecorder{},
+					Handler: func(ctx *fasthttp.RequestCtx) {
+						if string(ctx.Path()) == "/hijack" {
+							hijack(ctx)
+							return
+						}
+						ctx.SetBodyString("first")
+					},
+				}
+				client, server := net.Pipe()
+				served := make(chan error, 1)
+				go func() { served <- s.ServeConn(server) }()
+				if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"+
+					"GET /hijack HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				if clientReads {
+					got, err := io.ReadAll(client)
+					if err != nil {
+						t.Error(err)
+					}
+					if !strings.HasSuffix(string(got), "\r\n\r\nfirsthijacked") {
+						t.Errorf("client read %q, want the first response, then the handler's bytes", got)
+					}
+				} else {
+					time.Sleep(10 * time.Second)
+				}
+				// Unblocks a server that has no write deadline.
+				_ = client.Close()
+				if err := <-served; !errors.Is(err, wantErr) {
+					t.Errorf("ServeConn returned %v, want %v", err, wantErr)
+				}
+			})
+		})
+	}
+}
+
 func TestHijackedWriterReleasesEmptyBuffer(t *testing.T) {
 	var ctx fasthttp.RequestCtx
 	w := acquireWriter(&ctx)
