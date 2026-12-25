@@ -1,12 +1,16 @@
 package fasthttpadaptor
 
 import (
+	"bufio"
+	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/fasthttputil"
 )
 
 // benchmarkHeaders are the headers of a request as a browser sends it.
@@ -85,4 +89,101 @@ func BenchmarkConvertNetHTTPRequestToFastHTTPRequestBrowser(b *testing.B) {
 // 1 KiB.
 func BenchmarkConvertNetHTTPRequestToFastHTTPRequestLongTarget(b *testing.B) {
 	benchmarkConvertNetHTTPRequest(b, "/"+strings.Repeat("p", 256)+"?"+strings.Repeat("q", 1024))
+}
+
+func benchmarkHandler(b *testing.B, h http.HandlerFunc) {
+	b.Helper()
+	handler := NewFastHTTPHandler(h)
+	ctx := benchmarkRequestCtx()
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx.Response.Reset()
+		handler(ctx)
+	}
+}
+
+// serveJSON is the common API handler: a header and a small body.
+func serveJSON(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(w, `{"id":42,"name":"Ada","email":"ada@example.com"}`)
+}
+
+func BenchmarkNewFastHTTPHandler(b *testing.B) {
+	benchmarkHandler(b, serveJSON)
+}
+
+func BenchmarkNewFastHTTPHandlerParallel(b *testing.B) {
+	handler := NewFastHTTPHandlerFunc(serveJSON)
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		ctx := benchmarkRequestCtx()
+		for pb.Next() {
+			ctx.Response.Reset()
+			handler(ctx)
+		}
+	})
+}
+
+// A response with the headers that middlewares add.
+func BenchmarkNewFastHTTPHandlerHeaders(b *testing.B) {
+	benchmarkHandler(b, func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Cache-Control", "no-store")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Strict-Transport-Security", "max-age=63072000")
+		h.Add("Set-Cookie", "a=1; Path=/; HttpOnly")
+		h.Add("Set-Cookie", "b=2; Path=/; HttpOnly")
+		h.Set("Vary", "Accept-Encoding")
+		serveJSON(w, r)
+	})
+}
+
+// A body written in many small pieces, as a template does.
+func BenchmarkNewFastHTTPHandlerManyWrites(b *testing.B) {
+	piece := []byte("<li class=\"item\">an item of the list</li>\n")
+	benchmarkHandler(b, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		for range 256 {
+			_, _ = w.Write(piece)
+		}
+	})
+}
+
+// A body of 128 KiB that is written at once.
+func BenchmarkNewFastHTTPHandlerLargeBody(b *testing.B) {
+	payload := make([]byte, 128<<10)
+	benchmarkHandler(b, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(payload)
+	})
+}
+
+// Requests over keep-alive connections to a server.
+func BenchmarkNewFastHTTPHandlerServer(b *testing.B) {
+	s := &fasthttp.Server{Handler: NewFastHTTPHandlerFunc(serveJSON)}
+	ln := fasthttputil.NewInmemoryListener()
+	go s.Serve(ln) //nolint:errcheck
+	defer ln.Close()
+	b.ReportAllocs()
+	b.SetParallelism(8)
+	b.RunParallel(func(pb *testing.PB) {
+		c, err := ln.Dial()
+		if err != nil {
+			b.Error(err)
+			return
+		}
+		defer c.Close()
+		req := []byte("GET /api/v1/users/42?fields=name HTTP/1.1\r\nHost: example.com\r\nUser-Agent: bench\r\n" +
+			"Accept: */*\r\nAccept-Encoding: gzip\r\nCookie: session=0123456789abcdef\r\n\r\n")
+		br := bufio.NewReader(c)
+		var resp fasthttp.Response
+		for pb.Next() {
+			_, err := c.Write(req)
+			if err := errors.Join(err, resp.Read(br)); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
 }

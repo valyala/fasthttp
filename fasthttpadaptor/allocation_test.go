@@ -3,6 +3,7 @@
 package fasthttpadaptor
 
 import (
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -37,5 +38,37 @@ func TestConvertNetHTTPRequestTargetAllocations(t *testing.T) {
 		if allocs != tc.want {
 			t.Errorf("path of %d bytes and query of %d: %v allocations, want %v", tc.path, tc.query, allocs, tc.want)
 		}
+	}
+}
+
+// The adaptor allocates a fixed number of objects for a request, whatever the
+// number of its headers: this catches a change that makes it allocate one for
+// each of them again.
+func TestHandlerAllocations(t *testing.T) {
+	body := []byte("ok")
+	handler := NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(body) }))
+	allocs := func(headers int) float64 {
+		var ctx fasthttp.RequestCtx
+		var req fasthttp.Request
+		req.SetRequestURI("/api/users?id=1")
+		req.Header.SetHost("example.com")
+		for i := range headers {
+			req.Header.Set(fmt.Sprintf("X-Header-%d", i), "value")
+		}
+		ctx.Init(&req, nil, nil)
+		return testing.AllocsPerRun(200, func() {
+			ctx.Response.Reset()
+			handler(&ctx)
+		})
+	}
+	few, many := allocs(4), allocs(7)
+	if few != many {
+		t.Errorf("%v allocations with 4 headers and %v with 7, want the same number", few, many)
+	}
+	// The writer, its channel and its header map, the request, its URL, its
+	// strings, its header map, which is two, that map's values, and the
+	// function the handler's goroutine runs.
+	if few > 10 {
+		t.Errorf("%v allocations for a request, want at most 10", few)
 	}
 }
