@@ -14,6 +14,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/valyala/fasthttp/internal/trailer"
 )
 
 const (
@@ -1161,6 +1163,24 @@ func (h *ResponseHeader) AddTrailerBytes(trailer []byte) error {
 // AddTrailerBytes is AddTrailer for a byte slice.
 func (h *RequestHeader) AddTrailerBytes(trailer []byte) error {
 	return h.addTrailers(trailer, true, h.dedicatedUserAgent())
+}
+
+func init() { //nolint:gochecknoinits // fasthttpadaptor needs the hook
+	trailer.Register = func(header any, name string, index trailer.Index) (trailer.Index, bool) {
+		key := s2b(name)
+		if !isValidTrailerKey(key) || isBadTrailer(key) {
+			return index, false
+		}
+		if h := header.(*ResponseHeader); h != nil { //nolint:forcetypeassert
+			h.bufK = append(h.bufK[:0], key...)
+			normalizeHeaderKeyValidated(h.bufK, h.disableNormalizing)
+			set := trailerSet{names: index}
+			set.add(&h.header, h.bufK)
+			h.claimTrailer(h.bufK)
+			index = set.names
+		}
+		return index, true
+	}
 }
 
 // addTrailers records the comma-separated names in trailer. With migrate,

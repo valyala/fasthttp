@@ -2607,22 +2607,29 @@ func TestHandlerAnnouncedValueWithoutTrailerSection(t *testing.T) {
 func TestHandlerAnnouncedTrailerKeepsUpfrontHeader(t *testing.T) {
 	t.Parallel()
 
-	for _, flush := range []bool{false, true} {
+	for _, mode := range []struct{ flush, readBody bool }{
+		{}, {flush: true}, {readBody: true}, {flush: true, readBody: true},
+	} {
 		h := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("X-Handler", "one")
 			w.Header().Set(fasthttp.HeaderTrailer, "X-Handler, X-Middleware, X-Late, Content-Type")
 			w.Header().Set(fasthttp.HeaderContentType, "text/html")
 			_, _ = w.Write([]byte("body"))
-			if flush {
+			if mode.flush {
 				w.(http.Flusher).Flush() //nolint:forcetypeassert
 			}
 			w.Header().Add("X-Handler", "two")
 			w.Header().Set("X-Middleware", "upstream")
 			w.Header().Set("X-Late", "late")
+			w.Header().Set(http.TrailerPrefix+"X-Prefix", "late")
 		})
 		s := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
 			ctx.Response.Header.Set("X-Middleware", "gateway")
+			ctx.Response.Header.Set("X-Prefix", "gateway")
 			h(ctx)
+			if mode.readBody {
+				_ = ctx.Response.Body()
+			}
 		}}
 		ln := fasthttputil.NewInmemoryListener()
 		go s.Serve(ln) //nolint:errcheck
@@ -2647,14 +2654,15 @@ func TestHandlerAnnouncedTrailerKeepsUpfrontHeader(t *testing.T) {
 		}{
 			{"X-Handler", []string{"one"}, []string{"one", "two"}},
 			{"X-Middleware", []string{"gateway"}, []string{"upstream"}},
+			{"X-Prefix", []string{"gateway"}, []string{"late"}},
 			{"X-Late", nil, []string{"late"}},
 			{fasthttp.HeaderContentType, []string{"text/html"}, nil},
 		} {
 			if got := resp.Header[tc.name]; !slices.Equal(got, tc.header) {
-				t.Errorf("flush=%v: header %s = %q, want %q", flush, tc.name, got, tc.header)
+				t.Errorf("%+v: header %s = %q, want %q", mode, tc.name, got, tc.header)
 			}
 			if got := resp.Trailer[tc.name]; !slices.Equal(got, tc.trailer) {
-				t.Errorf("flush=%v: trailer %s = %q, want %q", flush, tc.name, got, tc.trailer)
+				t.Errorf("%+v: trailer %s = %q, want %q", mode, tc.name, got, tc.trailer)
 			}
 		}
 		_ = resp.Body.Close()

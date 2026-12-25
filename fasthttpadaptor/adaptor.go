@@ -20,6 +20,7 @@ import (
 
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/internal/hijack"
+	"github.com/valyala/fasthttp/internal/trailer"
 )
 
 // NewFastHTTPHandlerFunc wraps net/http handler func to fasthttp
@@ -1182,21 +1183,21 @@ func (f framing) announce(ctx *fasthttp.RequestCtx, carry bool) map[string]bool 
 		}
 		names[http.CanonicalHeaderKey(string(name))] = true
 	}
+	var index trailer.Index
 	for _, list := range f.trailer {
 		for name := range strings.SplitSeq(list, ",") {
 			name = http.CanonicalHeaderKey(strings.TrimSpace(name))
 			if names[name] {
 				continue
 			}
-			// Announcing a name moves its header values to the trailers.
-			upfront := !carry || len(f.values[name]) > 0 || len(h.PeekAll(name)) > 0
-			if upfront {
-				// A forbidden name stays a header, as it does in net/http.
-				var scratch fasthttp.ResponseHeader
-				if scratch.AddTrailer(name) != nil {
-					continue
-				}
-			} else if h.AddTrailer(name) != nil {
+			// Delay registration if further Add calls must still write headers.
+			var target *fasthttp.ResponseHeader
+			if carry && len(f.values[name]) == 0 && len(h.PeekAll(name)) == 0 {
+				target = h
+			}
+			var ok bool
+			index, ok = trailer.Register(target, name, index)
+			if !ok {
 				continue
 			}
 			if names == nil {
@@ -1218,28 +1219,30 @@ func isTrailerField(key string, announced map[string]bool) bool {
 }
 
 // writeTrailers registers the handler's trailers on the response, prefix
-// fields before announced names as net/http orders them. It runs once the
-// header block is written, so announcing a name leaves an upfront value of
-// the same name where it was sent.
+// fields before announced names as net/http orders them. Middleware may
+// read the body before the server writes the headers, so registering a
+// trailer must leave any committed header values in place.
 func writeTrailers(ctx *fasthttp.RequestCtx, h http.Header, announced map[string]bool) {
+	var index trailer.Index
+	add := func(name string, values []string) {
+		var ok bool
+		index, ok = trailer.Register(&ctx.Response.Header, name, index)
+		if !ok {
+			return
+		}
+		for _, v := range values {
+			ctx.Response.Header.Add(name, v)
+		}
+	}
 	for key, values := range h {
 		if name, ok := strings.CutPrefix(key, http.TrailerPrefix); ok {
-			addTrailer(ctx, http.CanonicalHeaderKey(name), values)
+			add(http.CanonicalHeaderKey(name), values)
 		}
 	}
 	for key, values := range h {
 		if announced[key] {
-			addTrailer(ctx, key, values)
+			add(key, values)
 		}
-	}
-}
-
-func addTrailer(ctx *fasthttp.RequestCtx, name string, values []string) {
-	if ctx.Response.Header.AddTrailer(name) != nil {
-		return
-	}
-	for _, v := range values {
-		ctx.Response.Header.Add(name, v)
 	}
 }
 
