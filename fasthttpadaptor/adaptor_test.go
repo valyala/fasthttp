@@ -351,14 +351,15 @@ func TestHijackRequestContextLifetime(t *testing.T) {
 					Handler: func(ctx *fasthttp.RequestCtx) {
 						servedCtx = ctx
 						ctx.SetUserValue("key", value)
+						if path == "deadline-error" {
+							// Clearing the deadlines will fail.
+							_ = ctx.Conn().Close()
+						}
 						handler(ctx)
 						switch path {
 						case "connection-close":
 							ctx.HijackSetNoResponse(false)
 							ctx.Response.SetConnectionClose()
-						case "deadline-error":
-							// Clearing the deadline during handoff will fail.
-							_ = ctx.Conn().Close()
 						case "canceled":
 							ctx.Hijack(nil)
 						}
@@ -455,19 +456,22 @@ func TestHandlerPanicAfterHijack(t *testing.T) {
 	}
 }
 
-// lateClearConn holds the server's clearing of the deadlines back until the
-// handler has set its own.
-type lateClearConn struct {
+// slowClearConn takes a minute to return from clearing the deadlines once the
+// handler has set its own, to delay the server if it still clears them.
+type slowClearConn struct {
 	net.Conn
 
-	handlerDone chan struct{}
+	deadlineSet chan struct{}
 }
 
-func (c *lateClearConn) SetDeadline(t time.Time) error {
-	if t.IsZero() {
-		<-c.handlerDone
+func (c *slowClearConn) SetDeadline(t time.Time) error {
+	err := c.Conn.SetDeadline(t)
+	select {
+	case <-c.deadlineSet:
+		time.Sleep(time.Minute)
+	default:
 	}
-	return c.Conn.SetDeadline(t)
+	return err
 }
 
 func TestHijackDeadlines(t *testing.T) {
@@ -485,37 +489,46 @@ func TestHijackDeadlines(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				client, server := net.Pipe()
-				conn := &lateClearConn{Conn: server, handlerDone: make(chan struct{})}
+				deadlineSet := make(chan struct{})
+				adapted := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					// Outlast the server's ReadTimeout.
+					time.Sleep(15 * time.Second)
+					c, _, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Error(err)
+						close(deadlineSet)
+						return
+					}
+					defer c.Close()
+					if err := tt.set(c, time.Now().Add(5*time.Second)); err != nil {
+						t.Error(err)
+					}
+					close(deadlineSet)
+					b := make([]byte, 1)
+					if _, err := c.Read(b); !errors.Is(err, tt.read) {
+						t.Errorf("Read error = %v, want %v", err, tt.read)
+					}
+					if _, err := c.Write(b); !errors.Is(err, tt.write) {
+						t.Errorf("Write error = %v, want %v", err, tt.write)
+					}
+				})
 				s := &fasthttp.Server{
 					ReadTimeout:  10 * time.Second,
 					WriteTimeout: 10 * time.Second,
-					Handler: NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-						c, _, err := http.NewResponseController(w).Hijack()
-						if err != nil {
-							t.Error(err)
-							close(conn.handlerDone)
-							return
-						}
-						defer c.Close()
-						if err := tt.set(c, time.Now().Add(5*time.Second)); err != nil {
-							t.Error(err)
-						}
-						close(conn.handlerDone)
-						b := make([]byte, 1)
-						if _, err := c.Read(b); !errors.Is(err, tt.read) {
-							t.Errorf("Read error = %v, want %v", err, tt.read)
-						}
-						if _, err := c.Write(b); !errors.Is(err, tt.write) {
-							t.Errorf("Write error = %v, want %v", err, tt.write)
-						}
-					}),
+					Handler: func(ctx *fasthttp.RequestCtx) {
+						adapted(ctx)
+						// The server takes over after the handler set its deadline.
+						<-deadlineSet
+					},
 				}
-				go s.ServeConn(conn) //nolint:errcheck
+				var wg sync.WaitGroup
+				defer wg.Wait()
+				wg.Go(func() { _ = s.ServeConn(&slowClearConn{Conn: server, deadlineSet: deadlineSet}) })
 				if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"); err != nil {
 					t.Fatal(err)
 				}
-				// Stay silent until every deadline has passed.
-				time.Sleep(time.Minute)
+				// Send a byte once every deadline has passed, and read only then.
+				time.Sleep(30 * time.Second)
 				go client.Write([]byte("a")) //nolint:errcheck
 				_, _ = io.Copy(io.Discard, client)
 				_ = client.Close()

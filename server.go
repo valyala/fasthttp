@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/valyala/fasthttp/internal/hijack"
 )
 
 var errNoCertOrKeyProvided = errors.New("cert or key has not provided")
@@ -758,6 +760,7 @@ type RequestCtx struct {
 	connID                  uint64
 	connRequestNum          uint64
 	hijackNoResponse        bool
+	hijackTookDeadlines     bool // reset by Hijack
 	deadlineMu              sync.Mutex
 	timedOut                atomic.Bool
 	handlerDeadlineSet      atomic.Bool
@@ -888,6 +891,24 @@ type HijackHandler func(c net.Conn)
 //   - HTTP/2.0 ( https://en.wikipedia.org/wiki/HTTP/2 )
 func (ctx *RequestCtx) Hijack(handler HijackHandler) {
 	ctx.hijackHandler = handler
+	ctx.hijackTookDeadlines = false
+}
+
+func init() { //nolint:gochecknoinits // fasthttpadaptor needs the hook
+	hijack.TakeDeadlines = func(ctx any) {
+		ctx.(*RequestCtx).takeDeadlines() //nolint:forcetypeassert
+	}
+}
+
+// takeDeadlines implements hijack.TakeDeadlines.
+func (ctx *RequestCtx) takeDeadlines() {
+	ctx.deadlineMu.Lock()
+	defer ctx.deadlineMu.Unlock()
+	// After a timeout the server goes on using the connection.
+	if ctx.c == nil || ctx.timedOut.Load() {
+		return
+	}
+	ctx.hijackTookDeadlines = ctx.c.SetDeadline(zeroTime) == nil
 }
 
 // HijackSetNoResponse changes the behavior of hijacking a request.
@@ -3226,8 +3247,10 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		ctx.hijackHandler = nil
 		hijackNoResponse := ctx.hijackNoResponse && hijackHandler != nil
 		ctx.hijackNoResponse = false
+		// The handler may already use the connection and its deadlines.
+		tookDeadlines := hijackHandler != nil && ctx.hijackTookDeadlines
 
-		if writeTimeout > 0 || previousWriteTimeout > 0 {
+		if (writeTimeout > 0 || previousWriteTimeout > 0) && !tookDeadlines {
 			ctx.deadlineMu.Lock()
 			switch {
 			case ctx.handlerWriteDeadlineSet.Load():
@@ -3356,9 +3379,11 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				releaseWriter(s, bw)
 				bw = nil
 			}
-			err = c.SetDeadline(zeroTime)
-			if err != nil {
-				break
+			if !tookDeadlines {
+				err = c.SetDeadline(zeroTime)
+				if err != nil {
+					break
+				}
 			}
 			var hjr io.Reader = c
 			if br != nil {
