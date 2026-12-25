@@ -796,8 +796,8 @@ type RequestCtx struct {
 	writeTimeout         time.Duration
 	previousWriteTimeout time.Duration
 
-	// The server's reader while it holds bytes past the current request, for
-	// buffered. It is nil otherwise.
+	// The server's reader while the handler runs, for buffered. It is only set
+	// if it can hold bytes past the current request.
 	br *bufio.Reader
 
 	// Set by NewVHostPathRewriter when it ends the path with a slash that the
@@ -3329,7 +3329,8 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 
 		// If a client denies a request the handler should not be called
 		if continueReadingRequest {
-			if br != nil && br.Buffered() > 0 {
+			// Reading a streamed body can still put such bytes in br.
+			if br != nil && (reqStream != nil || br.Buffered() > 0) {
 				ctx.br = br
 			}
 			s.Handler(ctx)

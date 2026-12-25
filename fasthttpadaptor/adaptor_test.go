@@ -710,10 +710,12 @@ func TestHijackTimeout(t *testing.T) {
 // request, and Buffered reports it, as in net/http.
 func TestHijackEarlyBytes(t *testing.T) {
 	early := strings.Repeat("early", 1000)
-	for _, tc := range []struct{ name, request, early string }{
-		{"none", "GET / HTTP/1.1\r\nHost: a\r\n\r\n", ""},
-		{"no body", "GET / HTTP/1.1\r\nHost: a\r\n\r\n", early},
-		{"body", "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbody", early},
+	for _, tc := range []struct{ name, header, body, early string }{
+		{"none", "GET / HTTP/1.1\r\nHost: a\r\n\r\n", "", ""},
+		{"no body", "GET / HTTP/1.1\r\nHost: a\r\n\r\n", "", early},
+		{"body", "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbody", "", early},
+		// A streamed body is read, with the early bytes, once the handler runs.
+		{"late body", "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n", "4\r\nbody\r\n0\r\n\r\n", early},
 	} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
@@ -740,8 +742,14 @@ func TestHijackEarlyBytes(t *testing.T) {
 					t.Fatal(err)
 				}
 				go func() {
-					// One write, so that the server reads all of it at once.
-					_, _ = io.WriteString(client, tc.request+tc.early)
+					// The server reads the early bytes along with what is
+					// written before them.
+					last := tc.header
+					if tc.body != "" {
+						_, _ = io.WriteString(client, tc.header)
+						last = tc.body
+					}
+					_, _ = io.WriteString(client, last+tc.early)
 					_, _ = io.WriteString(client, "late")
 				}()
 				got, err := io.ReadAll(client)
