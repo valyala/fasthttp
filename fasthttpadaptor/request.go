@@ -258,7 +258,12 @@ func convertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) (
 //
 // Trailer names that are forbidden in trailers (see fasthttp.ErrBadTrailer)
 // are skipped, and without a body all trailers are dropped, since trailers
-// can only travel after a chunked body. Trailer values present in r.Trailer
+// can only travel after a chunked body. A trailer whose name is also in
+// r.Header is dropped too: a fasthttp.Request sends a name either as a header
+// or as a trailer, and the trailer, which a client controls, must not replace
+// a header the application set. Set such headers before the conversion: one
+// set on req afterwards under the name of a trailer becomes that trailer.
+// Trailer values present in r.Trailer
 // are copied at conversion time and synchronized again when the attached
 // body reaches EOF, since for server requests net/http populates r.Trailer
 // only while the body is being read. fasthttp writes trailers after draining
@@ -351,8 +356,17 @@ func ConvertNetHTTPRequestToFastHTTPRequest(r *http.Request, req *fasthttp.Reque
 
 	var trailerKeys []string
 	if hasBody {
+	trailers:
 		for k, values := range r.Trailer {
-			if req.Header.AddTrailer(k) != nil {
+			// PeekAll is case-sensitive when normalization is disabled.
+			if req.Header.NormalizingDisabled() {
+				for key, vv := range r.Header {
+					if len(vv) > 0 && strings.EqualFold(key, k) {
+						continue trailers
+					}
+				}
+			}
+			if len(req.Header.PeekAll(k)) > 0 || req.Header.AddTrailer(k) != nil {
 				continue
 			}
 			trailerKeys = append(trailerKeys, k)
