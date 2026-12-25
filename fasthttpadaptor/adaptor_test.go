@@ -706,6 +706,61 @@ func TestHijackTimeout(t *testing.T) {
 	}
 }
 
+// The reader Hijack returns starts with what the client sent right after the
+// request, and Buffered reports it, as in net/http.
+func TestHijackEarlyBytes(t *testing.T) {
+	early := strings.Repeat("early", 1000)
+	for _, tc := range []struct{ name, header, body, early string }{
+		{"none", "GET / HTTP/1.1\r\nHost: a\r\n\r\n", "", ""},
+		{"no body", "GET / HTTP/1.1\r\nHost: a\r\n\r\n", "", early},
+		{"body", "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbody", "", early},
+		// A streamed body is read, with the early bytes, once the handler runs.
+		{"late body", "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n", "4\r\nbody\r\n0\r\n\r\n", early},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				client, server := net.Pipe()
+				defer client.Close()
+				s := &fasthttp.Server{
+					ReadBufferSize:    8192,
+					StreamRequestBody: stream,
+					Handler: NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						c, rw, err := http.NewResponseController(w).Hijack()
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						defer c.Close()
+						if n := rw.Reader.Buffered(); n != len(tc.early) {
+							t.Errorf("Buffered() = %d, want %d", n, len(tc.early))
+						}
+						_, _ = io.CopyN(c, rw, int64(len(tc.early)+len("late")))
+					}),
+				}
+				go s.ServeConn(server) //nolint:errcheck
+				if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				go func() {
+					// The server reads the early bytes along with what is
+					// written before them.
+					last := tc.header
+					if tc.body != "" {
+						_, _ = io.WriteString(client, tc.header)
+						last = tc.body
+					}
+					_, _ = io.WriteString(client, last+tc.early)
+					_, _ = io.WriteString(client, "late")
+				}()
+				got, err := io.ReadAll(client)
+				if want := tc.early + "late"; err != nil || string(got) != want {
+					t.Errorf("handler read %d bytes, %v, want %d", len(got), err, len(want))
+				}
+			})
+		}
+	}
+}
+
 func TestHijackedWriterReleasesEmptyBuffer(t *testing.T) {
 	var ctx fasthttp.RequestCtx
 	w := acquireWriter(&ctx)
