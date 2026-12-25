@@ -4644,6 +4644,92 @@ func TestRequestPostArgsAfterReadBody(t *testing.T) {
 	}
 }
 
+func TestRequestPostArgsContentType(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		setup func(req *Request)
+		want  string
+	}{
+		{"default", func(*Request) {}, "application/x-www-form-urlencoded"},
+		{"chunked", func(req *Request) {
+			if err := req.Header.SetTrailer("X-Trailer"); err != nil {
+				t.Fatal(err)
+			}
+		}, "application/x-www-form-urlencoded"},
+		{"explicit", func(req *Request) { req.Header.SetContentType("text/plain") }, "text/plain"},
+		{"no default", func(req *Request) { req.Header.SetNoDefaultContentType(true) }, ""},
+		{"raw body", func(req *Request) { req.SetBodyString("raw") }, "application/octet-stream"},
+		{"special headers disabled", func(req *Request) { req.Header.DisableSpecialHeader() }, ""},
+	} {
+		var req Request
+		req.Header.SetMethod(MethodPost)
+		req.SetRequestURI("http://example.com/")
+		req.PostArgs().Set("color", "red")
+		tc.setup(&req)
+
+		var buf bytes.Buffer
+		bw := bufio.NewWriter(&buf)
+		if err := req.Write(bw); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if err := bw.Flush(); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+
+		r, err := http.ReadRequest(bufio.NewReader(&buf))
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if got := r.Header.Get("Content-Type"); got != tc.want {
+			t.Errorf("%s: unexpected Content-Type %q. Expecting %q", tc.name, got, tc.want)
+		}
+		if tc.name == "default" || tc.name == "chunked" {
+			if got := r.PostFormValue("color"); got != "red" {
+				t.Errorf("%s: unexpected form value %q. Expecting %q", tc.name, got, "red")
+			}
+		}
+	}
+}
+
+func TestRequestPostArgsContentTypeNotStored(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	req.Header.SetMethod(MethodPost)
+	req.SetRequestURI("http://example.com/")
+	req.PostArgs().Set("color", "red")
+
+	contentType := func() string {
+		t.Helper()
+		var buf bytes.Buffer
+		bw := bufio.NewWriter(&buf)
+		if err := req.Write(bw); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if err := bw.Flush(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		r, err := http.ReadRequest(bufio.NewReader(&buf))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		return r.Header.Get("Content-Type")
+	}
+
+	if got := contentType(); got != "application/x-www-form-urlencoded" {
+		t.Fatalf("unexpected Content-Type %q. Expecting %q", got, "application/x-www-form-urlencoded")
+	}
+	if got := req.Header.ContentType(); len(got) != 0 {
+		t.Fatalf("the default Content-Type %q is stored on the request", got)
+	}
+	req.SetBodyString("color=raw")
+	if got := contentType(); got != "application/octet-stream" {
+		t.Fatalf("unexpected Content-Type %q. Expecting %q", got, "application/octet-stream")
+	}
+}
+
 func TestRequestPostArgsAfterEmptyAppend(t *testing.T) {
 	t.Parallel()
 
