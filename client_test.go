@@ -2907,7 +2907,7 @@ func TestPipelineClientUnexposedRequestBody(t *testing.T) {
 	}
 }
 
-func TestPipelineClientRejectsServerRequestStream(t *testing.T) {
+func TestPipelineClientServerRequestStream(t *testing.T) {
 	t.Parallel()
 
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2916,6 +2916,7 @@ func TestPipelineClientRejectsServerRequestStream(t *testing.T) {
 	defer backend.Close()
 	client := PipelineClient{Addr: backend.Listener.Addr().String()}
 	rw := &readWriter{}
+	rw.r.WriteString("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n")
 	rw.r.WriteString("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r\nbody")
 	var resp Response
 	s := Server{
@@ -2924,8 +2925,30 @@ func TestPipelineClientRejectsServerRequestStream(t *testing.T) {
 			var req Request
 			ctx.Request.Header.CopyTo(&req.Header)
 			req.SetBodyStream(ctx.RequestBodyStream(), req.Header.ContentLength())
+			if req.Header.ContentLength() == 0 {
+				stream := ctx.RequestBodyStream()
+				req.PostArgs().Set("unused", "value") // The stream takes precedence.
+				if err := client.DoTimeout(&req, &resp, time.Second); err != nil {
+					t.Fatal(err)
+				}
+				if resp.StatusCode() != StatusOK || len(resp.Body()) != 0 {
+					t.Fatalf("unexpected response: %s", &resp)
+				}
+				if err := client.DoDeadline(&ctx.Request, &resp, time.Now().Add(time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				if stream == nil || ctx.RequestBodyStream() != stream || req.BodyStream() != stream {
+					t.Fatal("empty stream must stay with the caller")
+				}
+				return
+			}
 			if err := client.DoTimeout(&req, nil, time.Second); err != errPipelineServerStream {
 				t.Fatalf("DoTimeout with forwarded stream: got %v, want %v", err, errPipelineServerStream)
+			}
+			// Changing the outgoing length doesn't make the incoming stream empty.
+			req.Header.SetContentLength(0)
+			if err := client.DoTimeout(&req, nil, time.Second); err != errPipelineServerStream {
+				t.Fatalf("DoTimeout with changed length: got %v, want %v", err, errPipelineServerStream)
 			}
 			if err := client.DoDeadline(&ctx.Request, nil, time.Now().Add(time.Second)); err != errPipelineServerStream {
 				t.Fatalf("DoDeadline with server request: got %v, want %v", err, errPipelineServerStream)
