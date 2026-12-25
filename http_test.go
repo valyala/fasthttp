@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+	"unsafe"
 
 	"github.com/valyala/bytebufferpool"
 )
@@ -4652,6 +4654,151 @@ func TestRequestPostArgsAfterEmptyAppend(t *testing.T) {
 	req.AppendBodyString("")
 	if got := req.PostArgs().String(); got != "color=red" {
 		t.Fatalf("empty append changed post args to %q", got)
+	}
+}
+
+func TestRequestResetPostArgsBuffers(t *testing.T) {
+	t.Parallel()
+
+	const mb = 1 << 20
+	manyArgs := strings.Repeat("a&", mb)
+	largeValue := "a=" + strings.Repeat("x", 4*mb)
+	// The value lands in another arg each time, growing the buffers of all.
+	movingValue := make([]string, 64)
+	for i := range movingValue {
+		movingValue[i] = strings.Repeat("a&", i) + "b=" + strings.Repeat("x", mb/8)
+	}
+	ordinary := strings.Repeat("key=value&", 500)
+
+	tests := []struct {
+		name   string
+		bodies []string
+		copied bool
+		keep   bool
+	}{
+		{name: "many args", bodies: []string{manyArgs}},
+		{name: "many args copied", bodies: []string{manyArgs}, copied: true},
+		{name: "large value", bodies: []string{largeValue}},
+		{name: "large value copied", bodies: []string{largeValue}, copied: true},
+		{name: "moving value", bodies: movingValue},
+		{name: "ordinary", bodies: slices.Repeat([]string{ordinary}, 2*mb/len(ordinary)), keep: true},
+		{name: "many short args", bodies: slices.Repeat([]string{strings.Repeat("a=b&", 3500)}, 100), keep: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var src, dst Request
+			req := &src
+			if tt.copied {
+				req = &dst
+			}
+			var first *argsKV
+			for _, body := range tt.bodies {
+				src.Header.SetContentTypeBytes(strPostArgsContentType)
+				src.SetBodyString(body)
+				n := src.PostArgs().Len()
+				if tt.copied {
+					src.CopyTo(&dst)
+				}
+				if got := req.PostArgs().Len(); got == 0 || got != n {
+					t.Fatalf("got %d post args, want %d", got, n)
+				}
+				used := &req.postArgs.args[0]
+				if first == nil {
+					first = used
+				}
+				if tt.keep && used != first {
+					t.Fatal("the post args buffers weren't reused")
+				}
+				src.Reset()
+				dst.Reset()
+			}
+
+			if retained := retainedArgsBytes(&req.postArgs); retained > 3*mb {
+				t.Fatalf("Reset kept %d bytes of post args buffers", retained)
+			}
+		})
+	}
+}
+
+func retainedArgsBytes(a *Args) int {
+	args := a.args[:cap(a.args)]
+	retained := cap(a.buf) + len(args)*int(unsafe.Sizeof(argsKV{}))
+	for _, kv := range args {
+		retained += cap(kv.key) + cap(kv.value)
+	}
+	return retained
+}
+
+func TestRequestResetSetPostArgsBuffers(t *testing.T) {
+	t.Parallel()
+
+	const mb = 1 << 20
+	var src, dst Request
+	src.PostArgs().Set("a", strings.Repeat("x", 4*mb))
+	src.CopyTo(&dst)
+	src.PostArgs().QueryString()
+	src.Reset()
+	dst.Reset()
+	if retained := retainedArgsBytes(&src.postArgs); retained > mb {
+		t.Fatalf("Reset kept %d bytes after QueryString", retained)
+	}
+	if retained := retainedArgsBytes(&dst.postArgs); retained > mb {
+		t.Fatalf("Reset kept %d bytes after CopyTo", retained)
+	}
+}
+
+func TestRequestResetMovingSetPostArgsBuffers(t *testing.T) {
+	t.Parallel()
+
+	const mb = 1 << 20
+	value := strings.Repeat("x", mb/8)
+	w := bufio.NewWriter(io.Discard)
+	var req Request
+	for i := range 64 {
+		req.Header.SetMethod(MethodPost)
+		req.SetRequestURI("http://example.com/")
+		// The value lands in another arg each time, growing the buffers of all.
+		for j := range i {
+			req.PostArgs().Set(strconv.Itoa(j), "")
+		}
+		req.PostArgs().Set("value", value)
+		if err := req.Write(w); err != nil {
+			t.Fatal(err)
+		}
+		// A smaller second write must not hide the first one.
+		req.PostArgs().Reset()
+		req.PostArgs().SetUint("id", i)
+		if err := req.Write(w); err != nil {
+			t.Fatal(err)
+		}
+		req.Reset()
+	}
+	if retained := retainedArgsBytes(&req.postArgs); retained > 3*mb {
+		t.Fatalf("Reset kept %d bytes of post args buffers", retained)
+	}
+}
+
+func TestRequestCopyToCountsCopiedPostArgs(t *testing.T) {
+	t.Parallel()
+
+	var src, dst Request
+	src.Header.SetContentTypeBytes(strPostArgsContentType)
+	src.SetBodyString("a=" + strings.Repeat("x", 600<<10))
+	src.PostArgs()
+	src.Reset()
+
+	// What src parsed before isn't copied, so dst must not count it.
+	src.CopyTo(&dst)
+	if dst.postArgsUsed != 0 {
+		t.Fatalf("counted %d bytes for a request without post args", dst.postArgsUsed)
+	}
+
+	src.PostArgs().Set("key", "value")
+	src.CopyTo(&dst)
+	if dst.postArgsUsed != len("keyvalue") {
+		t.Fatalf("counted %d bytes, want %d", dst.postArgsUsed, len("keyvalue"))
 	}
 }
 

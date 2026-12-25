@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/valyala/bytebufferpool"
 )
@@ -56,8 +57,9 @@ type Request struct {
 	multipartFormBoundary string
 	preParsedFormSize     int // Original body size when preReadMultipartForm parsed the form.
 
-	postArgs   Args
-	userValues userData
+	postArgs     Args
+	postArgsUsed int // Bytes parsed, copied or written since the postArgs buffers were last checked.
+	userValues   userData
 
 	bodyRaw []byte
 
@@ -1287,7 +1289,9 @@ func (req *Request) copyToSkipBody(dst *Request) {
 	req.uri.CopyTo(&dst.uri)
 	dst.parsedURI = req.parsedURI
 
-	req.postArgs.CopyTo(&dst.postArgs)
+	var size int
+	dst.postArgs.args, size = copyArgsSize(dst.postArgs.args, req.postArgs.args)
+	dst.postArgsUsed += size
 	dst.parsedPostArgs = req.parsedPostArgs
 	dst.isTLS = req.isTLS
 
@@ -1403,7 +1407,40 @@ func (req *Request) parsePostArgs() {
 	if !hasMediaType(req.Header.ContentType(), strPostArgsContentType) {
 		return
 	}
-	req.postArgs.ParseBytes(req.bodyBytes())
+	body := req.bodyBytes()
+	req.postArgsUsed += len(body)
+	req.postArgs.ParseBytes(body)
+}
+
+// maxRetainedPostArgsBytes is the size of the post args buffers Reset keeps.
+const maxRetainedPostArgsBytes = 1 << 20
+
+// releaseLargePostArgs drops the post args buffers if they are too large to
+// keep for the next request. Unlike the header and the URI they aren't bounded
+// by the read buffer size.
+//
+// Unused args still own their buffers, so all of them have to be checked. That
+// is only done once enough was used for them to be over the limit. Values set
+// through Args are only counted when this request is written or was filled by
+// CopyTo. Other calls to QueryString only count by the size of its buffer.
+func (req *Request) releaseLargePostArgs() {
+	a := &req.postArgs
+	retained := cap(a.buf) + cap(a.args)*int(unsafe.Sizeof(argsKV{}))
+	if retained <= maxRetainedPostArgsBytes {
+		if req.postArgsUsed <= maxRetainedPostArgsBytes {
+			return
+		}
+		req.postArgsUsed = 0
+		for _, kv := range a.args[:cap(a.args)] {
+			retained += cap(kv.key) + cap(kv.value)
+		}
+		if retained <= maxRetainedPostArgsBytes {
+			return
+		}
+	}
+	req.postArgsUsed = 0
+	a.args = nil
+	a.buf = nil
 }
 
 // ErrNoMultipartForm means that the request's Content-Type
@@ -1797,6 +1834,7 @@ func (req *Request) resetSkipHeader() {
 	req.resetBody()
 	req.uri.Reset()
 	req.postArgs.Reset()
+	req.releaseLargePostArgs()
 	req.parsedURI = false
 	req.parsedPostArgs = false
 	req.bodyExposed = false
@@ -2508,6 +2546,7 @@ func (req *Request) Write(w *bufio.Writer) error {
 
 	if len(body) == 0 {
 		body = req.postArgs.QueryString()
+		req.postArgsUsed += len(body)
 	}
 	hasBody := len(body) != 0 || !req.Header.ignoreBody()
 	chunked := hasBody && len(req.Header.trailer) > 0 && req.Header.IsHTTP11()
