@@ -796,6 +796,7 @@ type fsFile struct {
 	etag            []byte
 
 	bigFiles      []*bigFileReader
+	fileReader    *bigFileReader // The reader using f, which only Release closes. Protected by bigFilesLock.
 	contentLength int
 	readersCount  int // Includes one reference while the file is cached.
 
@@ -804,7 +805,7 @@ type fsFile struct {
 	compressed    bool
 
 	// inCompressRoot is set for a compressed copy FS wrote to CompressRoot,
-	// which bigFileReader opens again in CompressRoot rather than in Root.
+	// which reopen opens in CompressRoot rather than in Root.
 	inCompressRoot bool
 
 	// countedInMemory is set while the file counts toward its handler's
@@ -869,6 +870,17 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 	if n > 0 {
 		r = ff.bigFiles[n-1]
 		ff.bigFiles = ff.bigFiles[:n-1]
+	} else if ff.fileReader == nil {
+		r = &bigFileReader{
+			f:  ff.f,
+			ff: ff,
+		}
+		ff.fileReader = r
+		// The check whether a file is compressible moves the offset of a file
+		// that can't seek. Open such a file again.
+		if seekToStart(ff.f) != nil {
+			r = nil
+		}
 	}
 	ff.bigFilesLock.Unlock()
 
@@ -877,7 +889,7 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 		if err != nil {
 			return nil, fmt.Errorf("cannot open already opened file: %w", err)
 		}
-		if ff.inCompressRoot && f != ff.f {
+		if ff.inCompressRoot {
 			// Another handler may have replaced the compressed copy. Read the
 			// version the cached headers describe from ff.f then.
 			fileInfo, err := f.Stat()
@@ -911,10 +923,6 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 // reopen opens the file ff serves once more, in the root it was opened in.
 func (ff *fsFile) reopen() (fs.File, error) {
 	if o, ok := ff.h.filesystem.(*osFS); ok && ff.inCompressRoot {
-		// Without a cache ff has a single reader, which can use ff.f itself.
-		if ff.h.skipCache {
-			return ff.f, nil
-		}
 		f, err := o.compressRoot.open(ff.filename)
 		if err != nil {
 			return nil, err
@@ -944,7 +952,9 @@ func (ff *fsFile) evict() {
 		ff.bigFiles = nil
 		ff.bigFilesLock.Unlock()
 		for _, r := range idle {
-			_ = r.f.Close()
+			if r != ff.fileReader {
+				_ = r.f.Close()
+			}
 		}
 	}
 	ff.decReadersCount()
@@ -995,25 +1005,32 @@ func (r *bigFileReader) Close() error {
 	ff := r.ff
 	defer ff.decReadersCount()
 
-	seeker, ok := r.f.(io.Seeker)
-	if !ok {
-		_ = r.f.Close()
-		return errors.New("must implement seek")
-	}
-	n, err := seeker.Seek(0, io.SeekStart)
-	if err == nil && n != 0 {
-		err = errors.New("bug: seek to start returned (non-zero, nil)")
-	}
+	err := seekToStart(r.f)
 	if err == nil {
 		ff.bigFilesLock.Lock()
-		if ff.cacheBigFiles && len(ff.bigFiles) < maxIdleBigFileReaders {
+		// ff.f stays open anyway, so its reader is kept even if the pool is full.
+		if ff.cacheBigFiles && (len(ff.bigFiles) < maxIdleBigFileReaders || r == ff.fileReader) {
 			ff.bigFiles = append(ff.bigFiles, r)
 			ff.bigFilesLock.Unlock()
 			return nil
 		}
 		ff.bigFilesLock.Unlock()
 	}
-	_ = r.f.Close()
+	if r != ff.fileReader {
+		_ = r.f.Close()
+	}
+	return err
+}
+
+func seekToStart(f fs.File) error {
+	seeker, ok := f.(io.Seeker)
+	if !ok {
+		return errors.New("must implement seek")
+	}
+	n, err := seeker.Seek(0, io.SeekStart)
+	if err == nil && n != 0 {
+		err = errors.New("bug: seek to start returned (non-zero, nil)")
+	}
 	return err
 }
 

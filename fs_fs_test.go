@@ -1553,6 +1553,88 @@ func (fsys fileWrapFS) Open(name string) (fs.File, error) {
 	return &seekFile{File: f}, nil
 }
 
+// trackingFS remembers the files it opened. If noSeek is set, they can only
+// be read sequentially.
+type trackingFS struct {
+	fs.FS
+
+	files  []*seekFile
+	noSeek bool
+}
+
+func (fsys *trackingFS) Open(name string) (fs.File, error) {
+	f, err := fsys.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	file := &seekFile{File: f}
+	fsys.files = append(fsys.files, file)
+	if fsys.noSeek {
+		return struct{ fs.File }{file}, nil
+	}
+	return file, nil
+}
+
+// TestFSCustomFSOpenFiles checks how often files of a custom FS.FS are opened,
+// and that each one is closed exactly once.
+func TestFSCustomFSOpenFiles(t *testing.T) {
+	t.Parallel()
+
+	body := bytes.Repeat([]byte("0123456789"), 1000)
+	for _, tt := range []struct {
+		name      string
+		skipCache bool
+		noSeek    bool
+		opens     int
+	}{
+		{name: "cached", opens: 1},
+		{name: "SkipCache", skipCache: true, opens: 3},
+		// The compressibility check has already read from the open file, so
+		// it can't serve a request.
+		{name: "no seek", noSeek: true, opens: 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			fsys := &trackingFS{FS: fstest.MapFS{"big.json": {Data: body}}, noSeek: tt.noSeek}
+			cm := newCacheManager(&FS{SkipCache: tt.skipCache})
+			h := &fsHandler{
+				filesystem:             fsys,
+				cacheManager:           cm,
+				compress:               tt.noSeek,
+				skipCache:              tt.skipCache,
+				compressedFileSuffixes: FSCompressedFileSuffixes,
+			}
+			for range 3 {
+				var ctx RequestCtx
+				ctx.Init(&Request{}, nil, TestLogger{t: t})
+				ctx.Request.SetRequestURI("/big.json")
+				ctx.Request.Header.Set(HeaderAcceptEncoding, "gzip")
+				h.handleRequest(&ctx)
+				r, ok := ctx.Response.BodyStream().(*bigFileReader)
+				if !ok {
+					t.Fatalf("unexpected body stream %T", ctx.Response.BodyStream())
+				}
+				if got, err := io.ReadAll(r); err != nil || !bytes.Equal(got, body) {
+					t.Fatalf("got %d bytes, error %v, want %d bytes", len(got), err, len(body))
+				}
+				if err := r.Close(); (err != nil) != tt.noSeek {
+					t.Fatalf("unexpected Close error %v", err)
+				}
+			}
+			cm.Close()
+			if len(fsys.files) != tt.opens {
+				t.Errorf("got %d opened files, want %d", len(fsys.files), tt.opens)
+			}
+			for i, f := range fsys.files {
+				if f.closes != 1 {
+					t.Errorf("file %d closed %d times, want 1", i, f.closes)
+				}
+			}
+		})
+	}
+}
+
 // seekFile keeps the Seek method the file readers need and hides ReadAt.
 type seekFile struct {
 	fs.File

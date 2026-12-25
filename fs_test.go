@@ -520,6 +520,19 @@ func TestFSBigFileIdleReaders(t *testing.T) {
 	}
 	checkClosed(readers[len(readers)-1].f)
 
+	// The first reader uses the file the cache entry holds open. It is kept
+	// even though the pool is full, and handed out again.
+	if active.f != active.ff.f {
+		t.Fatal("the first reader must use the already open file")
+	}
+	if err := active.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := active.ff.NewReader(); err != nil || r != io.Reader(active) {
+		t.Fatalf("got reader %p, %v, want the first reader %p", r, err, active)
+	}
+	active.ff.readersCount++
+
 	active.ff.t = time.Time{}
 	cm.cleanCache(false)
 	checkClosed(readers[2].f)
@@ -535,6 +548,60 @@ func TestFSBigFileIdleReaders(t *testing.T) {
 	}
 	checkClosed(active.f)
 	checkClosed(active.ff.f)
+}
+
+// TestFSBigFileReusesOpenFile checks that requests which don't overlap read a
+// big file from the descriptor FS already has open.
+func TestFSBigFileReusesOpenFile(t *testing.T) {
+	t.Parallel()
+
+	body := bytes.Repeat([]byte("compressible-data-"), 32*maxSmallFileSize)
+	// Closing stop releases the cached files, whose open handles would
+	// otherwise keep t.TempDir cleanup from removing them on Windows.
+	stop := make(chan struct{})
+	defer close(stop)
+	for _, skipCache := range []bool{false, true} {
+		for _, compress := range []bool{false, true} {
+			root, compressRoot := t.TempDir(), t.TempDir()
+			fsRootTestWriteFiles(t, root, map[string][]byte{"big.txt": body})
+			h := (&FS{
+				Root:         root,
+				CompressRoot: compressRoot,
+				Compress:     compress,
+				SkipCache:    skipCache,
+				CleanStop:    stop,
+			}).NewRequestHandler()
+
+			var files [3]iofs.File
+			for i := range files {
+				var ctx RequestCtx
+				ctx.Init(&Request{}, nil, TestLogger{t: t})
+				ctx.Request.SetRequestURI("/big.txt")
+				ctx.Request.Header.Set(HeaderAcceptEncoding, "gzip")
+				h(&ctx)
+				r, ok := ctx.Response.BodyStream().(*bigFileReader)
+				if !ok {
+					t.Fatalf("skipCache=%v compress=%v: unexpected body stream %T", skipCache, compress, ctx.Response.BodyStream())
+				}
+				// Sendfile needs an *os.File.
+				if _, ok := r.f.(*os.File); !ok || r.f != r.ff.f || r.ff.inCompressRoot != compress {
+					t.Fatalf("skipCache=%v compress=%v: the reader doesn't use the already open file", skipCache, compress)
+				}
+				files[i] = r.f
+				got, err := ctx.Response.BodyUncompressed()
+				if err != nil || !bytes.Equal(got, body) {
+					t.Fatalf("skipCache=%v compress=%v: got %d bytes, error %v, want %d bytes", skipCache, compress, len(got), err, len(body))
+				}
+				_, err = r.f.(io.ReaderAt).ReadAt(make([]byte, 1), 0) //nolint:forcetypeassert
+				if closed := errors.Is(err, os.ErrClosed); closed != skipCache {
+					t.Fatalf("skipCache=%v compress=%v: ReadAt after the response returned %v", skipCache, compress, err)
+				}
+			}
+			if !skipCache && (files[0] != files[1] || files[1] != files[2]) {
+				t.Fatalf("compress=%v: cached file opened again", compress)
+			}
+		}
+	}
 }
 
 func TestFSBigFileGrownAfterCached(t *testing.T) {
@@ -3817,14 +3884,30 @@ func TestFSCompressedFileReplacedByOtherHandler(t *testing.T) {
 	if _, ok := inUse.BodyStream().(*bigFileReader); !ok {
 		t.Fatalf("unexpected body stream %T", inUse.BodyStream())
 	}
+	inUseBody := make([]byte, maxSmallFileSize/2)
+	if _, err := io.ReadFull(inUse.BodyStream(), inUseBody); err != nil {
+		t.Fatal(err)
+	}
 
 	fsRootTestWriteFiles(t, root, map[string][]byte{"big.txt": newBody})
 	// Windows may refuse to replace the open copy. The original is served then.
 	check(get(h2), newBody)
 
-	// The first reader is still in use, so h1 opens another one.
+	// The first reader is halfway through the file, so h1 needs another one.
+	// That one must not move the offset of the first.
 	check(get(h1), oldBody)
-	check(inUse, oldBody)
+	inUseBody, err := io.ReadAll(io.MultiReader(bytes.NewReader(inUseBody), inUse.BodyStream()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inUseBody, err = AppendGunzipBytes(nil, inUseBody)
+	if err != nil || !bytes.Equal(inUseBody, oldBody) {
+		t.Fatalf("got %d bytes, error %v, want %d bytes", len(inUseBody), err, len(oldBody))
+	}
+	if err := inUse.CloseBodyStream(); err != nil {
+		t.Fatal(err)
+	}
+	check(get(h1), oldBody)
 }
 
 // TestFSStaleCompressedFileInUse checks that requests get the current contents
