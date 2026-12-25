@@ -1767,6 +1767,58 @@ func TestHandlerContextOutlivesRequestCtx(t *testing.T) {
 	}
 }
 
+// http.TimeoutHandler leaves its handler running after a timeout. What that
+// one then reads must not be of the request that the RequestCtx serves next.
+func TestHandlerRequestOutlivesServeHTTP(t *testing.T) {
+	t.Parallel()
+
+	var ctx fasthttp.RequestCtx
+	ctx.Init(&fasthttp.Request{}, nil, nil)
+	resource := &closableValue{}
+	setRequest := func(body, path string, resource any) {
+		ctx.Request.Reset()
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI("http://example.com/")
+		ctx.Request.SetBodyString(body)
+		ctx.SetUserValue("body", ctx.PostBody())
+		ctx.SetUserValue("path", path)
+		ctx.SetUserValue("resource", resource)
+	}
+	setRequest("attacker", "/first", resource)
+
+	reused, done := make(chan struct{}), make(chan struct{})
+	NewFastHTTPHandler(http.TimeoutHandler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		if _, err := io.ReadFull(r.Body, make([]byte, 1)); err != nil {
+			t.Error(err)
+		}
+		<-reused
+		if b, err := io.ReadAll(r.Body); len(b) != 0 || err != http.ErrBodyReadAfterClose {
+			t.Errorf("read %q (%v) of the body, want %v", b, err, http.ErrBodyReadAfterClose)
+		}
+		if n, err := io.Copy(io.Discard, r.Body); n != 0 || err != http.ErrBodyReadAfterClose {
+			t.Errorf("copied %d bytes (%v) of the body, want %v", n, err, http.ErrBodyReadAfterClose)
+		}
+		if got, _ := r.Context().Value("body").([]byte); string(got) != "attacker" {
+			t.Errorf("Value(body) = %q, want its own", got)
+		}
+		for key, want := range map[any]any{"path": "/first", "resource": nil, RequestCtxKey: nil} {
+			if got := r.Context().Value(key); got != want {
+				t.Errorf("Value(%v) = %v, want %v", key, got, want)
+			}
+		}
+	}), time.Millisecond, "timeout"))(&ctx)
+	if got := ctx.Response.StatusCode(); got != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want %d", got, http.StatusServiceUnavailable)
+	}
+	if resource.closed.Load() {
+		t.Error("the value was closed before the request was over")
+	}
+	setRequest("victim's", "/second", &closableValue{})
+	close(reused)
+	<-done
+}
+
 // A HEAD response discards the stream while CompressHandler's goroutine may
 // still be reading it; the pre-flush buffer must not be recycled under it.
 func TestHandlerFlushedHeadWithCompression(t *testing.T) {
@@ -3423,6 +3475,28 @@ func BenchmarkHandlerFlush(b *testing.B) {
 				if err := ctx.Response.BodyWriteTo(io.Discard); err != nil {
 					b.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+// Serve a buffered response with and without user values, which the handler's
+// context keeps when ServeHTTP returns.
+func BenchmarkHandlerBuffered(b *testing.B) {
+	handler := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "body")
+	})
+	for _, values := range []int{0, 3} {
+		b.Run(fmt.Sprintf("%d user values", values), func(b *testing.B) {
+			var ctx fasthttp.RequestCtx
+			ctx.Request.SetRequestURI("http://example.com/")
+			for i := range values {
+				ctx.SetUserValue(i, "value")
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.Response.Reset()
+				handler(&ctx)
 			}
 		})
 	}
