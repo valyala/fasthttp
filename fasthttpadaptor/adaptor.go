@@ -85,8 +85,9 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 // isn't read to its end. So after Flush the rest of the request body is a
 // copy. After a flushed response without a body, as to a HEAD request, the
 // server waits for ServeHTTP to return, like net/http. After Hijack the body
-// mustn't be read, as http.Hijacker says, and reading it fails with
-// http.ErrBodyReadAfterClose.
+// mustn't be read, as http.Hijacker says. Reading it fails with
+// http.ErrBodyReadAfterClose, except for the http.NoBody of a request without
+// a body or trailers, which returns io.EOF.
 //
 // After Flush, Value answers for the user values the RequestCtx had then:
 //
@@ -103,27 +104,24 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 //
 // What a handler leaves running when ServeHTTP returns, as http.TimeoutHandler
 // does after a timeout, can't read the request that the RequestCtx serves
-// next either. From then on reading the body fails with
-// http.ErrBodyReadAfterClose, as in net/http. Without a Flush or Hijack, Value
-// keeps answering for the user values set by then, as described above, but
-// returns nil for those that implement io.Closer and for RequestCtxKey.
+// next either. From then on the body is as after Hijack, as in net/http.
+// Without a Flush or Hijack, Value keeps answering for the user values set by
+// then, as described above, but returns nil for those that implement io.Closer
+// and for RequestCtxKey.
 //
 // So it is advisable using this function only for quick net/http -> fasthttp
 // switching. Then manually convert net/http handlers to fasthttp handlers
 // according to https://github.com/valyala/fasthttp#switching-from-nethttp-to-fasthttp .
 func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
+		w := acquireWriter(ctx)
 		var r http.Request
-		body, err := convertRequest(ctx, &r, true)
-		if err != nil {
+		if err := convertRequest(ctx, &r, true, &w.body); err != nil {
 			ctx.Logger().Printf("cannot parse requestURI %q: %v", r.RequestURI, err)
 			ctx.Error("Internal Server Error", fasthttp.StatusInternalServerError)
 			return
 		}
 
-		w := acquireWriter(ctx)
-		w.body.data = body
-		r.Body = &w.body
 		req := r.WithContext(&w.requestContext)
 		// Serve the net/http handler concurrently so we can react to Flush/Hijack.
 		go func() {
@@ -1326,6 +1324,15 @@ func frameOf(h http.Header) framing {
 		}
 	}
 	return f
+}
+
+// firstValue returns the first value of a header map entry, as Header.Get
+// does.
+func firstValue(vv []string) string {
+	if len(vv) == 0 {
+		return ""
+	}
+	return vv[0]
 }
 
 // suppressContentType keeps the sniffed and fasthttp's default Content-Type
