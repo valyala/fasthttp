@@ -886,9 +886,10 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 
 	if r == nil {
 		f, err := ff.reopen()
-		if _, ok := ff.f.(io.ReaderAt); ok && ff.compressed {
+		if _, ok := ff.f.(io.ReaderAt); ok && ff.compressed && ff.contentLength >= 0 {
 			// The compressed file may have been removed, or replaced by another
 			// handler. Read the version the cached headers describe from ff.f then.
+			// smallFileReader can't read a file with a negative size until EOF.
 			if err != nil {
 				return ff.smallFileReader(), nil //nolint:nilerr
 			}

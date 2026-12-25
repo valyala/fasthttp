@@ -1534,6 +1534,37 @@ func TestFSFSSmallFileServedFromMemory(t *testing.T) {
 	}
 }
 
+// TestFSNegativeSizeCompressedFileReplaced checks that a compressed file with
+// a negative size is still streamed until EOF when it was replaced.
+func TestFSNegativeSizeCompressedFileReplaced(t *testing.T) {
+	t.Parallel()
+
+	const name = "file.txt.fasthttp.gz"
+	body := []byte("small file body")
+	compressed := AppendGzipBytes(nil, body)
+	testFS := fstest.MapFS{"file.txt": {Data: body}, name: {Data: compressed}}
+	fsys := fileWrapFS{FS: testFS, extraSize: -int64(len(compressed)) - 1}
+	h := (&FS{FS: fsys, AllowEmptyRoot: true, Compress: true}).NewRequestHandler()
+
+	// The requests overlap, so the second one opens the file again.
+	var ctxs [2]RequestCtx
+	for i := range ctxs {
+		ctxs[i].Init(&Request{}, nil, TestLogger{t})
+		ctxs[i].Request.SetRequestURI("/file.txt")
+		ctxs[i].Request.Header.Set(HeaderAcceptEncoding, "gzip")
+		h(&ctxs[i])
+		testFS[name] = &fstest.MapFile{Data: compressed, ModTime: time.Now()}
+	}
+	for i := range ctxs {
+		resp := readResponseFromCtx(t, &ctxs[i], false)
+		got, err := resp.BodyGunzip()
+		if err != nil || resp.Header.ContentLength() != -1 || !bytes.Equal(got, body) {
+			t.Fatalf("request %d: got Content-Length %d, body %q, error %v, want -1 and %q",
+				i, resp.Header.ContentLength(), got, err, body)
+		}
+	}
+}
+
 // fileWrapFS hands out files without a ReadAt method, or, if extraSize is
 // set, files whose Stat reports a size extraSize off from what they hold.
 type fileWrapFS struct {
