@@ -604,12 +604,23 @@ func TimeoutWithCodeHandler(h RequestHandler, timeout time.Duration, msg string,
 		select {
 		case <-ch:
 		case <-timer.C:
-			// The server releases the context once h returns.
-			resp := &Response{}
-			ctx.timeoutMessage(resp, msg, statusCode)
-			// A nested handler may time out as well. The first response wins.
-			ctx.timeoutResponse.CompareAndSwap(nil, resp)
-			ctx.timedOut.Store(true)
+			// Either the handler gets the connection from fasthttpadaptor's
+			// Hijack or the server sends the timeout response, not both. This
+			// waits for a Hijack that is sending held back responses.
+			ctx.deadlineMu.Lock()
+			hijacked := ctx.hijackOwnsConn.Load()
+			if !hijacked {
+				// The server releases the context once h returns.
+				resp := &Response{}
+				ctx.timeoutMessage(resp, msg, statusCode)
+				// A nested handler may time out as well. The first response wins.
+				ctx.timeoutResponse.CompareAndSwap(nil, resp)
+				ctx.timedOut.Store(true)
+			}
+			ctx.deadlineMu.Unlock()
+			if hijacked {
+				<-ch
+			}
 		}
 		stopTimer(timer)
 	}
@@ -760,7 +771,8 @@ type RequestCtx struct {
 	connID                  uint64
 	connRequestNum          uint64
 	hijackNoResponse        bool
-	hijackTookDeadlines     bool // reset by Hijack
+	hijackTookDeadlines     bool        // reset by Hijack
+	hijackOwnsConn          atomic.Bool // set by takeDeadlines, reset by Hijack
 	deadlineMu              sync.Mutex
 	timedOut                atomic.Bool
 	handlerDeadlineSet      atomic.Bool
@@ -897,6 +909,9 @@ type HijackHandler func(c net.Conn)
 func (ctx *RequestCtx) Hijack(handler HijackHandler) {
 	ctx.hijackHandler = handler
 	ctx.hijackTookDeadlines = false
+	if ctx.hijackOwnsConn.Load() {
+		ctx.hijackOwnsConn.Store(false)
+	}
 }
 
 func init() { //nolint:gochecknoinits // fasthttpadaptor needs the hook
@@ -909,9 +924,13 @@ func init() { //nolint:gochecknoinits // fasthttpadaptor needs the hook
 func (ctx *RequestCtx) takeDeadlines() error {
 	ctx.deadlineMu.Lock()
 	defer ctx.deadlineMu.Unlock()
-	// After a timeout the server goes on using the connection.
-	if ctx.c == nil || ctx.timedOut.Load() {
+	if ctx.c == nil {
 		return nil
+	}
+	// After a timeout the server goes on using the connection, but not before
+	// it has held deadlineMu.
+	if ctx.timedOut.Load() {
+		return hijack.ErrTimedOut
 	}
 	// Send the responses held back for this pipelined request while the server
 	// still has the write deadline. After an error the server's own flush fails
@@ -932,7 +951,12 @@ func (ctx *RequestCtx) takeDeadlines() error {
 			ctx.hijackTookDeadlines = true
 			return err
 		}
+		// TimeoutError doesn't wait for the flush, as a timeout handler does.
+		if ctx.timedOut.Load() {
+			return hijack.ErrTimedOut
+		}
 	}
+	ctx.hijackOwnsConn.Store(true)
 	ctx.hijackTookDeadlines = ctx.c.SetDeadline(zeroTime) == nil
 	return nil
 }
@@ -1189,6 +1213,9 @@ func (ctx *RequestCtx) resetConn() {
 
 	ctx.hijackHandler = nil
 	ctx.hijackNoResponse = false
+	if ctx.hijackOwnsConn.Load() {
+		ctx.hijackOwnsConn.Store(false)
+	}
 }
 
 type firstByteReader struct {

@@ -611,6 +611,83 @@ func TestHijackFlushesPipelinedResponse(t *testing.T) {
 	}
 }
 
+// A timeout handler that expires while Hijack sends the response held back for
+// a pipelined request doesn't answer as well, and Hijack fails once one has
+// answered: the connection has one owner.
+func TestHijackTimeout(t *testing.T) {
+	const timeout = 50 * time.Millisecond
+	for _, tc := range []struct {
+		name       string
+		late       bool // Hijack only after the timeout
+		wantHijack error
+		want       string
+	}{
+		{"during the flush", false, nil, "firsthijacked"},
+		{"before Hijack", true, http.ErrHandlerTimeout, "last"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hijackErr := make(chan error, 1)
+			timedOut := make(chan struct{})
+			hijack := fasthttp.TimeoutHandler(NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.late {
+					<-timedOut
+				}
+				c, _, err := http.NewResponseController(w).Hijack()
+				hijackErr <- err
+				if err == nil {
+					_, _ = io.WriteString(c, "hijacked")
+					_ = c.Close()
+				}
+			}), timeout, "timeout")
+			s := &fasthttp.Server{
+				Handler: func(ctx *fasthttp.RequestCtx) {
+					switch string(ctx.Path()) {
+					case "/hijack":
+						hijack(ctx)
+						close(timedOut)
+					case "/last":
+						ctx.SetConnectionClose()
+						ctx.SetBodyString("last")
+					default:
+						ctx.SetBodyString("first")
+					}
+				},
+			}
+			client, server := net.Pipe()
+			defer client.Close()
+			go s.ServeConn(server) //nolint:errcheck
+			if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"+
+				"GET /hijack HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			// The client doesn't read until the timeout has passed.
+			time.Sleep(3 * timeout)
+			if tc.late {
+				// The connection is still the server's.
+				if err := <-hijackErr; !errors.Is(err, tc.wantHijack) {
+					t.Errorf("Hijack error = %v, want %v", err, tc.wantHijack)
+				}
+				go io.WriteString(client, "GET /last HTTP/1.1\r\nHost: a\r\n\r\n") //nolint:errcheck
+			}
+			got, err := io.ReadAll(client)
+			if err != nil {
+				t.Error(err)
+			}
+			if !strings.HasSuffix(string(got), "\r\n\r\n"+tc.want) || strings.Contains(string(got), " 408 ") != tc.late {
+				t.Errorf("client read %q", got)
+			}
+			if !tc.late {
+				if err := <-hijackErr; !errors.Is(err, tc.wantHijack) {
+					t.Errorf("Hijack error = %v, want %v", err, tc.wantHijack)
+				}
+			}
+		})
+	}
+}
+
 func TestHijackedWriterReleasesEmptyBuffer(t *testing.T) {
 	var ctx fasthttp.RequestCtx
 	w := acquireWriter(&ctx)
