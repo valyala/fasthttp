@@ -303,11 +303,19 @@ func TestResponseVectoredWriteAllocations(t *testing.T) {
 		if err := resp.write(c, w); err != nil {
 			t.Fatal(err)
 		}
-		n := testing.AllocsPerRun(20, func() {
-			if err := resp.write(c, w); err != nil {
-				t.Fatal(err)
+		// Goroutines that earlier tests left running can allocate during a
+		// measurement. Allocations of the write itself are in all of them.
+		var n float64
+		for range 20 {
+			n = testing.AllocsPerRun(20, func() {
+				if err := resp.write(c, w); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if n == 0 {
+				break
 			}
-		})
+		}
 		if n > 0 {
 			t.Errorf("%d byte header: %v allocs/op on the vectored path, expecting 0", headerSize, n)
 		}
