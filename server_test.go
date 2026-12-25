@@ -4074,12 +4074,16 @@ func TestServerExpect103EarlyHints(t *testing.T) {
 		NoDefaultDate:         true,
 		NoDefaultServerHeader: true,
 		Handler: func(ctx *RequestCtx) {
+			if ctx.ConnRequestNum() == 1 {
+				return
+			}
 			ctx.Response.Header.Add("Link", "<https://cdn.com>; rel=preload; as=script")
 			ctx.EarlyHints() //nolint:errcheck
 		},
 	}
 
 	rw := &readWriter{}
+	rw.r.WriteString("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	rw.r.WriteString("GET /foo HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nContent-Type: a/b\r\n\r\n12345")
 
 	if err := s.ServeConn(rw); err != nil {
@@ -4088,6 +4092,9 @@ func TestServerExpect103EarlyHints(t *testing.T) {
 
 	scanner := bufio.NewScanner(&rw.w)
 	expected := []string{
+		"HTTP/1.1 200 OK",
+		"Content-Length: 0",
+		"",
 		"HTTP/1.1 103 Early Hints",
 		"Link: <https://cdn.com>; rel=preload; as=script",
 		"",
@@ -4250,6 +4257,112 @@ func TestServerEarlyHintsLinks(t *testing.T) {
 				t.Fatalf("unexpected end of the response: %q", out)
 			}
 		})
+	}
+}
+
+func TestServerEarlyHintsBlockedWrite(t *testing.T) {
+	for _, name := range []string{"TimeoutHandler", "WriteTimeout"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := net.Pipe()
+				defer client.Close()
+				hints := make(chan error, 1)
+				s := &Server{Handler: func(ctx *RequestCtx) {
+					ctx.Response.Header.Add(HeaderLink, "</a.css>; rel=preload")
+					hints <- ctx.EarlyHints()
+					// The final response must not follow an incomplete 103,
+					// even if the handler clears the deadline.
+					_ = ctx.SetWriteDeadline(time.Time{})
+				}}
+				if name == "TimeoutHandler" {
+					s.Handler = TimeoutHandler(s.Handler, time.Second, "timeout")
+				} else {
+					s.WriteTimeout = time.Second
+				}
+				done := make(chan error, 1)
+				go func() { done <- s.ServeConn(server) }()
+				if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.ReadFull(client, make([]byte, 1)); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(2 * time.Second)
+				select {
+				case err := <-done:
+					if err == nil {
+						t.Fatal("ServeConn succeeded after a partial 103")
+					}
+				default:
+					t.Fatal("ServeConn blocked on the partial 103")
+				}
+				if err := <-hints; err == nil {
+					t.Fatal("EarlyHints succeeded after a partial write")
+				}
+			})
+		})
+	}
+}
+
+// A handler that calls EarlyHints after its timeout must not write into the
+// response to the next request on the connection.
+func TestServerEarlyHintsAfterTimeout(t *testing.T) {
+	t.Parallel()
+
+	next, done := make(chan struct{}), make(chan error, 1)
+	slow := func(ctx *RequestCtx) {
+		<-next
+		ctx.Response.Header.Add(HeaderLink, "</a.css>; rel=preload")
+		done <- ctx.EarlyHints()
+	}
+	for name, h := range map[string]RequestHandler{
+		"TimeoutHandler": TimeoutHandler(slow, time.Millisecond, "timeout"),
+		"TimeoutError": func(ctx *RequestCtx) {
+			go slow(ctx)
+			ctx.TimeoutError("timeout")
+		},
+	} {
+		s := &Server{Handler: func(ctx *RequestCtx) {
+			if string(ctx.Path()) == "/slow" {
+				h(ctx)
+				return
+			}
+			// The slow handler goes on while this response is sent.
+			ctx.SetBodyStreamWriter(func(w *bufio.Writer) {
+				w.WriteString("one") //nolint:errcheck
+				w.Flush()
+				next <- struct{}{}
+				if err := <-done; err != ErrTimeout {
+					t.Errorf("%s: EarlyHints returned %v, want %v", name, err, ErrTimeout)
+				}
+				w.WriteString("two") //nolint:errcheck
+			})
+		}}
+		ln := fasthttputil.NewInmemoryListener()
+		go s.Serve(ln) //nolint:errcheck
+		c, err := ln.Dial()
+		if err != nil {
+			t.Fatal(err)
+		}
+		br := bufio.NewReader(c)
+		for _, want := range []string{"timeout", "onetwo"} {
+			path := "/"
+			if want == "timeout" {
+				path = "/slow"
+			}
+			if _, err := c.Write([]byte("GET " + path + " HTTP/1.1\r\nHost: a\r\n\r\n")); err != nil {
+				t.Fatal(err)
+			}
+			var resp Response
+			if err := resp.Read(br); err != nil {
+				t.Fatalf("%s: %s: %v", name, path, err)
+			}
+			if got := string(resp.Body()); got != want {
+				t.Fatalf("%s: %s: got body %q, want %q", name, path, got, want)
+			}
+		}
+		_ = c.Close()
+		_ = ln.Close()
 	}
 }
 

@@ -787,10 +787,11 @@ type RequestCtx struct {
 	handlerReadDeadlineSet  bool
 	handlerWriteDeadlineSet atomic.Bool
 
-	// For takeDeadlines: the server's writer if it held back responses to
-	// earlier pipelined requests, and the write timeouts of this request and
-	// of those before it. Only set for a request read while it did, for others
-	// not to pay for it.
+	earlyHintsErr error // protected by deadlineMu while the handler runs
+
+	// For takeDeadlines and EarlyHints: the server's writer if it held back
+	// responses to earlier pipelined requests, and the write timeouts of
+	// this request and of those before it.
 	bw                   *bufio.Writer
 	writeTimeout         time.Duration
 	previousWriteTimeout time.Duration
@@ -811,6 +812,11 @@ type RequestCtx struct {
 // EarlyHints does nothing for HTTP/1.0 requests, since a server must not send
 // a 1xx response to an HTTP/1.0 client (RFC 9110, section 15.2).
 //
+// EarlyHints returns ErrTimeout and sends nothing once the request has timed
+// out, since the server may be sending another response by then. If a write
+// fails or is still in progress at timeout, the server closes the connection
+// since the client may have received only part of the hints.
+//
 // See: https://developer.chrome.com/docs/web-platform/early-hints and
 // https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Link#syntax
 //
@@ -830,45 +836,75 @@ func (ctx *RequestCtx) EarlyHints() error {
 	// A Link of the trailer section is written after the body, with the
 	// trailers: it isn't a hint to send ahead of the response.
 	links := ctx.Response.Header.headerLinks()
-	if len(links) > 0 {
-		c := acquireWriter(ctx)
+	if len(links) == 0 {
+		return nil
+	}
+
+	ctx.deadlineMu.Lock()
+	if ctx.timedOut.Load() {
+		ctx.deadlineMu.Unlock()
+		return ErrTimeout
+	}
+	if err := ctx.earlyHintsErr; err != nil {
+		ctx.deadlineMu.Unlock()
+		return err
+	}
+	if !ctx.handlerWriteDeadlineSet.Load() {
+		if err := startWriteTimeout(ctx.c, ctx.writeTimeout, ctx.previousWriteTimeout); err != nil {
+			ctx.deadlineMu.Unlock()
+			return err
+		}
+	}
+	// Don't hold deadlineMu while writing. If the handler times out before
+	// the write finishes, the server must close the connection to unblock it.
+	ctx.earlyHintsErr = ErrTimeout
+	ctx.deadlineMu.Unlock()
+
+	err := ctx.writeEarlyHints(links)
+	ctx.deadlineMu.Lock()
+	ctx.earlyHintsErr = err
+	ctx.deadlineMu.Unlock()
+	return err
+}
+
+func (ctx *RequestCtx) writeEarlyHints(links [][]byte) error {
+	// Send any held back responses before this request's hints.
+	c := ctx.bw
+	if c == nil {
+		c = acquireWriter(ctx)
 		defer releaseWriter(ctx.s, c)
-		_, err := c.Write(strEarlyHints)
+	}
+	_, err := c.Write(strEarlyHints)
+	if err != nil {
+		return err
+	}
+	for _, l := range links {
+		_, err = c.Write(strLink)
 		if err != nil {
 			return err
 		}
-		for _, l := range links {
-			_, err = c.Write(strLink)
-			if err != nil {
-				return err
-			}
-			_, err = c.Write(strColon)
-			if err != nil {
-				return err
-			}
-			_, err = c.Write(strSpace)
-			if err != nil {
-				return err
-			}
-			_, err = c.Write(l)
-			if err != nil {
-				return err
-			}
-			_, err = c.Write(strCRLF)
-			if err != nil {
-				return err
-			}
+		_, err = c.Write(strColon)
+		if err != nil {
+			return err
+		}
+		_, err = c.Write(strSpace)
+		if err != nil {
+			return err
+		}
+		_, err = c.Write(l)
+		if err != nil {
+			return err
 		}
 		_, err = c.Write(strCRLF)
 		if err != nil {
 			return err
 		}
-		err = c.Flush()
-		if err != nil {
-			return err
-		}
 	}
-	return nil
+	_, err = c.Write(strCRLF)
+	if err != nil {
+		return err
+	}
+	return c.Flush()
 }
 
 // HijackHandler must process the hijacked connection c.
@@ -1191,6 +1227,7 @@ func (ctx *RequestCtx) resetConn() {
 	ctx.time = zeroTime
 	ctx.deadlineMu.Lock()
 	ctx.c = nil
+	ctx.earlyHintsErr = nil
 	// These are rarely set, and a load is cheaper than a store.
 	if ctx.timedOut.Load() {
 		ctx.timedOut.Store(false)
@@ -3040,7 +3077,6 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 						err = ctx.Request.Header.Read(br)
 					} else {
 						ctx.bw = bw
-						ctx.writeTimeout, ctx.previousWriteTimeout = writeTimeout, previousWriteTimeout
 					}
 				} else {
 					err = ctx.Request.Header.Read(br)
@@ -3093,7 +3129,6 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 					} else {
 						writeTimeout = s.WriteTimeout
 					}
-					ctx.writeTimeout = writeTimeout
 				}
 
 				if err == nil {
@@ -3145,6 +3180,8 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			break
 		}
 
+		ctx.writeTimeout, ctx.previousWriteTimeout = writeTimeout, previousWriteTimeout
+
 		// 'Expect: 100-continue' request handling.
 		// See https://www.rfc-editor.org/rfc/rfc9110.html#field.expect for details.
 		if ctx.Request.MayContinue() {
@@ -3158,6 +3195,10 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 					ctx.SetStatusCode(expectStatus)
 					// Close connection since client may have already started sending body data.
 					connectionClose = true
+				}
+				if ctx.earlyHintsErr != nil {
+					err = ctx.earlyHintsErr
+					break
 				}
 			} else if s.ContinueHandler != nil {
 				if continueReadingRequest = s.ContinueHandler(&ctx.Request.Header); !continueReadingRequest {
@@ -3290,6 +3331,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			timeoutResponse.CopyTo(&ctx.Response)
 
 			oldCtx.deadlineMu.Lock()
+			err = oldCtx.earlyHintsErr
 			if oldCtx.handlerReadDeadlineSet {
 				ctx.handlerReadDeadlineSet = true
 				ctx.handlerDeadlineSet.Store(true)
@@ -3304,6 +3346,14 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				// the timeout response.
 				go oldCtx.releaseTimeoutResources()
 			}
+			if err != nil {
+				// EarlyHints may still be writing through bw.
+				bw = nil
+				break
+			}
+		} else if ctx.earlyHintsErr != nil {
+			err = ctx.earlyHintsErr
+			break
 		}
 
 		if isHead {
