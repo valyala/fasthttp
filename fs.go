@@ -870,7 +870,7 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 	if n > 0 {
 		r = ff.bigFiles[n-1]
 		ff.bigFiles = ff.bigFiles[:n-1]
-	} else if ff.fileReader == nil {
+	} else if _, ok := ff.f.(io.Seeker); ok && ff.fileReader == nil {
 		r = &bigFileReader{
 			f:  ff.f,
 			ff: ff,
