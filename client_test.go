@@ -1836,6 +1836,110 @@ func TestClientSkipBodyKeepsConnectionUsable(t *testing.T) {
 	}
 }
 
+func TestHostClientClosesConnAfterAmbiguousResponse(t *testing.T) {
+	t.Parallel()
+
+	// The injected response starts right after the client's read buffer, so the
+	// next request gets it if the connection is reused.
+	const readBufferSize = 4096
+	inject := func(response string) string {
+		return response + strings.Repeat("x", readBufferSize-len(response)) +
+			"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nINJECTED"
+	}
+	tests := []struct {
+		name     string
+		method   string
+		response string
+		idle     int
+	}{
+		{"clean", MethodGet, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst", 1},
+		{"CRLF after Content-Length", MethodGet, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst\r\n", 1},
+		{"bytes after Content-Length", MethodGet, inject("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst"), 0},
+		{"bytes after last chunk", MethodGet, inject("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n0\r\n\r\n"), 0},
+		{"bytes after HEAD", MethodHead, inject("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"), 0},
+		{"bytes after 304", MethodGet, inject("HTTP/1.1 304 Not Modified\r\n\r\n"), 0},
+		{"Content-Length and Transfer-Encoding", MethodGet, "HTTP/1.1 200 OK\r\nContent-Length: 15\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n0\r\n\r\n", 0},
+		{"Transfer-Encoding in HTTP/1.0", MethodGet, "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nfirst", 0},
+	}
+	for _, tt := range tests {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%v", tt.name, stream), func(t *testing.T) {
+				t.Parallel()
+
+				ln := fasthttputil.NewInmemoryListener()
+				defer ln.Close()
+				var requests atomic.Int32
+				go func() {
+					for {
+						conn, err := ln.Accept()
+						if err != nil {
+							return
+						}
+						go func() {
+							defer conn.Close()
+							br := bufio.NewReader(conn)
+							for {
+								var req Request
+								if err := req.Read(br); err != nil {
+									return
+								}
+								response := "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext"
+								if requests.Add(1) == 1 {
+									response = tt.response
+								}
+								if _, err := conn.Write([]byte(response)); err != nil {
+									return
+								}
+							}
+						}()
+					}
+				}()
+
+				c := &HostClient{
+					Addr:               "example.com",
+					Dial:               func(string) (net.Conn, error) { return ln.Dial() },
+					ReadBufferSize:     readBufferSize,
+					StreamResponseBody: stream,
+				}
+				do := func(method string) string {
+					var req Request
+					var resp Response
+					req.SetRequestURI("http://example.com/")
+					req.Header.SetMethod(method)
+					if err := c.Do(&req, &resp); err != nil {
+						t.Fatal(err)
+					}
+					if resp.BodyStream() == nil {
+						return string(resp.Body())
+					}
+					body, err := io.ReadAll(resp.BodyStream())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := resp.CloseBodyStream(); err != nil {
+						t.Fatal(err)
+					}
+					return string(body)
+				}
+
+				want := "first"
+				if tt.method == MethodHead || strings.Contains(tt.response, " 304 ") {
+					want = ""
+				}
+				if got := do(tt.method); got != want {
+					t.Fatalf("unexpected body %q. Expecting %q", got, want)
+				}
+				if n := c.IdleConnsCount(); n != tt.idle {
+					t.Errorf("unexpected idle connection count %d. Expecting %d", n, tt.idle)
+				}
+				if got := do(MethodGet); got != "next" {
+					t.Errorf("next request got %q. Expecting %q", got, "next")
+				}
+			})
+		}
+	}
+}
+
 func TestPipelineClientSkipBodyDoesNotBufferBody(t *testing.T) {
 	t.Parallel()
 
@@ -8687,17 +8791,19 @@ func TestClientHeadWithBody(t *testing.T) {
 	defer ln.Close()
 
 	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			t.Error(err)
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Write([]byte("HTTP/1.1 200 OK\r\n" + //nolint:errcheck
+				"content-type: text/plain\r\n" +
+				"transfer-encoding: chunked\r\n\r\n" +
+				"24\r\nThis is the data in the first chunk \r\n" +
+				"1B\r\nand this is the second one \r\n" +
+				"0\r\n\r\n",
+			))
 		}
-		c.Write([]byte("HTTP/1.1 200 OK\r\n" + //nolint:errcheck
-			"content-type: text/plain\r\n" +
-			"transfer-encoding: chunked\r\n\r\n" +
-			"24\r\nThis is the data in the first chunk \r\n" +
-			"1B\r\nand this is the second one \r\n" +
-			"0\r\n\r\n",
-		))
 	}()
 
 	c := &Client{
@@ -8719,12 +8825,9 @@ func TestClientHeadWithBody(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The second request on the same connection is going to give a timeout as it can't find
-	// a proper request in what is left on the connection.
+	// The body is left on the connection, so the second request must use a new one.
 	err = c.Do(req, resp)
-	if err == nil {
-		t.Error("expected timeout error")
-	} else if err != ErrTimeout {
+	if err != nil {
 		t.Error(err)
 	}
 }
