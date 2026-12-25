@@ -4682,6 +4682,7 @@ func TestRequestResetPostArgsBuffers(t *testing.T) {
 		{name: "large value copied", bodies: []string{largeValue}, copied: true},
 		{name: "moving value", bodies: movingValue},
 		{name: "ordinary", bodies: slices.Repeat([]string{ordinary}, 2*mb/len(ordinary)), keep: true},
+		{name: "many short args", bodies: slices.Repeat([]string{strings.Repeat("a=b&", 3500)}, 100), keep: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -4714,15 +4715,59 @@ func TestRequestResetPostArgsBuffers(t *testing.T) {
 				dst.Reset()
 			}
 
-			args := req.postArgs.args[:cap(req.postArgs.args)]
-			retained := cap(req.postArgs.buf) + len(args)*int(unsafe.Sizeof(argsKV{}))
-			for _, kv := range args {
-				retained += cap(kv.key) + cap(kv.value)
-			}
-			if retained > 3*mb {
+			if retained := retainedArgsBytes(&req.postArgs); retained > 3*mb {
 				t.Fatalf("Reset kept %d bytes of post args buffers", retained)
 			}
 		})
+	}
+}
+
+func retainedArgsBytes(a *Args) int {
+	args := a.args[:cap(a.args)]
+	retained := cap(a.buf) + len(args)*int(unsafe.Sizeof(argsKV{}))
+	for _, kv := range args {
+		retained += cap(kv.key) + cap(kv.value)
+	}
+	return retained
+}
+
+func TestRequestResetSetPostArgsBuffers(t *testing.T) {
+	t.Parallel()
+
+	const mb = 1 << 20
+	var src, dst Request
+	src.PostArgs().Set("a", strings.Repeat("x", 4*mb))
+	src.CopyTo(&dst)
+	src.PostArgs().QueryString()
+	src.Reset()
+	dst.Reset()
+	if retained := retainedArgsBytes(&src.postArgs); retained > mb {
+		t.Fatalf("Reset kept %d bytes after QueryString", retained)
+	}
+	if retained := retainedArgsBytes(&dst.postArgs); retained > mb {
+		t.Fatalf("Reset kept %d bytes after CopyTo", retained)
+	}
+}
+
+func TestRequestCopyToCountsCopiedPostArgs(t *testing.T) {
+	t.Parallel()
+
+	var src, dst Request
+	src.Header.SetContentTypeBytes(strPostArgsContentType)
+	src.SetBodyString("a=" + strings.Repeat("x", 600<<10))
+	src.PostArgs()
+	src.Reset()
+
+	// What src parsed before isn't copied, so dst must not count it.
+	src.CopyTo(&dst)
+	if dst.postArgsUsed != 0 {
+		t.Fatalf("counted %d bytes for a request without post args", dst.postArgsUsed)
+	}
+
+	src.PostArgs().Set("key", "value")
+	src.CopyTo(&dst)
+	if dst.postArgsUsed != len("keyvalue") {
+		t.Fatalf("counted %d bytes, want %d", dst.postArgsUsed, len("keyvalue"))
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/valyala/bytebufferpool"
 )
@@ -56,9 +57,9 @@ type Request struct {
 	multipartFormBoundary string
 	preParsedFormSize     int // Original body size when preReadMultipartForm parsed the form.
 
-	postArgs       Args
-	postArgsParsed int // Body bytes parsed into postArgs since its buffers were last checked.
-	userValues     userData
+	postArgs     Args
+	postArgsUsed int // Bytes parsed or copied into postArgs since its buffers were last checked.
+	userValues   userData
 
 	bodyRaw []byte
 
@@ -1289,7 +1290,10 @@ func (req *Request) copyToSkipBody(dst *Request) {
 	dst.parsedURI = req.parsedURI
 
 	req.postArgs.CopyTo(&dst.postArgs)
-	dst.postArgsParsed += req.postArgsParsed
+	for i := range req.postArgs.args {
+		kv := &req.postArgs.args[i]
+		dst.postArgsUsed += len(kv.key) + len(kv.value)
+	}
 	dst.parsedPostArgs = req.parsedPostArgs
 	dst.isTLS = req.isTLS
 
@@ -1406,31 +1410,29 @@ func (req *Request) parsePostArgs() {
 		return
 	}
 	body := req.bodyBytes()
-	req.postArgsParsed += len(body)
+	req.postArgsUsed += len(body)
 	req.postArgs.ParseBytes(body)
 }
 
-const (
-	// maxRetainedPostArgs is the number of post args Reset keeps room for.
-	maxRetainedPostArgs = 4096
-	// maxRetainedPostArgsBytes is the size of the post args buffers Reset keeps.
-	maxRetainedPostArgsBytes = 1 << 20
-)
+// maxRetainedPostArgsBytes is the size of the post args buffers Reset keeps.
+const maxRetainedPostArgsBytes = 1 << 20
 
 // releaseLargePostArgs drops the post args buffers if they are too large to
 // keep for the next request. Unlike the header and the URI they aren't bounded
 // by the read buffer size.
 //
 // Unused args still own their buffers, so all of them have to be checked. That
-// is only done once enough was parsed for the buffers to be over the limit.
+// is only done once enough was parsed or copied for them to be over the limit.
+// Values set through Args aren't counted, but QueryString, which writing the
+// request calls, leaves a buffer that is at least as large as all of them.
 func (req *Request) releaseLargePostArgs() {
 	a := &req.postArgs
-	if cap(a.args) <= maxRetainedPostArgs {
-		if req.postArgsParsed <= maxRetainedPostArgsBytes {
+	retained := cap(a.buf) + cap(a.args)*int(unsafe.Sizeof(argsKV{}))
+	if retained <= maxRetainedPostArgsBytes {
+		if req.postArgsUsed <= maxRetainedPostArgsBytes {
 			return
 		}
-		req.postArgsParsed = 0
-		retained := cap(a.buf)
+		req.postArgsUsed = 0
 		for _, kv := range a.args[:cap(a.args)] {
 			retained += cap(kv.key) + cap(kv.value)
 		}
@@ -1438,7 +1440,7 @@ func (req *Request) releaseLargePostArgs() {
 			return
 		}
 	}
-	req.postArgsParsed = 0
+	req.postArgsUsed = 0
 	a.args = nil
 	a.buf = nil
 }
