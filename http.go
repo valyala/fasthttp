@@ -3997,6 +3997,17 @@ func readBodyChunked(r *bufio.Reader, maxBodySize int, dst []byte) ([]byte, erro
 		if maxBodySize > 0 && len(dst)+chunkSize > maxBodySize {
 			return dst, ErrBodyTooLarge
 		}
+		if size := len(dst) + chunkSize + strCRLFLen; len(dst) > 100*1024*1024 && cap(dst) < size {
+			// roundUpForSliceCap doesn't round up above 100MB. Grow by a quarter,
+			// so that not every further chunk copies the whole body.
+			n := len(dst) + len(dst)/4
+			if maxBodySize > 0 {
+				n = min(n-strCRLFLen, maxBodySize) + strCRLFLen
+			}
+			if n > size {
+				dst = append(make([]byte, 0, n), dst...)
+			}
+		}
 		dst, err = appendBodyFixedSize(r, dst, chunkSize+strCRLFLen)
 		if err != nil {
 			return dst, err

@@ -4471,6 +4471,57 @@ func TestReadBodyChunked(t *testing.T) {
 	testReadBodyChunked(t, 12343)
 }
 
+// markReader fills only the ends of p, so that most pages of a huge buffer
+// stay untouched.
+type markReader struct{}
+
+func (markReader) Read(p []byte) (int, error) {
+	p[0], p[len(p)-1] = 'a', 'b'
+	return len(p), nil
+}
+
+func TestReadBodyLargeCapacity(t *testing.T) {
+	// Not parallel, since the bodies are large.
+	if raceEnabled {
+		t.Skip("the race detector needs more than 1GB for these bodies")
+	}
+	const size = 100*1024*1024 + 1
+
+	for _, tc := range []struct {
+		name        string
+		chunked     bool
+		maxBodySize int
+		wantCap     int
+	}{
+		{"fixed size", false, 0, size},
+		{"chunked", true, 0, size + size/4},
+		{"chunked with a limit", true, size + 1000, size + 1000 + len(strCRLF)},
+		{"chunked with the maximum limit", true, math.MaxInt, size + size/4},
+	} {
+		body := io.LimitReader(markReader{}, size)
+		var b []byte
+		var err error
+		want := "b"
+		if tc.chunked {
+			want = "bcd"
+			r := io.MultiReader(strings.NewReader(fmt.Sprintf("%x\r\n", size)), body,
+				strings.NewReader("\r\n1\r\nc\r\n1\r\nd\r\n0\r\n"))
+			b, err = readBodyChunked(bufio.NewReader(r), tc.maxBodySize, nil)
+		} else {
+			b, err = readBody(bufio.NewReader(body), size, tc.maxBodySize, nil)
+		}
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if len(b) != size-1+len(want) || b[0] != 'a' || string(b[size-1:]) != want {
+			t.Fatalf("%s: unexpected body of %d bytes", tc.name, len(b))
+		}
+		if cap(b) != tc.wantCap {
+			t.Fatalf("%s: unexpected capacity %d for %d bytes. Expecting %d", tc.name, cap(b), len(b), tc.wantCap)
+		}
+	}
+}
+
 func TestRequestURITLS(t *testing.T) {
 	t.Parallel()
 
