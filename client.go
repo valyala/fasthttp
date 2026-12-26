@@ -1538,7 +1538,6 @@ func getRedirectURL(baseURL string, requestURI, location []byte, disablePathNorm
 	if err := dst.UpdateBytesErr(location); err != nil {
 		return "", err
 	}
-	dst.DisablePathNormalizing = disablePathNormalizing
 	return dst.String(), nil
 }
 
