@@ -72,6 +72,10 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 // itself. The context is canceled when the server shuts down or ServeHTTP
 // returns. For a flushed response without a body (such as HEAD, 204 or 304),
 // it is also canceled when the server closes the response stream.
+// After Flush on a HEAD request, Write discards the data without an error
+// unless the status code itself forbids a body. A streaming handler must
+// watch r.Context().Done() to know when to stop.
+//
 // After Hijack, the adapted handler keeps the request's current context values.
 // Ownership of values implementing io.Closer moves to ServeHTTP. They are
 // removed from the fasthttp request and closed when ServeHTTP returns.
@@ -178,10 +182,17 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		}()
 
 		// Decide mode by first event.
-		switch w.requestContext.nextMode() {
+		mode := w.requestContext.nextMode()
+		if mode == modeDone || mode == modeFlushed {
+			// Keep the effective status for writes after Flush or after
+			// ServeHTTP returns, when the RequestCtx may have been released.
+			status := w.status()
+			w.statusCode.Store(int64(status))
+			ctx.SetStatusCode(status)
+		}
+		switch mode {
 		case modeDone:
 			// Buffered, no Flush() nor Hijack().
-			ctx.SetStatusCode(w.status())
 			// The framing is the one committed with the header, or the final
 			// header map's when the handler never committed one.
 			f := w.frame
@@ -245,12 +256,6 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 
 		case modeFlushed:
 			// Streaming: send the headers now and hand the body to SetBodyStream.
-			// Keep the effective status for Write after Flush, when even a
-			// pre-set status can no longer be read from the RequestCtx.
-			status := w.status()
-			w.statusCode.Store(int64(status))
-			ctx.SetStatusCode(status)
-
 			f := w.frame
 			if !w.committed {
 				f = frameOf(w.Header())
@@ -1230,16 +1235,15 @@ func (w *writer) Close() error {
 
 // status returns the effective status code (defaults to 200).
 func (w *writer) status() int {
-	code := int(w.statusCode.Load())
-	if code == 0 {
-		// No WriteHeader was called; check if ctx already has a status code set
-		// by a caller before NewFastHTTPHandler ran.
-		if ctxCode := w.ctx.Response.StatusCode(); ctxCode != 0 {
-			return ctxCode
-		}
-		return http.StatusOK
+	if code := int(w.statusCode.Load()); code != 0 {
+		return code
 	}
-	return code
+	// The caller may have set a status before NewFastHTTPHandler ran.
+	if w.ctx != nil {
+		return w.ctx.Response.StatusCode()
+	}
+	// An aborted handler can leave no status and no RequestCtx.
+	return http.StatusOK
 }
 
 // consumePreflush returns pre-flush bytes and clears the buffer.
