@@ -275,6 +275,10 @@ func (d DialerFunc) Dial(network, addr string) (net.Conn, error) {
 	return d(network, addr)
 }
 
+// connectReadBufferSize limits the response header of a CONNECT request, which
+// has to fit in the read buffer. Proxies may add long cookies or policy headers.
+const connectReadBufferSize = 16 * 1024
+
 // Establish a connection through an HTTP proxy.
 func httpProxyDial(dialer proxy.Dialer, network, addr, proxyAddr, auth string) (net.Conn, error) {
 	if strings.ContainsAny(addr, "\r\n") {
@@ -313,7 +317,7 @@ func httpProxyDial(dialer proxy.Dialer, network, addr, proxyAddr, auth string) (
 	res := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseResponse(res)
 	res.SkipBody = true
-	br := bufio.NewReaderSize(conn, 1024)
+	br := bufio.NewReaderSize(conn, connectReadBufferSize)
 	if err = res.Read(br); err != nil {
 		_ = conn.Close()
 		return nil, err
