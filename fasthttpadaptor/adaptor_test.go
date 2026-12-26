@@ -3809,6 +3809,61 @@ func TestHandlerBodyGrowth(t *testing.T) {
 	}
 }
 
+// The response gets its buffer back when the body goes elsewhere, for the next
+// one on the RequestCtx, and what is sent doesn't refer to it.
+func TestHandlerReturnsResponseBuffer(t *testing.T) {
+	t.Parallel()
+
+	x := bytes.Repeat([]byte("x"), 100_000)
+	for _, tc := range []struct {
+		name    string
+		handler func(w http.ResponseWriter, r *http.Request)
+		flush   bool
+		size    int
+	}{
+		{"empty write", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(nil) }, false, 0},
+		{"empty write and flush", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(nil) }, true, 0},
+		{"trailer", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set(fasthttp.HeaderTrailer, "X-End")
+			_, _ = w.Write(x[:10])
+		}, false, 10},
+		{"flush", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(x[:10]) }, true, 10},
+		{"flush of a large body", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(x[:40_000]) }, true, 40_000},
+		{"flush of a body that outgrew it", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write(x[:10])
+			_, _ = w.Write(x[:60_000])
+		}, true, 60_010},
+		{"flush of a copied body", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(struct{ io.Writer }{w}, r.Body)
+		}, true, 100_000},
+	} {
+		var ctx fasthttp.RequestCtx
+		ctx.Request.SetBody(x)
+		ctx.Response.KeepBodyBuffer = true
+		buf := make([]byte, 50_000)
+		ctx.Response.SwapBody(buf[:0])
+		NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			tc.handler(w, r)
+			if tc.flush {
+				_ = http.NewResponseController(w).Flush()
+			}
+		})(&ctx)
+		clear(buf)
+
+		var sent bytes.Buffer
+		if err := ctx.Response.BodyWriteTo(&sent); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(sent.Bytes(), x[:tc.size]) {
+			t.Errorf("%s: the %d bytes sent are not the %d written", tc.name, sent.Len(), tc.size)
+		}
+		ctx.Response.Reset()
+		if got := ctx.Response.Body(); cap(got) != cap(buf) || &got[:1][0] != &buf[0] {
+			t.Errorf("%s: the response has a buffer of %d, not its own", tc.name, cap(got))
+		}
+	}
+}
+
 // However small the buffer of the response is, the type of a body that is
 // copied through a wrapper is sniffed from its first 512 bytes, and its whole
 // size decides whether a late trailer is sent.
@@ -3824,6 +3879,7 @@ func TestHandlerCopyIntoSmallBuffer(t *testing.T) {
 		NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, " ")
 			_, _ = io.Copy(struct{ io.Writer }{w}, r.Body)
+			_, _ = io.WriteString(w, "</html>")
 			w.Header().Set(http.TrailerPrefix+"X-End", "done")
 		})(&ctx)
 
@@ -3838,8 +3894,8 @@ func TestHandlerCopyIntoSmallBuffer(t *testing.T) {
 		}
 		got, err := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		if err != nil || string(got) != " "+body {
-			t.Errorf("buffer of %d: body of %d bytes, %v, want %d", capacity, len(got), err, len(body)+1)
+		if want := " " + body + "</html>"; err != nil || string(got) != want {
+			t.Errorf("buffer of %d: body of %d bytes, %v, want %d", capacity, len(got), err, len(want))
 		}
 		if ct, end := resp.Header.Get("Content-Type"), resp.Trailer.Get("X-End"); ct != "text/html; charset=utf-8" || end != "done" {
 			t.Errorf("buffer of %d: Content-Type %q and trailer %q, want text/html and done", capacity, ct, end)

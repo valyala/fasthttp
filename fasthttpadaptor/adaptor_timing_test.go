@@ -159,6 +159,28 @@ func BenchmarkNewFastHTTPHandlerLargeBody(b *testing.B) {
 	})
 }
 
+// A buffered response of 32 KiB and a flushed one of a byte, in turn on one
+// RequestCtx: the second must not cost the first its buffer.
+func BenchmarkNewFastHTTPHandlerBufferedAndFlushed(b *testing.B) {
+	page := make([]byte, 32<<10)
+	buffered := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(page) })
+	flushed := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(page[:1])
+		_ = http.NewResponseController(w).Flush()
+	})
+	ctx := benchmarkRequestCtx()
+	b.ReportAllocs()
+	for b.Loop() {
+		for _, handler := range []fasthttp.RequestHandler{buffered, flushed} {
+			ctx.Response.Reset()
+			handler(ctx)
+			if err := ctx.Response.BodyWriteTo(io.Discard); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+}
+
 // Requests over keep-alive connections to a server.
 func BenchmarkNewFastHTTPHandlerServer(b *testing.B) {
 	s := &fasthttp.Server{Handler: NewFastHTTPHandlerFunc(serveJSON)}

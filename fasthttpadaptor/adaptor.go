@@ -255,10 +255,11 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 				ctx.Response.SwapBody(w.joinBody(dst))
 			case len(w.responseBody) == 0:
 				// The body the response has, if any, stays.
-			case w.bufPool != nil:
+			case w.bufPool != nil && cap(w.responseBody) <= bufferSize:
 				ctx.Response.SetBody(w.responseBody)
 			default:
-				// The buffer is the response's own, or replaces it.
+				// The buffer is the response's own, or the body has outgrown
+				// one of the pool and its buffer replaces the response's.
 				ctx.Response.SetBody(nil)
 				ctx.Response.SwapBody(w.responseBody)
 			}
@@ -958,9 +959,11 @@ type writer struct {
 	mu sync.Mutex
 	// returned is set once ServeHTTP has: the response is the server's then.
 	returned bool
+	// lent is set while responseBody is in the buffer of the response.
+	lent bool
 	// The prefix stays contiguous for content sniffing and framing. It
-	// starts in bufPool but may have grown out of it before a body copy.
-	// Without bufPool it is the buffer of the response, see startBody.
+	// starts in the buffer of the response, see startBody, or in bufPool, but
+	// may have grown out of it before a body copy.
 	responseBody []byte
 	bufPool      *buffer
 	tail         *buffer // last buffer after the prefix, nil until the first overflow
@@ -1000,6 +1003,7 @@ func acquireWriter(ctx *fasthttp.RequestCtx) *writer {
 func releaseWriter(w *writer) {
 	_ = w.Close()
 	w.mu.Lock()
+	w.returnBuffer()
 	w.ctx = nil
 	w.releaseBuffers()
 	w.mu.Unlock()
@@ -1084,13 +1088,12 @@ func (w *writer) Write(p []byte) (int, error) {
 		}
 		w.startBody()
 	}
-	if w.bufPool == nil && cap(w.responseBody) < bufferSize && len(p) > cap(w.responseBody)-len(w.responseBody) &&
-		(len(w.responseBody)+len(p) <= bufferSize || w.body.copying.Load()) {
-		// The buffer of the response is too small. The body grows in one of
-		// the pool instead, and is copied once it is whole. Before blocks
-		// follow it, that also keeps enough together for sniffing and framing.
-		w.bufPool = acquireBuffer()
-		w.responseBody = append(w.bufPool.data, w.responseBody...)
+	// If the buffer of the response is too small, the body goes on in one of
+	// the pool. It stays if blocks follow it, but there has to be enough in
+	// front of them for sniffing and framing.
+	if w.lent && w.tail == nil && len(p) > cap(w.responseBody)-len(w.responseBody) &&
+		(cap(w.responseBody) < bufferSize || !w.body.copying.Load()) {
+		w.leaveBuffer()
 	}
 	// A wrapper may buffer, shorten or stop the copy. Keep the bytes it
 	// actually writes in blocks instead of growing the prefix for every
@@ -1135,11 +1138,34 @@ func writeWithoutBody(p []byte) (int, error) {
 func (w *writer) startBody() {
 	resp := &w.ctx.Response
 	if !resp.IsBodyStream() && len(resp.Body()) == 0 {
+		w.lent = true
 		w.responseBody = resp.SwapBody(nil)[:0]
 		return
 	}
 	w.bufPool = acquireBuffer()
 	w.responseBody = w.bufPool.data
+}
+
+// leaveBuffer moves the body out of the buffer of the response, to one of the
+// pool, which it can outgrow.
+func (w *writer) leaveBuffer() {
+	body := w.responseBody
+	w.returnBuffer()
+	w.bufPool = acquireBuffer()
+	w.responseBody = w.bufPool.data
+	w.responseBody = append(w.responseBody, body...)
+}
+
+// returnBuffer gives the response its buffer back, for the next body on the
+// RequestCtx, unless the response has another one by now.
+func (w *writer) returnBuffer() {
+	if !w.lent {
+		return
+	}
+	w.lent = false
+	if resp := &w.ctx.Response; !resp.IsBodyStream() && len(resp.Body()) == 0 {
+		resp.SwapBody(w.responseBody[:0])
+	}
 }
 
 func (w *writer) writeBlocks(p []byte) {
@@ -1322,11 +1348,16 @@ func (w *writer) consumePreflush() []byte {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.streaming.Store(w.pw != nil)
-	if w.tail != nil {
+	switch {
+	case w.tail != nil:
+		w.returnBuffer()
 		return w.joinBody(nil)
-	}
-	if len(w.responseBody) == 0 {
+	case len(w.responseBody) == 0:
+		w.returnBuffer()
+		w.responseBody = nil
 		return nil
+	case w.lent:
+		w.leaveBuffer()
 	}
 	out := w.responseBody
 	w.responseBody = nil
