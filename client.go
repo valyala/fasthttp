@@ -4418,6 +4418,14 @@ func startContextWatcher(ctx context.Context, conn net.Conn) *contextWatcher {
 	return w
 }
 
+//go:noinline
+func tlsHandshakeComplete(conn net.Conn) bool {
+	if csConn, ok := conn.(interface{ ConnectionState() tls.ConnectionState }); ok {
+		return csConn.ConnectionState().HandshakeComplete
+	}
+	return false
+}
+
 func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (retry bool, err error) {
 	customSkipBody := resp.SkipBody
 	customStreamBody := resp.StreamBody
@@ -4473,9 +4481,7 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 		if hc.IsTLS && (hasCallerCtx || hc.ReadTimeout > 0 || !writeDeadline.IsZero()) {
 			needHandshake = true
 			if hasCallerCtx || hasCertCallback {
-				if csConn, ok := conn.(interface{ ConnectionState() tls.ConnectionState }); ok {
-					needHandshake = !csConn.ConnectionState().HandshakeComplete
-				}
+				needHandshake = !tlsHandshakeComplete(conn)
 			}
 		}
 	}
@@ -4546,14 +4552,14 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 			if err != nil {
 				if x, ok := err.(interface{ Timeout() bool }); ok && x.Timeout() {
 					if !errors.Is(err, context.DeadlineExceeded) || handshakeExpired {
-						if writeTimeoutWon {
+						if hasCallerCtx && writeTimeoutWon {
 							err = ErrTLSHandshakeTimeout
 						} else {
 							err = ErrTimeout
 						}
 					}
 				} else if errors.Is(err, context.DeadlineExceeded) && handshakeExpired {
-					if writeTimeoutWon {
+					if hasCallerCtx && writeTimeoutWon {
 						err = ErrTLSHandshakeTimeout
 					} else {
 						err = ErrTimeout

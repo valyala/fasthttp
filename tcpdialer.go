@@ -374,7 +374,7 @@ func (d *TCPDialer) dialContext(ctx context.Context, addr string, dualStack bool
 	if d.DisableDNSResolution {
 		return d.tryDialContext(ctx, network, addr, deadline, ctxDeadlineWon, d.concurrencyCh)
 	}
-	addrs, idx, err := d.getTCPAddrsContext(ctx, addr, dualStack, deadline)
+	addrs, idx, err := d.getTCPAddrsContext(ctx, addr, dualStack, deadline, ctxDeadlineWon)
 	if err != nil {
 		return nil, err
 	}
@@ -466,6 +466,9 @@ func (d *TCPDialer) tryDialContext(
 		// Don't rely on dialCtx.Err() here. The socket has the same deadline as
 		// dialCtx and may time out first.
 		if time.Until(deadline) <= 0 {
+			if ctxDeadlineWon {
+				return nil, context.DeadlineExceeded
+			}
 			return nil, wrapDialWithUpstream(ErrDialTimeout, addr)
 		}
 		return nil, wrapDialWithUpstream(err, addr)
@@ -586,11 +589,11 @@ type tcpAddrsKey struct {
 }
 
 func (d *TCPDialer) getTCPAddrs(addr string, dualStack bool, deadline time.Time) ([]net.TCPAddr, uint32, error) {
-	return d.getTCPAddrsContext(context.Background(), addr, dualStack, deadline)
+	return d.getTCPAddrsContext(context.Background(), addr, dualStack, deadline, false)
 }
 
 func (d *TCPDialer) getTCPAddrsContext(
-	ctx context.Context, addr string, dualStack bool, deadline time.Time,
+	ctx context.Context, addr string, dualStack bool, deadline time.Time, ctxDeadlineWon bool,
 ) ([]net.TCPAddr, uint32, error) {
 	key := tcpAddrsKey{addr: addr, dualStack: dualStack}
 	item, exist := d.tcpAddrsMap.Load(key)
@@ -603,7 +606,7 @@ func (d *TCPDialer) getTCPAddrsContext(
 	}
 
 	if e == nil {
-		addrs, err := resolveTCPAddrsContext(ctx, addr, dualStack, d.Resolver, deadline)
+		addrs, err := resolveTCPAddrsContext(ctx, addr, dualStack, d.Resolver, deadline, ctxDeadlineWon)
 		if err != nil {
 			item, exist := d.tcpAddrsMap.Load(key)
 			e, ok = item.(*tcpAddrEntry)
@@ -627,7 +630,7 @@ func (d *TCPDialer) getTCPAddrsContext(
 
 //nolint:contextcheck
 func resolveTCPAddrsContext(
-	ctx context.Context, addr string, dualStack bool, resolver Resolver, deadline time.Time,
+	ctx context.Context, addr string, dualStack bool, resolver Resolver, deadline time.Time, ctxDeadlineWon bool,
 ) ([]net.TCPAddr, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -654,6 +657,9 @@ func resolveTCPAddrsContext(
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if ctxDeadlineWon && !time.Now().Before(deadline) {
+			return nil, context.DeadlineExceeded
 		}
 		if resCtx.Err() == context.DeadlineExceeded {
 			// The lookup used up the dial timeout. Keep its error, which names the DNS server.

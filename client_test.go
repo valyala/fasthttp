@@ -14159,3 +14159,218 @@ func TestHostClientDialContext_AddMissingPort(t *testing.T) {
 		})
 	}
 }
+
+type testWrappedError struct {
+	err error
+}
+
+func (e testWrappedError) Error() string { return e.err.Error() }
+func (e testWrappedError) Unwrap() error { return e.err }
+
+type testNonTimeoutDeadlineTLSConn struct {
+	*tls.Conn
+}
+
+func (c *testNonTimeoutDeadlineTLSConn) HandshakeContext(ctx context.Context) error {
+	<-ctx.Done()
+	return testWrappedError{err: ctx.Err()}
+}
+
+func TestTCPDialer_DialContextConcurrentDeadlineExceeded(t *testing.T) {
+	t.Parallel()
+
+	const addr = "192.0.2.1:81"
+	d := &TCPDialer{DisableDNSResolution: true}
+
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	probeConn, probeErr := d.DialContext(probeCtx, addr)
+	probeCancel()
+	if probeConn != nil {
+		_ = probeConn.Close()
+		t.Skipf("address %s unexpectedly accepted a connection", addr)
+	}
+	if probeErr != nil && !errors.Is(probeErr, context.DeadlineExceeded) && !errors.Is(probeErr, ErrDialTimeout) {
+		var netErr net.Error
+		if !errors.As(probeErr, &netErr) || !netErr.Timeout() {
+			t.Skipf("non-responding address %s returned immediately: %v", addr, probeErr)
+		}
+	}
+
+	const (
+		goroutines = 100
+		iterations = 20
+	)
+	errCh := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for range goroutines {
+		go func() {
+			defer wg.Done()
+			for i := range iterations {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+				conn, err := d.DialContext(ctx, addr)
+				cancel()
+				if conn != nil {
+					_ = conn.Close()
+					select {
+					case errCh <- fmt.Errorf("iteration %d: unexpected connection to %s", i, addr):
+					default:
+					}
+					return
+				}
+				if !errors.Is(err, context.DeadlineExceeded) {
+					select {
+					case errCh <- fmt.Errorf("iteration %d: expected context.DeadlineExceeded, got %T: %v", i, err, err):
+					default:
+					}
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	default:
+	}
+}
+
+func TestHostClientDo_TLSClientIncompleteHandshakeWriteTimeout(t *testing.T) {
+	t.Parallel()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("cannot listen: %v", err)
+	}
+
+	var connsMu sync.Mutex
+	var conns []net.Conn
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		for {
+			c, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			connsMu.Lock()
+			conns = append(conns, c)
+			connsMu.Unlock()
+			go func(conn net.Conn) {
+				buf := make([]byte, 512)
+				for {
+					if _, readErr := conn.Read(buf); readErr != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+	defer func() {
+		_ = ln.Close()
+		connsMu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		connsMu.Unlock()
+		<-serverDone
+	}()
+
+	newTLSConfig := func() *tls.Config {
+		return &tls.Config{
+			InsecureSkipVerify: true,
+			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				return &tls.Certificate{}, nil
+			},
+		}
+	}
+
+	t.Run("Do_TLSClient", func(t *testing.T) {
+		tlsCfg := newTLSConfig()
+		client := &HostClient{
+			Addr:                      ln.Addr().String(),
+			IsTLS:                     true,
+			TLSConfig:                 tlsCfg,
+			WriteTimeout:              30 * time.Millisecond,
+			MaxIdemponentCallAttempts: 1,
+			Dial: func(addr string) (net.Conn, error) {
+				rawConn, dialErr := net.Dial("tcp4", addr)
+				if dialErr != nil {
+					return nil, dialErr
+				}
+				return tls.Client(rawConn, tlsCfg), nil
+			},
+		}
+
+		var req Request
+		var resp Response
+		req.SetRequestURI("https://" + ln.Addr().String() + "/incomplete-handshake")
+
+		err := client.Do(&req, &resp)
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected ErrTimeout, got %v", err)
+		}
+		if errors.Is(err, ErrTLSHandshakeTimeout) {
+			t.Fatalf("expected ErrTimeout instead of ErrTLSHandshakeTimeout, got %v", err)
+		}
+	})
+
+	t.Run("Do_NonTimeoutDeadlineExceeded", func(t *testing.T) {
+		tlsCfg := newTLSConfig()
+		client := &HostClient{
+			Addr:                      ln.Addr().String(),
+			IsTLS:                     true,
+			TLSConfig:                 tlsCfg,
+			WriteTimeout:              30 * time.Millisecond,
+			MaxIdemponentCallAttempts: 1,
+			Dial: func(addr string) (net.Conn, error) {
+				rawConn, dialErr := net.Dial("tcp4", addr)
+				if dialErr != nil {
+					return nil, dialErr
+				}
+				return &testNonTimeoutDeadlineTLSConn{Conn: tls.Client(rawConn, tlsCfg)}, nil
+			},
+		}
+
+		var req Request
+		var resp Response
+		req.SetRequestURI("https://" + ln.Addr().String() + "/non-timeout-deadline")
+
+		err := client.Do(&req, &resp)
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected ErrTimeout, got %v", err)
+		}
+		if errors.Is(err, ErrTLSHandshakeTimeout) {
+			t.Fatalf("expected ErrTimeout instead of ErrTLSHandshakeTimeout, got %v", err)
+		}
+	})
+
+	t.Run("DoContext_WriteTimeout", func(t *testing.T) {
+		tlsCfg := newTLSConfig()
+		client := &HostClient{
+			Addr:                      ln.Addr().String(),
+			IsTLS:                     true,
+			TLSConfig:                 tlsCfg,
+			WriteTimeout:              30 * time.Millisecond,
+			MaxIdemponentCallAttempts: 1,
+			Dial: func(addr string) (net.Conn, error) {
+				rawConn, dialErr := net.Dial("tcp4", addr)
+				if dialErr != nil {
+					return nil, dialErr
+				}
+				return tls.Client(rawConn, tlsCfg), nil
+			},
+		}
+
+		var req Request
+		var resp Response
+		req.SetRequestURI("https://" + ln.Addr().String() + "/incomplete-handshake-ctx")
+
+		err := client.DoContext(context.Background(), &req, &resp)
+		if !errors.Is(err, ErrTLSHandshakeTimeout) {
+			t.Fatalf("expected ErrTLSHandshakeTimeout, got %v", err)
+		}
+	})
+}
