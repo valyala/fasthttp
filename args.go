@@ -393,8 +393,28 @@ func (a *Args) GetBool(key string) bool {
 }
 
 func copyArgs(dst, src []argsKV) []argsKV {
-	if cap(dst) < len(src) {
-		tmp := make([]argsKV, len(src))
+	dst = resizeArgs(dst, len(src))
+	for i := range src {
+		copyArg(&dst[i], &src[i])
+	}
+	return dst
+}
+
+// copyArgsSize is copyArgs that also returns the number of bytes copied.
+func copyArgsSize(dst, src []argsKV) ([]argsKV, int) {
+	dst = resizeArgs(dst, len(src))
+	size := 0
+	for i := range src {
+		copyArg(&dst[i], &src[i])
+		size += len(src[i].key) + len(src[i].value)
+	}
+	return dst, size
+}
+
+// resizeArgs returns dst with n args, keeping the buffers of all its args.
+func resizeArgs(dst []argsKV, n int) []argsKV {
+	if cap(dst) < n {
+		tmp := make([]argsKV, n)
 		dstLen := len(dst)
 		dst = dst[:cap(dst)] // copy all of dst.
 		copy(tmp, dst)
@@ -405,21 +425,18 @@ func copyArgs(dst, src []argsKV) []argsKV {
 		}
 		dst = tmp
 	}
-	n := len(src)
-	dst = dst[:n]
-	for i := range n {
-		dstKV := &dst[i]
-		srcKV := &src[i]
-		dstKV.key = append(dstKV.key[:0], srcKV.key...)
-		if srcKV.noValue {
-			dstKV.value = dstKV.value[:0]
-		} else {
-			dstKV.value = append(dstKV.value[:0], srcKV.value...)
-		}
-		dstKV.noValue = srcKV.noValue
-		dstKV.receivedTrailer = srcKV.receivedTrailer
+	return dst[:n]
+}
+
+func copyArg(dst, src *argsKV) {
+	dst.key = append(dst.key[:0], src.key...)
+	if src.noValue {
+		dst.value = dst.value[:0]
+	} else {
+		dst.value = append(dst.value[:0], src.value...)
 	}
-	return dst
+	dst.noValue = src.noValue
+	dst.receivedTrailer = src.receivedTrailer
 }
 
 func delAllArgs(args []argsKV, key string) []argsKV {
@@ -440,8 +457,41 @@ func delAllArgs(args []argsKV, key string) []argsKV {
 	return args
 }
 
+func delAllArgsCaseInsensitive(args []argsKV, key []byte) []argsKV {
+	for i := range args {
+		if !caseInsensitiveCompare(args[i].key, key) {
+			continue
+		}
+		write := i
+		for read := i + 1; read < len(args); read++ {
+			if !caseInsensitiveCompare(args[read].key, key) {
+				// Keep the removed entries' buffers available for reuse.
+				args[write], args[read] = args[read], args[write]
+				write++
+			}
+		}
+		return args[:write]
+	}
+	return args
+}
+
 func setArgBytes(h []argsKV, key, value []byte, noValue bool) []argsKV {
 	return setArg(h, b2s(key), b2s(value), noValue)
+}
+
+func setArgBytesCaseInsensitive(h []argsKV, key, value []byte) []argsKV {
+	for i := range h {
+		kv := &h[i]
+		if caseInsensitiveCompare(kv.key, key) {
+			kv.key = append(kv.key[:0], key...)
+			kv.value = append(kv.value[:0], value...)
+			kv.noValue = argsHasValue
+			kv.receivedTrailer = false
+			tail := delAllArgsCaseInsensitive(h[i+1:], key)
+			return h[:i+1+len(tail)]
+		}
+	}
+	return appendArgBytes(h, key, value, argsHasValue)
 }
 
 func setArg(h []argsKV, key, value string, noValue bool) []argsKV {

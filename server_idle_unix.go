@@ -209,7 +209,7 @@ func (w *idleWaiter) try(fd uintptr) bool {
 // doesn't reset them again. That second reset is most of what releaseCtx
 // costs, and a waiting connection releases its context once per request.
 func (s *Server) releaseIdleCtx(ctx *RequestCtx) {
-	if ctx.timeoutResponse != nil {
+	if ctx.timeoutResponse.Load() != nil {
 		// developer sanity-check
 		panic("BUG: cannot release timed out RequestCtx")
 	}

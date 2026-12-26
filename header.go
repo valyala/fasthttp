@@ -14,6 +14,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/valyala/fasthttp/internal/trailer"
 )
 
 const (
@@ -37,9 +39,10 @@ type header struct {
 
 	contentLength int
 
-	// terminatorSearched is how much of the buffered block a retry has
-	// already searched for the terminator without finding it.
-	terminatorSearched int
+	// localTrailers counts the names at the front of trailer that were
+	// announced here, not by the peer: only those direct setters to the
+	// trailer section.
+	localTrailers int
 
 	disableNormalizing    bool
 	secureErrorLogMessage bool
@@ -60,12 +63,17 @@ func emptyHeaderBlock(b []byte) bool {
 
 // blockTerminated reports whether b holds the CRLFCRLF ending the header
 // block, searching only what earlier retries have not seen.
-func (h *header) blockTerminated(b []byte) bool {
-	start := max(h.terminatorSearched-len(strCRLFCRLF)+1, 0)
+func blockTerminated(b []byte, searched *int) bool {
+	// With one new byte, only a newline can complete the terminator.
+	if len(b) == *searched+1 && b[len(b)-1] != '\n' {
+		*searched = len(b)
+		return false
+	}
+	start := max(*searched-len(strCRLFCRLF)+1, 0)
 	if bytes.Contains(b[start:], strCRLFCRLF) {
 		return true
 	}
-	h.terminatorSearched = len(b)
+	*searched = len(b)
 	return false
 }
 
@@ -440,17 +448,17 @@ func (h *ResponseHeader) SetContentEncodingBytes(contentEncoding []byte) {
 	h.contentEncoding = initHeaderValueBytes(h.contentEncoding, contentEncoding)
 }
 
-// addVaryBytes adds value to the Vary header if it is not already present.
-// Set would replace every existing Vary line, so the first line in the
-// section Vary is written to (the trailer section once Vary is announced as
-// a trailer) is extended in place and any additional lines are kept.
+// addVaryBytes adds value to the Vary header if it is not already present in
+// the section Vary is written to: the trailer section once Vary is announced
+// as a trailer here. Set would replace every existing Vary line, so the first
+// line in that section is extended in place and any additional lines are kept.
 func (h *ResponseHeader) addVaryBytes(value []byte) {
-	if hasVaryValue(h.h, value) || hasVaryValue(h.trailerH, value) {
-		return
-	}
 	section := h.h
-	if h.isTrailerKey(strVary) {
+	if h.isLocalTrailerKey(strVary) {
 		section = h.trailerH
+	}
+	if hasVaryValue(section, value) {
+		return
 	}
 	for i := range section {
 		kv := &section[i]
@@ -518,7 +526,7 @@ func (h *ResponseHeader) SetServer(server string) {
 
 // SetServerBytes sets Server header value.
 func (h *ResponseHeader) SetServerBytes(server []byte) {
-	if h.isTrailerKey(strServer) {
+	if h.isLocalTrailerKey(strServer) {
 		h.trailerH = setArgBytes(h.trailerH, strServer, initHeaderValueBytes(h.bufV[:0], server), argsHasValue)
 		return
 	}
@@ -537,18 +545,23 @@ func (h *RequestHeader) ContentType() []byte {
 
 // ContentEncoding returns Content-Encoding header value.
 func (h *RequestHeader) ContentEncoding() []byte {
-	return peekArgBytes(h.h, strContentEncoding)
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strContentEncoding) {
+			return h.h[i].value
+		}
+	}
+	return nil
 }
 
 // SetContentEncoding sets Content-Encoding header value.
 func (h *RequestHeader) SetContentEncoding(contentEncoding string) {
-	h.SetBytesK(strContentEncoding, contentEncoding)
+	h.SetContentEncodingBytes(s2b(contentEncoding))
 }
 
 // SetContentEncodingBytes sets Content-Encoding header value.
 func (h *RequestHeader) SetContentEncodingBytes(contentEncoding []byte) {
 	h.bufV = initHeaderValueBytes(h.bufV, contentEncoding)
-	h.setNonSpecial(strContentEncoding, h.bufV)
+	h.h = setArgBytesCaseInsensitive(h.h, strContentEncoding, h.bufV)
 }
 
 // SetMultipartFormBoundary sets the following Content-Type:
@@ -901,8 +914,10 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 		return h.addTrailers(trailer, true, d)
 	}
 	// Kept names move to the front of the set; the rest is dropped.
-	kept := 0
+	h.localTrailers = 0
+	count := 0
 	for list, i := trailer, -1; i+1 < len(list); {
+		count++
 		list = list[i+1:]
 		i = bytes.IndexByte(list, ',')
 		if i < 0 {
@@ -914,12 +929,23 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 		}
 		h.bufK = append(h.bufK[:0], key...)
 		normalizeHeaderKeyValidated(h.bufK, h.disableNormalizing)
-		for j := kept; j < len(h.trailer); j++ {
-			if bytes.Equal(h.trailer[j], h.bufK) {
-				h.trailer[kept], h.trailer[j] = h.trailer[j], h.trailer[kept]
-				kept++
-				break
-			}
+		h.claimTrailer(h.bufK)
+	}
+	kept := h.localTrailers
+	if kept != count && kept < len(h.trailer) && len(h.trailerH) != 0 {
+		// The list is read once more for the names to add, after the
+		// values of the dropped names are back in the header section or
+		// in d. They take the room of what is gone from there, and the
+		// list may be in it: a Cookie field is, once its cookies were
+		// read. So it is read from a copy, on the stack if it fits. A
+		// longer one is copied to bufK, see addTrailersIndexed, and only
+		// if it is in room that is taken.
+		var buf [setterStackCopySize]byte
+		if len(trailer) <= len(buf) {
+			trailer = buf[:copy(buf[:], trailer)]
+		} else if h.returnsOver(trailer, kept, d) {
+			h.bufK = append(h.bufK[:0], trailer...)
+			trailer = h.bufK
 		}
 	}
 	for _, name := range h.trailer[kept:] {
@@ -929,7 +955,72 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 		h.trailerH, h.h = moveArgs(h.trailerH, h.h, name)
 	}
 	h.trailer = h.trailer[:kept]
+	// Every list entry matched a distinct name, so there is nothing
+	// left to parse. A received name may still have values to move.
+	if kept == count {
+		h.migrateTrailers(0, d)
+		return nil
+	}
+	h.localTrailers = 0
 	return h.addTrailers(trailer, true, d)
+}
+
+// returnsOver reports whether list is written over as the values of the names
+// from kept on leave the trailer section: by one that returns to d, or to the
+// room behind the header section.
+func (h *header) returnsOver(list []byte, kept int, d dedicated) bool {
+	// Most lists are in neither, which is known without a look at what
+	// returns.
+	free := d.value != nil && !*d.set && len(*d.value) == 0
+	inD := free && sharesArray(*d.value, list)
+	room := h.h[len(h.h):min(len(h.h)+len(h.trailerH), cap(h.h))]
+	at := 0
+	for !inD && at < len(room) && !sharesArray(room[at].value, list) &&
+		(cap(room[at].key) < len(list) || !sharesArray(room[at].key, list)) {
+		at++
+	}
+	if !inD && at == len(room) {
+		return false
+	}
+	// The values return name by name, one to d if that is free, see
+	// restoreTrailer, and each other one to the next slot.
+	for _, name := range h.trailer[kept:] {
+		toD := free && bytes.Equal(name, d.key)
+		for i := range h.trailerH {
+			kv := &h.trailerH[i]
+			if kv.receivedTrailer || !bytes.Equal(kv.key, name) {
+				continue
+			}
+			if toD {
+				toD = false
+				if len(kv.value) != 0 {
+					if inD {
+						return writesOver(*d.value, kv.value, list)
+					}
+					continue
+				}
+			}
+			if !inD {
+				if at == 0 {
+					return writesOver(room[0].key, kv.key, list) || writesOver(room[0].value, kv.value, list)
+				}
+				at--
+				room = room[1:]
+			}
+		}
+	}
+	return false
+}
+
+// writesOver reports whether append(dst[:0], src...) changes bytes of list. A
+// src that dst has no room for goes to an array of its own.
+func writesOver(dst, src, list []byte) bool {
+	at := offsetInArray(dst, list)
+	if at < 0 || at >= len(src) || len(src) > cap(dst) {
+		return false
+	}
+	n := min(len(src)-at, len(list))
+	return !bytes.Equal(list[:n], src[at:at+n])
 }
 
 // dropRedirectBodyHeaders removes the framing, trailers and metadata of a
@@ -940,6 +1031,7 @@ func (h *RequestHeader) dropRedirectBodyHeaders() {
 	h.contentType = h.contentType[:0]
 	// Del(HeaderTrailer) would move local trailer values into the header section.
 	h.trailer = h.trailer[:0]
+	h.localTrailers = 0
 	h.trailerH = h.trailerH[:0]
 
 	n := 0
@@ -971,6 +1063,7 @@ func (h *header) unannounceTrailers() {
 	}
 	h.trailerH = h.trailerH[:0]
 	h.trailer = h.trailer[:0]
+	h.localTrailers = 0
 }
 
 // migrateTrailer moves a special header's value into the trailer section as
@@ -1059,7 +1152,8 @@ func (h *header) addParsedTrailers(trailer []byte, set *trailerSet) error {
 // AddTrailer add Trailer header value for chunked response
 // to indicate which headers will be sent after the body.
 //
-// Use Set to set the trailer header later.
+// Use Set to set the trailer header later. A name that only the peer announced
+// is set as a header.
 //
 // Trailers are only supported with chunked transfer.
 // Trailers allow the sender to include additional headers at the end of chunked messages.
@@ -1159,6 +1253,24 @@ func (h *RequestHeader) AddTrailerBytes(trailer []byte) error {
 	return h.addTrailers(trailer, true, h.dedicatedUserAgent())
 }
 
+func init() { //nolint:gochecknoinits // fasthttpadaptor needs the hook
+	trailer.Register = func(header any, name string, index trailer.Index) (trailer.Index, bool) {
+		key := s2b(name)
+		if !isValidTrailerKey(key) || isBadTrailer(key) {
+			return index, false
+		}
+		if h := header.(*ResponseHeader); h != nil { //nolint:forcetypeassert
+			h.bufK = append(h.bufK[:0], key...)
+			normalizeHeaderKeyValidated(h.bufK, h.disableNormalizing)
+			set := trailerSet{names: index}
+			set.add(&h.header, h.bufK)
+			h.claimTrailer(h.bufK)
+			index = set.names
+		}
+		return index, true
+	}
+}
+
 // addTrailers records the comma-separated names in trailer. With migrate,
 // values already set under a newly announced name move to the trailer
 // section, so announcing after setting still sends them as trailers, unless
@@ -1173,6 +1285,7 @@ func (h *header) addTrailers(trailer []byte, migrate bool, d dedicated) error {
 // header parse can share one across every Trailer field of a message instead
 // of building one per field.
 func (h *header) addTrailersIndexed(trailer []byte, migrate bool, d dedicated, set *trailerSet) (err error) {
+	start := h.localTrailers
 	for i := -1; i+1 < len(trailer); {
 		trailer = trailer[i+1:]
 		i = bytes.IndexByte(trailer, ',')
@@ -1185,18 +1298,52 @@ func (h *header) addTrailersIndexed(trailer []byte, migrate bool, d dedicated, s
 			err = ErrBadTrailer
 			continue
 		}
+		// The list may be in bufK itself, where setTrailerBytes copies a
+		// long one: a name is no longer than the part of the list that
+		// was read to get it, so it is written ahead of what is left.
 		h.bufK = append(h.bufK[:0], key...)
 		normalizeHeaderKeyValidated(h.bufK, h.disableNormalizing)
-		if set.add(h, h.bufK) && migrate && !h.written {
-			// The dedicated value is written before the header store's.
-			if d.value != nil && bytes.Equal(h.bufK, d.key) {
-				h.migrateTrailer(d)
-			}
-			h.h, h.trailerH = moveArgs(h.h, h.trailerH, h.bufK)
+		set.add(h, h.bufK)
+		if migrate {
+			h.claimTrailer(h.bufK)
 		}
 	}
-
+	if migrate {
+		h.migrateTrailers(start, d)
+	}
 	return err
+}
+
+func (h *header) migrateTrailers(start int, d dedicated) {
+	if h.written {
+		return
+	}
+
+	// The values move once the list is read: it may be a value that has left
+	// the trailer section, as what PeekTrailer returned is once its name is
+	// dropped, and they take the room of those.
+	for _, name := range h.trailer[start:h.localTrailers] {
+		received := len(h.trailerH)
+		// The dedicated value is written before the header store's.
+		if d.value != nil && bytes.Equal(name, d.key) {
+			h.migrateTrailer(d)
+		}
+		h.h, h.trailerH = moveArgs(h.h, h.trailerH, name)
+		moveTailBefore(h.trailerH, received, name)
+	}
+}
+
+// claimTrailer moves a name of the peer's, or one just added, to the local
+// ones, behind those that are local already.
+func (h *header) claimTrailer(key []byte) {
+	n := h.localTrailers
+	for i := n; i < len(h.trailer); i++ {
+		if bytes.Equal(h.trailer[i], key) {
+			h.trailer[n], h.trailer[i] = h.trailer[i], h.trailer[n]
+			h.localTrailers++
+			return
+		}
+	}
 }
 
 // trailerSetMin is the number of names the trailer set must already hold
@@ -1282,6 +1429,22 @@ func moveArgs(src, dst []argsKV, key []byte) ([]argsKV, []argsKV) {
 		}
 	}
 	return delAllArgs(src, b2s(key)), dst
+}
+
+// moveTailBefore moves args[n:] in front of the first value under key in
+// args[:n], if there is one, keeping the order of all others.
+func moveTailBefore(args []argsKV, n int, key []byte) {
+	if n == len(args) {
+		return
+	}
+	for i := range args[:n] {
+		if bytes.Equal(args[i].key, key) {
+			slices.Reverse(args[i:n])
+			slices.Reverse(args[n:])
+			slices.Reverse(args[i:])
+			return
+		}
+	}
 }
 
 func isValidTrailerKey(key []byte) bool {
@@ -1547,7 +1710,7 @@ func (h *RequestHeader) SetUserAgent(userAgent string) {
 
 // SetUserAgentBytes sets User-Agent header value.
 func (h *RequestHeader) SetUserAgentBytes(userAgent []byte) {
-	if !h.disableSpecialHeader && h.isTrailerKey(strUserAgent) {
+	if !h.disableSpecialHeader && h.isLocalTrailerKey(strUserAgent) {
 		h.trailerH = setArgBytes(h.trailerH, strUserAgent, initHeaderValueBytes(h.bufV[:0], userAgent), argsHasValue)
 		return
 	}
@@ -1710,9 +1873,11 @@ func (h *RequestHeader) HasAcceptEncoding(acceptEncoding string) bool {
 // See https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.3 for details.
 func (h *RequestHeader) HasAcceptEncodingBytes(acceptEncoding []byte) bool {
 	// The field may be sent on several lines, which together form one list.
+	// Check exact canonical match first for the fast path, falling back to
+	// case-insensitive comparison when header names are not normalized.
 	found := false
 	for i := range h.h {
-		if !bytes.Equal(h.h[i].key, strAcceptEncoding) {
+		if !bytes.Equal(h.h[i].key, strAcceptEncoding) && !caseInsensitiveCompare(h.h[i].key, strAcceptEncoding) {
 			continue
 		}
 		if hasAcceptEncodingValue(h.h[i].value, acceptEncoding) {
@@ -1720,7 +1885,18 @@ func (h *RequestHeader) HasAcceptEncodingBytes(acceptEncoding []byte) bool {
 		}
 		found = true
 	}
-	return !found && hasAcceptEncodingValue(h.peekHeaderTrailer(strAcceptEncoding), acceptEncoding)
+	if found {
+		return false
+	}
+	for i := range h.trailerH {
+		kv := &h.trailerH[i]
+		if !kv.receivedTrailer &&
+			(bytes.Equal(kv.key, strAcceptEncoding) || caseInsensitiveCompare(kv.key, strAcceptEncoding)) &&
+			hasAcceptEncodingValue(kv.value, acceptEncoding) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasAcceptEncodingValue reports whether the Accept-Encoding field value b
@@ -1894,6 +2070,7 @@ func (h *ResponseHeader) resetSkipNormalize() {
 	h.trailerH = h.trailerH[:0]
 	h.cookies = h.cookies[:0]
 	h.trailer = h.trailer[:0]
+	h.localTrailers = 0
 	h.mulHeader = h.mulHeader[:0]
 	h.written = false
 }
@@ -1921,6 +2098,7 @@ func (h *RequestHeader) resetSkipNormalize() {
 	h.userAgent = h.userAgent[:0]
 	h.userAgentSet = false
 	h.trailer = h.trailer[:0]
+	h.localTrailers = 0
 	h.mulHeader = h.mulHeader[:0]
 
 	h.h = h.h[:0]
@@ -1943,6 +2121,7 @@ func (h *header) copyTo(dst *header) {
 	dst.protocol = append(dst.protocol, h.protocol...)
 	dst.contentType = append(dst.contentType, h.contentType...)
 	dst.trailer = copyTrailer(dst.trailer, h.trailer)
+	dst.localTrailers = h.localTrailers
 	dst.cookies = copyArgs(dst.cookies, h.cookies)
 	dst.h = copyArgs(dst.h, h.h)
 	dst.trailerH = copyArgs(dst.trailerH, h.trailerH)
@@ -2499,13 +2678,18 @@ func (h *ResponseHeader) returningDate(trailer []byte, all bool, key []byte) (da
 	return nil, false
 }
 
+func (h *RequestHeader) delBytesCaseInsensitive(key []byte) {
+	h.h = delAllArgsCaseInsensitive(h.h, key)
+	h.trailerH = delAllArgsCaseInsensitive(h.trailerH, key)
+}
+
 // setSpecialHeader handles special headers and return true when a header is processed.
 // setSpecialHeader handles special headers and returns true when the header
 // is processed. add selects extend-vs-replace for set-typed headers (Trailer).
 func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 	// The trailer section holds plain values: an announced Server gathers
 	// every value added and Date is kept.
-	if len(key) == 0 || h.isTrailerKey(key) {
+	if len(key) == 0 || h.isLocalTrailerKey(key) {
 		return false
 	}
 
@@ -2576,7 +2760,7 @@ func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 
 // setNonSpecial directly put into map i.e. not a basic header.
 func (h *header) setNonSpecial(key, value []byte) {
-	if h.isTrailerKey(key) {
+	if h.isLocalTrailerKey(key) {
 		h.trailerH = setArgBytes(h.trailerH, key, value, argsHasValue)
 		return
 	}
@@ -2586,7 +2770,7 @@ func (h *header) setNonSpecial(key, value []byte) {
 // appendNonSpecial appends a header value; a value under an announced
 // trailer key belongs to the trailer section.
 func (h *header) appendNonSpecial(key, value []byte) {
-	if h.isTrailerKey(key) {
+	if h.isLocalTrailerKey(key) {
 		h.trailerH = appendArgBytes(h.trailerH, key, value, argsHasValue)
 		return
 	}
@@ -2602,12 +2786,22 @@ func (h *header) isTrailerKey(key []byte) bool {
 	return false
 }
 
+// isLocalTrailerKey is isTrailerKey for the names announced here.
+func (h *header) isLocalTrailerKey(key []byte) bool {
+	for _, t := range h.trailer[:h.localTrailers] {
+		if bytes.Equal(t, key) {
+			return true
+		}
+	}
+	return false
+}
+
 // setSpecialHeader handles special headers and returns true when the header
 // is processed. add selects extend-vs-replace for set-typed headers (Trailer).
 func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
 	// The trailer section holds plain values: an announced User-Agent
 	// gathers every value added.
-	if len(key) == 0 || h.disableSpecialHeader || h.isTrailerKey(key) {
+	if len(key) == 0 || h.disableSpecialHeader || h.isLocalTrailerKey(key) {
 		return false
 	}
 
@@ -3460,9 +3654,9 @@ func (h *ResponseHeader) Cookie(cookie *Cookie) bool {
 // io.EOF is returned if r is closed before reading the first header byte.
 func (h *ResponseHeader) Read(r *bufio.Reader) error {
 	n := 1
-	h.terminatorSearched = 0
+	var searched int
 	for {
-		err := h.tryRead(r, n)
+		err := h.tryRead(r, n, &searched)
 		if err == nil {
 			return nil
 		}
@@ -3474,7 +3668,7 @@ func (h *ResponseHeader) Read(r *bufio.Reader) error {
 	}
 }
 
-func (h *ResponseHeader) tryRead(r *bufio.Reader, n int) error {
+func (h *ResponseHeader) tryRead(r *bufio.Reader, n int, searched *int) error {
 	h.resetSkipNormalize()
 	b, err := r.Peek(n)
 	if len(b) == 0 {
@@ -3502,7 +3696,7 @@ func (h *ResponseHeader) tryRead(r *bufio.Reader, n int) error {
 		return fmt.Errorf("error when reading response headers: %w", err)
 	}
 	b = mustPeekBuffered(r)
-	if n > 1 && !h.blockTerminated(b) {
+	if n > 1 && !blockTerminated(b, searched) {
 		// A retry reparses the whole block, so it waits for the terminator;
 		// the status line is still checked as soon as it is complete, and an
 		// empty block is complete at its CRLF.
@@ -3540,8 +3734,9 @@ func (h *RequestHeader) ReadTrailer(r *bufio.Reader) error {
 // io.EOF is returned if r is closed before reading the first byte.
 func (h *header) ReadTrailer(r *bufio.Reader) error {
 	n := 1
+	var searched int
 	for {
-		err := h.tryReadTrailer(r, n)
+		err := h.tryReadTrailer(r, n, &searched)
 		if err == nil {
 			return nil
 		}
@@ -3552,7 +3747,7 @@ func (h *header) ReadTrailer(r *bufio.Reader) error {
 	}
 }
 
-func (h *header) tryReadTrailer(r *bufio.Reader, n int) error {
+func (h *header) tryReadTrailer(r *bufio.Reader, n int, searched *int) error {
 	b, err := r.Peek(n)
 	if len(b) == 0 {
 		// Return ErrTimeout on any timeout.
@@ -3579,13 +3774,18 @@ func (h *header) tryReadTrailer(r *bufio.Reader, n int) error {
 		return fmt.Errorf("error when reading response trailer: %w", err)
 	}
 	b = mustPeekBuffered(r)
+	// A retry reparses the whole section, so it waits for the terminator
+	// while more may still arrive. An empty section ends at its CRLF.
+	if n > 1 && err == nil && !emptyHeaderBlock(b) && !blockTerminated(b, searched) {
+		return ErrNeedMore
+	}
 	// The scanner finalizes fields as it goes, so a retry must not keep the
 	// ones an incomplete parse already appended: it reparses from the start.
 	committed, committedKeys := len(h.trailerH), len(h.trailer)
 	headersLen, errParse := h.parseTrailer(b)
 	if errParse != nil {
 		h.trailerH, h.trailer = h.trailerH[:committed], h.trailer[:committedKeys]
-		if err == io.EOF {
+		if err == io.EOF && errParse == ErrNeedMore {
 			return err
 		}
 		return headerError("response", err, errParse, b, h.secureErrorLogMessage)
@@ -3635,9 +3835,9 @@ func (h *RequestHeader) Read(r *bufio.Reader) error {
 // io.EOF is returned if r is closed before reading the first header byte.
 func (h *RequestHeader) readLoop(r *bufio.Reader, waitForMore bool) error {
 	n := 1
-	h.terminatorSearched = 0
+	var searched int
 	for {
-		err := h.tryRead(r, n)
+		err := h.tryRead(r, n, &searched)
 		if err == nil {
 			return nil
 		}
@@ -3649,7 +3849,7 @@ func (h *RequestHeader) readLoop(r *bufio.Reader, waitForMore bool) error {
 	}
 }
 
-func (h *RequestHeader) tryRead(r *bufio.Reader, n int) error {
+func (h *RequestHeader) tryRead(r *bufio.Reader, n int, searched *int) error {
 	h.resetSkipNormalize()
 	if r.Buffered() >= n {
 		headersLen, errParse := h.parse(mustPeekBuffered(r))
@@ -3696,8 +3896,8 @@ func (h *RequestHeader) tryRead(r *bufio.Reader, n int) error {
 			return headerError("request", err, errParse, b, h.secureErrorLogMessage)
 		}
 		block := b[m:]
-		if requestHeaderBlockEnd(block, h.terminatorSearched) == 0 {
-			h.terminatorSearched = len(block)
+		if requestHeaderBlockEnd(block, *searched) == 0 {
+			*searched = len(block)
 			return headerError("request", err, ErrNeedMore, b, h.secureErrorLogMessage)
 		}
 	}
@@ -4607,6 +4807,10 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 		case 't':
 			if caseInsensitiveCompare(s.key, strTransferEncoding) {
 				if h.noHTTP11 {
+					// The framing of such a response is faulty, so the
+					// connection must be closed after reading it.
+					// See https://www.rfc-editor.org/rfc/rfc9112#section-6.1
+					h.connectionClose = true
 					continue
 				}
 				if transferEncodingSeen {
@@ -4647,6 +4851,12 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 
 	if h.contentLength < 0 {
 		h.contentLengthBytes = h.contentLengthBytes[:0]
+	}
+	if contentLengthSeen && transferEncodingSeen {
+		// A response with both Content-Length and Transfer-Encoding might be
+		// an attempt at response splitting, so the connection isn't reused.
+		// See https://www.rfc-editor.org/rfc/rfc9112#section-6.3
+		h.connectionClose = true
 	}
 	if h.contentLength == -2 && !h.ConnectionUpgrade() && !h.mustSkipContentLength() {
 		// According to modern HTTP/1.1 specifications (RFC 7230):
@@ -5014,9 +5224,9 @@ func normalizeHeaderKey(b []byte, disableNormalizing bool) {
 	normalizeHeaderKeyValidated(b, disableNormalizing)
 }
 
-// setterStackCopySize is the longest argument that SetCanonical and
-// SetMultipartFormBoundaryBytes copy on the stack, and not into a buffer of
-// the header.
+// setterStackCopySize is the longest argument that SetCanonical,
+// SetMultipartFormBoundaryBytes and SetTrailerBytes copy on the stack, and
+// not into a buffer of the header.
 const setterStackCopySize = 64
 
 // sanitizeInvalidHeaderKey keeps delimiters in a name from changing where

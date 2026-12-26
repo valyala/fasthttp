@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -1679,6 +1680,59 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		}
 		if string(parsed.Header.PeekTrailer("X-Final")) != "done" {
 			t.Errorf("expected trailer value done, got %q", parsed.Header.PeekTrailer("X-Final"))
+		}
+	})
+
+	t.Run("trailer does not replace a header", func(t *testing.T) {
+		t.Parallel()
+		// The empty value and the key's spelling must not make a difference.
+		for _, tc := range []struct {
+			key, value         string
+			disableNormalizing bool
+		}{
+			{"X-User", "alice", false},
+			{"X-User", "", false},
+			{"x-user", "alice", false},
+			{"x-user", "alice", true},
+		} {
+			httpReq, err := http.ReadRequest(bufio.NewReader(strings.NewReader("POST / HTTP/1.1\r\nHost: a\r\n" +
+				"Transfer-Encoding: chunked\r\nTrailer: X-User, X-Sum\r\n\r\n" +
+				"4\r\ndata\r\n0\r\nX-User: admin\r\nX-Sum: 1\r\n\r\n")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			httpReq.Header = http.Header{tc.key: {tc.value}}
+
+			var req fasthttp.Request
+			if tc.disableNormalizing {
+				req.Header.DisableNormalizing()
+			}
+			ConvertNetHTTPRequestToFastHTTPRequest(httpReq, &req)
+			var buf bytes.Buffer
+			bw := bufio.NewWriter(&buf)
+			if err := req.Write(bw); err != nil {
+				t.Fatal(err)
+			}
+			if err := bw.Flush(); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := http.ReadRequest(bufio.NewReader(&buf))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.Copy(io.Discard, got.Body); err != nil {
+				t.Fatal(err)
+			}
+			if v := got.Header["X-User"]; !slices.Equal(v, []string{tc.value}) {
+				t.Errorf("%v: got header %q, want %q", tc, v, tc.value)
+			}
+			if v, ok := got.Trailer["X-User"]; ok {
+				t.Errorf("%v: got trailer X-User %q, want none", tc, v)
+			}
+			if v := got.Trailer.Get("X-Sum"); v != "1" {
+				t.Errorf("%v: got trailer X-Sum %q, want 1", tc, v)
+			}
 		}
 	})
 

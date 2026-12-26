@@ -14,8 +14,10 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 )
 
@@ -518,6 +520,19 @@ func TestFSBigFileIdleReaders(t *testing.T) {
 	}
 	checkClosed(readers[len(readers)-1].f)
 
+	// The first reader uses the file the cache entry holds open. It is kept
+	// even though the pool is full, and handed out again.
+	if active.f != active.ff.f {
+		t.Fatal("the first reader must use the already open file")
+	}
+	if err := active.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := active.ff.NewReader(); err != nil || r != io.Reader(active) {
+		t.Fatalf("got reader %p, %v, want the first reader %p", r, err, active)
+	}
+	active.ff.readersCount++
+
 	active.ff.t = time.Time{}
 	cm.cleanCache(false)
 	checkClosed(readers[2].f)
@@ -533,6 +548,60 @@ func TestFSBigFileIdleReaders(t *testing.T) {
 	}
 	checkClosed(active.f)
 	checkClosed(active.ff.f)
+}
+
+// TestFSBigFileReusesOpenFile checks that requests which don't overlap read a
+// big file from the descriptor FS already has open.
+func TestFSBigFileReusesOpenFile(t *testing.T) {
+	t.Parallel()
+
+	body := bytes.Repeat([]byte("compressible-data-"), 32*maxSmallFileSize)
+	// Closing stop releases the cached files, whose open handles would
+	// otherwise keep t.TempDir cleanup from removing them on Windows.
+	stop := make(chan struct{})
+	defer close(stop)
+	for _, skipCache := range []bool{false, true} {
+		for _, compress := range []bool{false, true} {
+			root, compressRoot := t.TempDir(), t.TempDir()
+			fsRootTestWriteFiles(t, root, map[string][]byte{"big.txt": body})
+			h := (&FS{
+				Root:         root,
+				CompressRoot: compressRoot,
+				Compress:     compress,
+				SkipCache:    skipCache,
+				CleanStop:    stop,
+			}).NewRequestHandler()
+
+			var files [3]iofs.File
+			for i := range files {
+				var ctx RequestCtx
+				ctx.Init(&Request{}, nil, TestLogger{t: t})
+				ctx.Request.SetRequestURI("/big.txt")
+				ctx.Request.Header.Set(HeaderAcceptEncoding, "gzip")
+				h(&ctx)
+				r, ok := ctx.Response.BodyStream().(*bigFileReader)
+				if !ok {
+					t.Fatalf("skipCache=%v compress=%v: unexpected body stream %T", skipCache, compress, ctx.Response.BodyStream())
+				}
+				// Sendfile needs an *os.File.
+				if _, ok := r.f.(*os.File); !ok || r.f != r.ff.f || r.ff.inCompressRoot != compress {
+					t.Fatalf("skipCache=%v compress=%v: the reader doesn't use the already open file", skipCache, compress)
+				}
+				files[i] = r.f
+				got, err := ctx.Response.BodyUncompressed()
+				if err != nil || !bytes.Equal(got, body) {
+					t.Fatalf("skipCache=%v compress=%v: got %d bytes, error %v, want %d bytes", skipCache, compress, len(got), err, len(body))
+				}
+				_, err = r.f.(io.ReaderAt).ReadAt(make([]byte, 1), 0) //nolint:forcetypeassert
+				if closed := errors.Is(err, os.ErrClosed); closed != skipCache {
+					t.Fatalf("skipCache=%v compress=%v: ReadAt after the response returned %v", skipCache, compress, err)
+				}
+			}
+			if !skipCache && (files[0] != files[1] || files[1] != files[2]) {
+				t.Fatalf("compress=%v: cached file opened again", compress)
+			}
+		}
+	}
 }
 
 func TestFSBigFileGrownAfterCached(t *testing.T) {
@@ -842,42 +911,64 @@ func TestServeFileCompressed(t *testing.T) {
 func TestServeFileUncompressed(t *testing.T) {
 	// This test can't run parallel as files in / might be changed by other tests.
 
-	var ctx RequestCtx
-	ctx.Init(&Request{}, nil, nil)
-
-	var resp Response
-
 	expectedBody, err := getFileContents("/fs.go")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	ctx.Request.SetRequestURI("http://foobar.com/baz")
-	ctx.Request.Header.Set(HeaderAcceptEncoding, "gzip, zstd, br, wompwomp")
-	ServeFileUncompressed(&ctx, "fs.go")
+	for _, tc := range []struct {
+		name  string
+		setup func(*RequestHeader)
+	}{
+		{
+			name: "normalized",
+			setup: func(h *RequestHeader) {
+				h.Set(HeaderAcceptEncoding, "gzip, zstd, br, wompwomp")
+			},
+		},
+		{
+			name: "disable_normalizing",
+			setup: func(h *RequestHeader) {
+				h.DisableNormalizing()
+				h.Add("accept-encoding", "gzip, zstd")
+				h.Add("ACCEPT-ENCODING", "br")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ctx RequestCtx
+			ctx.Init(&Request{}, nil, nil)
 
-	s := ctx.Response.String()
-	br := bufio.NewReader(bytes.NewBufferString(s))
-	if err = resp.Read(br); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp.StatusCode() != StatusOK {
-		t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusOK)
-	}
+			var resp Response
 
-	ce := resp.Header.ContentEncoding()
-	if len(ce) > 0 {
-		t.Fatalf("unexpected 'Content-Encoding': %q. Expecting \"\"", string(ce))
-	}
+			ctx.Request.SetRequestURI("http://foobar.com/baz")
+			tc.setup(&ctx.Request.Header)
+			ServeFileUncompressed(&ctx, "fs.go")
 
-	vary := resp.Header.PeekBytes(strVary)
-	if len(vary) > 0 {
-		t.Fatalf("unexpected 'Vary': %q. Expecting \"\"", string(vary))
-	}
+			s := ctx.Response.String()
+			br := bufio.NewReader(bytes.NewBufferString(s))
+			if err := resp.Read(br); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if resp.StatusCode() != StatusOK {
+				t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusOK)
+			}
 
-	body := resp.Body()
-	if !bytes.Equal(body, expectedBody) {
-		t.Fatalf("unexpected body: len=%d. Expecting len=%d", len(body), len(expectedBody))
+			ce := resp.Header.ContentEncoding()
+			if len(ce) > 0 {
+				t.Fatalf("unexpected 'Content-Encoding': %q. Expecting \"\"", string(ce))
+			}
+
+			vary := resp.Header.PeekBytes(strVary)
+			if len(vary) > 0 {
+				t.Fatalf("unexpected 'Vary': %q. Expecting \"\"", string(vary))
+			}
+
+			body := resp.Body()
+			if !bytes.Equal(body, expectedBody) {
+				t.Fatalf("unexpected body: len=%d. Expecting len=%d", len(body), len(expectedBody))
+			}
+		})
 	}
 }
 
@@ -1150,6 +1241,143 @@ func TestFSByteRangeIfRange(t *testing.T) {
 		if !bytes.Equal(resp.Body(), expectedBody) {
 			t.Fatalf("%s: unexpected body: %q. Expecting %q", tc.name, resp.Body(), expectedBody)
 		}
+	}
+}
+
+func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
+	t.Parallel()
+
+	body := []byte("0123456789")
+	mtime := time.Unix(1700000000, 5e8)
+	fsys := fstest.MapFS{
+		"file.txt":   {Data: body, ModTime: mtime},
+		"notime.txt": {Data: body},
+	}
+	etag := fmt.Sprintf(`W/"%x-%x"`, mtime.Unix(), len(body))
+	same := string(AppendHTTPDate(nil, mtime))
+	older := string(AppendHTTPDate(nil, mtime.Add(-time.Hour)))
+	newer := string(AppendHTTPDate(nil, mtime.Add(time.Hour)))
+
+	stop := make(chan struct{})
+	defer close(stop)
+
+	handler := func(generateETag bool) RequestHandler {
+		return (&FS{
+			FS:              fsys,
+			AcceptByteRange: true,
+			GenerateETag:    generateETag,
+			CleanStop:       stop,
+		}).NewRequestHandler()
+	}
+	h, hETag := handler(false), handler(true)
+	withETag := func(etag string, next RequestHandler) RequestHandler {
+		return func(ctx *RequestCtx) {
+			ctx.Response.Header.Set(HeaderETag, etag)
+			next(ctx)
+		}
+	}
+	hAppETag, hAppWeakETag := withETag(`"x"`, h), withETag(`W/"x"`, h)
+
+	type headers map[string]string
+	for _, tc := range []struct {
+		name           string
+		h              RequestHandler
+		path           string
+		method         string
+		headers        headers
+		expectedStatus int
+	}{
+		{"same date", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: same}, StatusOK},
+		{"newer date", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: newer}, StatusOK},
+		{"older date", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older}, StatusPreconditionFailed},
+		{"older date with HEAD", h, "/file.txt", MethodHead, headers{HeaderIfUnmodifiedSince: older}, StatusPreconditionFailed},
+		{"older date with POST", h, "/file.txt", MethodPost, headers{HeaderIfUnmodifiedSince: older}, StatusPreconditionFailed},
+		{"malformed date", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: "foo"}, StatusOK},
+		{"unknown modification time", h, "/notime.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older}, StatusOK},
+		{"range with same date", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: same, HeaderRange: "bytes=2-4"}, StatusPartialContent},
+		{"range with older date", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older, HeaderRange: "bytes=2-4"}, StatusPreconditionFailed},
+		{"unsatisfiable range with older date", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older, HeaderRange: "bytes=20-30"}, StatusPreconditionFailed},
+		{"before If-Modified-Since", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older, HeaderIfModifiedSince: newer}, StatusPreconditionFailed},
+		{"If-Modified-Since after a met condition", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: same, HeaderIfModifiedSince: same}, StatusNotModified},
+		{"before If-None-Match", hETag, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older, HeaderIfNoneMatch: etag}, StatusPreconditionFailed},
+
+		{"If-Match any", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: "*"}, StatusOK},
+		{"If-Match any, unknown modification time", hETag, "/notime.txt", MethodGet, headers{HeaderIfMatch: "*"}, StatusOK},
+		{"If-Match weak ETag", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: etag}, StatusPreconditionFailed},
+		{"If-Match strong form of the ETag", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: strings.TrimPrefix(etag, "W/")}, StatusPreconditionFailed},
+		{"If-Match malformed", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: "foo"}, StatusPreconditionFailed},
+		{"If-Match with a range", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`, HeaderRange: "bytes=2-4"}, StatusPreconditionFailed},
+		{"If-Match overrides an older date", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: "*", HeaderIfUnmodifiedSince: older}, StatusOK},
+		{"If-Match overrides the same date", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`, HeaderIfUnmodifiedSince: same}, StatusPreconditionFailed},
+		{"If-Match without GenerateETag", h, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`}, StatusPreconditionFailed},
+		{"If-Match any without GenerateETag", h, "/file.txt", MethodGet, headers{HeaderIfMatch: "*"}, StatusOK},
+		{"range with If-Match and an older date without GenerateETag", h, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`, HeaderIfUnmodifiedSince: older, HeaderRange: "bytes=5-"}, StatusPreconditionFailed},
+		{"If-Match ETag of the application", hAppETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"x"`}, StatusOK},
+		{"If-Match list with the ETag of the application", hAppETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `W/"x", "y", "x"`}, StatusOK},
+		{"range with If-Match ETag of the application", hAppETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"x"`, HeaderRange: "bytes=2-4"}, StatusPartialContent},
+		{"range with If-Match weak form of the application ETag", hAppETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `W/"x"`, HeaderRange: "bytes=2-4"}, StatusPreconditionFailed},
+		{"range with If-Match other than the application ETag", hAppETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"y"`, HeaderRange: "bytes=2-4"}, StatusPreconditionFailed},
+		{"If-Match weak application ETag", hAppWeakETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `W/"x"`}, StatusPreconditionFailed},
+		{"If-Match strong form of the weak application ETag", hAppWeakETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"x"`}, StatusPreconditionFailed},
+		{"If-Match application ETag replaced by FS", withETag(`"x"`, hETag), "/file.txt", MethodGet, headers{HeaderIfMatch: `"x"`}, StatusPreconditionFailed},
+		{"If-Match application ETag kept with an unknown modification time", withETag(`"x"`, hETag), "/notime.txt", MethodGet, headers{HeaderIfMatch: `"x"`}, StatusOK},
+		{"empty If-Match", h, "/file.txt", MethodGet, headers{HeaderIfMatch: ""}, StatusOK},
+		{"empty If-Match with an older date", h, "/file.txt", MethodGet, headers{HeaderIfMatch: "", HeaderIfUnmodifiedSince: older}, StatusPreconditionFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := testFSETagRequest(t, tc.h, func(req *Request) {
+				req.SetRequestURI(tc.path)
+				req.Header.SetMethod(tc.method)
+				for k, v := range tc.headers {
+					req.Header.Set(k, v)
+				}
+			})
+			if resp.StatusCode() != tc.expectedStatus {
+				t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), tc.expectedStatus)
+			}
+			var expectedBody []byte
+			switch tc.expectedStatus {
+			case StatusOK:
+				expectedBody = body
+			case StatusPartialContent:
+				expectedBody = body[2:5]
+			}
+			if !bytes.Equal(resp.Body(), expectedBody) {
+				t.Fatalf("unexpected body: %q. Expecting %q", resp.Body(), expectedBody)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		h       RequestHandler
+		headers headers
+		want    int
+	}{
+		{"lowercase If-Match", h, headers{"if-match": `"other"`}, StatusPreconditionFailed},
+		{"lowercase If-Unmodified-Since", h, headers{"if-unmodified-since": older}, StatusPreconditionFailed},
+		{"lowercase If-Range", h, headers{HeaderRange: "bytes=2-4", "if-range": older}, StatusOK},
+		{"lowercase If-Modified-Since", h, headers{"if-modified-since": same}, StatusNotModified},
+		{"lowercase If-None-Match", hETag, headers{"if-none-match": etag}, StatusNotModified},
+		{"multiple If-None-Match lines", hETag, headers{HeaderIfNoneMatch: `"other"`, "IF-NONE-MATCH": etag}, StatusNotModified},
+		{"mixed case ETag", h, headers{"range": "bytes=2-4", HeaderIfMatch: `"x"`}, StatusPartialContent},
+		{"multiple If-Match lines", h, headers{HeaderRange: "bytes=2-4", HeaderIfMatch: `"other"`, "IF-MATCH": `"x"`}, StatusPartialContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := testFSETagRequest(t, func(ctx *RequestCtx) {
+				ctx.Response.Header.DisableNormalizing()
+				ctx.Response.Header.Set("Etag", `"x"`)
+				tc.h(ctx)
+			}, func(req *Request) {
+				req.Header.DisableNormalizing()
+				for k, v := range tc.headers {
+					req.Header.Add(k, v)
+				}
+			})
+			if resp.StatusCode() != tc.want {
+				t.Fatalf("got status %d, want %d", resp.StatusCode(), tc.want)
+			}
+		})
 	}
 }
 
@@ -1746,6 +1974,20 @@ func TestFSCompressTmpFileRemovedOnError(t *testing.T) {
 		}
 		if len(entries) != 0 {
 			t.Fatalf("confined=%v: temporary file %q must be removed on compression error", confined, entries[0].Name())
+		}
+
+		// The original is served if a stale copy can't be replaced.
+		if err := os.WriteFile(compressedFilePath, AppendGzipBytes(nil, []byte("stale")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		old := fi.ModTime().Add(-time.Hour)
+		if err := os.Chtimes(compressedFilePath, old, old); err != nil {
+			t.Fatal(err)
+		}
+		_, err = h.compressFileNolock(
+			cache, &errReadFile{fi: fi}, fi, "fs_test.go", compressedFilePath, "gzip")
+		if err != errNoCreatePermission {
+			t.Fatalf("confined=%v: got error %v, want %v", confined, err, errNoCreatePermission)
 		}
 	}
 }
@@ -3537,10 +3779,10 @@ func TestFSSharedCompressRoot(t *testing.T) {
 	}
 }
 
-// TestFSRootStaleCompressedFileInRoot checks that a stale precompressed file
-// next to its original in Root is removed from Root when the compressed
-// copies FS writes go to a separate CompressRoot.
-func TestFSRootStaleCompressedFileInRoot(t *testing.T) {
+// TestFSRootStaleCompressedFiles checks that with a separate CompressRoot a
+// stale precompressed file next to its original in Root is removed, and a
+// stale compressed copy in CompressRoot is replaced.
+func TestFSRootStaleCompressedFiles(t *testing.T) {
 	t.Parallel()
 
 	compressible := bytes.Repeat([]byte("compressible-data-"), 1000)
@@ -3553,9 +3795,16 @@ func TestFSRootStaleCompressedFileInRoot(t *testing.T) {
 			"app.js":             compressible,
 			"app.js.fasthttp.gz": AppendGzipBytes(nil, []byte("stale")),
 		})
+		cacheDir := compressedCacheDir(root, compressRoot)
+		cached := filepath.Join(cacheDir, "app.js.fasthttp.gz")
+		fsRootTestWriteFiles(t, cacheDir, map[string][]byte{
+			"app.js.fasthttp.gz": AppendGzipBytes(nil, []byte("stale cache")),
+		})
 		old := time.Now().Add(-time.Hour)
-		if err := os.Chtimes(stale, old, old); err != nil {
-			t.Fatal(err)
+		for _, path := range []string{stale, cached} {
+			if err := os.Chtimes(path, old, old); err != nil {
+				t.Fatal(err)
+			}
 		}
 
 		h := (&FS{
@@ -3575,9 +3824,193 @@ func TestFSRootStaleCompressedFileInRoot(t *testing.T) {
 			t.Errorf("AllowSymlinksOutsideRoot=%v: stale compressed file in Root wasn't removed (stat error %v)",
 				allowSymlinksOutsideRoot, err)
 		}
-		if _, err := os.Stat(filepath.Join(compressedCacheDir(root, compressRoot), "app.js.fasthttp.gz")); err != nil {
-			t.Errorf("AllowSymlinksOutsideRoot=%v: compressed file wasn't written to CompressRoot: %v",
+		if data, err := os.ReadFile(cached); err != nil || string(data) != resp.body {
+			t.Errorf("AllowSymlinksOutsideRoot=%v: compressed file wasn't written to CompressRoot (read error %v)",
 				allowSymlinksOutsideRoot, err)
+		}
+	}
+}
+
+// TestFSStaleCompressedFileInvalid checks that a stale copy which can't be
+// decompressed is replaced, even if the content type must be detected.
+func TestFSStaleCompressedFileInvalid(t *testing.T) {
+	t.Parallel()
+
+	root, compressRoot := t.TempDir(), t.TempDir()
+	compressible := bytes.Repeat([]byte("compressible-data-"), 1000)
+	fsRootTestWriteFiles(t, root, map[string][]byte{"noext": compressible})
+	cacheDir := compressedCacheDir(root, compressRoot)
+	cached := filepath.Join(cacheDir, "noext.fasthttp.gz")
+	fsRootTestWriteFiles(t, cacheDir, map[string][]byte{"noext.fasthttp.gz": []byte("invalid gzip header")})
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(cached, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	h := (&FS{Root: root, CompressRoot: compressRoot, Compress: true, SkipCache: true}).NewRequestHandler()
+	resp := fsRootTestGet(t, h, "/noext", "gzip", "")
+	if resp.status != StatusOK || resp.contentEncoding != "gzip" {
+		t.Fatalf("status=%d encoding=%q, want a gzip response", resp.status, resp.contentEncoding)
+	}
+	if body, err := AppendGunzipBytes(nil, []byte(resp.body)); err != nil || !bytes.Equal(body, compressible) {
+		t.Fatalf("unexpected body (gunzip error %v)", err)
+	}
+	if data, err := os.ReadFile(cached); err != nil || string(data) != resp.body {
+		t.Fatalf("the stale copy wasn't replaced (read error %v)", err)
+	}
+}
+
+// TestFSCompressedFileReplacedByOtherHandler checks that a handler keeps
+// serving the version of a big compressed file it has cached after another
+// handler replaced the file with a bigger one, and after the file is removed.
+func TestFSCompressedFileReplacedByOtherHandler(t *testing.T) {
+	t.Parallel()
+
+	// Random numbers compress to under half their size.
+	var newBody []byte
+	rnd := rand.New(rand.NewSource(1))
+	for len(newBody) < 16*maxSmallFileSize {
+		newBody = fmt.Appendf(newBody, "%d ", rnd.Intn(100))
+	}
+	oldBody := newBody[:len(newBody)/2]
+
+	for _, separate := range []bool{true, false} {
+		root := t.TempDir()
+		compressRoot, cacheDir := root, root
+		if separate {
+			compressRoot = t.TempDir()
+			cacheDir = compressedCacheDir(root, compressRoot)
+		}
+		fsRootTestWriteFiles(t, root, map[string][]byte{"big.txt": oldBody})
+		old := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(filepath.Join(root, "big.txt"), old, old); err != nil {
+			t.Fatal(err)
+		}
+		// Closing stop releases the cached files, whose open handles would
+		// otherwise keep t.TempDir cleanup from removing them on Windows.
+		stop := make(chan struct{})
+		t.Cleanup(func() { close(stop) })
+		newHandler := func() RequestHandler {
+			return (&FS{Root: root, CompressRoot: compressRoot, Compress: true, CleanStop: stop}).NewRequestHandler()
+		}
+		get := func(h RequestHandler) *Response {
+			var ctx RequestCtx
+			ctx.Init(&Request{}, nil, TestLogger{t: t})
+			ctx.Request.SetRequestURI("/big.txt")
+			ctx.Request.Header.Set(HeaderAcceptEncoding, "gzip")
+			h(&ctx)
+			return &ctx.Response
+		}
+		check := func(resp *Response, want []byte) {
+			t.Helper()
+			var buf bytes.Buffer
+			if _, err := resp.WriteTo(&buf); err != nil {
+				t.Fatal(err)
+			}
+			var got Response
+			if err := got.Read(bufio.NewReader(&buf)); err != nil {
+				t.Fatal(err)
+			}
+			body, err := got.BodyUncompressed()
+			if err != nil || !bytes.Equal(body, want) {
+				t.Fatalf("got %d bytes, error %v, want %d bytes", len(body), err, len(want))
+			}
+		}
+
+		if !separate {
+			// Let h1 find the compressed file in Root rather than create it.
+			check(get(newHandler()), oldBody)
+		}
+		h1, h2 := newHandler(), newHandler()
+		inUse := get(h1)
+		if r, ok := inUse.BodyStream().(*bigFileReader); !ok || r.ff.inCompressRoot != separate {
+			t.Fatalf("separate=%v: unexpected body stream %T", separate, inUse.BodyStream())
+		}
+		inUseBody := make([]byte, maxSmallFileSize/2)
+		if _, err := io.ReadFull(inUse.BodyStream(), inUseBody); err != nil {
+			t.Fatal(err)
+		}
+
+		fsRootTestWriteFiles(t, root, map[string][]byte{"big.txt": newBody})
+		// Windows may refuse to replace the open copy. The original is served then.
+		check(get(h2), newBody)
+
+		// The first reader is halfway through the file, so h1 needs another one.
+		// That one must not move the offset of the first.
+		check(get(h1), oldBody)
+		inUseBody, err := io.ReadAll(io.MultiReader(bytes.NewReader(inUseBody), inUse.BodyStream()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		inUseBody, err = AppendGunzipBytes(nil, inUseBody)
+		if err != nil || !bytes.Equal(inUseBody, oldBody) {
+			t.Fatalf("got %d bytes, error %v, want %d bytes", len(inUseBody), err, len(oldBody))
+		}
+		if err := inUse.CloseBodyStream(); err != nil {
+			t.Fatal(err)
+		}
+		check(get(h1), oldBody)
+
+		// Windows may refuse to remove the open file. It can be opened again then.
+		inUse = get(h1)
+		_ = os.Remove(filepath.Join(cacheDir, "big.txt.fasthttp.gz"))
+		check(get(h1), oldBody)
+		if err := inUse.CloseBodyStream(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestFSStaleCompressedFileInUse checks that requests get the current contents
+// while the stale compressed copy is open elsewhere. Windows may refuse to
+// replace it then, and the original is served.
+func TestFSStaleCompressedFileInUse(t *testing.T) {
+	t.Parallel()
+
+	compressible := bytes.Repeat([]byte("compressible-data-"), 1000)
+	for _, allowSymlinksOutsideRoot := range []bool{false, true} {
+		root, compressRoot := t.TempDir(), t.TempDir()
+		fsRootTestWriteFiles(t, root, map[string][]byte{"app.js": compressible})
+		cacheDir := compressedCacheDir(root, compressRoot)
+		cached := filepath.Join(cacheDir, "app.js.fasthttp.gz")
+		staleData := AppendGzipBytes(nil, []byte("stale cache"))
+		fsRootTestWriteFiles(t, cacheDir, map[string][]byte{"app.js.fasthttp.gz": staleData})
+		old := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(cached, old, old); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(cached)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		h := (&FS{
+			Root:                     root,
+			CompressRoot:             compressRoot,
+			Compress:                 true,
+			SkipCache:                true,
+			AllowSymlinksOutsideRoot: allowSymlinksOutsideRoot,
+		}).NewRequestHandler()
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				resp := fsRootTestGet(t, h, "/app.js", "gzip", "")
+				body, err := []byte(resp.body), error(nil)
+				if resp.contentEncoding == "gzip" {
+					body, err = AppendGunzipBytes(nil, body)
+				}
+				if resp.status != StatusOK || err != nil || !bytes.Equal(body, compressible) {
+					t.Errorf("AllowSymlinksOutsideRoot=%v: status=%d encoding=%q, gunzip error %v, want the current contents",
+						allowSymlinksOutsideRoot, resp.status, resp.contentEncoding, err)
+				}
+			})
+		}
+		wg.Wait()
+
+		data, err := io.ReadAll(f)
+		_ = f.Close()
+		if err != nil || !bytes.Equal(data, staleData) {
+			t.Errorf("AllowSymlinksOutsideRoot=%v: the open stale copy changed (read error %v)", allowSymlinksOutsideRoot, err)
 		}
 	}
 }
@@ -4045,5 +4478,48 @@ func TestFSCompressedFileSuffixesCollisionDropsExtraKeys(t *testing.T) {
 	}
 	if !bytes.Contains(ctx.Response.Body(), []byte("document.txt")) {
 		t.Fatalf("document.txt missing from the directory index:\n%s", ctx.Response.Body())
+	}
+}
+
+func TestFSFilesystemRootDirectory(t *testing.T) {
+	// This test can't run parallel as it changes the working directory.
+	t.Chdir(t.TempDir())
+	const name = "only-in-cwd.txt"
+	if err := os.WriteFile(name, []byte(name), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// "/", or a drive root such as `C:\` on Windows.
+	root := filepath.VolumeName(cwd) + string(filepath.Separator)
+
+	// The index name exists in the working directory only, so the root gets a
+	// generated listing.
+	newHandler := func(fs *FS) RequestHandler {
+		fs.IndexNames = []string{name}
+		fs.GenerateIndexPages = true
+		fs.SkipCache = true
+		return fs.NewRequestHandler()
+	}
+
+	for desc, handler := range map[string]RequestHandler{
+		"root":       newHandler(&FS{Root: root}),
+		"empty root": newHandler(&FS{AllowEmptyRoot: true}),
+		"ServeFile":  func(ctx *RequestCtx) { ServeFile(ctx, root) },
+	} {
+		var ctx RequestCtx
+		var req Request
+		req.SetRequestURI("http://foobar.com/")
+		ctx.Init(&req, nil, TestLogger{t: t})
+		handler(&ctx)
+
+		if sc := ctx.Response.StatusCode(); sc != StatusOK {
+			t.Errorf("%s: unexpected status code %d", desc, sc)
+		}
+		if bytes.Contains(ctx.Response.Body(), []byte(name)) {
+			t.Errorf("%s: served the working directory instead of the root:\n%s", desc, ctx.Response.Body())
+		}
 	}
 }

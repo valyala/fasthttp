@@ -3,7 +3,6 @@ package fasthttp
 import (
 	"bufio"
 	"bytes"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -575,7 +574,8 @@ func TestServerIdleWaitIdleTimeout(t *testing.T) {
 
 	var errorHandlerCalls atomic.Int32
 	s := &Server{
-		IdleTimeout: 50 * time.Millisecond,
+		// Long enough for a stalled runner to send the second request in time.
+		IdleTimeout: testTimeout(500 * time.Millisecond),
 		Handler:     idleTestEcho,
 		ErrorHandler: func(_ *RequestCtx, _ error) {
 			errorHandlerCalls.Add(1)
@@ -606,57 +606,23 @@ func TestServerIdleWaitIdleTimeout(t *testing.T) {
 	}
 }
 
-// A connection that never sends its first request gets an error response.
-// ErrorHandler receives the error the read failed with, which identifies
-// itself as a read that timed out.
 func TestServerIdleWaitReadTimeoutBeforeFirstRequest(t *testing.T) {
 	t.Parallel()
 
-	errCh := make(chan error, 1)
-	s := &Server{
-		ReadTimeout: 50 * time.Millisecond,
-		Handler:     idleTestEcho,
-		ErrorHandler: func(ctx *RequestCtx, err error) {
-			errCh <- err
-			ctx.Error("too slow", StatusRequestTimeout)
-		},
-	}
-	addr := serveIdleTest(t, s, "tcp4")
-	c := dialIdleTest(t, addr)
+	for _, reduceMemoryUsage := range []bool{false, true} {
+		name := fmt.Sprintf("ReduceMemoryUsage=%v", reduceMemoryUsage)
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	if err := c.SetReadDeadline(time.Now().Add(testTimeout(5 * time.Second))); err != nil {
-		t.Fatal(err)
-	}
-	br := bufio.NewReader(c)
-	var resp Response
-	if err := resp.Read(br); err != nil {
-		t.Fatalf("unexpected error when reading the response: %v", err)
-	}
-	if resp.StatusCode() != StatusRequestTimeout || string(resp.Body()) != "too slow" {
-		t.Fatalf("unexpected response %d %q. Expecting %d %q", resp.StatusCode(), resp.Body(), StatusRequestTimeout, "too slow")
-	}
-	if !resp.ConnectionClose() {
-		t.Fatal("expecting Connection: close")
-	}
-
-	err := <-errCh
-	var opErr *net.OpError
-	if !errors.As(err, &opErr) {
-		t.Fatalf("unexpected error %T %v. Expecting a *net.OpError", err, err)
-	}
-	if opErr.Op != "read" || !opErr.Timeout() {
-		t.Fatalf("unexpected error %q (op %q, timeout %v). Expecting a read that timed out", err, opErr.Op, opErr.Timeout())
+			testServerIdleWaitReadTimeoutBeforeFirstRequest(t, reduceMemoryUsage)
+		})
 	}
 }
 
-// With ReduceMemoryUsage a connection that never sends its first request is
-// closed without a response, whichever way the server waits for it.
-func TestServerIdleWaitReduceMemoryUsageReadTimeoutBeforeFirstRequest(t *testing.T) {
-	t.Parallel()
-
+func testServerIdleWaitReadTimeoutBeforeFirstRequest(t *testing.T, reduceMemoryUsage bool) {
 	var errorHandlerCalls atomic.Int32
 	s := &Server{
-		ReduceMemoryUsage: true,
+		ReduceMemoryUsage: reduceMemoryUsage,
 		ReadTimeout:       50 * time.Millisecond,
 		Handler:           idleTestEcho,
 		ErrorHandler: func(_ *RequestCtx, _ error) {
@@ -666,7 +632,9 @@ func TestServerIdleWaitReduceMemoryUsageReadTimeoutBeforeFirstRequest(t *testing
 	addr := serveIdleTest(t, s, "tcp4")
 	c := dialIdleTest(t, addr)
 
-	if err := c.SetReadDeadline(time.Now().Add(testTimeout(5 * time.Second))); err != nil {
+	deadline := time.Now().Add(testTimeout(5 * time.Second))
+	err := c.SetReadDeadline(deadline)
+	if err != nil {
 		t.Fatal(err)
 	}
 	data, err := io.ReadAll(c)
@@ -676,8 +644,9 @@ func TestServerIdleWaitReduceMemoryUsageReadTimeoutBeforeFirstRequest(t *testing
 	if len(data) != 0 {
 		t.Fatalf("unexpected data %q on a connection that sent nothing", data)
 	}
-	if n := errorHandlerCalls.Load(); n != 0 {
-		t.Fatalf("unexpected call of ErrorHandler for a connection that sent nothing: %d", n)
+	calls := errorHandlerCalls.Load()
+	if calls != 0 {
+		t.Fatalf("unexpected call of ErrorHandler for a connection that sent nothing: %d", calls)
 	}
 }
 

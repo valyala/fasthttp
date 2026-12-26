@@ -491,3 +491,28 @@ func BenchmarkResponseHeaderDateReturnsFromTrailer(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkRequestHeaderReadTrailerDrip(b *testing.B) {
+	// One byte per read: every retry must stay cheap until the section is in.
+	for _, size := range []int{4096, 16384} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			var wire []byte
+			for len(wire) < size {
+				wire = append(wire, "X-Trailer-Name: some ordinary trailer value here\r\n"...)
+			}
+			wire = append(wire, "\r\n"...)
+			dr := &dripTestReader{data: wire}
+			br := bufio.NewReaderSize(dr, 2*size)
+			var h RequestHeader
+			b.ReportAllocs()
+			for b.Loop() {
+				dr.pos = 0
+				br.Reset(dr)
+				h.Reset()
+				if err := h.ReadTrailer(br); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

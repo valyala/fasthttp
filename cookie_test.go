@@ -915,6 +915,27 @@ func TestCookieParseExpiresTimeZone(t *testing.T) {
 	}
 }
 
+func TestCookieParseExpiresTwoDigitYear(t *testing.T) {
+	t.Parallel()
+
+	var c Cookie
+	for _, tc := range []struct {
+		input  string
+		expire time.Time
+	}{
+		{"foo=bar; expires=Thu, 31-Dec-37 23:55:55 GMT", time.Date(2037, time.December, 31, 23, 55, 55, 0, time.UTC)},
+		{"foo=bar; expires=Thu, 01-Jan-70 00:00:01 GMT", time.Date(1970, time.January, 1, 0, 0, 1, 0, time.UTC)},
+		{"foo=bar; expires=Tue, 01-Jan-69 00:00:01 GMT", time.Date(2069, time.January, 1, 0, 0, 1, 0, time.UTC)},
+	} {
+		if err := c.Parse(tc.input); err != nil {
+			t.Fatalf("unexpected parse error for %q: %v", tc.input, err)
+		}
+		if got := c.Expire(); !got.Equal(tc.expire) {
+			t.Errorf("unexpected expire for %q: got %v, want %v", tc.input, got, tc.expire)
+		}
+	}
+}
+
 func TestCookieParseZeroMaxAge(t *testing.T) {
 	t.Parallel()
 

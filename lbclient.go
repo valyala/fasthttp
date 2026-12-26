@@ -55,6 +55,8 @@ type LBClient struct {
 
 	// Timeout is the request timeout used when calling LBClient.Do.
 	//
+	// A timeout set with Request.SetTimeout is used instead.
+	//
 	// DefaultLBClientTimeout is used by default.
 	Timeout time.Duration
 
@@ -88,10 +90,13 @@ func (cc *LBClient) DoTimeout(req *Request, resp *Response, timeout time.Duratio
 	return c.DoDeadline(req, resp, deadline)
 }
 
-// Do calculates timeout using LBClient.Timeout and calls DoTimeout
-// on the least loaded client.
+// Do calls DoTimeout on the least loaded client with the request timeout,
+// or with LBClient.Timeout if the request has none.
 func (cc *LBClient) Do(req *Request, resp *Response) error {
-	timeout := cc.Timeout
+	timeout := req.timeout
+	if timeout <= 0 {
+		timeout = cc.Timeout
+	}
 	if timeout <= 0 {
 		timeout = DefaultLBClientTimeout
 	}
@@ -195,6 +200,7 @@ type lbClient struct {
 }
 
 func (c *lbClient) DoDeadline(req *Request, resp *Response, deadline time.Time) error {
+	timeout := req.timeout
 	err := c.c.DoDeadline(req, resp, deadline)
 	if !c.isHealthy(req, resp, err) && c.incPenalty() {
 		// Penalize the client returning error, so the next requests
@@ -203,6 +209,8 @@ func (c *lbClient) DoDeadline(req *Request, resp *Response, deadline time.Time) 
 	} else {
 		atomic.AddUint64(&c.total, 1)
 	}
+	// A custom client may overwrite the timeout, but LBClient.Do reads it on the next call.
+	req.timeout = timeout
 	return err
 }
 

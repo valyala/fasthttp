@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -268,5 +269,24 @@ func TestAllocationAppendDecompress(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAllocationPathToFilePathDriveRoot(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("drive roots exist on Windows only")
+	}
+
+	h := &fsHandler{filesystem: &osFS{}, root: "C:"}
+	path := []byte("/")
+	var got string
+	n := testing.AllocsPerRun(100, func() {
+		got = h.pathToFilePath(path, true)
+	})
+	if got != `C:\` {
+		t.Fatalf("unexpected path %q", got)
+	}
+	if n != 1 {
+		t.Fatalf("expected 1 allocation, got %f", n)
 	}
 }
