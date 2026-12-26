@@ -4507,6 +4507,10 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 		case 't':
 			if caseInsensitiveCompare(s.key, strTransferEncoding) {
 				if h.noHTTP11 {
+					// The framing of such a response is faulty, so the
+					// connection must be closed after reading it.
+					// See https://www.rfc-editor.org/rfc/rfc9112#section-6.1
+					h.connectionClose = true
 					continue
 				}
 				if transferEncodingSeen {
@@ -4547,6 +4551,12 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 
 	if h.contentLength < 0 {
 		h.contentLengthBytes = h.contentLengthBytes[:0]
+	}
+	if contentLengthSeen && transferEncodingSeen {
+		// A response with both Content-Length and Transfer-Encoding might be
+		// an attempt at response splitting, so the connection isn't reused.
+		// See https://www.rfc-editor.org/rfc/rfc9112#section-6.3
+		h.connectionClose = true
 	}
 	if h.contentLength == -2 && !h.ConnectionUpgrade() && !h.mustSkipContentLength() {
 		// According to modern HTTP/1.1 specifications (RFC 7230):
