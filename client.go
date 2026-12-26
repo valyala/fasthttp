@@ -4006,6 +4006,12 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 	if err != nil {
 		hc.ReleaseReader(br)
 		hc.CloseConn(cc)
+		// Return ErrTimeout on any timeout. The header reader only does so
+		// for a timeout before the first byte.
+		var x interface{ Timeout() bool }
+		if errors.As(err, &x) && x.Timeout() {
+			err = ErrTimeout
+		}
 		// Don't retry in case of ErrBodyTooLarge since we will just get the same again.
 		needRetry := err != ErrBodyTooLarge
 		return needRetry, err
