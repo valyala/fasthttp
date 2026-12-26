@@ -125,13 +125,13 @@ type RequestHeader struct {
 	// wire.
 	rawHeaders []byte
 
-	// rawCookies is the value of the Cookie header collectCookies parsed. It
-	// is written back until a cookie is changed, since parsing drops quotes
-	// and cookies with an invalid value.
-	rawCookies []byte
-
 	disableSpecialHeader bool
-	cookiesCollected     bool
+	// cookiesParsed tells that cookies holds the Cookie fields of h, which
+	// stay there: parsing drops quotes and cookies with an invalid value.
+	cookiesParsed bool
+	// cookiesCollected tells that a cookie was changed. The Cookie fields
+	// are gone from h then, and cookies is written instead.
+	cookiesCollected bool
 	// userAgentSet tells an empty User-Agent value from none.
 	userAgentSet bool
 }
@@ -2021,7 +2021,7 @@ func (h *RequestHeader) resetSkipNormalize() {
 	h.h = h.h[:0]
 	h.trailerH = h.trailerH[:0]
 	h.cookies = h.cookies[:0]
-	h.rawCookies = h.rawCookies[:0]
+	h.cookiesParsed = false
 	h.cookiesCollected = false
 	h.written = false
 
@@ -2089,9 +2089,9 @@ func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 	dst.userAgent = append(dst.userAgent, h.userAgent...)
 	dst.userAgentSet = h.userAgentSet
 	dst.disableSpecialHeader = h.disableSpecialHeader
+	dst.cookiesParsed = h.cookiesParsed
 	dst.cookiesCollected = h.cookiesCollected
 	dst.rawHeaders = append(dst.rawHeaders, h.rawHeaders...)
-	dst.rawCookies = append(dst.rawCookies, h.rawCookies...)
 }
 
 // Swap swaps the contents of h and other, settings included, without
@@ -2107,8 +2107,8 @@ func (h *RequestHeader) Swap(other *RequestHeader) {
 	h.host, other.host = other.host, h.host
 	h.userAgent, other.userAgent = other.userAgent, h.userAgent
 	h.rawHeaders, other.rawHeaders = other.rawHeaders, h.rawHeaders
-	h.rawCookies, other.rawCookies = other.rawCookies, h.rawCookies
 	h.disableSpecialHeader, other.disableSpecialHeader = other.disableSpecialHeader, h.disableSpecialHeader
+	h.cookiesParsed, other.cookiesParsed = other.cookiesParsed, h.cookiesParsed
 	h.cookiesCollected, other.cookiesCollected = other.cookiesCollected, h.cookiesCollected
 	h.userAgentSet, other.userAgentSet = other.userAgentSet, h.userAgentSet
 }
@@ -2246,7 +2246,7 @@ func (h *ResponseHeader) VisitAllCookie(f func(key, value []byte)) {
 // behavior and can cause panics.
 func (h *RequestHeader) Cookies() iter.Seq2[[]byte, []byte] {
 	return func(yield func([]byte, []byte) bool) {
-		h.collectCookies()
+		h.parseCookies()
 		for i := range h.cookies {
 			if !yield(h.cookies[i].key, h.cookies[i].value) {
 				break
@@ -2300,16 +2300,16 @@ func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 			return
 		}
 
-		h.collectCookies()
-
-		if h.hasCookies() {
-			h.bufV = h.appendCookies(h.bufV[:0])
-			if !yield(strCookie, h.bufV) {
-				return
-			}
+		h.bufV = h.appendCookies(h.bufV[:0])
+		if len(h.bufV) > 0 && !yield(strCookie, h.bufV) {
+			return
 		}
 
 		for i := range h.h {
+			// These are joined above.
+			if !h.cookiesCollected && caseInsensitiveCompare(h.h[i].key, strCookie) {
+				continue
+			}
 			if !yield(h.h[i].key, h.h[i].value) {
 				return
 			}
@@ -2443,8 +2443,8 @@ func (h *RequestHeader) del(key []byte) {
 		h.userAgent = h.userAgent[:0]
 		h.userAgentSet = false
 	case HeaderCookie:
+		h.h = delAllArgsCaseInsensitive(h.h, key)
 		h.cookies = h.cookies[:0]
-		h.rawCookies = h.rawCookies[:0]
 	case HeaderContentLength:
 		h.contentLength = 0
 		h.contentLengthBytes = h.contentLengthBytes[:0]
@@ -2457,6 +2457,9 @@ func (h *RequestHeader) del(key []byte) {
 		h.unannounceTrailers()
 	}
 	h.h = delAllArgs(h.h, b2s(key))
+	if caseInsensitiveCompare(strCookie, key) {
+		h.cookiesParsed = false
+	}
 	h.trailerH = delAllArgs(h.trailerH, b2s(key))
 }
 
@@ -2582,6 +2585,9 @@ func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
 	// The trailer section holds plain values: an announced User-Agent
 	// gathers every value added.
 	if len(key) == 0 || h.disableSpecialHeader || h.isLocalTrailerKey(key) {
+		if caseInsensitiveCompare(strCookie, key) {
+			h.cookiesParsed = false // the caller changes the fields
+		}
 		return false
 	}
 
@@ -2611,7 +2617,7 @@ func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
 			}
 			return true
 		case caseInsensitiveCompare(strCookie, key):
-			h.changeCookies()
+			h.collectCookies()
 			h.cookies = parseRequestCookies(h.cookies, value)
 			return true
 		}
@@ -2817,7 +2823,7 @@ func (h *ResponseHeader) SetCookie(cookie *Cookie) {
 
 // SetCookie sets 'key: value' cookies.
 func (h *RequestHeader) SetCookie(key, value string) {
-	h.changeCookies()
+	h.collectCookies()
 	// ';' separates cookies in a Cookie header, so strip it like Cookie does.
 	h.bufK = removeSemicolons(initHeaderValueString(h.bufK, key))
 	h.bufV = removeSemicolons(initHeaderValueString(h.bufV, value))
@@ -2892,7 +2898,7 @@ func (h *ResponseHeader) DelCookieBytes(key []byte) {
 
 // DelCookie removes cookie under the given key.
 func (h *RequestHeader) DelCookie(key string) {
-	h.changeCookies()
+	h.collectCookies()
 	h.cookies = delAllArgs(h.cookies, key)
 }
 
@@ -2908,7 +2914,7 @@ func (h *ResponseHeader) DelAllCookies() {
 
 // DelAllCookies removes all the cookies from request headers.
 func (h *RequestHeader) DelAllCookies() {
-	h.changeCookies()
+	h.collectCookies()
 	h.cookies = h.cookies[:0]
 }
 
@@ -3169,7 +3175,7 @@ func (h *RequestHeader) peek(key []byte) []byte {
 		return h.contentLengthBytes
 	case HeaderCookie:
 		if h.cookiesCollected {
-			return h.appendCookies(nil)
+			return appendRequestCookieBytes(nil, h.cookies)
 		}
 		return peekArgBytes(h.h, key)
 	case HeaderTrailer:
@@ -3222,8 +3228,8 @@ func (h *RequestHeader) peekAll(key []byte) [][]byte {
 		}
 	case HeaderCookie:
 		if h.cookiesCollected {
-			if h.hasCookies() {
-				h.mulHeader = append(h.mulHeader, h.appendCookies(nil))
+			if len(h.cookies) > 0 {
+				h.mulHeader = append(h.mulHeader, appendRequestCookieBytes(nil, h.cookies))
 			}
 		} else {
 			h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.h, key)
@@ -3379,13 +3385,13 @@ func (h *header) PeekTrailerKeys() [][]byte {
 
 // Cookie returns cookie for the given key.
 func (h *RequestHeader) Cookie(key string) []byte {
-	h.collectCookies()
+	h.parseCookies()
 	return peekArgStr(h.cookies, key)
 }
 
 // CookieBytes returns cookie for the given key.
 func (h *RequestHeader) CookieBytes(key []byte) []byte {
-	h.collectCookies()
+	h.parseCookies()
 	return peekArgBytes(h.cookies, key)
 }
 
@@ -4056,12 +4062,11 @@ func (h *RequestHeader) AppendBytes(dst []byte) []byte {
 		dst = append(dst, '\r', '\n')
 	}
 
-	// there is no need in h.collectCookies() here, since if cookies aren't collected yet,
-	// they all are located in h.h.
-	if h.hasCookies() && !h.disableSpecialHeader {
+	// If cookies aren't collected, they are located in h.h, parsed or not.
+	if h.cookiesCollected && len(h.cookies) > 0 && !h.disableSpecialHeader {
 		dst = append(dst, strCookie...)
 		dst = append(dst, ':', ' ')
-		dst = h.appendCookies(dst)
+		dst = appendRequestCookieBytes(dst, h.cookies)
 		dst = append(dst, '\r', '\n')
 	}
 
@@ -4757,48 +4762,47 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 	return s.r, s.rawSaved, nil
 }
 
+// parseCookies parses the Cookie fields for a lookup.
+func (h *RequestHeader) parseCookies() {
+	if h.cookiesParsed || h.cookiesCollected {
+		return
+	}
+
+	h.cookies = h.cookies[:0]
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strCookie) {
+			h.cookies = parseRequestCookies(h.cookies, h.h[i].value)
+		}
+	}
+	h.cookiesParsed = true
+}
+
+// collectCookies moves the Cookie fields into cookies for a change.
 func (h *RequestHeader) collectCookies() {
 	if h.cookiesCollected {
 		return
 	}
 
-	for i, n := 0, len(h.h); i < n; i++ {
-		kv := &h.h[i]
-		if caseInsensitiveCompare(kv.key, strCookie) {
-			h.cookies = parseRequestCookies(h.cookies, kv.value)
-			if len(h.rawCookies) > 0 {
-				h.rawCookies = append(h.rawCookies, ';', ' ')
-			}
-			h.rawCookies = append(h.rawCookies, kv.value...)
-			tmp := *kv
-			copy(h.h[i:], h.h[i+1:])
-			n--
-			i--
-			h.h[n] = tmp
-			h.h = h.h[:n]
-		}
-	}
+	h.parseCookies()
+	h.h = delAllArgsCaseInsensitive(h.h, strCookie)
 	h.cookiesCollected = true
 }
 
-// changeCookies is collectCookies for a caller that changes the cookies. It
-// drops rawCookies whatever the change does: a cookie to delete may be one
-// that parsing dropped, which is only in there.
-func (h *RequestHeader) changeCookies() {
-	h.collectCookies()
-	h.rawCookies = h.rawCookies[:0]
-}
-
-func (h *RequestHeader) hasCookies() bool {
-	return len(h.rawCookies) > 0 || len(h.cookies) > 0
-}
-
-// appendCookies appends the value of the Cookie header to dst.
+// appendCookies appends all cookies to dst as the value of one Cookie header.
 func (h *RequestHeader) appendCookies(dst []byte) []byte {
-	if len(h.rawCookies) > 0 {
-		return append(dst, h.rawCookies...)
+	if h.cookiesCollected {
+		return appendRequestCookieBytes(dst, h.cookies)
 	}
-	return appendRequestCookieBytes(dst, h.cookies)
+	n := len(dst)
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strCookie) {
+			if len(dst) > n {
+				dst = append(dst, ';', ' ')
+			}
+			dst = append(dst, h.h[i].value...)
+		}
+	}
+	return dst
 }
 
 func parseContentLength(b []byte) (int, error) {

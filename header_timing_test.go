@@ -456,3 +456,33 @@ func BenchmarkRequestHeaderReadTrailerDrip(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkRequestHeaderCookies reads a request into a new header each time,
+// since a reused one hides the allocations for the cookies.
+func BenchmarkRequestHeaderCookies(b *testing.B) {
+	req := []byte("GET / HTTP/1.1\r\nHost: example.com\r\nCookie: " + string(browserRequestCookies) + "\r\n\r\n")
+	for _, bc := range []struct {
+		name string
+		f    func(h *RequestHeader)
+	}{
+		{"none", func(h *RequestHeader) {}},
+		{"Cookie", func(h *RequestHeader) { h.Cookie("session_id") }},
+		{"DelCookie", func(h *RequestHeader) { h.DelCookie("session_id") }},
+		{"SetCookie", func(h *RequestHeader) { h.SetCookie("session_id", "1") }},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			r := bytes.NewReader(nil)
+			br := bufio.NewReader(r)
+			b.ReportAllocs()
+			for b.Loop() {
+				r.Reset(req)
+				br.Reset(r)
+				var h RequestHeader
+				if err := h.Read(br); err != nil {
+					b.Fatal(err)
+				}
+				bc.f(&h)
+			}
+		})
+	}
+}
