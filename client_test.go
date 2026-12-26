@@ -8073,6 +8073,63 @@ func TestClientTLSHandshakeTimeout(t *testing.T) {
 	}
 }
 
+func TestClientPartialResponseTimeout(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ name, response string }{
+		{name: "header", response: "HTTP/1.1 200 OK\r\nContent-Le"},
+		{name: "after interim response", response: "HTTP/1.1 103 Early Hints\r\n\r\n"},
+		{name: "fixed size body", response: "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n12345"},
+		{name: "inside a chunk", response: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n12345"},
+		{name: "between chunks", response: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n"},
+		{name: "trailer", response: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n0\r\nX-Tr"},
+		{name: "body until close", response: "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n12345"},
+	} {
+		for _, readTimeout := range []bool{false, true} {
+			name := tc.name + "/DoTimeout"
+			if readTimeout {
+				name = tc.name + "/ReadTimeout"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				client, peer := net.Pipe()
+				defer peer.Close()
+				go func() {
+					// Send a part of the response, then stall.
+					var req Request
+					if err := req.Read(bufio.NewReader(peer)); err == nil {
+						_, _ = io.WriteString(peer, tc.response)
+					}
+				}()
+
+				c := &HostClient{
+					Addr: "localhost:80",
+					Dial: func(string) (net.Conn, error) { return client, nil },
+				}
+				var req Request
+				var resp Response
+				req.SetRequestURI("http://localhost/")
+				// A GET is retried, and the retry finds the timeout expired.
+				req.Header.SetMethod(MethodPost)
+				req.SetBodyString("{}")
+
+				timeout := testTimeout(100 * time.Millisecond)
+				var err error
+				if readTimeout {
+					c.ReadTimeout = timeout
+					err = c.Do(&req, &resp)
+				} else {
+					err = c.DoTimeout(&req, &resp, timeout)
+				}
+				if err != ErrTimeout {
+					t.Fatalf("unexpected error: %v. Expecting %v", err, ErrTimeout)
+				}
+			})
+		}
+	}
+}
+
 func TestClientTLSHandshakeDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name                                      string
