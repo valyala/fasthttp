@@ -504,7 +504,7 @@ type Server struct {
 	// header to be excluded from the Response.
 	//
 	// The default Date header value is the current date value. When
-	// set to true, the Date will not be present.
+	// set to true, the response has no Date unless the handler sets one.
 	NoDefaultDate bool
 
 	// NoDefaultContentType, when set to true, causes the default Content-Type
@@ -1992,22 +1992,34 @@ func (ctx *RequestCtx) IfModifiedSince(lastModified time.Time) bool {
 
 // NotModified resets response and sets '304 Not Modified' response status code.
 //
-// Cache-Control, Content-Location, ETag, Expires and Vary are kept, since a 304
-// must carry those the 200 response would. Date is written by the server.
+// Cache-Control, Content-Location, Date, ETag, Expires and Vary are kept,
+// since a 304 must carry those the 200 response would. A Date the handler set
+// is written with Server.NoDefaultDate; without it the server writes its own.
+// A 304 has no trailer section, and what the handler set as a trailer, a Date
+// included, isn't written.
 // See https://www.rfc-editor.org/rfc/rfc9110#section-15.4.5
 func (ctx *RequestCtx) NotModified() {
 	resp := &ctx.Response
 	// Closing the body stream may change the headers, so close it before they are picked.
 	resp.closeBodyStream(nil) //nolint:errcheck
 	h := &resp.Header
-	n := 0
+	n, date := 0, false
 	for i := range h.h {
-		if isNotModifiedHeader(h.h[i].key) {
-			if i != n {
-				h.h[n], h.h[i] = h.h[i], h.h[n]
-			}
-			n++
+		key := h.h[i].key
+		if !isNotModifiedHeader(key) {
+			continue
 		}
+		if caseInsensitiveCompare(key, strDate) {
+			// A header that was read with more than one keeps the first.
+			if date {
+				continue
+			}
+			date = true
+		}
+		if i != n {
+			h.h[n], h.h[i] = h.h[i], h.h[n]
+		}
+		n++
 	}
 	disableNormalizing := h.disableNormalizing
 	resp.Reset()
@@ -2020,6 +2032,7 @@ func (ctx *RequestCtx) NotModified() {
 func isNotModifiedHeader(key []byte) bool {
 	return caseInsensitiveCompare(key, strCacheControl) ||
 		caseInsensitiveCompare(key, strContentLocation) ||
+		caseInsensitiveCompare(key, strDate) ||
 		caseInsensitiveCompare(key, strETag) ||
 		caseInsensitiveCompare(key, strExpires) ||
 		caseInsensitiveCompare(key, strVary)

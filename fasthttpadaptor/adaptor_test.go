@@ -3013,47 +3013,58 @@ func TestHandlerAnnouncedTrailerKeepsUpfrontHeader(t *testing.T) {
 	}
 }
 
+// A handler's Date trailer is the response's Date where the server writes
+// none of its own. Where it does, that one is the response's Date, in the
+// header section, and the response has no other.
 func TestHandlerTrailersKeepDateAndRepeatedServer(t *testing.T) {
 	t.Parallel()
 
 	const date = "Mon, 28 Sep 2026 00:00:00 GMT"
 	for _, flush := range []bool{false, true} {
-		s := &fasthttp.Server{Handler: NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set(fasthttp.HeaderTrailer, "Date, Server")
-			_, _ = w.Write([]byte("body"))
-			if flush {
-				w.(http.Flusher).Flush() //nolint:forcetypeassert
-			}
-			w.Header().Add(fasthttp.HeaderServer, "one")
-			w.Header().Add(fasthttp.HeaderServer, "two")
-			w.Header().Set(fasthttp.HeaderDate, date)
-		})}
-		ln := fasthttputil.NewInmemoryListener()
-		go s.Serve(ln) //nolint:errcheck
+		for _, noDefaultDate := range []bool{false, true} {
+			when := fmt.Sprintf("flush=%v, noDefaultDate=%v", flush, noDefaultDate)
+			s := &fasthttp.Server{NoDefaultDate: noDefaultDate, Handler: NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set(fasthttp.HeaderTrailer, "Date, Server")
+				_, _ = w.Write([]byte("body"))
+				if flush {
+					w.(http.Flusher).Flush() //nolint:forcetypeassert
+				}
+				w.Header().Add(fasthttp.HeaderServer, "one")
+				w.Header().Add(fasthttp.HeaderServer, "two")
+				w.Header().Set(fasthttp.HeaderDate, date)
+			})}
+			ln := fasthttputil.NewInmemoryListener()
+			go s.Serve(ln) //nolint:errcheck
 
-		c, err := ln.Dial()
-		if err != nil {
-			t.Fatal(err)
+			c, err := ln.Dial()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Write([]byte("GET / HTTP/1.1\r\nHost: a\r\n\r\n")); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadAll(resp.Body); err != nil {
+				t.Fatal(err)
+			}
+			if got := resp.Trailer.Values(fasthttp.HeaderServer); !slices.Equal(got, []string{"one", "two"}) {
+				t.Errorf("%s: trailer Server = %q, want both values", when, got)
+			}
+			headerDate, trailerDate := resp.Header.Values(fasthttp.HeaderDate), resp.Trailer.Values(fasthttp.HeaderDate)
+			if noDefaultDate {
+				if len(headerDate) != 0 || !slices.Equal(trailerDate, []string{date}) {
+					t.Errorf("%s: header Date = %q and trailer Date = %q, want the handler's as a trailer and no other", when, headerDate, trailerDate)
+				}
+			} else if len(headerDate) != 1 || headerDate[0] == date || len(trailerDate) != 0 {
+				t.Errorf("%s: header Date = %q and trailer Date = %q, want the server's as a header and no other", when, headerDate, trailerDate)
+			}
+			_ = resp.Body.Close()
+			_ = c.Close()
+			_ = ln.Close()
 		}
-		if _, err := c.Write([]byte("GET / HTTP/1.1\r\nHost: a\r\n\r\n")); err != nil {
-			t.Fatal(err)
-		}
-		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := io.ReadAll(resp.Body); err != nil {
-			t.Fatal(err)
-		}
-		if got := resp.Trailer.Values(fasthttp.HeaderServer); !slices.Equal(got, []string{"one", "two"}) {
-			t.Errorf("flush=%v: trailer Server = %q, want both values", flush, got)
-		}
-		if got := resp.Trailer.Values(fasthttp.HeaderDate); !slices.Equal(got, []string{date}) {
-			t.Errorf("flush=%v: trailer Date = %q, want the handler's", flush, got)
-		}
-		_ = resp.Body.Close()
-		_ = c.Close()
-		_ = ln.Close()
 	}
 }
 

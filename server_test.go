@@ -685,54 +685,127 @@ func testRequestCtxRedirect(t *testing.T, origURL, redirectURL, expectedURL stri
 func TestRequestCtxNotModified(t *testing.T) {
 	t.Parallel()
 
-	for _, disableNormalizing := range []bool{false, true} {
-		s := &Server{
-			Handler: func(ctx *RequestCtx) {
-				h := &ctx.Response.Header
-				h.Set("x-custom", "foo")
-				h.Set("cache-control", "max-age=60")
-				h.Set("content-location", "/foo.en")
-				h.Set("etag", `"abc"`)
-				h.Set("expires", "Thu, 01 Dec 2033 16:00:00 GMT")
-				h.Add("vary", "Origin")
-				h.Add("vary", "Accept-Encoding")
-				h.Set("content-type", "text/html")
-				h.Set("content-encoding", "gzip")
-				h.Set("set-cookie", "a=b")
-				ctx.SetBodyString("hello")
-				ctx.NotModified()
-			},
-			DisableHeaderNamesNormalizing: disableNormalizing,
-		}
-
-		rw := &readWriter{}
-		rw.r.WriteString("GET / HTTP/1.1\r\nHost: google.com\r\n\r\n")
-		if err := s.ServeConn(rw); err != nil {
-			t.Fatalf("Unexpected error from serveConn: %v", err)
-		}
-		resp := strings.ToLower(rw.w.String())
-
-		if !strings.HasPrefix(resp, "http/1.1 304 not modified\r\n") || !strings.HasSuffix(resp, "\r\n\r\n") {
-			t.Fatalf("unexpected response %q", resp)
-		}
-		for _, line := range []string{
-			"cache-control: max-age=60",
-			"content-location: /foo.en",
-			`etag: "abc"`,
-			"expires: thu, 01 dec 2033 16:00:00 gmt",
-			"vary: origin",
-			"vary: accept-encoding",
-			"date: ",
-		} {
-			if !strings.Contains(resp, "\r\n"+line) {
-				t.Fatalf("missing %q in response %q", line, resp)
+	for _, setDate := range []string{
+		"Set",
+		// A 304 has no trailer section: a Date in the header section is
+		// its Date, whatever the handler set as a trailer.
+		"Set then AddTrailer of another spelling and Set",
+		// A header with a Date too many, as one read from another server
+		// can be: the 304 has one, the first, however the names are spelled.
+		"two read from a response",
+		"two of different spellings read from a response",
+	} {
+		for _, disableNormalizing := range []bool{false, true} {
+			if strings.Contains(setDate, "another spelling") && !disableNormalizing {
+				// One name, whose Date is the one set last.
+				continue
+			}
+			for _, noDefaultDate := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/disableNormalizing=%t/noDefaultDate=%t", setDate, disableNormalizing, noDefaultDate), func(t *testing.T) {
+					testRequestCtxNotModified(t, setDate, disableNormalizing, noDefaultDate)
+				})
 			}
 		}
-		for _, name := range []string{"x-custom", "content-type", "content-encoding", "content-length", "set-cookie"} {
-			if strings.Contains(resp, "\r\n"+name+":") {
-				t.Fatalf("unexpected %q in response %q", name, resp)
-			}
+	}
+	t.Run("empty first Date with two more spellings", func(t *testing.T) {
+		var ctx RequestCtx
+		h := &ctx.Response.Header
+		h.DisableNormalizing()
+		const input = "HTTP/1.1 200 OK\r\ndAte: \r\nVary: Origin\r\nDate: second\r\nVary: Accept-Encoding\r\nDATE: third\r\n\r\n"
+		if err := h.Read(bufio.NewReader(strings.NewReader(input))); err != nil {
+			t.Fatal(err)
 		}
+		ctx.NotModified()
+		h.noDefaultDate = true
+		got := h.String()
+		if !strings.Contains(got, "\r\ndAte: \r\nVary: Origin\r\nVary: Accept-Encoding\r\n") ||
+			strings.Count(strings.ToLower(got), "\r\ndate:") != 1 {
+			t.Fatalf("expected the first Date and both Vary fields, got %q", got)
+		}
+	})
+}
+
+func testRequestCtxNotModified(t *testing.T, setDate string, disableNormalizing, noDefaultDate bool) {
+	t.Helper()
+
+	const date = "Thu, 01 Dec 2033 15:00:00 GMT"
+	when := fmt.Sprintf("%s, disableNormalizing=%t, noDefaultDate=%t", setDate, disableNormalizing, noDefaultDate)
+	s := &Server{
+		Handler: func(ctx *RequestCtx) {
+			h := &ctx.Response.Header
+			if second, ok := map[string]string{
+				"two read from a response":                        "date",
+				"two of different spellings read from a response": "DATE",
+			}[setDate]; ok {
+				read := "HTTP/1.1 200 OK\r\ndate: " + date + "\r\n" + second + ": Wed, 30 Nov 2033 15:00:00 GMT\r\nContent-Length: 5\r\n\r\n"
+				if err := h.Read(bufio.NewReader(strings.NewReader(read))); err != nil {
+					t.Errorf("%s: %v", when, err)
+				}
+			}
+			h.Set("x-custom", "foo")
+			h.Set("cache-control", "max-age=60")
+			h.Set("content-location", "/foo.en")
+			switch setDate {
+			case "Set":
+				h.Set("date", date)
+			case "Set then AddTrailer of another spelling and Set":
+				// With names that aren't normalized these are two names,
+				// and the first stays in the header section.
+				h.Set("date", date)
+				if err := h.AddTrailer("DATE"); err != nil {
+					t.Error(err)
+				}
+				h.Set("DATE", "Wed, 30 Nov 2033 15:00:00 GMT")
+			}
+			h.Set("etag", `"abc"`)
+			h.Set("expires", "Thu, 01 Dec 2033 16:00:00 GMT")
+			h.Add("vary", "Origin")
+			h.Add("vary", "Accept-Encoding")
+			h.Set("content-type", "text/html")
+			h.Set("content-encoding", "gzip")
+			h.Set("set-cookie", "a=b")
+			ctx.SetBodyString("hello")
+			ctx.NotModified()
+		},
+		DisableHeaderNamesNormalizing: disableNormalizing,
+		NoDefaultDate:                 noDefaultDate,
+	}
+
+	rw := &readWriter{}
+	rw.r.WriteString("GET / HTTP/1.1\r\nHost: google.com\r\n\r\n")
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatalf("%s: unexpected error from serveConn: %v", when, err)
+	}
+	resp := strings.ToLower(rw.w.String())
+
+	if !strings.HasPrefix(resp, "http/1.1 304 not modified\r\n") || !strings.HasSuffix(resp, "\r\n\r\n") {
+		t.Fatalf("%s: unexpected response %q", when, resp)
+	}
+	for _, line := range []string{
+		"cache-control: max-age=60",
+		"content-location: /foo.en",
+		`etag: "abc"`,
+		"expires: thu, 01 dec 2033 16:00:00 gmt",
+		"vary: origin",
+		"vary: accept-encoding",
+		"date: ",
+	} {
+		if !strings.Contains(resp, "\r\n"+line) {
+			t.Fatalf("%s: missing %q in response %q", when, line, resp)
+		}
+	}
+	for _, name := range []string{"x-custom", "content-type", "content-encoding", "content-length", "set-cookie", "trailer", "transfer-encoding"} {
+		if strings.Contains(resp, "\r\n"+name+":") {
+			t.Fatalf("%s: unexpected %q in response %q", when, name, resp)
+		}
+	}
+	// The 304 has the Date the 200 would have had: the one the handler set
+	// where the server writes none of its own, and the server's otherwise.
+	if n := strings.Count(resp, "\r\ndate: "); n != 1 {
+		t.Fatalf("%s: %d Date headers in response %q, want one", when, n, resp)
+	}
+	if set := strings.Contains(resp, "\r\ndate: "+strings.ToLower(date)+"\r\n"); set != noDefaultDate {
+		t.Fatalf("%s: the Date the handler set is in the response: %t; response %q", when, set, resp)
 	}
 }
 
