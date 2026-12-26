@@ -129,8 +129,8 @@ type RequestHeader struct {
 	// cookiesParsed tells that cookies holds the Cookie fields of h, which
 	// stay there: parsing drops quotes and cookies with an invalid value.
 	cookiesParsed bool
-	// cookiesCollected tells that a cookie was changed. The Cookie fields
-	// are gone from h then, and cookies is written instead.
+	// cookiesCollected tells that h has no Cookie fields: it had none, or a
+	// cookie was changed. Only cookies is written then.
 	cookiesCollected bool
 	// userAgentSet tells an empty User-Agent value from none.
 	userAgentSet bool
@@ -2040,7 +2040,6 @@ func (h *header) copyTo(dst *header) {
 	dst.contentType = append(dst.contentType, h.contentType...)
 	dst.trailer = copyTrailer(dst.trailer, h.trailer)
 	dst.localTrailers = h.localTrailers
-	dst.cookies = copyArgs(dst.cookies, h.cookies)
 	dst.h = copyArgs(dst.h, h.h)
 	dst.trailerH = copyArgs(dst.trailerH, h.trailerH)
 }
@@ -2051,6 +2050,7 @@ func (h *ResponseHeader) CopyTo(dst *ResponseHeader) {
 
 	h.copyTo(&dst.header)
 
+	dst.cookies = copyArgs(dst.cookies, h.cookies)
 	dst.noDefaultDate = h.noDefaultDate
 	dst.statusCode = h.statusCode
 	dst.statusMessage = append(dst.statusMessage, h.statusMessage...)
@@ -2089,8 +2089,12 @@ func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 	dst.userAgent = append(dst.userAgent, h.userAgent...)
 	dst.userAgentSet = h.userAgentSet
 	dst.disableSpecialHeader = h.disableSpecialHeader
-	dst.cookiesParsed = h.cookiesParsed
 	dst.cookiesCollected = h.cookiesCollected
+	if h.cookiesCollected {
+		// Otherwise dst parses its Cookie fields on the first lookup.
+		dst.cookiesParsed = h.cookiesParsed
+		dst.cookies = copyArgs(dst.cookies, h.cookies)
+	}
 	dst.rawHeaders = append(dst.rawHeaders, h.rawHeaders...)
 }
 
@@ -2300,14 +2304,16 @@ func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 			return
 		}
 
-		h.bufV = h.appendCookies(h.bufV[:0])
+		var first, n int
+		h.bufV, first, n = h.appendCookies(h.bufV[:0])
 		if len(h.bufV) > 0 && !yield(strCookie, h.bufV) {
 			return
 		}
 
 		for i := range h.h {
-			// These are joined above.
-			if !h.cookiesCollected && caseInsensitiveCompare(h.h[i].key, strCookie) {
+			// The n Cookie fields, from first on, are joined above.
+			if n > 0 && i >= first && (i == first || caseInsensitiveCompare(h.h[i].key, strCookie)) {
+				n--
 				continue
 			}
 			if !yield(h.h[i].key, h.h[i].value) {
@@ -2586,7 +2592,11 @@ func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
 	// gathers every value added.
 	if len(key) == 0 || h.disableSpecialHeader || h.isLocalTrailerKey(key) {
 		if caseInsensitiveCompare(strCookie, key) {
-			h.cookiesParsed = false // the caller changes the fields
+			// The caller changes the fields.
+			h.cookiesParsed = false
+			if len(h.cookies) == 0 {
+				h.cookiesCollected = false
+			}
 		}
 		return false
 	}
@@ -4789,20 +4799,31 @@ func (h *RequestHeader) collectCookies() {
 }
 
 // appendCookies appends all cookies to dst as the value of one Cookie header.
-func (h *RequestHeader) appendCookies(dst []byte) []byte {
+// It returns the index of the first Cookie field in h.h and their number.
+func (h *RequestHeader) appendCookies(dst []byte) (value []byte, first, n int) {
 	if h.cookiesCollected {
-		return appendRequestCookieBytes(dst, h.cookies)
+		return appendRequestCookieBytes(dst, h.cookies), 0, 0
 	}
-	n := len(dst)
+	start := len(dst)
 	for i := range h.h {
-		if caseInsensitiveCompare(h.h[i].key, strCookie) {
-			if len(dst) > n {
-				dst = append(dst, ';', ' ')
-			}
-			dst = append(dst, h.h[i].value...)
+		if !caseInsensitiveCompare(h.h[i].key, strCookie) {
+			continue
 		}
+		if n == 0 {
+			first = i
+		}
+		n++
+		if len(dst) > start {
+			dst = append(dst, ';', ' ')
+		}
+		dst = append(dst, h.h[i].value...)
 	}
-	return dst
+	if n == 0 {
+		// Nothing to look for next time.
+		h.cookies = h.cookies[:0]
+		h.cookiesCollected = true
+	}
+	return dst, first, n
 }
 
 func parseContentLength(b []byte) (int, error) {

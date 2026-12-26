@@ -3415,6 +3415,83 @@ func TestRequestHeaderCookieLineReuse(t *testing.T) {
 	expectCookieLines(t, &h)
 }
 
+// TestRequestHeaderCopyToAfterCookie checks that a copy gets the Cookie fields
+// alone, and parses them itself.
+func TestRequestHeaderCopyToAfterCookie(t *testing.T) {
+	t.Parallel()
+
+	const line = `sid=1; user="me"`
+	var h, dst RequestHeader
+	readCookieLines(t, &h, line)
+	h.Cookie("sid")
+	h.CopyTo(&dst)
+	if n := len(dst.cookies); n != 0 {
+		t.Fatalf("%d parsed cookies copied along with their field", n)
+	}
+	if got := string(dst.Cookie("user")); got != "me" {
+		t.Fatalf("unexpected cookie %q. Expecting %q", got, "me")
+	}
+	expectCookieLines(t, &dst, line)
+}
+
+// TestRequestHeaderCookieAfterAll adds a cookie after All found none.
+func TestRequestHeaderCookieAfterAll(t *testing.T) {
+	t.Parallel()
+
+	for name, add := range map[string]func(h *RequestHeader){
+		"SetCookie": func(h *RequestHeader) { h.SetCookie("sid", "1") },
+		"Add":       func(h *RequestHeader) { h.Add(HeaderCookie, "sid=1") },
+		"Set":       func(h *RequestHeader) { h.Set(HeaderCookie, "sid=1") },
+		"Add as a plain field": func(h *RequestHeader) {
+			h.DisableSpecialHeader()
+			h.Add(HeaderCookie, "sid=1")
+			h.EnableSpecialHeader()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var h RequestHeader
+			readCookieLines(t, &h)
+			for range h.All() {
+			}
+			add(&h)
+			if got := string(h.Cookie("sid")); got != "1" {
+				t.Fatalf("unexpected cookie %q. Expecting %q", got, "1")
+			}
+			expectCookieLines(t, &h, "sid=1")
+		})
+	}
+}
+
+func TestRequestHeaderAllWithCookies(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct{ name, fields, want string }{
+		{"none", "A: 1\r\nB: 2\r\n", "Host=h|A=1|B=2|"},
+		{"first", "Cookie: a=1\r\nA: 1\r\nB: 2\r\n", "Host=h|Cookie=a=1|A=1|B=2|"},
+		{"last", "A: 1\r\nB: 2\r\nCookie: a=1\r\n", "Host=h|Cookie=a=1|A=1|B=2|"},
+		{"several", "A: 1\r\nCookie: a=1\r\nB: 2\r\nCookie: b=2\r\nC: 3\r\n", "Host=h|Cookie=a=1; b=2|A=1|B=2|C=3|"},
+		{"empty", "A: 1\r\nCookie:\r\nB: 2\r\n", "Host=h|A=1|B=2|"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var h RequestHeader
+			if err := h.Read(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost: h\r\n" + tt.fields + "\r\n"))); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				var got strings.Builder
+				for k, v := range h.All() {
+					got.WriteString(string(k) + "=" + string(v) + "|")
+				}
+				if got.String() != tt.want {
+					t.Fatalf("unexpected headers %q. Expecting %q", got.String(), tt.want)
+				}
+			}
+		})
+	}
+}
+
 func TestResponseHeaderSetCookieSanitizesNewLines(t *testing.T) {
 	t.Parallel()
 

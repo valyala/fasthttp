@@ -486,3 +486,39 @@ func BenchmarkRequestHeaderCookies(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkRequestHeaderCopyToAfterCookie copies to a new header each time,
+// since a reused one hides the allocations for the cookies.
+func BenchmarkRequestHeaderCopyToAfterCookie(b *testing.B) {
+	var h RequestHeader
+	req := "GET / HTTP/1.1\r\nHost: example.com\r\nCookie: " + string(browserRequestCookies) + "\r\n\r\n"
+	if err := h.Read(bufio.NewReader(strings.NewReader(req))); err != nil {
+		b.Fatal(err)
+	}
+	h.Cookie("session_id")
+	b.ReportAllocs()
+	for b.Loop() {
+		var dst RequestHeader
+		h.CopyTo(&dst)
+	}
+}
+
+func BenchmarkRequestHeaderAll(b *testing.B) {
+	const fields = "Accept: */*\r\nAccept-Encoding: gzip\r\nAccept-Language: en\r\nCache-Control: no-cache\r\nReferer: /\r\nX-Request-Id: 1\r\n"
+	for _, bc := range []struct{ name, fields string }{
+		{"without cookies", fields},
+		{"with cookies", fields + "Cookie: a=1; b=2\r\n"},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			var h RequestHeader
+			if err := h.Read(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost: example.com\r\n" + bc.fields + "\r\n"))); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				for range h.All() {
+				}
+			}
+		})
+	}
+}
