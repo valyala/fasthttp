@@ -157,6 +157,7 @@ func TestRequestCopyTo(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	req.DisableRedirectPathNormalizing = true
+	req.SetTimeout(5 * time.Second)
 	testRequestCopyTo(t, &req)
 }
 
@@ -363,6 +364,10 @@ func TestResponseCopyTo(t *testing.T) {
 func testRequestCopyTo(t *testing.T, src *Request) {
 	var dst Request
 	src.CopyTo(&dst)
+
+	if got, want := dst.GetTimeOut(), src.GetTimeOut(); got != want {
+		t.Fatalf("copied request timeout = %v, want %v", got, want)
+	}
 
 	// Compare serialized representations.
 	if src.String() != dst.String() ||

@@ -1294,6 +1294,7 @@ func (req *Request) copyToSkipBody(dst *Request) {
 	dst.postArgsUsed += size
 	dst.parsedPostArgs = req.parsedPostArgs
 	dst.isTLS = req.isTLS
+	dst.timeout = req.timeout
 
 	dst.UseHostHeader = req.UseHostHeader
 	dst.DisableRedirectPathNormalizing = req.DisableRedirectPathNormalizing
