@@ -1677,6 +1677,36 @@ func testRequestSwapBody(t *testing.T) {
 	ReleaseRequest(r)
 }
 
+// A pre-parsed multipart form is the request body, so SwapBody must return it
+// and drop it like any other old body.
+func TestRequestSwapBodyMultipartForm(t *testing.T) {
+	t.Parallel()
+
+	const body = "--foobar\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--foobar--\r\n"
+	raw := "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Type: multipart/form-data; boundary=foobar\r\n" +
+		"Content-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
+
+	for _, newBody := range []string{"new body", ""} {
+		var req Request
+		if err := req.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !req.onlyMultipartForm() {
+			t.Fatal("expecting a pre-parsed multipart form")
+		}
+
+		if got := string(req.SwapBody([]byte(newBody))); got != body {
+			t.Fatalf("unexpected old body %q. Expecting %q", got, body)
+		}
+		if got := string(req.Body()); got != newBody {
+			t.Fatalf("unexpected body %q. Expecting %q", got, newBody)
+		}
+		if req.multipartForm != nil {
+			t.Fatal("expecting the old multipart form to be dropped")
+		}
+	}
+}
+
 func TestRequestHostFromRequestURI(t *testing.T) {
 	t.Parallel()
 
