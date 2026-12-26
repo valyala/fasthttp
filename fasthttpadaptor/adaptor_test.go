@@ -3809,6 +3809,44 @@ func TestHandlerBodyGrowth(t *testing.T) {
 	}
 }
 
+// However small the buffer of the response is, the type of a body that is
+// copied through a wrapper is sniffed from its first 512 bytes, and its whole
+// size decides whether a late trailer is sent.
+func TestHandlerCopyIntoSmallBuffer(t *testing.T) {
+	t.Parallel()
+
+	body := strings.Repeat(" ", 24) + "<html>" + strings.Repeat("x", 64<<10)
+	for _, capacity := range []int{0, 16, 1000, 40_000} {
+		var ctx fasthttp.RequestCtx
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetBodyString(body)
+		ctx.Response.SwapBody(make([]byte, 0, capacity))
+		NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, " ")
+			_, _ = io.Copy(struct{ io.Writer }{w}, r.Body)
+			w.Header().Set(http.TrailerPrefix+"X-End", "done")
+		})(&ctx)
+
+		var wire bytes.Buffer
+		bw := bufio.NewWriter(&wire)
+		if err := errors.Join(ctx.Response.Write(bw), bw.Flush()); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(&wire), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || string(got) != " "+body {
+			t.Errorf("buffer of %d: body of %d bytes, %v, want %d", capacity, len(got), err, len(body)+1)
+		}
+		if ct, end := resp.Header.Get("Content-Type"), resp.Trailer.Get("X-End"); ct != "text/html; charset=utf-8" || end != "done" {
+			t.Errorf("buffer of %d: Content-Type %q and trailer %q, want text/html and done", capacity, ct, end)
+		}
+	}
+}
+
 // What the handler writes replaces a body that the response has already, or
 // that the handler sets on the RequestCtx itself. A handler that writes nothing
 // leaves that body as it is.

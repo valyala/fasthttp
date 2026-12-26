@@ -1084,9 +1084,11 @@ func (w *writer) Write(p []byte) (int, error) {
 		}
 		w.startBody()
 	}
-	if w.bufPool == nil && len(p) > cap(w.responseBody)-len(w.responseBody) && len(w.responseBody)+len(p) <= bufferSize {
+	if w.bufPool == nil && cap(w.responseBody) < bufferSize && len(p) > cap(w.responseBody)-len(w.responseBody) &&
+		(len(w.responseBody)+len(p) <= bufferSize || w.body.copying.Load()) {
 		// The buffer of the response is too small. The body grows in one of
-		// the pool instead, and is copied once it is whole.
+		// the pool instead, and is copied once it is whole. Before blocks
+		// follow it, that also keeps enough together for sniffing and framing.
 		w.bufPool = acquireBuffer()
 		w.responseBody = append(w.bufPool.data, w.responseBody...)
 	}
