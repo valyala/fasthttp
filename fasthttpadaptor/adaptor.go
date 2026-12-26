@@ -361,7 +361,7 @@ func noContentType(vv []string) bool {
 // server is done with it.
 type streamBody struct {
 	mu        sync.Mutex
-	pre       []byte // pre-flush bytes, possibly backed by the writer's first buffer until Close
+	pre       []byte // pre-flush bytes, possibly backed by the writer's first buffer until they are read
 	w         *writer
 	announced map[string]bool
 	// kept is for the handler's context after the Flush. It is here for the
@@ -386,6 +386,13 @@ func (b *streamBody) Read(p []byte) (int, error) {
 	if len(b.pre) > 0 {
 		n := copy(p, b.pre)
 		b.pre = b.pre[n:]
+		if len(b.pre) == 0 {
+			// The stream can idle from here on.
+			b.pre = nil
+			b.w.mu.Lock()
+			b.w.releaseBuffers()
+			b.w.mu.Unlock()
+		}
 		b.mu.Unlock()
 		return n, nil
 	}
@@ -395,6 +402,7 @@ func (b *streamBody) Read(p []byte) (int, error) {
 	n, err := 0, io.EOF
 	if b.w.pr != nil {
 		n, err = b.w.pr.Read(p)
+		b.w.pw.unread.Add(int64(-n))
 	}
 	if err == io.EOF {
 		// The handler has returned, so its trailer values are final; a stream
@@ -412,15 +420,23 @@ func (b *streamBody) Read(p []byte) (int, error) {
 // SupportsBodyWriteTo has the server use WriteTo, which sends what Read reads.
 func (b *streamBody) SupportsBodyWriteTo() bool { return true }
 
-// WriteTo reads up to bufferSize at once, where the server reads 4 KiB. It
-// takes a buffer that large only after a read that filled one of 4 KiB: a
-// stream of events would otherwise keep one while it idles.
+// WriteTo reads up to bufferSize at once, where the server reads 4 KiB. It has
+// a buffer that large only while there is more to read than fits into one of
+// 4 KiB: a stream of events would otherwise keep it while it idles.
 func (b *streamBody) WriteTo(dst io.Writer) (int64, error) {
 	var written int64
 	pool := &smallBufferPool
 	buf := pool.Get().(*buffer) //nolint:forcetypeassert
 	defer func() { pool.Put(buf) }()
 	for {
+		next := &smallBufferPool
+		if b.ready() > smallBufferSize {
+			next = &bufferPool
+		}
+		if next != pool {
+			pool.Put(buf)
+			pool, buf = next, next.Get().(*buffer) //nolint:forcetypeassert
+		}
 		n, readErr := b.Read(buf.data[:cap(buf.data)])
 		if n > 0 {
 			nw, err := dst.Write(buf.data[:n])
@@ -438,15 +454,18 @@ func (b *streamBody) WriteTo(dst io.Writer) (int64, error) {
 		if readErr != nil {
 			return written, readErr
 		}
-		next := &smallBufferPool
-		if n >= smallBufferSize {
-			next = &bufferPool
-		}
-		if next != pool {
-			pool.Put(buf)
-			pool, buf = next, next.Get().(*buffer) //nolint:forcetypeassert
-		}
 	}
+}
+
+// ready returns how much there is to read without waiting for the handler.
+func (b *streamBody) ready() int {
+	b.mu.Lock()
+	n := len(b.pre)
+	b.mu.Unlock()
+	if n == 0 && b.w.pw != nil {
+		n = int(b.w.pw.unread.Load())
+	}
+	return n
 }
 
 // fail records a handler exit while the server still owns the request; a
