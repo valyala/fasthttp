@@ -4730,6 +4730,55 @@ func TestRequestPostArgsContentTypeNotStored(t *testing.T) {
 	}
 }
 
+type panicWriter struct{}
+
+func (panicWriter) Write([]byte) (int, error) {
+	panic("write failed")
+}
+
+func TestRequestPostArgsContentTypeAfterWriterPanic(t *testing.T) {
+	// Not parallel: without the fix this overwrites a shared package variable.
+	newRequest := func() *Request {
+		req := &Request{}
+		req.Header.SetMethod(MethodPost)
+		req.SetRequestURI("http://example.com/")
+		req.PostArgs().Set("color", "red")
+		return req
+	}
+
+	req := newRequest()
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expecting a panic from the writer")
+			}
+		}()
+		// The buffer is smaller than the header, so writing the header flushes it.
+		_ = req.Write(bufio.NewWriterSize(panicWriter{}, 16))
+	}()
+	if got := req.Header.ContentType(); len(got) != 0 {
+		t.Errorf("the default Content-Type %q is stored on the request", got)
+	}
+	req.Reset()
+	req.Header.SetContentType("text/plain")
+
+	var buf bytes.Buffer
+	bw := bufio.NewWriter(&buf)
+	if err := newRequest().Write(bw); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	r, err := http.ReadRequest(bufio.NewReader(&buf))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got, want := r.Header.Get("Content-Type"), "application/x-www-form-urlencoded"; got != want {
+		t.Fatalf("unexpected Content-Type %q. Expecting %q", got, want)
+	}
+}
+
 func TestRequestPostArgsAfterEmptyAppend(t *testing.T) {
 	t.Parallel()
 

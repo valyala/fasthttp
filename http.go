@@ -2610,24 +2610,31 @@ func (req *Request) writePostArgs(w *bufio.Writer, body []byte) error {
 		h.SetContentLength(contentLength)
 	}
 
-	contentType := h.contentType
-	if len(contentType) == 0 && !h.noDefaultContentType {
-		h.contentType = strPostArgsContentType
-	}
-	err := req.writeHeader(w)
-	h.contentType = contentType
-	if err != nil {
+	if err := req.writePostArgsHeader(w); err != nil {
 		return err
 	}
 
 	if chunked {
-		if err = writeBufferedBodyChunked(w, body); err != nil {
+		if err := writeBufferedBodyChunked(w, body); err != nil {
 			return err
 		}
 		return h.writeTrailer(w)
 	}
-	_, err = w.Write(body)
+	_, err := w.Write(body)
 	return err
+}
+
+// writePostArgsHeader writes the header with the form content type if none is set.
+// The defer also restores the content type when w panics, as reusing the request
+// would otherwise overwrite the shared strPostArgsContentType.
+func (req *Request) writePostArgsHeader(w *bufio.Writer) error {
+	h := &req.Header
+	if len(h.contentType) == 0 && !h.noDefaultContentType {
+		contentType := h.contentType
+		h.contentType = strPostArgsContentType
+		defer func() { h.contentType = contentType }()
+	}
+	return req.writeHeader(w)
 }
 
 // writeHeader adds URL credentials only while serializing this request.
