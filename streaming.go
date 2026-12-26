@@ -126,11 +126,11 @@ func (rs *requestStream) read(p []byte) (int, error) {
 		}
 		return n, err
 	}
-	left := contentLength - rs.totalBytesRead
-	if left > 0 && len(p) > left {
-		p = p[:left]
+	if left := contentLength - rs.totalBytesRead; left > 0 {
+		n, err = readUpTo(rs.reader, p, left)
+	} else {
+		n, err = rs.reader.Read(p)
 	}
-	n, err = rs.reader.Read(p)
 	rs.totalBytesRead += n
 	if err != nil {
 		if err == io.EOF {

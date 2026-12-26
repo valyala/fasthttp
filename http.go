@@ -4037,6 +4037,31 @@ func readBodyIdentity(r *bufio.Reader, maxBodySize int, dst []byte) ([]byte, err
 	}
 }
 
+// readUpTo reads at most n bytes from r into p.
+//
+// bufio.Reader reads directly into p when p is at least as large as its
+// buffer. Such a read stops at the end of the body, so r.Buffered doesn't show
+// that the peer sent more. If the read could end the body, readUpTo therefore
+// asks for one byte more and puts it back into r. If p has no room for it, the
+// last byte of the body is left for the next read, which goes through the
+// buffer. p may be written to up to n+1 bytes.
+func readUpTo(r *bufio.Reader, p []byte, n int) (int, error) {
+	if n < r.Size() || len(p) < n {
+		return r.Read(p[:min(n, len(p))])
+	}
+	if len(p) == n {
+		return r.Read(p[:n-1])
+	}
+	nn, err := r.Read(p[:n+1])
+	if nn > n {
+		nn = n
+		if unreadErr := r.UnreadByte(); unreadErr != nil {
+			return nn, unreadErr
+		}
+	}
+	return nn, err
+}
+
 func appendBodyFixedSize(r *bufio.Reader, dst []byte, n int) ([]byte, error) {
 	if n == 0 {
 		return dst, nil
@@ -4052,7 +4077,7 @@ func appendBodyFixedSize(r *bufio.Reader, dst []byte, n int) ([]byte, error) {
 	dst = dst[:dstLen]
 
 	for {
-		nn, err := r.Read(dst[offset:])
+		nn, err := readUpTo(r, dst[offset:cap(dst)], dstLen-offset)
 		if nn <= 0 {
 			switch {
 			case errors.Is(err, io.EOF):
