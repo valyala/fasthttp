@@ -2522,6 +2522,8 @@ func (h *fsHandler) newCompressedFSFile(f fs.File, fileInfo fs.FileInfo, filePat
 }
 
 func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding string) (*fsFile, error) {
+	// The empty path is the root directory, which has no compressed copy.
+	mustCompress = mustCompress && filePath != ""
 	filePathOriginal := filePath
 	if mustCompress {
 		filePath += h.compressedFileSuffixes[fileEncoding]
