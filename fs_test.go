@@ -1323,6 +1323,15 @@ func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
 		{"If-Match application ETag kept with an unknown modification time", withETag(`"x"`, hETag), "/notime.txt", MethodGet, headers{HeaderIfMatch: `"x"`}, StatusOK},
 		{"empty If-Match", h, "/file.txt", MethodGet, headers{HeaderIfMatch: ""}, StatusOK},
 		{"empty If-Match with an older date", h, "/file.txt", MethodGet, headers{HeaderIfMatch: "", HeaderIfUnmodifiedSince: older}, StatusPreconditionFailed},
+
+		{"If-Range with application ETag", hAppETag, "/file.txt", MethodGet, headers{HeaderIfRange: `"x"`, HeaderRange: "bytes=2-4"}, StatusPartialContent},
+		{"If-Range with different ETag", hAppETag, "/file.txt", MethodGet, headers{HeaderIfRange: `"y"`, HeaderRange: "bytes=2-4"}, StatusOK},
+		{"If-Range with a list of ETags", hAppETag, "/file.txt", MethodGet, headers{HeaderIfRange: `"x", "y"`, HeaderRange: "bytes=2-4"}, StatusOK},
+		{"If-Range with a wildcard", hAppETag, "/file.txt", MethodGet, headers{HeaderIfRange: "*", HeaderRange: "bytes=2-4"}, StatusOK},
+		{"If-Range with weak validator", hAppETag, "/file.txt", MethodGet, headers{HeaderIfRange: `W/"x"`, HeaderRange: "bytes=2-4"}, StatusOK},
+		{"If-Range with weak application ETag", hAppWeakETag, "/file.txt", MethodGet, headers{HeaderIfRange: `"x"`, HeaderRange: "bytes=2-4"}, StatusOK},
+		{"If-Range with application ETag replaced by FS", withETag(`"x"`, hETag), "/file.txt", MethodGet, headers{HeaderIfRange: `"x"`, HeaderRange: "bytes=2-4"}, StatusOK},
+		{"If-Range with application ETag kept without a modification time", withETag(`"x"`, hETag), "/notime.txt", MethodGet, headers{HeaderIfRange: `"x"`, HeaderRange: "bytes=2-4"}, StatusPartialContent},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := testFSETagRequest(t, tc.h, func(req *Request) {
@@ -1357,6 +1366,7 @@ func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
 		{"lowercase If-Match", h, headers{"if-match": `"other"`}, StatusPreconditionFailed},
 		{"lowercase If-Unmodified-Since", h, headers{"if-unmodified-since": older}, StatusPreconditionFailed},
 		{"lowercase If-Range", h, headers{HeaderRange: "bytes=2-4", "if-range": older}, StatusOK},
+		{"lowercase If-Range with mixed case ETag", h, headers{"range": "bytes=2-4", "if-range": `"x"`}, StatusPartialContent},
 		{"lowercase If-Modified-Since", h, headers{"if-modified-since": same}, StatusNotModified},
 		{"lowercase If-None-Match", hETag, headers{"if-none-match": etag}, StatusNotModified},
 		{"multiple If-None-Match lines", hETag, headers{HeaderIfNoneMatch: `"other"`, "IF-NONE-MATCH": etag}, StatusNotModified},
