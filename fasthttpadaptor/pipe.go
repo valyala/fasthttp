@@ -3,6 +3,7 @@ package fasthttpadaptor
 import (
 	"io"
 	"sync"
+	"sync/atomic"
 )
 
 // pipeWriter is the end of the pipe that a handler which has flushed writes
@@ -32,6 +33,9 @@ type pipeWriter struct {
 	writes  int
 	several bool
 	closed  bool // by the handler, or by the server if a write has failed
+	// unread is how much of what is being written to the pipe the server has
+	// not read yet.
+	unread atomic.Int64
 }
 
 // newPipe is io.Pipe with a pipeWriter at the end that is written to.
@@ -125,6 +129,7 @@ func (p *pipeWriter) handOver() error {
 func (p *pipeWriter) send(b []byte) (int, error) {
 	p.sending = true
 	p.mu.Unlock()
+	p.unread.Add(int64(len(b)))
 	n, err := p.pipe.Write(b)
 	p.mu.Lock()
 	p.sending = false

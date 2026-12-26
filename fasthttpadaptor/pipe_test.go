@@ -2,7 +2,6 @@ package fasthttpadaptor
 
 import (
 	"bufio"
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -182,29 +181,45 @@ func TestPipeWriterServerIsDone(t *testing.T) {
 	}
 }
 
-// The server sends up to bufferSize at once when there is much to send, and
-// waits for more with a small buffer when there is not.
+// The server reads as much at once as there is, up to bufferSize, but waits for
+// the next event with a small buffer, whatever the size of the last one, and
+// the stream keeps none of its own meanwhile.
 func TestHandlerStreamChunks(t *testing.T) {
 	t.Parallel()
 
-	var ctx fasthttp.RequestCtx
-	NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		for _, size := range []int{100, smallBufferSize - 1, 3 * bufferSize, 10, bufferSize} {
-			_, _ = w.Write(make([]byte, size))
-			_ = http.NewResponseController(w).Flush()
-		}
-	})(&ctx)
-	var wire bytes.Buffer
-	bw := bufio.NewWriter(&wire)
-	if err := errors.Join(ctx.Response.Write(bw), bw.Flush()); err != nil {
-		t.Fatal(err)
-	}
-	_, body, _ := strings.Cut(wire.String(), "\r\n\r\n")
-	// All that is left without the content are the sizes, in hexadecimal.
-	got := strings.Fields(strings.ReplaceAll(body, "\x00", ""))
-	want := []string{"64", "fff", "1000", "8000", "8000", "7000", "a", "1000", "7000", "0"}
-	if !slices.Equal(got, want) {
-		t.Errorf("the server sent chunks of %v, want %v", got, want)
+	const small, large = smallBufferSize, bufferSize
+	// The first event is written before the first Flush, and there at once.
+	for event, chunks := range map[int][]int{
+		0:         nil,
+		1:         {1, 1},
+		small:     {small, small},
+		2 * small: {2 * small, small, small},
+		3 * large: {large, large, large, small, large, large, large - small},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			var ctx fasthttp.RequestCtx
+			NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				rc := http.NewResponseController(w)
+				for _, size := range []int{event, event, large} {
+					_, _ = w.Write(make([]byte, size))
+					_ = rc.Flush()
+					synctest.Wait() // until the server waits for more
+					if w, _ := w.(*writer); w.bufPool != nil || w.pw.buf != nil {
+						t.Errorf("the stream keeps a buffer after an event of %d bytes", size)
+					}
+				}
+			})(&ctx)
+			var got []int
+			if err := ctx.Response.BodyWriteTo(writerFunc(func(p []byte) (int, error) {
+				got = append(got, len(p))
+				return len(p), nil
+			})); err != nil {
+				t.Fatal(err)
+			}
+			if want := slices.Concat(chunks, []int{small, large - small}); !slices.Equal(got, want) {
+				t.Errorf("events of %d, %d and %d bytes were sent in chunks of %v, want %v", event, event, large, got, want)
+			}
+		})
 	}
 }
 
