@@ -277,13 +277,17 @@ func TestURIUpdateDisablePathNormalizing(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct{ update, want, next string }{
-		{"next%2Fpart", "https://example.com/a%2Fb/next%2Fpart", "/a%2Fb/last"},
+		{"next%2Fpart", "https://example.com/a%2Fb/c/next%2Fpart", "/a%2Fb/c/last"},
+		{"..", "https://example.com/a%2Fb/", "/a%2Fb/last"},
+		{"../x", "https://example.com/a%2Fb/x", "/a%2Fb/last"},
+		{"/p/..", "https://example.com/", "/last"},
+		{"./x//./%2e%2e/y", "https://example.com/a%2Fb/c/x//%2e%2e/y", "/a%2Fb/c/x//%2e%2e/last"},
 		{"/c//d", "https://example.com/c//d", "/c//last"},
 		{"//other.example/c%2Fd", "https://other.example/c%2Fd", "/last"},
 		{"http://other.example/c%2Fd", "http://other.example/c%2Fd", "/last"},
 	} {
 		var u URI
-		u.Update("https://example.com/a%2Fb/start")
+		u.Update("https://example.com/a%2Fb/c/start")
 		u.DisablePathNormalizing = true
 		u.Update(tc.update)
 		if got := u.String(); got != tc.want {

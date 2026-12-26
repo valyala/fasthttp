@@ -1085,6 +1085,11 @@ func (u *URI) parseUpdate(uri []byte) error {
 	disablePathNormalizing := u.DisablePathNormalizing
 	err := u.Parse(nil, uri)
 	u.DisablePathNormalizing = disablePathNormalizing
+	if disablePathNormalizing && bytes.Contains(u.pathOriginal, strSlashDot) {
+		// Resolve literal dot segments before decoding escaped slashes.
+		u.pathOriginal = removeDotSegments(u.pathOriginal)
+		u.path = normalizePath(u.path, u.pathOriginal)
+	}
 	return err
 }
 
