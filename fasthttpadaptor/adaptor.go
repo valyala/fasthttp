@@ -245,7 +245,11 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 
 		case modeFlushed:
 			// Streaming: send the headers now and hand the body to SetBodyStream.
-			ctx.SetStatusCode(w.status())
+			// Keep the effective status for Write after Flush, when even a
+			// pre-set status can no longer be read from the RequestCtx.
+			status := w.status()
+			w.statusCode.Store(int64(status))
+			ctx.SetStatusCode(status)
 
 			f := w.frame
 			if !w.committed {
@@ -1034,7 +1038,7 @@ func (w *writer) Write(p []byte) (int, error) {
 		if w.hijacked.Load() {
 			return len(p), nil
 		}
-		return w.pw.Write(p)
+		return w.writeStream(p)
 	}
 
 	w.mu.Lock()
@@ -1044,14 +1048,17 @@ func (w *writer) Write(p []byte) (int, error) {
 	}
 	if w.streaming.Load() {
 		w.mu.Unlock()
-		return w.pw.Write(p)
+		return w.writeStream(p)
 	}
 	defer w.mu.Unlock()
 
 	if w.responseBody == nil {
+		w.commit()
+		if statusForbidsBody(w.status()) {
+			return writeWithoutBody(p)
+		}
 		w.bufPool = acquireBuffer()
 		w.responseBody = w.bufPool.data
-		w.commit()
 	}
 	// A wrapper may buffer, shorten or stop the copy. Keep the bytes it
 	// actually writes in blocks instead of growing the prefix for every
@@ -1063,6 +1070,25 @@ func (w *writer) Write(p []byte) (int, error) {
 		w.responseBody = append(w.responseBody, p...)
 	}
 	return len(p), nil
+}
+
+func (w *writer) writeStream(p []byte) (int, error) {
+	// The server never reads the pipe when it skips the body. As in
+	// net/http, a HEAD handler can still write as if serving a GET.
+	if w.stream != nil && w.stream.bodiless {
+		if statusForbidsBody(int(w.statusCode.Load())) {
+			return writeWithoutBody(p)
+		}
+		return len(p), nil
+	}
+	return w.pw.Write(p)
+}
+
+func writeWithoutBody(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return 0, http.ErrBodyNotAllowed
 }
 
 func (w *writer) writeBlocks(p []byte) {
@@ -1233,9 +1259,11 @@ func (w *writer) consumePreflush() []byte {
 
 // bodySkipped reports whether the server will write no body for ctx.
 func bodySkipped(ctx *fasthttp.RequestCtx) bool {
-	status := ctx.Response.StatusCode()
-	return ctx.IsHead() || ctx.Response.SkipBody ||
-		status < 200 || status == http.StatusNoContent || status == http.StatusNotModified
+	return ctx.IsHead() || ctx.Response.SkipBody || statusForbidsBody(ctx.Response.StatusCode())
+}
+
+func statusForbidsBody(status int) bool {
+	return status < 200 || status == http.StatusNoContent || status == http.StatusNotModified
 }
 
 // bufferBeforeChunkingSize is net/http's: a body it cannot hold is sent
