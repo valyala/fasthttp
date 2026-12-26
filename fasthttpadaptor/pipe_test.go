@@ -181,6 +181,37 @@ func TestPipeWriterServerIsDone(t *testing.T) {
 	}
 }
 
+// When the server gives up in the middle of the last write, the Flush after it
+// fails, whether that hands the write over or the goroutine has done so before.
+func TestHandlerFlushReportsFailedWrite(t *testing.T) {
+	t.Parallel()
+
+	for _, wait := range []time.Duration{0, time.Second} {
+		synctest.Test(t, func(t *testing.T) {
+			var ctx fasthttp.RequestCtx
+			done := make(chan struct{})
+			NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				defer close(done)
+				rc := http.NewResponseController(w)
+				if err := rc.Flush(); err != nil {
+					t.Errorf("Flush = %v while the server reads", err)
+				}
+				_, _ = io.WriteString(w, "A")
+				_, _ = io.WriteString(w, "1234567890")
+				time.Sleep(wait) // for the goroutine to go first
+				if err := rc.Flush(); !errors.Is(err, io.ErrClosedPipe) {
+					t.Errorf("Flush after %v = %v, want io.ErrClosedPipe", wait, err)
+				}
+			})(&ctx)
+			if _, err := io.ReadFull(ctx.Response.BodyStream(), make([]byte, len("A1"))); err != nil {
+				t.Fatal(err)
+			}
+			_ = ctx.Response.CloseBodyStream()
+			<-done
+		})
+	}
+}
+
 // The server reads as much at once as there is, up to bufferSize, but waits for
 // the next event with a small buffer, whatever the size of the last one, and
 // the stream keeps none of its own meanwhile.

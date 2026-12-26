@@ -32,7 +32,8 @@ type pipeWriter struct {
 	// that Flush followed more than one.
 	writes  int
 	several bool
-	closed  bool // by the handler, or by the server if a write has failed
+	// err is what writes return once the handler or the server closed the pipe.
+	err error
 	// unread is how much of what is being written to the pipe the server has
 	// not read yet.
 	unread atomic.Int64
@@ -49,8 +50,8 @@ func newPipe() (*io.PipeReader, *pipeWriter) {
 func (p *pipeWriter) Write(b []byte) (int, error) {
 	p.lock()
 	defer p.mu.Unlock()
-	if p.closed {
-		return 0, io.ErrClosedPipe
+	if p.err != nil {
+		return 0, p.err
 	}
 	p.writes++
 	if p.buf != nil && len(p.buf.data)+len(b) > bufferSize {
@@ -82,14 +83,16 @@ func (p *pipeWriter) deliver() {
 }
 
 // Flush returns once the server has read what was written before it, so that
-// a client that reads slowly holds up a handler that flushes.
-func (p *pipeWriter) Flush() {
+// a client that reads slowly holds up a handler that flushes. It fails if the
+// server will not read all of that, whoever has handed it over.
+func (p *pipeWriter) Flush() error {
 	p.lock()
 	defer p.mu.Unlock()
 	_ = p.handOver()
 	if p.writes > 0 {
 		p.several, p.writes = p.writes > 1, 0
 	}
+	return p.err
 }
 
 func (p *pipeWriter) Close() error {
@@ -102,7 +105,7 @@ func (p *pipeWriter) CloseWithError(err error) error {
 	p.lock()
 	defer p.mu.Unlock()
 	_ = p.handOver()
-	p.closed = true
+	p.err = io.ErrClosedPipe
 	return p.pipe.CloseWithError(err)
 }
 
@@ -134,7 +137,7 @@ func (p *pipeWriter) send(b []byte) (int, error) {
 	p.mu.Lock()
 	p.sending = false
 	if err != nil {
-		p.closed = true
+		p.err = err
 	}
 	p.sent.Broadcast()
 	return n, err
