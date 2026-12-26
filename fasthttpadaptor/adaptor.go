@@ -23,6 +23,9 @@ import (
 	"github.com/valyala/fasthttp/internal/trailer"
 )
 
+// bufferSize is the size of the buffers of bufferPool.
+const bufferSize = 32 << 10
+
 // NewFastHTTPHandlerFunc wraps net/http handler func to fasthttp
 // request handler, so it can be passed to fasthttp server.
 //
@@ -85,8 +88,9 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 // isn't read to its end. So after Flush the rest of the request body is a
 // copy. After a flushed response without a body, as to a HEAD request, the
 // server waits for ServeHTTP to return, like net/http. After Hijack the body
-// mustn't be read, as http.Hijacker says, and reading it fails with
-// http.ErrBodyReadAfterClose.
+// mustn't be read, as http.Hijacker says. Reading it fails with
+// http.ErrBodyReadAfterClose, except for the http.NoBody of a request without
+// a body or trailers, which returns io.EOF.
 //
 // After Flush, Value answers for the user values the RequestCtx had then:
 //
@@ -103,32 +107,33 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 //
 // What a handler leaves running when ServeHTTP returns, as http.TimeoutHandler
 // does after a timeout, can't read the request that the RequestCtx serves
-// next either. From then on reading the body fails with
-// http.ErrBodyReadAfterClose, as in net/http. Without a Flush or Hijack, Value
-// keeps answering for the user values set by then, as described above, but
-// returns nil for those that implement io.Closer and for RequestCtxKey.
+// next either. From then on the body is as after Hijack, as in net/http.
+// Without a Flush or Hijack, Value keeps answering for the user values set by
+// then, as described above, but returns nil for those that implement io.Closer
+// and for RequestCtxKey.
 //
 // So it is advisable using this function only for quick net/http -> fasthttp
 // switching. Then manually convert net/http handlers to fasthttp handlers
 // according to https://github.com/valyala/fasthttp#switching-from-nethttp-to-fasthttp .
 func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
+		w := acquireWriter(ctx)
 		var r http.Request
-		body, err := convertRequest(ctx, &r, true)
-		if err != nil {
+		if err := convertRequest(ctx, &r, true, &w.body); err != nil {
 			ctx.Logger().Printf("cannot parse requestURI %q: %v", r.RequestURI, err)
 			ctx.Error("Internal Server Error", fasthttp.StatusInternalServerError)
 			return
 		}
 
-		w := acquireWriter(ctx)
-		w.body.data = body
-		r.Body = &w.body
 		req := r.WithContext(&w.requestContext)
 		// Serve the net/http handler concurrently so we can react to Flush/Hijack.
 		go func() {
 			defer func() {
 				w.requestContext.cancel()
+				w.mu.Lock()
+				w.returned = true
+				w.keepStatus()
+				w.mu.Unlock()
 				// The server may reuse the RequestCtx once it is told that
 				// ServeHTTP returned, but the handler can have left something
 				// running that uses the request.
@@ -148,7 +153,9 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 					if w.pw != nil {
 						// The stream is the server's now: the exit is recorded
 						// while the request is still ours, then the pipe error
-						// cuts the connection.
+						// cuts the connection. The server may still be setting
+						// it up for a Flush on another goroutine.
+						w.streamReady.Wait()
 						w.stream.fail(ctx, rec)
 						_ = w.pw.CloseWithError(io.ErrUnexpectedEOF)
 					} else if rec == http.ErrAbortHandler {
@@ -184,11 +191,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		// Decide mode by first event.
 		mode := w.requestContext.nextMode()
 		if mode == modeDone || mode == modeFlushed {
-			// Keep the effective status for writes after Flush or after
-			// ServeHTTP returns, when the RequestCtx may have been released.
-			status := w.status()
-			w.statusCode.Store(int64(status))
-			ctx.SetStatusCode(status)
+			ctx.SetStatusCode(w.status())
 		}
 		switch mode {
 		case modeDone:
@@ -243,14 +246,22 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 				ctx.Response.SetBodyStream(w.stream, -1)
 				return
 			}
-			if w.tail != nil {
+			switch {
+			case w.tail != nil:
 				// SwapBody would read a previous stream. Discard it first,
 				// keeping the response buffer to join the blocks in.
 				ctx.Response.SetBody(nil)
 				dst := ctx.Response.SwapBody(nil)
 				ctx.Response.SwapBody(w.joinBody(dst))
-			} else if len(w.responseBody) > 0 {
+			case len(w.responseBody) == 0:
+				// The body the response has, if any, stays.
+			case w.bufPool != nil && cap(w.responseBody) <= bufferSize:
 				ctx.Response.SetBody(w.responseBody)
+			default:
+				// The buffer is the response's own, or the body has outgrown
+				// one of the pool and its buffer replaces the response's.
+				ctx.Response.SetBody(nil)
+				ctx.Response.SwapBody(w.responseBody)
 			}
 			releaseWriter(w)
 
@@ -292,24 +303,27 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 				w.mu.Unlock()
 			}
 
+			w.stream = &streamBody{w: w, announced: announced, trailers: carry, bodiless: bodySkipped(ctx)}
+
+			// The server has the response from here on, and can be done
+			// with it and with the RequestCtx before ServeHTTP returns: a
+			// response whose client is gone isn't read to its end. What the
+			// handler still reads of the request is made its own first. The
+			// stream starts after that: a copy of the body to the response,
+			// which detach waits for, must not wait for the server in turn.
+			w.body.detach()
+			w.requestContext.snapshot(ctx, w.stream)
+
 			// The pipe feeds fasthttp's chunked writer directly, so the
 			// server truncates the response and drops the connection when a
 			// handler exit closes the pipe with an error.
-			w.stream = &streamBody{pre: w.consumePreflush(), w: w, announced: announced, trailers: carry, bodiless: bodySkipped(ctx)}
+			w.stream.pre = w.consumePreflush()
 			ctx.Response.SetBodyStream(w.stream, -1)
 			// Pre-flush bytes carry the headers out. Without any, or with a
 			// body the server skips, flush them alone.
 			ctx.Response.ImmediateHeaderFlush = len(w.stream.pre) == 0 || w.stream.bodiless
 
-			// The server has the response from here on, and can be done
-			// with it and with the RequestCtx before ServeHTTP returns: a
-			// response whose client is gone isn't read to its end. What the
-			// handler still reads of the request is made its own first.
-			w.body.detach()
-			w.requestContext.snapshot(ctx, w.stream)
-
 			// Signal the writer that streaming is ready so Flush() can return.
-			w.streaming.Store(true)
 			w.streamReady.Done()
 
 		case modeHijacked:
@@ -453,7 +467,7 @@ type buffer struct {
 }
 
 var bufferPool = sync.Pool{
-	New: func() any { return &buffer{data: make([]byte, 0, 32<<10)} },
+	New: func() any { return &buffer{data: make([]byte, 0, bufferSize)} },
 }
 
 func acquireBuffer() *buffer {
@@ -943,8 +957,13 @@ type writer struct {
 	statusCode     atomic.Int64
 
 	mu sync.Mutex
+	// returned is set once ServeHTTP has: the response is the server's then.
+	returned bool
+	// lent is set while responseBody is in the buffer of the response.
+	lent bool
 	// The prefix stays contiguous for content sniffing and framing. It
-	// starts in bufPool but may have grown out of it before a body copy.
+	// starts in the buffer of the response, see startBody, or in bufPool, but
+	// may have grown out of it before a body copy.
 	responseBody []byte
 	bufPool      *buffer
 	tail         *buffer // last buffer after the prefix, nil until the first overflow
@@ -984,6 +1003,7 @@ func acquireWriter(ctx *fasthttp.RequestCtx) *writer {
 func releaseWriter(w *writer) {
 	_ = w.Close()
 	w.mu.Lock()
+	w.returnBuffer()
 	w.ctx = nil
 	w.releaseBuffers()
 	w.mu.Unlock()
@@ -1051,6 +1071,10 @@ func (w *writer) Write(p []byte) (int, error) {
 		w.mu.Unlock()
 		return len(p), nil
 	}
+	if w.returned {
+		w.mu.Unlock()
+		return w.discard(p)
+	}
 	if w.streaming.Load() {
 		w.mu.Unlock()
 		return w.writeStream(p)
@@ -1062,8 +1086,14 @@ func (w *writer) Write(p []byte) (int, error) {
 		if statusForbidsBody(w.status()) {
 			return writeWithoutBody(p)
 		}
-		w.bufPool = acquireBuffer()
-		w.responseBody = w.bufPool.data
+		w.startBody()
+	}
+	// If the buffer of the response is too small, the body goes on in one of
+	// the pool. It stays if blocks follow it, but there has to be enough in
+	// front of them for sniffing and framing.
+	if w.lent && w.tail == nil && len(p) > cap(w.responseBody)-len(w.responseBody) &&
+		(cap(w.responseBody) < bufferSize || !w.body.copying.Load()) {
+		w.leaveBuffer()
 	}
 	// A wrapper may buffer, shorten or stop the copy. Keep the bytes it
 	// actually writes in blocks instead of growing the prefix for every
@@ -1081,12 +1111,17 @@ func (w *writer) writeStream(p []byte) (int, error) {
 	// The server never reads the pipe when it skips the body. As in
 	// net/http, a HEAD handler can still write as if serving a GET.
 	if w.stream != nil && w.stream.bodiless {
-		if statusForbidsBody(int(w.statusCode.Load())) {
-			return writeWithoutBody(p)
-		}
-		return len(p), nil
+		return w.discard(p)
 	}
 	return w.pw.Write(p)
+}
+
+// discard is a Write that sends nothing.
+func (w *writer) discard(p []byte) (int, error) {
+	if statusForbidsBody(int(w.statusCode.Load())) {
+		return writeWithoutBody(p)
+	}
+	return len(p), nil
 }
 
 func writeWithoutBody(p []byte) (int, error) {
@@ -1096,7 +1131,48 @@ func writeWithoutBody(p []byte) (int, error) {
 	return 0, http.ErrBodyNotAllowed
 }
 
+// startBody sets responseBody to the buffer for what the handler writes before
+// the first Flush. That is the buffer of the response itself, which sends the
+// body without a copy then, unless it already has a body: that one stays until
+// the handler's replaces it.
+func (w *writer) startBody() {
+	resp := &w.ctx.Response
+	if !resp.IsBodyStream() && len(resp.Body()) == 0 {
+		w.lent = true
+		w.responseBody = resp.SwapBody(nil)[:0]
+		return
+	}
+	w.bufPool = acquireBuffer()
+	w.responseBody = w.bufPool.data
+}
+
+// leaveBuffer moves the body out of the buffer of the response, to one of the
+// pool, which it can outgrow.
+func (w *writer) leaveBuffer() {
+	body := w.responseBody
+	w.returnBuffer()
+	w.bufPool = acquireBuffer()
+	w.responseBody = w.bufPool.data
+	w.responseBody = append(w.responseBody, body...)
+}
+
+// returnBuffer gives the response its buffer back, for the next body on the
+// RequestCtx, unless the response has another one by now.
+func (w *writer) returnBuffer() {
+	if !w.lent {
+		return
+	}
+	w.lent = false
+	if resp := &w.ctx.Response; !resp.IsBodyStream() && len(resp.Body()) == 0 {
+		resp.SwapBody(w.responseBody[:0])
+	}
+}
+
 func (w *writer) writeBlocks(p []byte) {
+	if w.bufPool == nil {
+		// Only for the others to follow.
+		w.bufPool = acquireBuffer()
+	}
 	if w.tail == nil {
 		n := cap(w.responseBody) - len(w.responseBody)
 		w.responseBody = append(w.responseBody, p[:n]...)
@@ -1137,6 +1213,15 @@ func (w *writer) Flush() {
 		return
 	}
 	w.flushOnce.Do(func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.returned {
+			return
+		}
+		// As in net/http, this commits the header if nothing has yet. A Write
+		// that runs meanwhile does so no more while the server reads it.
+		w.commit()
+		w.keepStatus()
 		w.streamReady.Add(1)
 		w.pr, w.pw = io.Pipe()
 		select {
@@ -1164,8 +1249,12 @@ func (c *wrappedConn) Close() (err error) {
 
 func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	// After Flush the server may already be writing the response or
-	// recycling the RequestCtx. Leave the stream and the context alone.
-	if w.pw != nil {
+	// recycling the RequestCtx. Leave the stream and the context alone, as
+	// once ServeHTTP has returned.
+	w.mu.Lock()
+	taken := w.pw != nil || w.returned
+	w.mu.Unlock()
+	if taken {
 		return nil, nil, http.ErrNotSupported
 	}
 	if !w.hijacked.CompareAndSwap(false, true) {
@@ -1246,15 +1335,29 @@ func (w *writer) status() int {
 	return http.StatusOK
 }
 
-// consumePreflush returns pre-flush bytes and clears the buffer.
+// keepStatus keeps the effective status for writes after Flush or after
+// ServeHTTP returns, when the RequestCtx may have been released. It runs
+// before the server takes the response over, which sets the status there.
+func (w *writer) keepStatus() {
+	w.statusCode.CompareAndSwap(0, int64(w.status()))
+}
+
+// consumePreflush returns pre-flush bytes and clears the buffer. What the
+// handler writes after a Flush goes to the pipe from then on.
 func (w *writer) consumePreflush() []byte {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.tail != nil {
+	w.streaming.Store(w.pw != nil)
+	switch {
+	case w.tail != nil:
+		w.returnBuffer()
 		return w.joinBody(nil)
-	}
-	if len(w.responseBody) == 0 {
+	case len(w.responseBody) == 0:
+		w.returnBuffer()
+		w.responseBody = nil
 		return nil
+	case w.lent:
+		w.leaveBuffer()
 	}
 	out := w.responseBody
 	w.responseBody = nil
@@ -1296,19 +1399,35 @@ type framing struct {
 }
 
 func frameOf(h http.Header) framing {
-	te := h.Get(fasthttp.HeaderTransferEncoding)
-	f := framing{
-		fixed:   te == "identity",
-		chunked: te != "" && te != "identity",
-		prefix:  hasTrailerPrefix(h),
-		encoded: h.Get(fasthttp.HeaderContentEncoding) != "",
-		trailer: slices.Clone(h[fasthttp.HeaderTrailer]),
+	var (
+		f          framing
+		te, length string
+		hasLength  bool
+	)
+	// One pass over the map, which holds few names, instead of a lookup for
+	// each of these.
+	for k, vv := range h {
+		switch k {
+		case fasthttp.HeaderTransferEncoding:
+			te = firstValue(vv)
+		case fasthttp.HeaderContentEncoding:
+			f.encoded = firstValue(vv) != ""
+		case fasthttp.HeaderContentType:
+			f.noType = noContentType(vv)
+		case fasthttp.HeaderContentLength:
+			hasLength, length = true, firstValue(vv)
+		case fasthttp.HeaderTrailer:
+			f.trailer = slices.Clone(vv)
+		default:
+			if strings.HasPrefix(k, http.TrailerPrefix) {
+				f.prefix = true
+			}
+		}
 	}
-	if vv, ok := h[fasthttp.HeaderContentType]; ok {
-		f.noType = noContentType(vv)
-	}
-	if _, ok := h[fasthttp.HeaderContentLength]; ok && !f.fixed && !f.chunked {
-		if n, err := strconv.ParseInt(h.Get(fasthttp.HeaderContentLength), 10, 64); err == nil && n >= 0 {
+	f.fixed = te == "identity"
+	f.chunked = te != "" && te != "identity"
+	if hasLength && !f.fixed && !f.chunked {
+		if n, err := strconv.ParseInt(length, 10, 64); err == nil && n >= 0 {
 			f.fixed = true
 		} else {
 			f.chunked = true
@@ -1326,6 +1445,15 @@ func frameOf(h http.Header) framing {
 		}
 	}
 	return f
+}
+
+// firstValue returns the first value of a header map entry, as Header.Get
+// does.
+func firstValue(vv []string) string {
+	if len(vv) == 0 {
+		return ""
+	}
+	return vv[0]
 }
 
 // suppressContentType keeps the sniffed and fasthttp's default Content-Type
