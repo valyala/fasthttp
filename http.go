@@ -2553,9 +2553,11 @@ func (req *Request) Write(w *bufio.Writer) error {
 		req.Header.SetMultipartFormBoundary(req.multipartFormBoundary)
 	}
 
-	if len(body) == 0 {
+	if len(body) == 0 && req.postArgs.Len() > 0 {
 		body = req.postArgs.QueryString()
-		req.postArgsUsed += len(body)
+		if len(body) > 0 {
+			return req.writePostArgs(w, body)
+		}
 	}
 	hasBody := len(body) != 0 || !req.Header.ignoreBody()
 	chunked := hasBody && len(req.Header.trailer) > 0 && req.Header.IsHTTP11()
@@ -2594,6 +2596,54 @@ func (req *Request) Write(w *bufio.Writer) error {
 		return fmt.Errorf("non-zero body for non-post request: body=%q", body)
 	}
 	return err
+}
+
+// writePostArgs writes the header and body, the encoded PostArgs. They get the
+// form content type by default, as application/octet-stream would keep the server
+// from parsing them. The default is not kept on the request, which may get
+// another body later.
+func (req *Request) writePostArgs(w *bufio.Writer, body []byte) error {
+	req.postArgsUsed += len(body)
+
+	h := &req.Header
+	chunked := len(h.trailer) > 0 && h.IsHTTP11()
+	contentLength := len(body)
+	if chunked {
+		contentLength = -1
+	}
+	if h.disableSpecialHeader {
+		if err := h.setRawBodyFraming(contentLength, true); err != nil {
+			return err
+		}
+	} else {
+		h.SetContentLength(contentLength)
+	}
+
+	if err := req.writePostArgsHeader(w); err != nil {
+		return err
+	}
+
+	if chunked {
+		if err := writeBufferedBodyChunked(w, body); err != nil {
+			return err
+		}
+		return h.writeTrailer(w)
+	}
+	_, err := w.Write(body)
+	return err
+}
+
+// writePostArgsHeader writes the header with the form content type if none is set.
+// The defer also restores the content type when w panics, as reusing the request
+// would otherwise overwrite the shared strPostArgsContentType.
+func (req *Request) writePostArgsHeader(w *bufio.Writer) error {
+	h := &req.Header
+	if len(h.contentType) == 0 && !h.noDefaultContentType {
+		contentType := h.contentType
+		h.contentType = strPostArgsContentType
+		defer func() { h.contentType = contentType }()
+	}
+	return req.writeHeader(w)
 }
 
 // writeHeader adds URL credentials only while serializing this request.

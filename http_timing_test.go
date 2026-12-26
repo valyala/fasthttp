@@ -1,6 +1,7 @@
 package fasthttp
 
 import (
+	"bufio"
 	"bytes"
 	"io"
 	"net"
@@ -8,6 +9,38 @@ import (
 	"strings"
 	"testing"
 )
+
+func BenchmarkRequestWrite(b *testing.B) {
+	for _, bc := range []struct {
+		name  string
+		setup func(req *Request)
+	}{
+		{"get", func(*Request) {}},
+		{"rawBody", func(req *Request) {
+			req.Header.SetMethod(MethodPost)
+			req.SetBodyString("color=red")
+		}},
+		{"postArgs", func(req *Request) {
+			req.Header.SetMethod(MethodPost)
+			req.PostArgs().Set("color", "red")
+		}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			var req Request
+			req.SetRequestURI("http://example.com/")
+			bc.setup(&req)
+			w := bufio.NewWriter(io.Discard)
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := req.Write(w); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 func BenchmarkCopyZeroAllocOSFileToBytesBuffer(b *testing.B) {
 	r, err := os.Open("./README.md")
