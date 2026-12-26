@@ -273,6 +273,33 @@ func TestURIUpdate(t *testing.T) {
 	testURIUpdate(t, "http://example.com/a/b/c?p=1", "http:", "http://example.com/a/b/c?p=1")
 }
 
+func TestURIUpdateDisablePathNormalizing(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ update, want, next string }{
+		{"next%2Fpart", "https://example.com/a%2Fb/next%2Fpart", "/a%2Fb/last"},
+		{"/c//d", "https://example.com/c//d", "/c//last"},
+		{"//other.example/c%2Fd", "https://other.example/c%2Fd", "/last"},
+		{"http://other.example/c%2Fd", "http://other.example/c%2Fd", "/last"},
+	} {
+		var u URI
+		u.Update("https://example.com/a%2Fb/start")
+		u.DisablePathNormalizing = true
+		u.Update(tc.update)
+		if got := u.String(); got != tc.want {
+			t.Errorf("Update(%q) = %q, want %q", tc.update, got, tc.want)
+		}
+
+		// An escaped slash in the last segment must not become a directory.
+		if err := u.UpdateBytesErr([]byte("last")); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(u.RequestURI()); got != tc.next {
+			t.Errorf("RequestURI after %q then last = %q, want %q", tc.update, got, tc.next)
+		}
+	}
+}
+
 func TestURIUpdatePathWithoutLeadingSlash(t *testing.T) {
 	t.Parallel()
 

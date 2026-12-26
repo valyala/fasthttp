@@ -1003,7 +1003,7 @@ func (u *URI) updateBytes(newURI, buf []byte) ([]byte, error) {
 		if len(u.scheme) > 0 {
 			schemeOriginal = append([]byte(nil), u.scheme...)
 		}
-		if err := u.Parse(nil, newURI); err != nil {
+		if err := u.parseUpdate(newURI); err != nil {
 			return nil, err
 		}
 		if len(schemeOriginal) > 0 && len(u.scheme) == 0 {
@@ -1027,7 +1027,7 @@ func (u *URI) updateBytes(newURI, buf []byte) ([]byte, error) {
 		// uri without host
 		buf = u.appendSchemeHost(buf[:0])
 		buf = append(buf, newURI...)
-		if err := u.Parse(nil, buf); err != nil {
+		if err := u.parseUpdate(buf); err != nil {
 			return nil, err
 		}
 		return buf, nil
@@ -1072,11 +1072,20 @@ func (u *URI) updateBytes(newURI, buf []byte) ([]byte, error) {
 			buf = appendQuotedPath(buf, path[:n+1])
 		}
 		buf = append(buf, newURI...)
-		if err := u.Parse(nil, buf); err != nil {
+		if err := u.parseUpdate(buf); err != nil {
 			return nil, err
 		}
 		return buf, nil
 	}
+}
+
+// Parse resets the URI, but updating its path must preserve the caller's
+// choice of how to write it and resolve subsequent relative references.
+func (u *URI) parseUpdate(uri []byte) error {
+	disablePathNormalizing := u.DisablePathNormalizing
+	err := u.Parse(nil, uri)
+	u.DisablePathNormalizing = disablePathNormalizing
+	return err
 }
 
 // FullURI returns full uri in the form {Scheme}://{Host}{RequestURI}#{Hash}.
