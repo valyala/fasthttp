@@ -4155,6 +4155,7 @@ func BenchmarkHandlerCopyRequestBody(b *testing.B) {
 				n, err = copyBody(w, r.Body)
 			})
 			var ctx fasthttp.RequestCtx
+			ctx.Response.KeepBodyBuffer = true // as the server does
 			b.ReportAllocs()
 			b.SetBytes(int64(want))
 			for b.Loop() {

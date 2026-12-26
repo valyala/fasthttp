@@ -200,6 +200,7 @@ func BenchmarkNewFastHTTPHandlerServer(b *testing.B) {
 			"Accept: */*\r\nAccept-Encoding: gzip\r\nCookie: session=0123456789abcdef\r\n\r\n")
 		br := bufio.NewReader(c)
 		var resp fasthttp.Response
+		resp.KeepBodyBuffer = true // as the server does
 		for pb.Next() {
 			_, err := c.Write(req)
 			if err := errors.Join(err, resp.Read(br)); err != nil {
