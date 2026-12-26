@@ -1015,7 +1015,8 @@ func (b *requestBody) end() {
 }
 
 // Writer implements http.ResponseWriter + http.Flusher + http.Hijacker +
-// SetReadDeadline/SetWriteDeadline (for http.ResponseController) for the adaptor.
+// FlushError/SetReadDeadline/SetWriteDeadline (for http.ResponseController) for
+// the adaptor.
 type writer struct {
 	requestContext handlerContext
 	body           requestBody
@@ -1276,8 +1277,14 @@ func (w *writer) joinBody(dst []byte) []byte {
 }
 
 func (w *writer) Flush() {
+	_ = w.FlushError()
+}
+
+// FlushError is what http.ResponseController calls for its Flush. It fails once
+// the server has given up the stream, as it does when the client is gone.
+func (w *writer) FlushError() error {
 	if w.hijacked.Load() {
-		return
+		return nil
 	}
 	w.flushOnce.Do(func() {
 		w.mu.Lock()
@@ -1297,9 +1304,10 @@ func (w *writer) Flush() {
 		}
 	})
 	w.streamReady.Wait()
-	if w.pw != nil {
-		w.pw.Flush()
+	if w.pw == nil {
+		return nil
 	}
+	return w.pw.Flush()
 }
 
 type wrappedConn struct {
