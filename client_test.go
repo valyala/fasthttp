@@ -8968,6 +8968,44 @@ func TestTCPDialerDNSCacheDualStack(t *testing.T) {
 	}
 }
 
+func TestTCPDialerDNSLookupTimeout(t *testing.T) {
+	t.Parallel()
+
+	dialer := &TCPDialer{Resolver: blockingResolver{}}
+	for name, dial := range map[string]DialFuncWithTimeout{
+		"DialTimeout":          dialer.DialTimeout,
+		"DialDualStackTimeout": dialer.DialDualStackTimeout,
+	} {
+		conn, err := dial("example.com:80", 20*time.Millisecond)
+		if conn != nil {
+			conn.Close()
+			t.Fatalf("%s: unexpected connection", name)
+		}
+		if !errors.Is(err, ErrDialTimeout) {
+			t.Fatalf("%s: unexpected error %v. Expecting %v", name, err, ErrDialTimeout)
+		}
+		dialErr, ok := errors.AsType[*ErrDialWithUpstream](err)
+		if !ok || dialErr.Upstream != "example.com:80" {
+			t.Fatalf("%s: the error doesn't name the upstream: %v", name, err)
+		}
+		if dnsErr, ok := errors.AsType[*net.DNSError](err); !ok || !dnsErr.IsTimeout {
+			t.Fatalf("%s: the lookup error is lost: %v", name, err)
+		}
+	}
+}
+
+func TestTCPDialerDNSLookupError(t *testing.T) {
+	t.Parallel()
+
+	// A lookup that fails before the deadline keeps its own error.
+	lookupErr := &net.DNSError{Err: "no such host", Name: "example.com", IsNotFound: true}
+	dialer := &TCPDialer{Resolver: failingResolver{err: lookupErr}}
+	_, err := dialer.DialTimeout("example.com:80", time.Minute)
+	if err != error(lookupErr) {
+		t.Fatalf("unexpected error %v. Expecting %v", err, lookupErr)
+	}
+}
+
 func TestTCPDialerKeepAlive(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -9055,6 +9093,22 @@ type staticResolver struct {
 
 func (r *staticResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
 	return r.addrs, nil
+}
+
+// blockingResolver never answers, like a DNS server that can't be reached.
+type blockingResolver struct{}
+
+func (blockingResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+	<-ctx.Done()
+	return nil, &net.DNSError{Err: "i/o timeout", Name: host, IsTimeout: true}
+}
+
+type failingResolver struct {
+	err error
+}
+
+func (r failingResolver) LookupIPAddr(context.Context, string) ([]net.IPAddr, error) {
+	return nil, r.err
 }
 
 // Simple test resolver that implements the Resolver interface.
