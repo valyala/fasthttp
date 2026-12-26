@@ -2259,6 +2259,15 @@ func TestFSFSRootDirectoryCompressed(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Files named like the compressed copy of the empty path.
+	index := bytes.Repeat([]byte("index "), 100)
+	suffixFS := fstest.MapFS{
+		"index.html":    {Data: index},
+		".fasthttp.gz":  {Data: []byte("not the index")},
+		".fasthttp.br":  {Data: []byte("not the index")},
+		".fasthttp.zst": {Data: []byte("not the index")},
+	}
+
 	tests := []struct {
 		fsys       fs.FS
 		name       string
@@ -2269,6 +2278,7 @@ func TestFSFSRootDirectoryCompressed(t *testing.T) {
 		{name: "dir fs index", fsys: dirTestFilesystem, indexNames: []string{"README.md"}, want: readme},
 		{name: "embed fs index", fsys: fsTestFilesystem, indexNames: []string{"README.md"}, want: readme},
 		{name: "embed fs listing", fsys: fsTestFilesystem, want: []byte(`href="/README.md"`)},
+		{name: "suffix fs index", fsys: suffixFS, indexNames: []string{"index.html"}, want: index},
 	}
 	for _, tt := range tests {
 		for _, encoding := range []string{"", "gzip", "br", "zstd"} {

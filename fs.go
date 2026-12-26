@@ -2281,10 +2281,6 @@ const (
 func (h *fsHandler) compressAndOpenFSFile(filePath, fileEncoding string) (*fsFile, error) {
 	f, err := h.filesystem.Open(filePath)
 	if err != nil {
-		// An fs.FS refuses the empty path of its root directory, see openFSFile.
-		if filePath == "" && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrInvalid)) {
-			return nil, errDirIndexRequired
-		}
 		return nil, err
 	}
 
@@ -2524,6 +2520,8 @@ func (h *fsHandler) newCompressedFSFile(f fs.File, fileInfo fs.FileInfo, filePat
 }
 
 func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding string) (*fsFile, error) {
+	// The empty path is the root directory, which has no compressed copy.
+	mustCompress = mustCompress && filePath != ""
 	filePathOriginal := filePath
 	if mustCompress {
 		filePath += h.compressedFileSuffixes[fileEncoding]
