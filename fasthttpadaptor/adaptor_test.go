@@ -1349,6 +1349,109 @@ func TestNewFastHTTPHandlerPresetStatusCodeOverriddenByHandler(t *testing.T) {
 	}
 }
 
+func TestNewFastHTTPHandlerWriteAfterReturn(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		body    string
+		abort   bool
+		preset  int
+		wantN   int
+		wantErr error
+	}{
+		{"no write", "", false, 0, 4, nil},
+		{"earlier write", "hello", false, 0, 4, nil},
+		{"abort", "", true, 0, 4, nil},
+		{"preset", "", false, http.StatusNoContent, 0, http.ErrBodyNotAllowed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var ctx fasthttp.RequestCtx
+			ctx.Request.SetRequestURI("/")
+			if tc.preset != 0 {
+				ctx.SetStatusCode(tc.preset)
+			}
+			var saved http.ResponseWriter
+			NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				saved = w
+				if tc.body != "" {
+					if _, err := io.WriteString(w, tc.body); err != nil {
+						t.Error(err)
+					}
+				}
+				if tc.abort {
+					panic(http.ErrAbortHandler)
+				}
+			})(&ctx)
+
+			if n, err := saved.Write([]byte("late")); n != tc.wantN || err != tc.wantErr {
+				t.Fatalf("late Write = (%d, %v), want (%d, %v)", n, err, tc.wantN, tc.wantErr)
+			}
+			if got := string(ctx.Response.Body()); got != tc.body {
+				t.Fatalf("body after late Write = %q, want %q", got, tc.body)
+			}
+		})
+	}
+}
+
+func TestNewFastHTTPHandlerBodilessWrites(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		method  string
+		preset  int
+		status  int
+		wantN   int
+		wantErr error
+	}{
+		{"switch", http.MethodGet, 0, http.StatusSwitchingProtocols, 0, http.ErrBodyNotAllowed},
+		{"no content", http.MethodGet, 0, http.StatusNoContent, 0, http.ErrBodyNotAllowed},
+		{"not modified", http.MethodGet, 0, http.StatusNotModified, 0, http.ErrBodyNotAllowed},
+		{"preset", http.MethodGet, http.StatusNoContent, 0, 0, http.ErrBodyNotAllowed},
+		{"head", http.MethodHead, 0, http.StatusOK, 4, nil},
+		{"head no content", http.MethodHead, 0, http.StatusNoContent, 0, http.ErrBodyNotAllowed},
+	} {
+		for _, flush := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/flush=%t", tc.name, flush), func(t *testing.T) {
+				t.Parallel()
+
+				var ctx fasthttp.RequestCtx
+				ctx.Request.SetRequestURI("/")
+				ctx.Request.Header.SetMethod(tc.method)
+				if tc.preset != 0 {
+					ctx.SetStatusCode(tc.preset)
+				}
+				NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if tc.status != 0 {
+						w.WriteHeader(tc.status)
+					}
+					if flush {
+						if err := http.NewResponseController(w).Flush(); err != nil {
+							t.Error(err)
+							return
+						}
+					}
+					if n, err := w.Write(nil); n != 0 || err != nil {
+						t.Errorf("empty Write = (%d, %v), want (0, nil)", n, err)
+					}
+					if n, err := w.Write([]byte("body")); n != tc.wantN || err != tc.wantErr {
+						t.Errorf("Write = (%d, %v), want (%d, %v)", n, err, tc.wantN, tc.wantErr)
+					}
+				})(&ctx)
+				if err := ctx.Response.CloseBodyStream(); err != nil {
+					t.Fatal(err)
+				}
+				if got := ctx.Response.Body(); tc.wantErr != nil && len(got) != 0 {
+					t.Errorf("unexpected body %q", got)
+				}
+			})
+		}
+	}
+}
+
 func TestNewFastHTTPHandlerInterimStatusIsNotFinal(t *testing.T) {
 	t.Parallel()
 
