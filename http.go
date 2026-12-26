@@ -1143,6 +1143,14 @@ func (req *Request) SwapBody(body []byte) []byte {
 	}
 
 	bb := req.bodyBuffer()
+	if req.onlyMultipartForm() {
+		// A pre-parsed form has no body bytes of its own.
+		if err := WriteMultipartForm(bb, req.multipartForm, req.multipartFormBoundary); err != nil {
+			bb.SetString(err.Error())
+		}
+	}
+	// The form belongs to the old body.
+	req.RemoveMultipartFormFiles()
 	oldBody := bb.B
 	bb.B = body
 	req.bodyExposed = false
