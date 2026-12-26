@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -378,6 +379,76 @@ func TestSaveMultipartFile(t *testing.T) {
 		t.Fatal(err)
 	} else if string(c) != fileb {
 		t.Fatalf("fileb changed expected %q got %q", fileb, c)
+	}
+}
+
+func TestSaveMultipartFileMode(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		size int
+		// existing is the mode of the file to replace, if any.
+		existing os.FileMode
+	}{
+		{name: "in memory", size: 10},
+		{name: "in memory over an existing file", size: 10, existing: 0o640},
+		{name: "temporary file", size: 1000},
+		{name: "temporary file over an existing file", size: 1000, existing: 0o640},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var b bytes.Buffer
+			w := multipart.NewWriter(&b)
+			fw, err := w.CreateFormFile("file", "file.txt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			content := bytes.Repeat([]byte("x"), tc.size)
+			fw.Write(content) //nolint:errcheck
+			w.Close()
+			f, err := multipart.NewReader(&b, w.Boundary()).ReadForm(64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.RemoveAll() //nolint:errcheck
+
+			dir := t.TempDir()
+			path := filepath.Join(dir, "saved")
+			reference := filepath.Join(dir, "reference")
+			if tc.existing != 0 {
+				if err := os.WriteFile(path, nil, tc.existing); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(reference, nil, tc.existing); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rf, err := os.Create(reference)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rf.Close()
+
+			if err := SaveMultipartFile(f.File["file"][0], path); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, content) {
+				t.Fatalf("unexpected content %q, error %v", got, err)
+			}
+			want, err := os.Stat(reference)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Mode() != want.Mode() {
+				t.Fatalf("unexpected mode %v. Expecting %v as os.Create gives", got.Mode(), want.Mode())
+			}
+		})
 	}
 }
 
