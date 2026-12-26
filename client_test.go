@@ -4944,6 +4944,49 @@ func TestHostClientMultipleAddrs(t *testing.T) {
 	}
 }
 
+// TestHostClientFirstDialTriesAllAddrs checks that a HostClient that has not
+// dialed before moves on to its next address when one is down.
+func TestHostClientFirstDialTriesAllAddrs(t *testing.T) {
+	t.Parallel()
+
+	errDown := errors.New("connection refused")
+	for _, tt := range []struct {
+		wantErr error
+		addr    string
+		dialed  []string
+	}{
+		{addr: "down1,down2,up", dialed: []string{"down1", "down2", "up"}},
+		{addr: "up,down1", dialed: []string{"up"}},
+		{addr: "down1,down2", dialed: []string{"down1", "down2"}, wantErr: errDown},
+	} {
+		t.Run(tt.addr, func(t *testing.T) {
+			t.Parallel()
+
+			ln := fasthttputil.NewInmemoryListener()
+			defer ln.Close()
+			go Serve(ln, func(ctx *RequestCtx) {}) //nolint:errcheck
+
+			var dialed []string
+			c := &HostClient{
+				Addr: tt.addr,
+				Dial: func(addr string) (net.Conn, error) {
+					dialed = append(dialed, addr)
+					if addr != "up" {
+						return nil, errDown
+					}
+					return ln.Dial()
+				},
+			}
+			if _, _, err := c.Get(nil, "http://foobar/"); !errors.Is(err, tt.wantErr) {
+				t.Errorf("unexpected error %v, want %v", err, tt.wantErr)
+			}
+			if !slices.Equal(dialed, tt.dialed) {
+				t.Errorf("dialed %q, want %q", dialed, tt.dialed)
+			}
+		})
+	}
+}
+
 func TestClientFollowRedirects(t *testing.T) {
 	t.Parallel()
 
