@@ -195,6 +195,7 @@ func TestAllocationFSTrimmedSlash(t *testing.T) {
 // section to the header section allocates nothing, however long its value
 // is and whether or not another Date goes for it.
 func TestAllocationResponseHeaderDateReturnsFromTrailer(t *testing.T) {
+	list := append(bytes.Repeat([]byte(" "), 65-len("X-Checksum")), "X-Checksum"...)
 	for _, n := range []int{29, 49, 1024} {
 		value := string(bytes.Repeat([]byte("a"), n))
 		for _, dates := range []int{1, 2} {
@@ -211,6 +212,8 @@ func TestAllocationResponseHeaderDateReturnsFromTrailer(t *testing.T) {
 			for name, f := range map[string]func(){
 				"Del":        func() { set(); h.Del(HeaderTrailer) },
 				"SetTrailer": func() { set(); h.SetTrailer("X-Checksum") }, //nolint:errcheck
+				// Longer than what is copied on the stack.
+				"SetTrailerBytes of a 65 byte list": func() { set(); h.SetTrailerBytes(list) }, //nolint:errcheck
 			} {
 				f()
 				if got := h.PeekAll(HeaderDate); len(got) != 1 || string(got[0]) != value {

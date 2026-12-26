@@ -817,21 +817,8 @@ func (h *ResponseHeader) SetTrailerBytes(trailer []byte) error {
 	h.upfrontServer()
 	var key [len(HeaderDate)]byte
 	date, returns := h.returningDate(trailer, false, key[:0])
-	var list [setterStackCopySize]byte
-	if returns {
-		// The rewrite moves values while it reads the list, into the room
-		// of ones that have left their section. A list that is one of
-		// the header's values could change under it, and the Date that
-		// is back afterwards with it. So it is read from a copy, on the
-		// stack if it fits. Neither buffer of the header can hold it:
-		// the rewrite has its names in bufK, and Header returns bufV,
-		// where a list is safe as it is.
-		if len(trailer) <= len(list) {
-			trailer = list[:copy(list[:], trailer)]
-		} else if len(h.bufV) == 0 || &trailer[0] != &h.bufV[0] {
-			trailer = bytes.Clone(trailer)
-		}
-	}
+	// The rewrite has read the list to its end before the Date is set, also a
+	// list that is one of the header's values, see setTrailerBytes.
 	err := h.setTrailerBytes(trailer, h.dedicatedServer())
 	if returns {
 		h.setReturnedDate(date)
