@@ -3909,10 +3909,11 @@ func (cc *clientConn) handshake(deadline time.Time) error {
 
 // hasSurplus reports whether br holds data after the end of a response. The
 // server then disagrees about where the response ends, so the rest must not be
-// taken for the next one. Only CRLFs can be ignored.
+// taken for the next one. Only complete CRLFs can be ignored.
 // See https://www.rfc-editor.org/rfc/rfc9112#section-9.2
 func hasSurplus(br *bufio.Reader) bool {
-	return br.Buffered() > 0 && !isOnlyCRLF(mustPeekBuffered(br))
+	n := br.Buffered()
+	return n > 0 && n != len(strCRLF)*bytes.Count(mustPeekBuffered(br), strCRLF)
 }
 
 func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (retry bool, err error) {

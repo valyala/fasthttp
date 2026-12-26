@@ -1854,6 +1854,8 @@ func TestHostClientClosesConnAfterAmbiguousResponse(t *testing.T) {
 	}{
 		{"clean", MethodGet, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst", 1},
 		{"CRLF after Content-Length", MethodGet, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst\r\n", 1},
+		{"CR after Content-Length", MethodGet, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst\r", 0},
+		{"LF CR after Content-Length", MethodGet, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst\n\r", 0},
 		{"bytes after Content-Length", MethodGet, inject("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst"), 0},
 		{"bytes after last chunk", MethodGet, inject("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n0\r\n\r\n"), 0},
 		{"bytes after HEAD", MethodHead, inject("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"), 0},
