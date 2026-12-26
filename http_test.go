@@ -1361,6 +1361,214 @@ func TestRequestMultipartFormWithLimitGzip(t *testing.T) {
 	})
 }
 
+func TestBodyUncompressedNonCanonicalHeaderName(t *testing.T) {
+	t.Parallel()
+
+	body := []byte("hello compressed world")
+	testCases := []struct {
+		headerName string
+		encoding   string
+		encoded    []byte
+	}{
+		{headerName: "content-encoding", encoding: "gzip", encoded: AppendGzipBytes(nil, body)},
+		{headerName: "CONTENT-ENCODING", encoding: "x-gzip", encoded: AppendGzipBytes(nil, body)},
+		{headerName: "Content-encoding", encoding: "deflate", encoded: AppendDeflateBytes(nil, body)},
+		{headerName: "content-encoding", encoding: "br", encoded: AppendBrotliBytes(nil, body)},
+		{headerName: "CONTENT-ENCODING", encoding: "zstd", encoded: AppendZstdBytes(nil, body)},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.headerName+"/"+tc.encoding, func(t *testing.T) {
+			var req Request
+			req.Header.DisableNormalizing()
+			req.Header.Set(tc.headerName, tc.encoding)
+			req.SetBodyRaw(tc.encoded)
+
+			b, err := req.BodyUncompressed()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !bytes.Equal(b, body) {
+				t.Fatalf("BodyUncompressed() = %q, want %q", b, body)
+			}
+
+			if _, err = req.BodyUncompressedWithLimit(len(body) - 1); !errors.Is(err, ErrBodyTooLarge) {
+				t.Fatalf("BodyUncompressedWithLimit error = %v, want %v", err, ErrBodyTooLarge)
+			}
+		})
+	}
+
+	t.Run("unsupported_encoding", func(t *testing.T) {
+		var req Request
+		req.Header.DisableNormalizing()
+		req.Header.Set("content-encoding", "unknown")
+		req.SetBodyRaw(body)
+
+		if _, err := req.BodyUncompressed(); !errors.Is(err, ErrContentEncodingUnsupported) {
+			t.Fatalf("BodyUncompressed() error = %v, want %v", err, ErrContentEncodingUnsupported)
+		}
+	})
+}
+
+func TestRequestMultipartFormNonCanonicalContentEncoding(t *testing.T) {
+	t.Parallel()
+
+	var formBodyBuffer bytes.Buffer
+	mw := multipart.NewWriter(&formBodyBuffer)
+	if err := mw.WriteField("foo", "bar"); err != nil {
+		t.Fatal(err)
+	}
+	boundary := mw.Boundary()
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	formBody := formBodyBuffer.Bytes()
+	gzippedBody := AppendGzipBytes(nil, formBody)
+
+	buildWire := func(contentType, headerName, encoding string, body []byte) []byte {
+		var buf bytes.Buffer
+		fmt.Fprintf(&buf, "POST /upload HTTP/1.1\r\nHost: example.com\r\ncontent-type: %s\r\n%s: %s\r\nContent-Length: %d\r\n\r\n",
+			contentType, headerName, encoding, len(body))
+		buf.Write(body)
+		return buf.Bytes()
+	}
+
+	t.Run("read_buffered_skips_preparse_and_decodes", func(t *testing.T) {
+		t.Parallel()
+
+		wire := buildWire("multipart/form-data; boundary="+boundary, "content-encoding", "gzip", gzippedBody)
+		var req Request
+		req.Header.DisableNormalizing()
+		if err := req.Read(bufio.NewReader(bytes.NewReader(wire))); err != nil {
+			t.Fatalf("Read failed: %v", err)
+		}
+		f, err := req.MultipartFormWithLimit(len(formBody))
+		if err != nil {
+			t.Fatalf("MultipartFormWithLimit failed: %v", err)
+		}
+		defer req.RemoveMultipartFormFiles()
+		if vv := f.Value["foo"]; len(vv) != 1 || vv[0] != "bar" {
+			t.Fatalf("unexpected form values: %v", vv)
+		}
+	})
+
+	t.Run("unsupported_encoding_rejected", func(t *testing.T) {
+		t.Parallel()
+
+		wire := buildWire("multipart/form-data; boundary="+boundary, "CONTENT-ENCODING", "br", AppendBrotliBytes(nil, formBody))
+		var req Request
+		req.Header.DisableNormalizing()
+		if err := req.Read(bufio.NewReader(bytes.NewReader(wire))); err != nil {
+			t.Fatalf("Read failed: %v", err)
+		}
+		if _, err := req.MultipartForm(); err == nil || !strings.Contains(err.Error(), "unsupported content-encoding") {
+			t.Fatalf("MultipartForm error = %v, want unsupported content-encoding", err)
+		}
+	})
+
+	t.Run("streamed_non_writable_boundary_stays_streamed_and_strips_header", func(t *testing.T) {
+		t.Parallel()
+
+		rawForm := "--a;b\r\nContent-Disposition: form-data; name=\"foo\"\r\n\r\nbar\r\n--a;b--\r\n"
+		gzippedRaw := AppendGzipBytes(nil, []byte(rawForm))
+		wire := buildWire(`multipart/form-data; boundary="a;b"`, "content-encoding", "gzip", gzippedRaw)
+
+		var req Request
+		req.Header.DisableNormalizing()
+		br := bufio.NewReader(bytes.NewReader(wire))
+		if err := req.Header.Read(br); err != nil {
+			t.Fatalf("Header.Read failed: %v", err)
+		}
+		if err := req.ContinueReadBodyStream(br, 1024*1024); err != nil {
+			t.Fatalf("ContinueReadBodyStream failed: %v", err)
+		}
+		if !req.IsBodyStream() {
+			t.Fatal("expected gzipped multipart request to remain a body stream")
+		}
+		f, err := req.MultipartForm()
+		if err != nil {
+			t.Fatalf("MultipartForm failed: %v", err)
+		}
+		defer req.RemoveMultipartFormFiles()
+		if vv := f.Value["foo"]; len(vv) != 1 || vv[0] != "bar" {
+			t.Fatalf("unexpected form values: %v", vv)
+		}
+		if ce := req.Header.ContentEncoding(); len(ce) != 0 {
+			t.Fatalf("ContentEncoding() after streamed MultipartForm = %q, want empty", ce)
+		}
+		if ce := req.Header.Peek("content-encoding"); len(ce) != 0 {
+			t.Fatalf("Peek(content-encoding) after streamed MultipartForm = %q, want empty", ce)
+		}
+	})
+
+	for _, tc := range []struct {
+		name       string
+		streamBody bool
+	}{
+		{name: "server_buffered", streamBody: false},
+		{name: "server_streamed", streamBody: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := &Server{
+				DisableHeaderNamesNormalizing: true,
+				StreamRequestBody:             tc.streamBody,
+				Handler: func(ctx *RequestCtx) {
+					f, err := ctx.MultipartForm()
+					if err != nil {
+						ctx.Error(err.Error(), StatusBadRequest)
+						return
+					}
+					if tc.streamBody {
+						if ce := ctx.Request.Header.Peek("content-encoding"); len(ce) != 0 {
+							ctx.Error("stale content-encoding: "+string(ce), StatusInternalServerError)
+							return
+						}
+						var forwarded bytes.Buffer
+						if _, err := ctx.Request.WriteTo(&forwarded); err != nil {
+							ctx.Error(err.Error(), StatusInternalServerError)
+							return
+						}
+						parsed, err := http.ReadRequest(bufio.NewReader(&forwarded))
+						if err != nil {
+							ctx.Error(err.Error(), StatusInternalServerError)
+							return
+						}
+						defer parsed.Body.Close()
+						if ce := parsed.Header.Get("Content-Encoding"); ce != "" {
+							ctx.Error("forwarded Content-Encoding: "+ce, StatusInternalServerError)
+							return
+						}
+						if got := parsed.FormValue("foo"); got != "bar" {
+							ctx.Error("forwarded foo: "+got, StatusInternalServerError)
+							return
+						}
+					}
+					if vv := f.Value["foo"]; len(vv) != 1 || vv[0] != "bar" {
+						ctx.Error("unexpected value", StatusInternalServerError)
+						return
+					}
+					ctx.SetBodyString("ok")
+				},
+			}
+
+			rw := &readWriter{}
+			rw.r.Write(buildWire("multipart/form-data; boundary="+boundary, "content-encoding", "gzip", gzippedBody))
+			if err := s.ServeConn(rw); err != nil {
+				t.Fatalf("ServeConn failed: %v", err)
+			}
+			var resp Response
+			if err := resp.Read(bufio.NewReader(&rw.w)); err != nil {
+				t.Fatalf("Response.Read failed: %v", err)
+			}
+			if resp.StatusCode() != StatusOK || string(resp.Body()) != "ok" {
+				t.Fatalf("got status %d body %q, want 200 %q", resp.StatusCode(), resp.Body(), "ok")
+			}
+		})
+	}
+}
+
 func TestResponseSwapBodySerial(t *testing.T) {
 	t.Parallel()
 

@@ -7578,3 +7578,76 @@ func TestReadTrailerMalformedInFragments(t *testing.T) {
 		}
 	}
 }
+
+func TestRequestHeaderContentEncodingDisableNormalizing(t *testing.T) {
+	t.Parallel()
+
+	t.Run("wire_non_canonical", func(t *testing.T) {
+		t.Parallel()
+
+		for _, headerName := range []string{"content-encoding", "CONTENT-ENCODING", "Content-encoding"} {
+			t.Run(headerName, func(t *testing.T) {
+				var h RequestHeader
+				h.DisableNormalizing()
+				wire := "POST / HTTP/1.1\r\nHost: example.com\r\n" + headerName + ": gzip\r\n\r\n"
+				if err := h.Read(bufio.NewReader(strings.NewReader(wire))); err != nil {
+					t.Fatal(err)
+				}
+				if got := string(h.ContentEncoding()); got != "gzip" {
+					t.Fatalf("ContentEncoding() = %q, want %q", got, "gzip")
+				}
+				if got := string(h.Peek(headerName)); got != "gzip" {
+					t.Fatalf("Peek(%q) = %q, want %q", headerName, got, "gzip")
+				}
+				if got := h.Peek(HeaderContentEncoding); got != nil {
+					t.Fatalf("Peek(%q) = %q, want nil when normalizing is disabled", HeaderContentEncoding, got)
+				}
+			})
+		}
+	})
+
+	t.Run("set_replaces_non_canonical", func(t *testing.T) {
+		t.Parallel()
+
+		var h RequestHeader
+		h.DisableNormalizing()
+		wire := "POST / HTTP/1.1\r\nHost: example.com\r\ncontent-encoding: gzip\r\nCONTENT-ENCODING: deflate\r\n\r\n"
+		if err := h.Read(bufio.NewReader(strings.NewReader(wire))); err != nil {
+			t.Fatal(err)
+		}
+
+		h.SetContentEncoding("br")
+		if got := string(h.ContentEncoding()); got != "br" {
+			t.Fatalf("ContentEncoding() = %q, want %q", got, "br")
+		}
+		if got := h.Peek("content-encoding"); got != nil {
+			t.Fatalf("Peek(content-encoding) = %q, want nil", got)
+		}
+		if got := h.Peek("CONTENT-ENCODING"); got != nil {
+			t.Fatalf("Peek(CONTENT-ENCODING) = %q, want nil", got)
+		}
+		if n := strings.Count(strings.ToLower(h.String()), "content-encoding:"); n != 1 {
+			t.Fatalf("serialized header has %d Content-Encoding lines, want 1:\n%s", n, h.String())
+		}
+
+		h.SetContentEncodingBytes(h.ContentEncoding())
+		if got := string(h.ContentEncoding()); got != "br" {
+			t.Fatalf("ContentEncoding() after self-alias SetContentEncodingBytes = %q, want %q", got, "br")
+		}
+
+		// SetContentEncodingBytes must also replace a non-canonical spelling in place.
+		h.Reset()
+		h.DisableNormalizing()
+		h.Set("content-encoding", "gzip")
+		h.SetContentEncodingBytes([]byte("zstd"))
+		if got := string(h.ContentEncoding()); got != "zstd" {
+			t.Fatalf("ContentEncoding() = %q, want %q", got, "zstd")
+		}
+		if got := h.Peek("content-encoding"); got != nil {
+			t.Fatalf("Peek(content-encoding) = %q, want nil", got)
+		}
+		if n := strings.Count(strings.ToLower(h.String()), "content-encoding:"); n != 1 {
+			t.Fatalf("serialized header has %d Content-Encoding lines, want 1:\n%s", n, h.String())
+		}
+	})
+}

@@ -545,18 +545,23 @@ func (h *RequestHeader) ContentType() []byte {
 
 // ContentEncoding returns Content-Encoding header value.
 func (h *RequestHeader) ContentEncoding() []byte {
-	return peekArgBytes(h.h, strContentEncoding)
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strContentEncoding) {
+			return h.h[i].value
+		}
+	}
+	return nil
 }
 
 // SetContentEncoding sets Content-Encoding header value.
 func (h *RequestHeader) SetContentEncoding(contentEncoding string) {
-	h.SetBytesK(strContentEncoding, contentEncoding)
+	h.SetContentEncodingBytes(s2b(contentEncoding))
 }
 
 // SetContentEncodingBytes sets Content-Encoding header value.
 func (h *RequestHeader) SetContentEncodingBytes(contentEncoding []byte) {
 	h.bufV = initHeaderValueBytes(h.bufV, contentEncoding)
-	h.setNonSpecial(strContentEncoding, h.bufV)
+	h.h = setArgBytesCaseInsensitive(h.h, strContentEncoding, h.bufV)
 }
 
 // SetMultipartFormBoundary sets the following Content-Type:

@@ -479,6 +479,21 @@ func setArgBytes(h []argsKV, key, value []byte, noValue bool) []argsKV {
 	return setArg(h, b2s(key), b2s(value), noValue)
 }
 
+func setArgBytesCaseInsensitive(h []argsKV, key, value []byte) []argsKV {
+	for i := range h {
+		kv := &h[i]
+		if caseInsensitiveCompare(kv.key, key) {
+			kv.key = append(kv.key[:0], key...)
+			kv.value = append(kv.value[:0], value...)
+			kv.noValue = argsHasValue
+			kv.receivedTrailer = false
+			tail := delAllArgsCaseInsensitive(h[i+1:], key)
+			return h[:i+1+len(tail)]
+		}
+	}
+	return appendArgBytes(h, key, value, argsHasValue)
+}
+
 func setArg(h []argsKV, key, value string, noValue bool) []argsKV {
 	n := len(h)
 	for i := range n {
