@@ -28,6 +28,8 @@ type pipeWriter struct {
 	buf *buffer
 	// delivering is whether a goroutine is about to hand buf over.
 	delivering bool
+	// run is deliver, for the start of such a goroutine not to allocate.
+	run func()
 	// writes counts the writes since the last Flush, and several is whether
 	// that Flush followed more than one.
 	writes  int
@@ -68,7 +70,10 @@ func (p *pipeWriter) Write(b []byte) (int, error) {
 		p.buf = acquireBuffer()
 		if !p.delivering {
 			p.delivering = true
-			go p.deliver()
+			if p.run == nil {
+				p.run = p.deliver
+			}
+			go p.run()
 		}
 	}
 	p.buf.data = append(p.buf.data, b...)

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
@@ -245,12 +246,14 @@ func BenchmarkNewFastHTTPHandlerServerFlush(b *testing.B) {
 		events int // each with a Flush after it
 		writes int // of an event
 		size   int // of a write
+		pause  time.Duration
 	}{
-		{"SmallWrites", 1, 256, 40},
-		{"Blocks4K", 1, 256, 4 * 1024},
-		{"Blocks32K", 1, 32, 32 * 1024},
-		{"Events", 64, 1, 100},
-		{"EventsInPieces", 64, 3, 33},
+		{"SmallWrites", 1, 256, 40, 0},
+		{"Blocks4K", 1, 256, 4 * 1024, 0},
+		{"Blocks32K", 1, 32, 32 * 1024, 0},
+		{"Events", 64, 1, 100, 0},
+		{"EventsInPieces", 64, 3, 33, 0},
+		{"EventsInPiecesWithPauses", 64, 3, 33, 100 * time.Microsecond},
 	} {
 		b.Run(bm.name, func(b *testing.B) {
 			piece := make([]byte, bm.size)
@@ -261,6 +264,9 @@ func BenchmarkNewFastHTTPHandlerServerFlush(b *testing.B) {
 						_, _ = w.Write(piece)
 					}
 					_ = http.NewResponseController(w).Flush()
+					if bm.pause > 0 {
+						time.Sleep(bm.pause)
+					}
 				}
 			})}
 			ln, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -276,6 +282,7 @@ func BenchmarkNewFastHTTPHandlerServerFlush(b *testing.B) {
 			defer c.Close()
 			br := bufio.NewReaderSize(c, 64*1024)
 			var resp fasthttp.Response
+			resp.KeepBodyBuffer = true // as the server does
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
