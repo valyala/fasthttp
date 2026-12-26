@@ -869,7 +869,7 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 	if n > 0 {
 		r = ff.bigFiles[n-1]
 		ff.bigFiles = ff.bigFiles[:n-1]
-	} else if _, ok := ff.f.(io.Seeker); ok && ff.fileReader == nil {
+	} else if seeker, ok := ff.f.(io.Seeker); ok && ff.fileReader == nil {
 		r = &bigFileReader{
 			f:  ff.f,
 			ff: ff,
@@ -877,7 +877,7 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 		ff.fileReader = r
 		// The check whether a file is compressible moves the offset of a file
 		// that can't seek. Open such a file again.
-		if seekToStart(ff.f) != nil {
+		if seekToStart(seeker) != nil {
 			r = nil
 		}
 	}
@@ -1004,7 +1004,13 @@ func (r *bigFileReader) Close() error {
 	ff := r.ff
 	defer ff.decReadersCount()
 
-	err := seekToStart(r.f)
+	seeker, ok := r.f.(io.Seeker)
+	if !ok {
+		// A non-seekable file was opened just for this request.
+		// Close it directly since it can't be reused.
+		return r.f.Close()
+	}
+	err := seekToStart(seeker)
 	if err == nil {
 		ff.bigFilesLock.Lock()
 		// ff.f stays open anyway, so its reader is kept even if the pool is full.
@@ -1021,11 +1027,7 @@ func (r *bigFileReader) Close() error {
 	return err
 }
 
-func seekToStart(f fs.File) error {
-	seeker, ok := f.(io.Seeker)
-	if !ok {
-		return errors.New("must implement seek")
-	}
+func seekToStart(seeker io.Seeker) error {
 	n, err := seeker.Seek(0, io.SeekStart)
 	if err == nil && n != 0 {
 		err = errors.New("bug: seek to start returned (non-zero, nil)")

@@ -1606,6 +1606,42 @@ func (fsys *trackingFS) Open(name string) (fs.File, error) {
 	return file, nil
 }
 
+func TestServeFSNonSeekableFile(t *testing.T) {
+	t.Parallel()
+
+	const body = "hello"
+	for _, method := range []string{MethodGet, MethodHead} {
+		t.Run(method, func(t *testing.T) {
+			fsys := &streamFS{FS: fstest.MapFS{"file.txt": {Data: []byte(body)}}}
+			var ctx RequestCtx
+			ctx.Init(&Request{}, nil, TestLogger{t: t})
+			ctx.Request.Header.SetMethod(method)
+			ServeFS(&ctx, fsys, "file.txt")
+
+			var buf bytes.Buffer
+			if _, err := ctx.Response.WriteTo(&buf); err != nil {
+				t.Fatal(err)
+			}
+			br := bufio.NewReader(&buf)
+			var resp Response
+			resp.SkipBody = method == MethodHead
+			if err := resp.Read(br); err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode() != StatusOK || resp.Header.ContentLength() != len(body) {
+				t.Fatalf("unexpected response headers: %s", &resp.Header)
+			}
+			if method == MethodHead {
+				if br.Buffered()+buf.Len() != 0 {
+					t.Fatal("unexpected body after HEAD response")
+				}
+			} else if got := string(resp.Body()); got != body {
+				t.Fatalf("got body %q, want %q", got, body)
+			}
+		})
+	}
+}
+
 // TestFSCustomFSOpenFiles checks how often files of a custom FS.FS are opened,
 // and that each one is closed exactly once.
 func TestFSCustomFSOpenFiles(t *testing.T) {
@@ -1649,7 +1685,7 @@ func TestFSCustomFSOpenFiles(t *testing.T) {
 				if got, err := io.ReadAll(r); err != nil || !bytes.Equal(got, body) {
 					t.Fatalf("got %d bytes, error %v, want %d bytes", len(got), err, len(body))
 				}
-				if err := r.Close(); (err != nil) != tt.noSeek {
+				if err := r.Close(); err != nil {
 					t.Fatalf("unexpected Close error %v", err)
 				}
 			}
@@ -1885,7 +1921,8 @@ func TestFSKeepHeadersOnError(t *testing.T) {
 			status: StatusInternalServerError, body: "Internal Server Error",
 		},
 		{
-			name: "head close", method: MethodHead, uri: "/a.txt", fsys: streamed,
+			name: "head close", method: MethodHead, uri: "/a.txt",
+			fsys:   func() fs.FS { return &streamFS{FS: files, failClose: true} },
 			status: StatusInternalServerError, body: "Internal Server Error",
 		},
 	}
@@ -2209,6 +2246,7 @@ type streamFS struct {
 
 	opened     atomic.Bool
 	failReopen bool
+	failClose  bool
 }
 
 func (f *streamFS) Open(name string) (fs.File, error) {
@@ -2219,7 +2257,17 @@ func (f *streamFS) Open(name string) (fs.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	if f.failClose {
+		return closeErrorFile{file}, nil
+	}
 	return struct{ fs.File }{file}, nil
+}
+
+type closeErrorFile struct{ fs.File }
+
+func (f closeErrorFile) Close() error {
+	_ = f.File.Close()
+	return errors.New("cannot close file")
 }
 
 func TestFSFSIndexInDirectoryWithTrailingBackslash(t *testing.T) {
