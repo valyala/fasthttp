@@ -283,9 +283,11 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			}
 			if !haveContentType {
 				w.mu.Lock()
-				if f.encoded {
+				// Flush commits the headers. Without any bytes to sniff,
+				// net/http sends no Content-Type, even if a Write follows.
+				if f.encoded || len(w.responseBody) == 0 {
 					ctx.Response.Header.SetNoDefaultContentType(true)
-				} else if len(w.responseBody) > 0 {
+				} else {
 					l := min(len(w.responseBody), 512)
 					ctx.Response.Header.Set(fasthttp.HeaderContentType, http.DetectContentType(w.responseBody[:l]))
 				}
