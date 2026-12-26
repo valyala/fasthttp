@@ -13,7 +13,6 @@ import (
 	"net"
 	"os"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1549,6 +1548,10 @@ var ErrMissingFile = errors.New("fasthttp: there is no uploaded file associated 
 // The path is used as-is and must be a server-trusted destination filename.
 // Do not pass the attacker-controlled fh.Filename directly without validating
 // it and constraining it to the intended destination directory.
+//
+// Large uploads can be saved with mode 0600, as their temporary file may be
+// renamed to path. Callers who need other permissions should use os.Chmod
+// after saving.
 func SaveMultipartFile(fh *multipart.FileHeader, path string) (err error) {
 	var (
 		f  multipart.File
@@ -1568,7 +1571,7 @@ func SaveMultipartFile(fh *multipart.FileHeader, path string) (err error) {
 
 		// If renaming fails we try the normal copying method.
 		// Renaming could fail if the files are on different devices.
-		if renameTempFile(ff.Name(), path) == nil {
+		if os.Rename(ff.Name(), path) == nil {
 			return nil
 		}
 
@@ -1597,33 +1600,6 @@ func SaveMultipartFile(fh *multipart.FileHeader, path string) (err error) {
 	}()
 	_, err = copyZeroAlloc(ff, f)
 	return err
-}
-
-// renameTempFile renames tmp to path and gives it the mode os.Create leaves path with,
-// as temporary files are only accessible by their owner.
-func renameTempFile(tmp, path string) error {
-	if runtime.GOOS == "windows" {
-		return os.Rename(tmp, path)
-	}
-	f, err := os.Open(tmp)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	// Create a missing file to learn the mode the umask gives.
-	if c, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL, 0o666); err == nil { //nolint:gosec // The mode os.Create uses.
-		c.Close()
-	}
-	fi, statErr := os.Lstat(path)
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	if statErr == nil && fi.Mode().IsRegular() {
-		// Not os.Chmod, path can be another file by now.
-		_ = f.Chmod(fi.Mode().Perm())
-	}
-	return nil
 }
 
 // FormValue returns form value associated with the given key.
