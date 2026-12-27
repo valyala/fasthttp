@@ -885,15 +885,15 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 
 	if r == nil {
 		f, err := ff.reopen()
-		if _, ok := ff.f.(io.ReaderAt); ok && ff.compressed && ff.contentLength >= 0 {
-			// The compressed file may have been removed, or replaced by another
-			// handler. Read the version the cached headers describe from ff.f then.
+		if _, ok := ff.f.(io.ReaderAt); ok && ff.contentLength >= 0 {
+			// The file may have been removed or replaced since it was cached.
+			// Read the version the cached headers describe from ff.f then.
 			// smallFileReader can't read a file with a negative size until EOF.
 			if err != nil {
 				return ff.smallFileReader(), nil //nolint:nilerr
 			}
 			fileInfo, err := f.Stat()
-			if err != nil || fileInfo.Size() != int64(ff.contentLength) || !fileInfo.ModTime().Equal(ff.lastModified) {
+			if err != nil || !ff.isCachedFile(fileInfo) {
 				_ = f.Close()
 				return ff.smallFileReader(), nil //nolint:nilerr
 			}
@@ -917,6 +917,16 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 		r.r = &r.lr
 	}
 	return r, nil
+}
+
+// isCachedFile reports whether info is of the file ff.f has open, not of one
+// that replaced it. The file itself may have been written to since.
+func (ff *fsFile) isCachedFile(info fs.FileInfo) bool {
+	if info.Size() == int64(ff.contentLength) && info.ModTime().Equal(ff.lastModified) {
+		return true
+	}
+	cached, err := ff.f.Stat()
+	return err == nil && os.SameFile(cached, info)
 }
 
 // reopen opens the file ff serves once more, in the root it was opened in.
