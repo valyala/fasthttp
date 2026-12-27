@@ -1475,6 +1475,16 @@ func (ctx *RequestCtx) QueryArgs() *Args {
 // See also QueryArgs, FormValue and FormFile.
 //
 // These args are valid until your request handler returns.
+//
+// Only the body size limits the number of fields, and many short fields can
+// take many times that size in memory. To limit the number of fields in an
+// application/x-www-form-urlencoded body, check it before calling PostArgs or
+// FormValue:
+//
+//	if bytes.Count(ctx.PostBody(), []byte("&")) >= maxFields {
+//		ctx.Error("too many form fields", fasthttp.StatusRequestEntityTooLarge)
+//		return
+//	}
 func (ctx *RequestCtx) PostArgs() *Args {
 	return ctx.Request.PostArgs()
 }
