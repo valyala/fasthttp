@@ -332,6 +332,46 @@ func TestURIUpdatePathWithoutLeadingSlash(t *testing.T) {
 	}
 }
 
+func TestURIUpdateKeepsUserinfo(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		update   string
+		username string
+		password string
+		fullURI  string
+	}{
+		// A reference without an authority keeps the userinfo of its base.
+		{update: "d", username: "user", password: "p@ss", fullURI: "http://example.com/a/b/d"},
+		{update: "../d?x=1", username: "user", password: "p@ss", fullURI: "http://example.com/a/d?x=1"},
+		{update: "/d", username: "user", password: "p@ss", fullURI: "http://example.com/d"},
+		{update: "http:d", username: "user", password: "p@ss", fullURI: "http://example.com/a/b/d"},
+		{update: "?x=1", username: "user", password: "p@ss", fullURI: "http://example.com/a/b/c?x=1"},
+		{update: "#h", username: "user", password: "p@ss", fullURI: "http://example.com/a/b/c#h"},
+		// A reference with an authority only has its own.
+		{update: "//example.org/d", fullURI: "http://example.org/d"},
+		{update: "https://example.org/d", fullURI: "https://example.org/d"},
+		{update: "//other@example.org/d", username: "other", fullURI: "http://example.org/d"},
+	} {
+		var u URI
+		if err := u.Parse(nil, []byte("http://user:p%40ss@example.com/a/b/c")); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if err := u.UpdateBytesErr([]byte(tc.update)); err != nil {
+			t.Fatalf("unexpected error for update %q: %v", tc.update, err)
+		}
+		if got := string(u.Username()); got != tc.username {
+			t.Errorf("unexpected username %q after update %q. Expecting %q", got, tc.update, tc.username)
+		}
+		if got := string(u.Password()); got != tc.password {
+			t.Errorf("unexpected password %q after update %q. Expecting %q", got, tc.update, tc.password)
+		}
+		if got := string(u.FullURI()); got != tc.fullURI {
+			t.Errorf("unexpected uri %q after update %q. Expecting %q", got, tc.update, tc.fullURI)
+		}
+	}
+}
+
 func TestURIUpdateWithoutPath(t *testing.T) {
 	t.Parallel()
 

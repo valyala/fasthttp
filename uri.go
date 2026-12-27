@@ -1027,7 +1027,7 @@ func (u *URI) updateBytes(newURI, buf []byte) ([]byte, error) {
 		// uri without host
 		buf = u.appendSchemeHost(buf[:0])
 		buf = append(buf, newURI...)
-		if err := u.parseUpdate(buf); err != nil {
+		if err := u.parseUpdateKeepUserinfo(buf); err != nil {
 			return nil, err
 		}
 		return buf, nil
@@ -1072,7 +1072,7 @@ func (u *URI) updateBytes(newURI, buf []byte) ([]byte, error) {
 			buf = appendQuotedPath(buf, path[:n+1])
 		}
 		buf = append(buf, newURI...)
-		if err := u.parseUpdate(buf); err != nil {
+		if err := u.parseUpdateKeepUserinfo(buf); err != nil {
 			return nil, err
 		}
 		return buf, nil
@@ -1090,6 +1090,20 @@ func (u *URI) parseUpdate(uri []byte) error {
 		u.pathOriginal = removeDotSegments(u.pathOriginal)
 		u.path = normalizePath(u.path, u.pathOriginal)
 	}
+	return err
+}
+
+// parseUpdateKeepUserinfo is parseUpdate for a uri built from u's own scheme
+// and host. Such a uri has no userinfo to parse, and a reference without an
+// authority keeps the one of its base (RFC 3986, section 5.2.2).
+func (u *URI) parseUpdateKeepUserinfo(uri []byte) error {
+	username, password := u.username, u.password
+	u.username, u.password = nil, nil
+	err := u.parseUpdate(uri)
+	if err != nil {
+		username, password = username[:0], password[:0]
+	}
+	u.username, u.password = username, password
 	return err
 }
 
