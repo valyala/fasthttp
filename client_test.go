@@ -6460,6 +6460,67 @@ func TestClientRedirectIPv6Zone(t *testing.T) {
 	}
 }
 
+func TestClientRedirectCustomHost(t *testing.T) {
+	t.Parallel()
+
+	newServer := func(h RequestHandler) string {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &Server{Handler: h}
+		go s.Serve(ln) //nolint:errcheck
+		t.Cleanup(func() { _ = s.Shutdown() })
+		return ln.Addr().String()
+	}
+	echoHost := func(ctx *RequestCtx) {
+		_, _ = ctx.Write(ctx.Request.Header.Host())
+	}
+	target := newServer(func(ctx *RequestCtx) {
+		if string(ctx.Path()) == "/relative" {
+			ctx.Response.Header.Set(HeaderLocation, "/echo")
+			ctx.SetStatusCode(StatusFound)
+			return
+		}
+		echoHost(ctx)
+	})
+	origin := newServer(func(ctx *RequestCtx) {
+		if location := ctx.QueryArgs().Peek("to"); len(location) > 0 {
+			ctx.Response.Header.SetBytesV(HeaderLocation, location)
+			ctx.SetStatusCode(StatusFound)
+			return
+		}
+		echoHost(ctx)
+	})
+
+	for _, tc := range []struct {
+		name, location, host string
+	}{
+		{"relative", "/echo", "app.example.com"},
+		{"absolute", "http://" + target + "/echo", target},
+		{"scheme-relative", "//" + target + "/echo", target},
+		{"absolute then relative", "http://" + target + "/relative", target},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := AcquireRequest()
+			defer ReleaseRequest(req)
+			resp := AcquireResponse()
+			defer ReleaseResponse(resp)
+
+			req.SetRequestURI("http://" + origin + "/")
+			req.URI().QueryArgs().Set("to", tc.location)
+			req.UseHostHeader = true
+			req.Header.SetHost("app.example.com")
+			if err := (&Client{}).DoRedirects(req, resp, 3); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(resp.Body()); got != tc.host {
+				t.Fatalf("unexpected Host after a redirect to %q: %q, want %q", tc.location, got, tc.host)
+			}
+		})
+	}
+}
+
 func TestClientRedirectInvalidLocation(t *testing.T) {
 	t.Parallel()
 
