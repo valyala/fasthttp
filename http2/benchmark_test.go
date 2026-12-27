@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -158,6 +159,32 @@ func BenchmarkHeaderCodec(b *testing.B) {
 			}
 		}
 	})
+}
+
+// What the long values of a message's header cost the encoder, which needs
+// them as strings: one that every message has is found among the few the
+// cache keeps, and one of a message's own is the string it becomes anyway.
+func BenchmarkHeaderStringCacheLongValues(b *testing.B) {
+	policy := bytes.Repeat([]byte("default-src 'self'; "), 25)
+	nonce := bytes.Repeat([]byte{'n'}, len(policy))
+	for _, c := range []struct {
+		name           string
+		policy, unique bool
+	}{{"repeated", true, false}, {"unique", false, true}, {"repeated-and-unique", true, true}} {
+		b.Run(c.name, func(b *testing.B) {
+			var cache headerStringCache
+			b.ReportAllocs()
+			for i := 0; b.Loop(); i++ {
+				if c.policy {
+					cache.value(policy, false)
+				}
+				if c.unique {
+					binary.BigEndian.PutUint64(nonce, uint64(i))
+					cache.value(nonce, false)
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkBodies(b *testing.B) {
