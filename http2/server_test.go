@@ -3421,8 +3421,8 @@ func TestServerStreamFinalizerWaitsForAllOwners(t *testing.T) {
 
 // A body writer cut short by a reset may still use its RequestCtx after the
 // pump exits (DESIGN.md lets it set trailers), so that ctx stays out of the
-// pool while the writer runs; a response the peer lets finish still pools
-// its ctx.
+// pool while the writer runs, and its request keeps its place on the
+// connection; both are given up when the writer returns.
 func TestResetDuringBodyStreamWriterKeepsRequestCtxOutOfPool(t *testing.T) {
 	ctxs := make(chan *fasthttp.RequestCtx, 4)
 	writerFailed := make(chan struct{})
@@ -3455,8 +3455,9 @@ func TestResetDuringBodyStreamWriterKeepsRequestCtxOutOfPool(t *testing.T) {
 			})
 		},
 	}
-	testServer := newTestServer(t, server, ServerConfig{})
+	testServer, conns := newOwnedTestServer(t, server, ServerConfig{})
 	peer := dialRawPeer(t, testServer.listener.Addr().String())
+	conn := <-conns
 	// A closed send window keeps the writer blocked on the pump.
 	if err := peer.framer.WriteSettings(xhttp2.Setting{ID: xhttp2.SettingInitialWindowSize, Val: 0}); err != nil {
 		t.Fatal(err)
@@ -3488,18 +3489,17 @@ func TestResetDuringBodyStreamWriterKeepsRequestCtxOutOfPool(t *testing.T) {
 	peer.request(3, "/next", true)
 	peer.readHeaders(3, isStreamEnd(3))
 	second := nextCtx()
-	close(touch)
-	<-touched
 	if second == first {
 		t.Fatalf("stream 3 got the RequestCtx (%p) stream 1's body writer still uses", first)
 	}
-	// Both are in the pool now: stream 3's, whose response completed, and
-	// stream 1's, which its writer released when it returned.
-	peer.request(5, "/next", true)
-	peer.readHeaders(5, isStreamEnd(5))
-	if third := nextCtx(); third != second && third != first {
-		t.Fatalf("no RequestCtx was pooled: %p and %p, then %p", first, second, third)
+	if runningJobsOf(t, conn) == 0 {
+		t.Fatal("stream 1's request gave up its place with its body writer still running")
 	}
+	close(touch)
+	<-touched
+	// Both are released now: stream 3's, whose response completed, and
+	// stream 1's, which its writer released when it returned.
+	waitUntil(t, "the release of the request whose writer has returned", func() bool { return runningJobsOf(t, conn) == 0 })
 }
 
 // emptyThenEOFReader blocks in its first Read, which returns nothing, and
