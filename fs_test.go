@@ -1210,6 +1210,7 @@ func TestFSByteRangeIfRange(t *testing.T) {
 		expectedStatus int
 	}{
 		{"no If-Range", "bytes=2-4", "", StatusPartialContent},
+		{"mixed-case range unit", "ByTeS=2-4", "", StatusPartialContent},
 		{"Last-Modified", "bytes=2-4", string(AppendHTTPDate(nil, mtime)), StatusPartialContent},
 		{"Last-Modified in RFC 850 format", "bytes=2-4", mtime.UTC().Format("Monday, 02-Jan-06 15:04:05 GMT"), StatusPartialContent},
 		{"older date", "bytes=2-4", string(AppendHTTPDate(nil, mtime.Add(-time.Hour))), StatusOK},
@@ -1504,6 +1505,7 @@ func TestParseByteRangeSuccess(t *testing.T) {
 	t.Parallel()
 
 	testParseByteRangeSuccess(t, "bytes=0-0", 1, 0, 0)
+	testParseByteRangeSuccess(t, "BYTES=-3", 10, 7, 9)
 	testParseByteRangeSuccess(t, "bytes=1234-6789", 6790, 1234, 6789)
 
 	testParseByteRangeSuccess(t, "bytes=123-", 456, 123, 455)

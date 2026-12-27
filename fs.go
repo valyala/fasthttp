@@ -2065,15 +2065,15 @@ type byteRangeUpdater interface {
 // to ignore Range and requires it for a range unit it does not understand.
 func isSingleByteRange(byteRange []byte) bool {
 	return len(byteRange) > len(strBytes) && byteRange[len(strBytes)] == '=' &&
-		bytes.HasPrefix(byteRange, strBytes) && bytes.IndexByte(byteRange, ',') < 0
+		caseInsensitiveHasPrefix(byteRange, strBytes) && bytes.IndexByte(byteRange, ',') < 0
 }
 
 // ParseByteRange parses 'Range: bytes=...' header value.
 //
-// It follows https://www.w3.org/Protocols/rfc2616/rfc2616-sec14.html#sec14.35 .
+// Range units are case-insensitive (RFC 9110, section 14.1).
 func ParseByteRange(byteRange []byte, contentLength int) (startPos, endPos int, err error) {
 	b := byteRange
-	if !bytes.HasPrefix(b, strBytes) {
+	if !caseInsensitiveHasPrefix(b, strBytes) {
 		return 0, 0, fmt.Errorf("unsupported range units: %q: expecting %q", byteRange, strBytes)
 	}
 
