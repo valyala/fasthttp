@@ -136,10 +136,6 @@ type Response struct {
 	bodyStream       io.Reader
 	bodyStreamWriter *fixedSizeBodyWriter
 
-	// A protocol request owns its body producers even if the handler
-	// replaces their response before returning.
-	bodyProducers []bodyProducer
-
 	// Remote TCPAddr from concurrently net.Conn.
 	raddr net.Addr
 	// Local TCPAddr from concurrently net.Conn.
@@ -458,7 +454,8 @@ func (resp *Response) SetBodyStreamWriter(sw StreamWriter) {
 	if resp.protocolStream {
 		sr := newLazyStreamReader(sw)
 		resp.SetBodyStream(sr, -1)
-		resp.bodyProducers = append(resp.bodyProducers, bodyProducer{writer: sr})
+		ctx := resp.protocolRequestCtx()
+		ctx.bodyProducers = append(ctx.bodyProducers, bodyProducer{writer: sr})
 		return
 	}
 	sr := NewStreamReader(sw)

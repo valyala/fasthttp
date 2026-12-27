@@ -29,7 +29,7 @@ func (req *Request) HoldsBytes(b []byte) bool {
 		u.pathOriginal, u.scheme, u.path, u.queryString, u.hash, u.host, u.fullURI, u.requestURI,
 		u.username, u.password, u.hostRaw, u.hostParsed,
 		h.method, h.requestURI, h.host, h.userAgent, h.rawHeaders,
-		h.bufK, h.bufV, h.contentLengthBytes, h.contentType, h.protocol, h.connectProtocol,
+		h.bufK, h.bufV, h.contentLengthBytes, h.contentType, h.protocol, h.ConnectProtocol(),
 	} {
 		if holds(buf, b) {
 			return true

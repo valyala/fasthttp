@@ -832,6 +832,9 @@ type RequestCtx struct {
 	// Set by StartUserValueCleanup when a protocol abandons a response
 	// before its pump or body stream has returned.
 	userValuesDone <-chan struct{}
+	// What runs behind the response's body for a protocol stream, see
+	// bodyProducer.
+	bodyProducers []bodyProducer
 
 	earlyHintsErr error // protected by deadlineMu while the handler runs
 
@@ -2304,7 +2307,7 @@ func (ctx *RequestCtx) dropTimeoutHandlerRef() bool {
 // out holds, once nothing uses it. Its response is never written.
 func (ctx *RequestCtx) releaseTimeoutResources() {
 	if ctx.protocolStream != nil {
-		ctx.Response.releaseStreamWriters()
+		ctx.releaseStreamWriters()
 		ctx.releaseProtocolResources()
 		ctx.reportProtocolRelease()
 		return

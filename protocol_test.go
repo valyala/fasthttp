@@ -769,6 +769,21 @@ func TestRequestHeaderConnectProtocol(t *testing.T) {
 	}
 }
 
+// What a multiplexed protocol keeps for a request and its response is in the
+// RequestCtx, or behind a pointer: a Request, a Response and a RequestCtx are
+// allocated in the size classes they are in without it.
+func TestProtocolStateKeepsMessageSizeClasses(t *testing.T) {
+	for name, size := range map[string][2]uintptr{
+		"Request":    {unsafe.Sizeof(Request{}), 1024},
+		"Response":   {unsafe.Sizeof(Response{}), 576},
+		"RequestCtx": {unsafe.Sizeof(RequestCtx{}), 2048},
+	} {
+		if size[0] > size[1] {
+			t.Errorf("%s is %d bytes, more than the %d of its size class", name, size[0], size[1])
+		}
+	}
+}
+
 // MaxProtocolRequestCtxCacheBytes bounds what one connection keeps for reuse.
 func TestMaxProtocolRequestCtxCacheBytes(t *testing.T) {
 	for _, tc := range []struct {

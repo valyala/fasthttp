@@ -7225,7 +7225,10 @@ func TestResponseCompressedBodyStreamReadFailureOrder(t *testing.T) {
 			closing, release := make(chan struct{}), make(chan struct{})
 			freeClose := sync.OnceFunc(func() { close(release) })
 			defer freeClose()
-			resp := Response{protocolStream: protocol}
+			// A protocol's response is the one of a RequestCtx.
+			var ctx RequestCtx
+			resp := &ctx.Response
+			resp.protocolStream = protocol
 			resp.Header.SetContentType("text/plain")
 			resp.SetBodyStream(newCloseReaderWithError(iotest.ErrReader(readErr), func(error) error {
 				close(closing)

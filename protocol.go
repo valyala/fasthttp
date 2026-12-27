@@ -595,7 +595,7 @@ func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, rele
 		// connection.
 		go requestCtx.releaseTimeoutResources()
 		return RequestCtxReleasing
-	case len(requestCtx.Response.bodyProducers) != 0 && requestCtx.Response.releaseStreamWriters(),
+	case len(requestCtx.bodyProducers) != 0 && requestCtx.releaseStreamWriters(),
 		requestCtx.resetRunsApplicationCode():
 		go ctx.recycleAndReport(requestCtx, requestCtx.protocolStream, released)
 		return RequestCtxReleasing
@@ -621,7 +621,7 @@ func (ctx *ProtocolServerContext) recycleAndReport(requestCtx *RequestCtx, strea
 // either. The context and its charges stay with this goroutine throughout.
 func (ctx *RequestCtx) releaseProtocolResources() {
 	if ctx.Response.bodyStream != nil {
-		ctx.Response.discardBodyAsync()
+		ctx.discardResponseBodyAsync()
 	}
 	if ctx.userValuesDone != nil {
 		<-ctx.userValuesDone
@@ -631,14 +631,14 @@ func (ctx *RequestCtx) releaseProtocolResources() {
 	}
 	ctx.Request.RemoveMultipartFormFiles()
 	_ = ctx.Request.CloseBodyStream()
-	for _, p := range ctx.Response.bodyProducers {
+	for _, p := range ctx.bodyProducers {
 		if p.writer != nil {
 			p.writer.wait()
 		} else {
 			ctx.logBodyStreamPanic(<-p.closed)
 		}
 	}
-	ctx.Response.bodyProducers = nil
+	ctx.bodyProducers = nil
 }
 
 // resetRunsApplicationCode reports whether resetting ctx calls into the
@@ -818,7 +818,7 @@ func uriRetainedBytes(uri *URI) int {
 func requestHeaderRetainedBytes(header *RequestHeader) int {
 	return headerRetainedBytes(&header.header) +
 		cap(header.method) + cap(header.requestURI) + cap(header.host) +
-		cap(header.userAgent) + cap(header.connectProtocol) + cap(header.rawHeaders)
+		cap(header.userAgent) + cap(header.ConnectProtocol()) + cap(header.rawHeaders)
 }
 
 func responseHeaderRetainedBytes(header *ResponseHeader) int {
@@ -1578,12 +1578,25 @@ func narrowPrefaceCandidates(
 // pseudo-header of RFC 8441. It is empty for a regular request; HTTP/1
 // doesn't carry it.
 func (h *RequestHeader) ConnectProtocol() []byte {
-	return h.connectProtocol
+	if h.connectProtocol == nil {
+		return nil
+	}
+	return *h.connectProtocol
 }
 
 // SetConnectProtocol sets the extended CONNECT protocol.
 func (h *RequestHeader) SetConnectProtocol(protocol string) {
-	h.connectProtocol = initHeaderValueString(h.connectProtocol, protocol)
+	h.setConnectProtocol(s2b(protocol))
+}
+
+func (h *RequestHeader) setConnectProtocol(protocol []byte) {
+	if h.connectProtocol == nil {
+		if len(protocol) == 0 {
+			return
+		}
+		h.connectProtocol = new([]byte)
+	}
+	*h.connectProtocol = initHeaderValueBytes(*h.connectProtocol, protocol)
 }
 
 // isMultiplexedProtocol reports whether p names a protocol with no HTTP/1
@@ -1683,10 +1696,20 @@ func (r *lazyStreamReader) wait() {
 
 // A protocol response can have several producers if the handler replaces
 // its body. Each entry is either a writer that may still need starting
-// or the result of an asynchronous body close.
+// or the result of an asynchronous body close. The request owns them, also
+// the ones of a response that the handler replaces before it returns, and
+// its RequestCtx has them: a Response has no room for them in the size it
+// is allocated in.
 type bodyProducer struct {
 	writer *lazyStreamReader
 	closed <-chan error
+}
+
+// protocolRequestCtx returns the RequestCtx that resp is the Response of.
+// Only the response of a context that was acquired for a protocol stream
+// has protocolStream set, which a copy of it doesn't get.
+func (resp *Response) protocolRequestCtx() *RequestCtx {
+	return (*RequestCtx)(unsafe.Add(unsafe.Pointer(resp), -int(unsafe.Offsetof(RequestCtx{}.Response)))) // #nosec G103
 }
 
 // interruptActiveCompressor hands off the close of a compressed body the
@@ -1703,17 +1726,19 @@ func (resp *Response) interruptActiveCompressor() bool {
 		return false
 	default:
 	}
-	resp.discardBodyAsync()
+	resp.protocolRequestCtx().discardResponseBodyAsync()
 	return true
 }
 
-// discardBodyAsync detaches the stream before calling application code.
-// The buffered result lets the closer finish even if cleanup hasn't begun.
-func (resp *Response) discardBodyAsync() {
+// discardResponseBodyAsync detaches the stream before calling application
+// code. The buffered result lets the closer finish even if cleanup hasn't
+// begun.
+func (ctx *RequestCtx) discardResponseBodyAsync() {
+	resp := &ctx.Response
 	body := resp.bodyStream
 	resp.bodyStream = nil
 	result := make(chan error, 1)
-	resp.bodyProducers = append(resp.bodyProducers, bodyProducer{closed: result})
+	ctx.bodyProducers = append(ctx.bodyProducers, bodyProducer{closed: result})
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -1727,8 +1752,8 @@ func (resp *Response) discardBodyAsync() {
 // releaseStreamWriters closes every pipe and starts even the writers whose
 // bodies were never read. Don't wait here. A writer can need another pipe
 // closed, a user value released, or the response body itself closed.
-func (resp *Response) releaseStreamWriters() (running bool) {
-	for _, p := range resp.bodyProducers {
+func (ctx *RequestCtx) releaseStreamWriters() (running bool) {
+	for _, p := range ctx.bodyProducers {
 		r := p.writer
 		if r == nil {
 			running = true
@@ -1743,7 +1768,7 @@ func (resp *Response) releaseStreamWriters() (running bool) {
 		}
 	}
 	if !running {
-		resp.bodyProducers = nil
+		ctx.bodyProducers = nil
 	}
 	return running
 }

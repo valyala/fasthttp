@@ -121,7 +121,9 @@ type RequestHeader struct {
 	host       []byte
 	userAgent  []byte
 
-	connectProtocol []byte
+	// connectProtocol is the :protocol of an extended CONNECT. It is behind
+	// a pointer for the size of the header: few requests have one.
+	connectProtocol *[]byte
 
 	// stores an immutable copy of headers as they were received from the
 	// wire.
@@ -2095,7 +2097,9 @@ func (h *RequestHeader) resetSkipNormalize() {
 	h.contentType = h.contentType[:0]
 	h.userAgent = h.userAgent[:0]
 	h.userAgentSet = false
-	h.connectProtocol = h.connectProtocol[:0]
+	if h.connectProtocol != nil {
+		*h.connectProtocol = (*h.connectProtocol)[:0]
+	}
 	h.trailer = h.trailer[:0]
 	h.localTrailers = 0
 	h.mulHeader = h.mulHeader[:0]
@@ -2171,7 +2175,9 @@ func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 	dst.userAgent = append(dst.userAgent, h.userAgent...)
 	dst.userAgentSet = h.userAgentSet
 	dst.disableSpecialHeader = h.disableSpecialHeader
-	dst.connectProtocol = append(dst.connectProtocol, h.connectProtocol...)
+	if protocol := h.ConnectProtocol(); len(protocol) != 0 {
+		dst.setConnectProtocol(protocol)
+	}
 	dst.cookiesCollected = h.cookiesCollected
 	if h.cookiesCollected {
 		// Otherwise dst parses its Cookie fields on the first lookup.
