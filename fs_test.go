@@ -3843,6 +3843,30 @@ func TestFSRootStaleCompressedFiles(t *testing.T) {
 	}
 }
 
+// TestFSCompressedWhileCopied checks that a file compressed while it was still
+// being copied is compressed again, even if the copy ended within a second.
+func TestFSCompressedWhileCopied(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	full := bytes.Repeat([]byte("compressible-data-"), 1000)
+	h := (&FS{Root: root, Compress: true, SkipCache: true}).NewRequestHandler()
+
+	mtime := time.Now().Truncate(time.Second).Add(100 * time.Millisecond)
+	for _, content := range [][]byte{full[:len(full)/2], full} {
+		fsRootTestWriteFiles(t, root, map[string][]byte{"app.js": content})
+		if err := os.Chtimes(filepath.Join(root, "app.js"), mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+		resp := fsRootTestGet(t, h, "/app.js", "gzip", "")
+		body, err := AppendGunzipBytes(nil, []byte(resp.body))
+		if err != nil || !bytes.Equal(body, content) {
+			t.Fatalf("got %d bytes (gunzip error %v), want the %d bytes of the file", len(body), err, len(content))
+		}
+		mtime = mtime.Add(500 * time.Millisecond)
+	}
+}
+
 // TestFSStaleCompressedFileInvalid checks that a stale copy which can't be
 // decompressed is replaced, even if the content type must be detected.
 func TestFSStaleCompressedFileInvalid(t *testing.T) {
