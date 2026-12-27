@@ -9099,6 +9099,56 @@ func TestTCPDialerDNSCacheDualStack(t *testing.T) {
 	}
 }
 
+func TestTCPDialerUnresponsiveAddress(t *testing.T) {
+	t.Parallel()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer ln.Close()
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Nothing answers on 192.0.2.1, an address reserved for documentation.
+	dialer := &TCPDialer{Resolver: &staticResolver{
+		addrs: []net.IPAddr{{IP: net.IPv4(192, 0, 2, 1)}, {IP: net.IPv4(127, 0, 0, 1)}},
+	}}
+
+	// The addresses take turns being the first one, so one of these dials
+	// starts with the address that doesn't answer.
+	for range 2 {
+		conn, err := dialer.Dial("example.com:" + port)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		conn.Close()
+	}
+}
+
+func TestTCPDialerAddrDeadline(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	for _, tc := range []struct {
+		timeLeft  time.Duration
+		addrsLeft uint32
+		want      time.Duration
+	}{
+		{timeLeft: 10 * time.Second, addrsLeft: 1, want: 10 * time.Second},
+		{timeLeft: 10 * time.Second, addrsLeft: 2, want: 5 * time.Second},
+		{timeLeft: 3 * time.Second, addrsLeft: 2, want: 2 * time.Second},
+		{timeLeft: time.Second, addrsLeft: 2, want: time.Second},
+		{timeLeft: -time.Second, addrsLeft: 2, want: -time.Second},
+	} {
+		if got := addrDeadline(now, now.Add(tc.timeLeft), tc.addrsLeft).Sub(now); got != tc.want {
+			t.Errorf("unexpected share %v of %v with %d addresses left. Expecting %v", got, tc.timeLeft, tc.addrsLeft, tc.want)
+		}
+	}
+}
+
 func TestTCPDialerDNSLookupTimeout(t *testing.T) {
 	t.Parallel()
 
