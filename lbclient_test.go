@@ -284,3 +284,69 @@ func TestLBClientDoAfterClientTimeout(t *testing.T) {
 		})
 	}
 }
+
+// countingClient counts the requests it is given.
+type countingClient struct {
+	mockBalancingClient
+
+	requests int
+}
+
+func (c *countingClient) DoDeadline(_ *Request, _ *Response, _ time.Time) error {
+	c.requests++
+	return c.err
+}
+
+// A client that was just added, or whose penalty has ended, has handled fewer
+// requests than the others. It must get its share of the next requests, not
+// all of them until it has caught up.
+func TestLBClientAddedOrRecoveredClient(t *testing.T) {
+	t.Parallel()
+
+	do := func(t *testing.T, lbc *LBClient, n int) {
+		t.Helper()
+		var req Request
+		var resp Response
+		for range n {
+			if err := lbc.DoDeadline(&req, &resp, time.Now().Add(time.Second)); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		}
+	}
+
+	t.Run("added", func(t *testing.T) {
+		t.Parallel()
+
+		a, b, added := &countingClient{}, &countingClient{}, &countingClient{}
+		lbc := &LBClient{Clients: []BalancingClient{a, b}}
+		do(t, lbc, 1000)
+
+		lbc.AddClient(added)
+		do(t, lbc, 300)
+		if added.requests < 99 || added.requests > 101 {
+			t.Fatalf("the added client got %d of 300 requests. Expecting about 100", added.requests)
+		}
+	})
+
+	t.Run("penalized", func(t *testing.T) {
+		t.Parallel()
+
+		a, b := &countingClient{}, &countingClient{}
+		lbc := &LBClient{Clients: []BalancingClient{a, b}}
+		do(t, lbc, 2)
+
+		penalized := lbc.cs[1]
+		penalized.incPenalty()
+		do(t, lbc, 1000)
+		if b.requests != 1 {
+			t.Fatalf("the penalized client got %d requests. Expecting none", b.requests-1)
+		}
+
+		penalized.decPenalty()
+		b.requests = 0
+		do(t, lbc, 100)
+		if b.requests < 49 || b.requests > 51 {
+			t.Fatalf("the client got %d of 100 requests after its penalty. Expecting about 50", b.requests)
+		}
+	})
+}
