@@ -610,3 +610,60 @@ func (w *streamBenchmarkWriter) Write(p []byte) (int, error) {
 	w.off += len(p)
 	return len(p), nil
 }
+
+type badCountWriter struct {
+	err   error
+	extra int
+	neg   bool
+}
+
+func (w badCountWriter) Write(p []byte) (int, error) {
+	if w.neg {
+		return -1, w.err
+	}
+	return len(p) + w.extra, w.err
+}
+
+type badCountBatchWriter struct{ badCountWriter }
+
+func (w badCountBatchWriter) writeUnflushed(p []byte) (int, error) { return w.Write(p) }
+func (badCountBatchWriter) flush() error                           { return nil }
+
+func TestStreamPipeWriteToInvalidWriteCount(t *testing.T) {
+	t.Parallel()
+
+	writerErr := errors.New("writer failed")
+	for name, bad := range map[string]badCountWriter{
+		"negative":            {neg: true},
+		"too large":           {extra: 1},
+		"negative with error": {neg: true, err: writerErr},
+		"too large with error": {
+			extra: 1, err: writerErr,
+		},
+	} {
+		for _, w := range []io.Writer{bad, badCountBatchWriter{bad}} {
+			p := newStreamPipe()
+			if _, err := p.Write([]byte("foobar")); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			p.Close()
+
+			n, err := p.WriteTo(w)
+			if n != 0 {
+				t.Fatalf("%s %T: unexpected count %d", name, w, n)
+			}
+			want := bad.err
+			if want == nil {
+				want = errInvalidWrite
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("%s %T: unexpected error %v, want %v", name, w, err, want)
+			}
+
+			rest, err := io.ReadAll(p)
+			if err != nil || string(rest) != "foobar" {
+				t.Fatalf("%s %T: unexpected remainder %q, %v", name, w, rest, err)
+			}
+		}
+	}
+}
