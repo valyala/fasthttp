@@ -207,10 +207,15 @@ func (c *HostClient) protocolIdleConnsCount() int {
 }
 
 // dialHostHardWithALPN is dialHostHard for a protocol transport: the TLS
-// configuration of an address offers nextProtos ahead of its own protocols
-// and has the transport's minimum version, and the handshake is completed
-// here, within the time the dial has, for the protocol it negotiates. The
-// addresses and the time are dialEachAddr's, as they are for dialHostHard.
+// configuration of an address offers nextProtos ahead of its own protocols,
+// and the handshake is completed here, within the time the dial has, for
+// the protocol it negotiates. The addresses and the time are dialEachAddr's,
+// as they are for dialHostHard.
+//
+// The configuration keeps its TLS versions, for a server that has only
+// HTTP/1 on an old one: the transport refuses a connection that negotiated
+// less than its protocol needs. One that can't negotiate that version is
+// dialed as it is, without nextProtos.
 func (c *HostClient) dialHostHardWithALPN(
 	dialTimeout time.Duration,
 	nextProtos []string,
@@ -219,12 +224,10 @@ func (c *HostClient) dialHostHardWithALPN(
 	conn, err := c.dialEachAddr(dialTimeout, func(
 		addr string, tlsConfig *tls.Config, dialTimeout time.Duration, deadline time.Time,
 	) (net.Conn, error) {
-		if c.IsTLS {
+		if p := c.protocolTransport; c.IsTLS &&
+			(p == nil || tlsConfig.MaxVersion == 0 || tlsConfig.MaxVersion >= p.MinTLSVersion) {
 			tlsConfig = tlsConfig.Clone()
 			tlsConfig.NextProtos = mergeNextProtos(nextProtos, tlsConfig.NextProtos)
-			if p := c.protocolTransport; p != nil && tlsConfig.MinVersion < p.MinTLSVersion {
-				tlsConfig.MinVersion = p.MinTLSVersion
-			}
 		}
 		conn, err := dialAddr(addr, c.Dial, c.DialTimeout, c.DialDualStack, c.IsTLS, tlsConfig, dialTimeout, c.WriteTimeout)
 		if err != nil || !c.IsTLS {

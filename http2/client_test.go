@@ -1557,6 +1557,64 @@ func TestClientTLSALPN(t *testing.T) {
 	}
 }
 
+// ConfigureHostClient leaves the TLS versions that the client's config
+// allows as they are. A server that does TLS 1.1 at most, and HTTP/1.1, is
+// reached as it was before HTTP/2 was configured, and a config that can't
+// negotiate TLS 1.2 doesn't offer h2.
+func TestConfigureHostClientKeepsTheTLSVersionsOfItsConfig(t *testing.T) {
+	certData, keyData, err := fasthttp.GenerateTestCertificate("localhost")
+	if err != nil {
+		t.Fatalf("GenerateTestCertificate() error: %v", err)
+	}
+	certificate, err := tls.X509KeyPair(certData, keyData)
+	if err != nil {
+		t.Fatalf("X509KeyPair() error: %v", err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen() error: %v", err)
+	}
+	offered := make(chan []string, 2)
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetBody(ctx.Request.Header.Protocol()) }}
+	done := make(chan error, 1)
+	go func() {
+		done <- server.Serve(tls.NewListener(listener, &tls.Config{
+			MinVersion: tls.VersionTLS10,
+			MaxVersion: tls.VersionTLS11,
+			GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+				offered <- hello.SupportedProtos
+				return &certificate, nil
+			},
+		}))
+	}()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = server.ShutdownWithContext(ctx)
+		<-done
+	})
+	for _, maxVersion := range []uint16{0, tls.VersionTLS11} {
+		hc := &fasthttp.HostClient{
+			Addr:      listener.Addr().String(),
+			IsTLS:     true,
+			TLSConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS10, MaxVersion: maxVersion},
+		}
+		if err := ConfigureHostClient(hc, ClientConfig{}); err != nil {
+			t.Fatalf("ConfigureHostClient() error: %v", err)
+		}
+		t.Cleanup(hc.CloseIdleConnections)
+		var req fasthttp.Request
+		var resp fasthttp.Response
+		req.SetRequestURI("https://" + listener.Addr().String() + "/")
+		if err := hc.Do(&req, &resp); err != nil || string(resp.Body()) != "HTTP/1.1" {
+			t.Fatalf("MaxVersion %#x: Do() = %v with %q, want an HTTP/1.1 response over TLS 1.1", maxVersion, err, resp.Body())
+		}
+		if protos := <-offered; slices.Contains(protos, "h2") != (maxVersion == 0) {
+			t.Fatalf("MaxVersion %#x: the client offered %v", maxVersion, protos)
+		}
+	}
+}
+
 func TestClientTLSHTTP1FallbackReusesNegotiatedConnection(t *testing.T) {
 	certData, keyData, err := fasthttp.GenerateTestCertificate("localhost")
 	if err != nil {

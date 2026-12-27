@@ -61,6 +61,12 @@ func HTTP1(retry bool, err error) (Retry, error) {
 
 // Transport is installed before the HostClient is first used. Its callbacks
 // run without the HostClient's connection lock.
+//
+// MinTLSVersion is the lowest TLS version the transport's protocol runs on.
+// A TLS config whose MaxVersion is below it is dialed without the ALPN
+// names the transport asks for. Its MinVersion is left as it is, for a
+// server that has only HTTP/1 on an older version: the transport refuses a
+// connection that negotiated less than it needs.
 type Transport[Host, Request, Response, StreamConn any] struct {
 	RoundTrip            func(Attempt, *Host, *Request, *Response) (Retry, error)
 	OpenStream           func(Attempt, *Host, *Request, *Response) (StreamConn, error)
