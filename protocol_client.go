@@ -215,7 +215,8 @@ func (c *HostClient) protocolIdleConnsCount() int {
 // The configuration keeps its TLS versions, for a server that has only
 // HTTP/1 on an old one: the transport refuses a connection that negotiated
 // less than its protocol needs. One that can't negotiate that version is
-// dialed as it is, without nextProtos.
+// dialed as it is, without nextProtos. A transport without a fallback has
+// its version as the floor instead.
 func (c *HostClient) dialHostHardWithALPN(
 	dialTimeout time.Duration,
 	nextProtos []string,
@@ -228,6 +229,9 @@ func (c *HostClient) dialHostHardWithALPN(
 			(p == nil || tlsConfig.MaxVersion == 0 || tlsConfig.MaxVersion >= p.MinTLSVersion) {
 			tlsConfig = tlsConfig.Clone()
 			tlsConfig.NextProtos = mergeNextProtos(nextProtos, tlsConfig.NextProtos)
+			if p != nil && p.NoFallback && tlsConfig.MinVersion < p.MinTLSVersion {
+				tlsConfig.MinVersion = p.MinTLSVersion
+			}
 		}
 		conn, err := dialAddr(addr, c.Dial, c.DialTimeout, c.DialDualStack, c.IsTLS, tlsConfig, dialTimeout, c.WriteTimeout)
 		if err != nil || !c.IsTLS {
@@ -264,6 +268,21 @@ func finishTLSHandshake(conn net.Conn, deadline time.Time) (string, error) {
 		return "", err
 	}
 	return tlsConnection.ConnectionState().NegotiatedProtocol, nil
+}
+
+// withoutProtocolALPN takes the names of the transport's protocol out of
+// what config offers, in a list of its own: config has the caller's. The
+// transport offers them itself, on the connections it dials. One that the
+// HostClient dials for HTTP/1 would otherwise be written to as HTTP/1 after
+// a server chose the protocol for it.
+func (c *HostClient) withoutProtocolALPN(config *tls.Config) {
+	p := c.protocolTransport
+	if p == nil || !slices.ContainsFunc(config.NextProtos, func(name string) bool { return slices.Contains(p.ALPN, name) }) {
+		return
+	}
+	config.NextProtos = slices.DeleteFunc(slices.Clone(config.NextProtos), func(name string) bool {
+		return slices.Contains(p.ALPN, name)
+	})
 }
 
 func mergeNextProtos(preferred, existing []string) []string {

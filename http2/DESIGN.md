@@ -203,8 +203,12 @@ application sets with `SetProtocol` is written as it is set.
   doesn't offer `h2`, and a connection that negotiates `h2` below TLS 1.2
   fails. If the peer chooses HTTP/1.1 or negotiates no protocol, the
   built-in HTTP/1 transport reuses the socket. For a custom transport the
-  client closes it and calls the transport instead. `RequireHTTP2` rejects
-  this fallback with `ErrHTTP2Required`.
+  client closes it and calls the transport instead. The connections the
+  `HostClient` dials for HTTP/1 afterwards don't offer `h2`, also when the
+  config's own `NextProtos` lists it: the HTTP/1 transport would write to a
+  connection on which a server chose it. `RequireHTTP2` rejects the fallback
+  with `ErrHTTP2Required`, and dials with TLS 1.2 as the minimum version, so
+  that an address without it fails the handshake and the next one is tried.
 - TLS server. `ConfigureServer` replaces `Server.TLSConfig` with a copy
   that offers `h2` ahead of `http/1.1` unless `MaxVersion` rules out
   TLS 1.2 and later. The same rule applies to configs returned by

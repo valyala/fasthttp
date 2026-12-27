@@ -1557,11 +1557,11 @@ func TestClientTLSALPN(t *testing.T) {
 	}
 }
 
-// ConfigureHostClient leaves the TLS versions that the client's config
-// allows as they are. A server that does TLS 1.1 at most, and HTTP/1.1, is
-// reached as it was before HTTP/2 was configured, and a config that can't
-// negotiate TLS 1.2 doesn't offer h2.
-func TestConfigureHostClientKeepsTheTLSVersionsOfItsConfig(t *testing.T) {
+// serveTLSEcho serves a handler that answers with its request's protocol on
+// a TLS listener with config, over HTTP/2 as well if h2 is set, and returns
+// the listener's address. hello sees each ClientHello.
+func serveTLSEcho(t *testing.T, h2 bool, config *tls.Config, hello func(*tls.ClientHelloInfo)) string {
+	t.Helper()
 	certData, keyData, err := fasthttp.GenerateTestCertificate("localhost")
 	if err != nil {
 		t.Fatalf("GenerateTestCertificate() error: %v", err)
@@ -1570,48 +1570,126 @@ func TestConfigureHostClientKeepsTheTLSVersionsOfItsConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("X509KeyPair() error: %v", err)
 	}
+	config.GetCertificate = func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if hello != nil {
+			hello(info)
+		}
+		return &certificate, nil
+	}
+	server := &fasthttp.Server{
+		TLSConfig: config,
+		Handler:   func(ctx *fasthttp.RequestCtx) { ctx.SetBody(ctx.Request.Header.Protocol()) },
+	}
+	if h2 {
+		if err := ConfigureServer(server, ServerConfig{}); err != nil {
+			t.Fatalf("ConfigureServer() error: %v", err)
+		}
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("Listen() error: %v", err)
 	}
-	offered := make(chan []string, 2)
-	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetBody(ctx.Request.Header.Protocol()) }}
 	done := make(chan error, 1)
-	go func() {
-		done <- server.Serve(tls.NewListener(listener, &tls.Config{
-			MinVersion: tls.VersionTLS10,
-			MaxVersion: tls.VersionTLS11,
-			GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-				offered <- hello.SupportedProtos
-				return &certificate, nil
-			},
-		}))
-	}()
+	go func() { done <- server.Serve(tls.NewListener(listener, server.TLSConfig)) }()
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		_ = server.ShutdownWithContext(ctx)
 		<-done
 	})
+	return listener.Addr().String()
+}
+
+// getOverTLS sends a GET to hc and returns the response's body, which
+// serveTLSEcho makes the protocol the request arrived over.
+func getOverTLS(t *testing.T, hc *fasthttp.HostClient, connectionClose bool) string {
+	t.Helper()
+	var req fasthttp.Request
+	var resp fasthttp.Response
+	req.SetRequestURI("https://localhost/")
+	if connectionClose {
+		req.SetConnectionClose()
+	}
+	if err := hc.Do(&req, &resp); err != nil {
+		t.Fatalf("Do() error: %v", err)
+	}
+	return string(resp.Body())
+}
+
+// ConfigureHostClient leaves the TLS versions that the client's config
+// allows as they are. A server that does TLS 1.1 at most, and HTTP/1.1, is
+// reached as it was before HTTP/2 was configured, and a config that can't
+// negotiate TLS 1.2 doesn't offer h2, its own h2 included.
+func TestConfigureHostClientKeepsTheTLSVersionsOfItsConfig(t *testing.T) {
+	offered := make(chan []string, 2)
+	addr := serveTLSEcho(t, false, &tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS11},
+		func(hello *tls.ClientHelloInfo) { offered <- hello.SupportedProtos })
 	for _, maxVersion := range []uint16{0, tls.VersionTLS11} {
-		hc := &fasthttp.HostClient{
-			Addr:      listener.Addr().String(),
-			IsTLS:     true,
-			TLSConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS10, MaxVersion: maxVersion},
+		config := &tls.Config{
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS10,
+			MaxVersion:         maxVersion,
+			NextProtos:         []string{"h2", "http/1.1"},
 		}
+		hc := &fasthttp.HostClient{Addr: addr, IsTLS: true, TLSConfig: config}
 		if err := ConfigureHostClient(hc, ClientConfig{}); err != nil {
 			t.Fatalf("ConfigureHostClient() error: %v", err)
 		}
 		t.Cleanup(hc.CloseIdleConnections)
-		var req fasthttp.Request
-		var resp fasthttp.Response
-		req.SetRequestURI("https://" + listener.Addr().String() + "/")
-		if err := hc.Do(&req, &resp); err != nil || string(resp.Body()) != "HTTP/1.1" {
-			t.Fatalf("MaxVersion %#x: Do() = %v with %q, want an HTTP/1.1 response over TLS 1.1", maxVersion, err, resp.Body())
+		if got := getOverTLS(t, hc, false); got != "HTTP/1.1" {
+			t.Fatalf("MaxVersion %#x: the request arrived over %q, want HTTP/1.1 over TLS 1.1", maxVersion, got)
 		}
 		if protos := <-offered; slices.Contains(protos, "h2") != (maxVersion == 0) {
 			t.Fatalf("MaxVersion %#x: the client offered %v", maxVersion, protos)
 		}
+		if !slices.Equal(config.NextProtos, []string{"h2", "http/1.1"}) {
+			t.Fatalf("MaxVersion %#x: the caller's NextProtos are %v now", maxVersion, config.NextProtos)
+		}
+	}
+}
+
+// Once a host has chosen HTTP/1.1, the connections the HostClient dials for
+// it are HTTP/1's, and don't offer h2 even if the caller's config lists it:
+// a server that chose h2 on one of them would be sent an HTTP/1 request.
+func TestHTTP1FallbackDialDoesNotOfferH2(t *testing.T) {
+	offered := make(chan []string, 2)
+	addr := serveTLSEcho(t, false, &tls.Config{}, func(hello *tls.ClientHelloInfo) { offered <- hello.SupportedProtos })
+	hc := &fasthttp.HostClient{
+		Addr:      addr,
+		IsTLS:     true,
+		TLSConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2", "http/1.1"}},
+	}
+	if err := ConfigureHostClient(hc, ClientConfig{}); err != nil {
+		t.Fatalf("ConfigureHostClient() error: %v", err)
+	}
+	t.Cleanup(hc.CloseIdleConnections)
+	for i, wantH2 := range []bool{true, false} {
+		if got := getOverTLS(t, hc, true); got != "HTTP/1.1" {
+			t.Fatalf("request %d arrived over %q, want HTTP/1.1", i+1, got)
+		}
+		if protos := <-offered; slices.Contains(protos, "h2") != wantH2 {
+			t.Fatalf("connection %d offered %v", i+1, protos)
+		}
+	}
+}
+
+// A HostClient that requires HTTP/2 has no HTTP/1 server to keep, and dials
+// with TLS 1.2 as its floor: an address that has less fails the handshake,
+// and the next one is tried.
+func TestRequireHTTP2TriesTheNextAddressAfterAnOldTLSVersion(t *testing.T) {
+	legacy := serveTLSEcho(t, false, &tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS11}, nil)
+	modern := serveTLSEcho(t, true, &tls.Config{}, nil)
+	hc := &fasthttp.HostClient{
+		Addr:      legacy + "," + modern,
+		IsTLS:     true,
+		TLSConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS10},
+	}
+	if err := ConfigureHostClient(hc, ClientConfig{Mode: RequireHTTP2}); err != nil {
+		t.Fatalf("ConfigureHostClient() error: %v", err)
+	}
+	t.Cleanup(hc.CloseIdleConnections)
+	if got := getOverTLS(t, hc, false); got != "HTTP/2" {
+		t.Fatalf("the request arrived over %q, want HTTP/2 from the second address", got)
 	}
 }
 

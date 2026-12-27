@@ -2670,6 +2670,7 @@ func (c *HostClient) cachedTLSConfig(addr string) (*tls.Config, error) {
 			c.tlsConfigMapLock.Unlock()
 			return nil, err
 		}
+		c.withoutProtocolALPN(cfg)
 		c.tlsConfigMap[addr] = cfg
 	}
 	c.tlsConfigMapLock.Unlock()

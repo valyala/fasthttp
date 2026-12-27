@@ -154,7 +154,9 @@ func (t *transport) configureHostClient(hc *fasthttp.HostClient) error {
 		OpenStream:           t.openStream,
 		IdleConnsCount:       t.idleConnsCount,
 		CloseIdleConnections: t.closeIdleConnections,
+		ALPN:                 []string{"h2"},
 		MinTLSVersion:        tls.VersionTLS12,
+		NoFallback:           t.config.Mode == RequireHTTP2,
 	})
 }
 
