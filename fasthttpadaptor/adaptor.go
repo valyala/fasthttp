@@ -26,6 +26,10 @@ import (
 // bufferSize is the size of the buffers of bufferPool.
 const bufferSize = 32 << 10
 
+// smallBufferSize is the size of those of smallBufferPool, with which the
+// server reads a stream.
+const smallBufferSize = 4 << 10
+
 // NewFastHTTPHandlerFunc wraps net/http handler func to fasthttp
 // request handler, so it can be passed to fasthttp server.
 //
@@ -359,7 +363,7 @@ func noContentType(vv []string) bool {
 // server is done with it.
 type streamBody struct {
 	mu        sync.Mutex
-	pre       []byte // pre-flush bytes, possibly backed by the writer's first buffer until Close
+	pre       []byte // pre-flush bytes, possibly backed by the writer's first buffer until they are read
 	w         *writer
 	announced map[string]bool
 	// kept is for the handler's context after the Flush. It is here for the
@@ -384,6 +388,13 @@ func (b *streamBody) Read(p []byte) (int, error) {
 	if len(b.pre) > 0 {
 		n := copy(p, b.pre)
 		b.pre = b.pre[n:]
+		if len(b.pre) == 0 {
+			// The stream can idle from here on.
+			b.pre = nil
+			b.w.mu.Lock()
+			b.w.releaseBuffers()
+			b.w.mu.Unlock()
+		}
 		b.mu.Unlock()
 		return n, nil
 	}
@@ -393,6 +404,7 @@ func (b *streamBody) Read(p []byte) (int, error) {
 	n, err := 0, io.EOF
 	if b.w.pr != nil {
 		n, err = b.w.pr.Read(p)
+		b.w.pw.unread.Add(int64(-n))
 	}
 	if err == io.EOF {
 		// The handler has returned, so its trailer values are final; a stream
@@ -405,6 +417,57 @@ func (b *streamBody) Read(p []byte) (int, error) {
 		b.mu.Unlock()
 	}
 	return n, err
+}
+
+// SupportsBodyWriteTo has the server use WriteTo, which sends what Read reads.
+func (b *streamBody) SupportsBodyWriteTo() bool { return true }
+
+// WriteTo reads up to bufferSize at once, where the server reads 4 KiB. It has
+// a buffer that large only while there is more to read than fits into one of
+// 4 KiB: a stream of events would otherwise keep it while it idles.
+func (b *streamBody) WriteTo(dst io.Writer) (int64, error) {
+	var written int64
+	pool := &smallBufferPool
+	buf := pool.Get().(*buffer) //nolint:forcetypeassert
+	defer func() { pool.Put(buf) }()
+	for {
+		next := &smallBufferPool
+		if b.ready() > smallBufferSize {
+			next = &bufferPool
+		}
+		if next != pool {
+			pool.Put(buf)
+			pool, buf = next, next.Get().(*buffer) //nolint:forcetypeassert
+		}
+		n, readErr := b.Read(buf.data[:cap(buf.data)])
+		if n > 0 {
+			nw, err := dst.Write(buf.data[:n])
+			written += int64(nw)
+			if err != nil {
+				return written, err
+			}
+			if nw < n {
+				return written, io.ErrShortWrite
+			}
+		}
+		if readErr == io.EOF {
+			return written, nil
+		}
+		if readErr != nil {
+			return written, readErr
+		}
+	}
+}
+
+// ready returns how much there is to read without waiting for the handler.
+func (b *streamBody) ready() int {
+	b.mu.Lock()
+	n := len(b.pre)
+	b.mu.Unlock()
+	if n == 0 && b.w.pw != nil {
+		n = int(b.w.pw.unread.Load())
+	}
+	return n
 }
 
 // fail records a handler exit while the server still owns the request; a
@@ -461,8 +524,8 @@ func (b *streamBody) CloseWithError(error) error {
 	return b.Close()
 }
 
-// A buffer holds one chunk of a request in WriteTo or of a buffered
-// response in Write. Only the latter can have more buffers following it.
+// A buffer holds one chunk of a request or of a response. Only one of a
+// buffered response can have more buffers following it.
 type buffer struct {
 	data []byte
 	next *buffer
@@ -470,6 +533,10 @@ type buffer struct {
 
 var bufferPool = sync.Pool{
 	New: func() any { return &buffer{data: make([]byte, 0, bufferSize)} },
+}
+
+var smallBufferPool = sync.Pool{
+	New: func() any { return &buffer{data: make([]byte, 0, smallBufferSize)} },
 }
 
 func acquireBuffer() *buffer {
@@ -950,7 +1017,8 @@ func (b *requestBody) end() {
 }
 
 // Writer implements http.ResponseWriter + http.Flusher + http.Hijacker +
-// SetReadDeadline/SetWriteDeadline (for http.ResponseController) for the adaptor.
+// FlushError/SetReadDeadline/SetWriteDeadline (for http.ResponseController) for
+// the adaptor.
 type writer struct {
 	requestContext handlerContext
 	body           requestBody
@@ -972,7 +1040,7 @@ type writer struct {
 
 	pr     *io.PipeReader
 	stream *streamBody
-	pw     *io.PipeWriter
+	pw     *pipeWriter
 
 	// frame is the framing committed with the header, at WriteHeader or the
 	// first Write, when net/http fixes it.
@@ -1211,8 +1279,14 @@ func (w *writer) joinBody(dst []byte) []byte {
 }
 
 func (w *writer) Flush() {
+	_ = w.FlushError()
+}
+
+// FlushError is what http.ResponseController calls for its Flush. It fails once
+// the server has given up the stream, as it does when the client is gone.
+func (w *writer) FlushError() error {
 	if w.hijacked.Load() {
-		return
+		return nil
 	}
 	w.flushOnce.Do(func() {
 		w.mu.Lock()
@@ -1225,13 +1299,17 @@ func (w *writer) Flush() {
 		w.commit()
 		w.keepStatus()
 		w.streamReady.Add(1)
-		w.pr, w.pw = io.Pipe()
+		w.pr, w.pw = newPipe()
 		select {
 		case w.requestContext.modeCh <- modeFlushed:
 		default:
 		}
 	})
 	w.streamReady.Wait()
+	if w.pw == nil {
+		return nil
+	}
+	return w.pw.Flush()
 }
 
 type wrappedConn struct {

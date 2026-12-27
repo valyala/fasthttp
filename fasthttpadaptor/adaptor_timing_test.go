@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
@@ -209,4 +211,88 @@ func BenchmarkNewFastHTTPHandlerServer(b *testing.B) {
 			}
 		}
 	})
+}
+
+// A flushed response of two events, one on each side of the flush, and the
+// reading of the stream it is.
+func BenchmarkNewFastHTTPHandlerFlush(b *testing.B) {
+	payload := []byte("data: tick\n\n")
+	handler := NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write(payload)
+		_ = http.NewResponseController(w).Flush()
+		_, _ = w.Write(payload)
+	}))
+	ctx := benchmarkRequestCtx()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		ctx.Response.Reset()
+		handler(ctx)
+		if _, err := io.Copy(io.Discard, ctx.Response.BodyStream()); err != nil {
+			b.Fatal(err)
+		}
+		if err := ctx.Response.CloseBodyStream(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// Flushed responses over a TCP connection, where every chunk the server sends
+// costs system calls.
+func BenchmarkNewFastHTTPHandlerServerFlush(b *testing.B) {
+	for _, bm := range []struct {
+		name   string
+		events int // each with a Flush after it
+		writes int // of an event
+		size   int // of a write
+		pause  time.Duration
+	}{
+		{"SmallWrites", 1, 256, 40, 0},
+		{"Blocks4K", 1, 256, 4 * 1024, 0},
+		{"Blocks32K", 1, 32, 32 * 1024, 0},
+		{"Events", 64, 1, 100, 0},
+		{"EventsInPieces", 64, 3, 33, 0},
+		{"EventsInPiecesWithPauses", 64, 3, 33, 100 * time.Microsecond},
+	} {
+		b.Run(bm.name, func(b *testing.B) {
+			piece := make([]byte, bm.size)
+			s := &fasthttp.Server{Handler: NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = http.NewResponseController(w).Flush()
+				for range bm.events {
+					for range bm.writes {
+						_, _ = w.Write(piece)
+					}
+					_ = http.NewResponseController(w).Flush()
+					if bm.pause > 0 {
+						time.Sleep(bm.pause)
+					}
+				}
+			})}
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer ln.Close()
+			go s.Serve(ln) //nolint:errcheck
+			c, err := net.Dial("tcp4", ln.Addr().String())
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer c.Close()
+			br := bufio.NewReaderSize(c, 64*1024)
+			var resp fasthttp.Response
+			resp.KeepBodyBuffer = true // as the server does
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if _, err := io.WriteString(c, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"); err != nil {
+					b.Fatal(err)
+				}
+				if err := resp.Read(br); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

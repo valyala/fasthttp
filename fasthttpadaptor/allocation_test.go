@@ -4,8 +4,10 @@ package fasthttpadaptor
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -70,5 +72,28 @@ func TestHandlerAllocations(t *testing.T) {
 	// function the handler's goroutine runs.
 	if few > 10 {
 		t.Errorf("%v allocations for a request, want at most 10", few)
+	}
+}
+
+// A stream allocates nothing for an event, not even for the goroutine that
+// hands it over.
+func TestPipeWriterAllocations(t *testing.T) {
+	r, p := newPipe()
+	defer p.Close()
+	go func() { _, _ = io.Copy(io.Discard, r) }()
+	piece := make([]byte, 33)
+	if allocs := testing.AllocsPerRun(200, func() {
+		for range 3 {
+			_, _ = p.Write(piece)
+		}
+		_ = p.Flush()
+		for started := true; started; { // or the next event has no goroutine of its own
+			runtime.Gosched()
+			p.mu.Lock()
+			started = p.delivering
+			p.mu.Unlock()
+		}
+	}); allocs != 0 {
+		t.Errorf("%v allocations for an event, want none", allocs)
 	}
 }
