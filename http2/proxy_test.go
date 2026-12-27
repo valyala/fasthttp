@@ -237,7 +237,12 @@ func TestClientResponseReportsItsProtocol(t *testing.T) {
 	}
 	requests := make(chan version, 1)
 	testServer := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
-		requests <- version{string(ctx.Request.Header.Protocol()), ctx.Request.Header.IsHTTP11()}
+		var copied fasthttp.RequestHeader
+		ctx.Request.Header.CopyTo(&copied)
+		requests <- version{string(copied.Protocol()), copied.IsHTTP11()}
+		if line := copied.String(); !strings.HasPrefix(line, "GET / HTTP/1.1\r\n") {
+			t.Errorf("a copy of the received request serializes as %q", line)
+		}
 		ctx.SetBodyString("ok")
 	}}, ServerConfig{})
 	client := newPriorKnowledgeHostClient(t, testServer.listener.Addr().String())
@@ -250,8 +255,13 @@ func TestClientResponseReportsItsProtocol(t *testing.T) {
 	if got := <-requests; got != (version{protocol: "HTTP/2"}) {
 		t.Errorf("the request has Protocol() = %q with IsHTTP11() = %v, want HTTP/2 and false", got.protocol, got.isHTTP11)
 	}
-	if got := string(resp.Header.Protocol()); got != "HTTP/2" || resp.Header.IsHTTP11() {
-		t.Errorf("the response has Protocol() = %q with IsHTTP11() = %v, want HTTP/2 and false", got, resp.Header.IsHTTP11())
+	var swapped fasthttp.ResponseHeader
+	resp.Header.Swap(&swapped)
+	if line := swapped.String(); !strings.HasPrefix(line, "HTTP/1.1 200 OK\r\n") {
+		t.Errorf("the received response after Swap serializes as %q", line)
+	}
+	if got := string(swapped.Protocol()); got != "HTTP/2" || swapped.IsHTTP11() {
+		t.Errorf("the response has Protocol() = %q with IsHTTP11() = %v, want HTTP/2 and false", got, swapped.IsHTTP11())
 	}
 }
 

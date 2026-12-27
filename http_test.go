@@ -8218,7 +8218,7 @@ func TestProtocolPopulatedMessageWritesTrailersChunked(t *testing.T) {
 	var req Request
 	req.SetRequestURI("http://example.com/x")
 	req.Header.SetMethod(MethodPost)
-	req.Header.SetProtocol("HTTP/2")
+	setRequestProtocol(&req.Header, "HTTP/2")
 	_ = req.Header.AddTrailer("X-T")
 	req.Header.Set("X-T", "v")
 	req.SetBodyString("abc")
@@ -8233,7 +8233,7 @@ func TestProtocolPopulatedMessageWritesTrailersChunked(t *testing.T) {
 		t.Fatalf("request on the wire = %q", wire)
 	}
 	var resp Response
-	resp.Header.SetProtocol([]byte("HTTP/2"))
+	setResponseProtocol(&resp.Header, "HTTP/2")
 	_ = resp.Header.AddTrailer("X-T")
 	resp.Header.Set("X-T", "v")
 	resp.SetBodyString("abc")

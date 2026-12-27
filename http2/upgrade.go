@@ -100,7 +100,7 @@ func (c *serverConn) bootstrapUpgradedStream(request *fasthttp.Request, config f
 	stream.bufferedBytes = int64(len(requestCtx.Request.Body()))
 	c.bufferedRequestBytes += stream.bufferedBytes
 	request.ReleaseBody(0)
-	requestCtx.Request.Header.SetProtocol(protocolName)
+	requestHooks.SetProtocol(&requestCtx.Request.Header, protocolName)
 	requestCtx.Request.Header.Del(fasthttp.HeaderConnection)
 	requestCtx.Request.Header.Del(fasthttp.HeaderUpgrade)
 	requestCtx.Request.Header.Del(headerHTTP2Settings)

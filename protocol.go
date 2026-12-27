@@ -1305,7 +1305,7 @@ func isMultiplexedProtocol(p []byte) bool {
 // multiplexed protocol filled in serializes as HTTP/1.1; any other stored
 // value is written as set.
 func (h *header) wireProtocol() []byte {
-	if len(h.protocol) == 0 || isMultiplexedProtocol(h.protocol) {
+	if len(h.protocol) == 0 || h.multiplexed {
 		return strHTTP11
 	}
 	return h.protocol
@@ -1314,7 +1314,7 @@ func (h *header) wireProtocol() []byte {
 // wireIsHTTP11 reports whether an HTTP/1 serialization may use HTTP/1.1
 // framing; a multiplexed protocol's message may, a stored HTTP/1.0 may not.
 func (h *header) wireIsHTTP11() bool {
-	return !h.noHTTP11 || isMultiplexedProtocol(h.protocol)
+	return !h.noHTTP11 || h.multiplexed
 }
 
 // chunksStreamForTrailers reports whether an HTTP/1 serialization chunks the
@@ -1324,7 +1324,7 @@ func (h *header) wireIsHTTP11() bool {
 // length, the message would announce trailers and leave them out. A message
 // that HTTP/1 read or the application made is written with its length.
 func (h *header) chunksStreamForTrailers() bool {
-	return len(h.trailer) > 0 && isMultiplexedProtocol(h.protocol)
+	return len(h.trailer) > 0 && h.multiplexed
 }
 
 // lazyStreamReader is NewStreamReader for a protocol stream's response body:

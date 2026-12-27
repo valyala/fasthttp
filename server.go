@@ -3682,7 +3682,8 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolSe
 			// that protocol's here, which would have it written with
 			// HTTP/1.1's framing.
 			ctx.Response.Header.noHTTP11 = true
-			if isMultiplexedProtocol(ctx.Response.Header.protocol) {
+			if ctx.Response.Header.multiplexed {
+				ctx.Response.Header.multiplexed = false
 				ctx.Response.Header.protocol = ctx.Response.Header.protocol[:0]
 			}
 		}

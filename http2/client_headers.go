@@ -214,7 +214,7 @@ func populatePromisedRequest(req *fasthttp.Request, fields []hpack.HeaderField) 
 	}
 	req.Header.SetMethod(method)
 	req.Header.SetHost(authority)
-	req.Header.SetProtocol(protocolName)
+	requestHooks.SetProtocol(&req.Header, protocolName)
 	req.SetRequestURI(scheme + "://" + authority + path)
 	// Parsed now: the header keeps only the path.
 	_ = req.URI()

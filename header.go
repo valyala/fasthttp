@@ -47,6 +47,7 @@ type header struct {
 	disableNormalizing    bool
 	secureErrorLogMessage bool
 	noHTTP11              bool
+	multiplexed           bool // received on a stream and relayed over HTTP/1 as HTTP/1.1
 	connectionClose       bool
 	noDefaultContentType  bool
 
@@ -202,9 +203,8 @@ func (h *ResponseHeader) SetStatusMessage(statusMessage []byte) {
 }
 
 // SetProtocol sets response protocol bytes.
-//
-// HTTP/2 and HTTP/3 serialize as HTTP/1.1.
 func (h *ResponseHeader) SetProtocol(protocol []byte) {
+	h.multiplexed = false
 	h.protocol = initHeaderValueBytes(h.protocol, protocol)
 }
 
@@ -1761,15 +1761,15 @@ func (h *header) Protocol() []byte {
 }
 
 // SetProtocol sets HTTP request protocol.
-//
-// HTTP/2 and HTTP/3 serialize as HTTP/1.1.
 func (h *RequestHeader) SetProtocol(protocol string) {
+	h.multiplexed = false
 	h.protocol = initHeaderValueString(h.protocol, protocol)
 	h.noHTTP11 = !bytes.Equal(h.protocol, strHTTP11)
 }
 
 // SetProtocolBytes sets HTTP request protocol.
 func (h *RequestHeader) SetProtocolBytes(protocol []byte) {
+	h.multiplexed = false
 	h.protocol = initHeaderValueBytes(h.protocol, protocol)
 	h.noHTTP11 = !bytes.Equal(h.protocol, strHTTP11)
 }
@@ -2052,6 +2052,7 @@ func (h *ResponseHeader) Reset() {
 
 func (h *ResponseHeader) resetSkipNormalize() {
 	h.noHTTP11 = false
+	h.multiplexed = false
 	h.connectionClose = false
 
 	h.statusCode = 0
@@ -2085,6 +2086,7 @@ func (h *RequestHeader) Reset() {
 
 func (h *RequestHeader) resetSkipNormalize() {
 	h.noHTTP11 = false
+	h.multiplexed = false
 	h.connectionClose = false
 
 	h.contentLength = 0
@@ -2117,6 +2119,7 @@ func (h *RequestHeader) resetSkipNormalize() {
 func (h *header) copyTo(dst *header) {
 	dst.disableNormalizing = h.disableNormalizing
 	dst.noHTTP11 = h.noHTTP11
+	dst.multiplexed = h.multiplexed
 	dst.connectionClose = h.connectionClose
 	dst.noDefaultContentType = h.noDefaultContentType
 	dst.contentLength = h.contentLength

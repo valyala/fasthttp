@@ -113,7 +113,7 @@ func (c *serverConn) handlePush(parent *serverStream, target string, opts *fasth
 	requestCtx.Request.Header.SetMethod(method)
 	requestCtx.Request.Header.SetHostBytes(uri.Host())
 	requestCtx.Request.Header.SetRequestURIBytes(uri.RequestURI())
-	requestCtx.Request.Header.SetProtocol(protocolName)
+	requestHooks.SetProtocol(&requestCtx.Request.Header, protocolName)
 	requestCtx.Request.Header.SetConnectProtocol("")
 
 	block, err := c.encodeRequestHeaders(&requestCtx.Request, wireOnlyFields{}, c.peerMaxHeaderListSize, false)

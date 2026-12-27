@@ -3986,6 +3986,71 @@ func TestProtocolPreParseMultipartForm(t *testing.T) {
 	})
 }
 
+// Two headers with the same protocol name can have different HTTP/1
+// serializations. Copy and Swap take that distinction along with the name.
+func TestProtocolHeaderRelay(t *testing.T) {
+	t.Parallel()
+	for _, version := range []string{"HTTP/2", "HTTP/3"} {
+		var req, requestCopy RequestHeader
+		var resp, responseCopy ResponseHeader
+		check := func(req *RequestHeader, resp *ResponseHeader, wire string) {
+			t.Helper()
+			if string(req.Protocol()) != version || string(resp.Protocol()) != version {
+				t.Fatalf("request and response versions are %q and %q, want %q", req.Protocol(), resp.Protocol(), version)
+			}
+			req.SetHost("example.com")
+			if got := req.String(); !strings.HasPrefix(got, "GET / "+wire+"\r\n") {
+				t.Fatalf("request %q, want version %q", got, wire)
+			}
+			if got := resp.String(); !strings.HasPrefix(got, wire+" 200 OK\r\n") {
+				t.Fatalf("response %q, want version %q", got, wire)
+			}
+		}
+		setRequestProtocol(&req, version)
+		setResponseProtocol(&resp, version)
+		if req.IsHTTP11() || resp.IsHTTP11() {
+			t.Fatal("a received stream reports HTTP/1.1")
+		}
+		check(&req, &resp, "HTTP/1.1")
+		req.CopyTo(&requestCopy)
+		resp.CopyTo(&responseCopy)
+		check(&requestCopy, &responseCopy, "HTTP/1.1")
+		req.SetProtocol(version)
+		resp.SetProtocol([]byte(version))
+		check(&req, &resp, version)
+		req.Swap(&requestCopy)
+		resp.Swap(&responseCopy)
+		check(&req, &resp, "HTTP/1.1")
+		check(&requestCopy, &responseCopy, version)
+		req.SetProtocolBytes([]byte(version))
+		resp.SetProtocol([]byte(version))
+		check(&req, &resp, version)
+		setRequestProtocol(&req, version)
+		setResponseProtocol(&resp, version)
+		requestCopy.CopyTo(&req)
+		responseCopy.CopyTo(&resp)
+		check(&req, &resp, version)
+		setRequestProtocol(&req, version)
+		setResponseProtocol(&resp, version)
+		req.Reset()
+		resp.Reset()
+		if req.multiplexed || resp.multiplexed || !req.IsHTTP11() || !resp.IsHTTP11() {
+			t.Fatal("Reset kept the received version")
+		}
+	}
+}
+
+func TestFSResetClearsReceivedProtocol(t *testing.T) {
+	t.Parallel()
+	var ctx RequestCtx
+	setResponseProtocol(&ctx.Response.Header, "HTTP/2")
+	h := fsHandler{keepHeadersOnError: true}
+	h.resetResponse(&ctx)
+	if ctx.Response.Header.multiplexed || !ctx.Response.Header.IsHTTP11() {
+		t.Fatal("the error response kept the relayed protocol")
+	}
+}
+
 // A message of a multiplexed protocol can have a declared length and trailers
 // both. Its HTTP/1 serialization chunks a body stream for them, and the
 // length still holds for what the stream yields. A message that HTTP/1 read
@@ -3997,7 +4062,7 @@ func TestStreamedMessageOfMultiplexedProtocolIsWrittenWithItsTrailers(t *testing
 		req.Header.SetMethod(MethodPost)
 		req.SetRequestURI("http://example.com/")
 		if protocol != "" {
-			req.Header.SetProtocol(protocol)
+			setRequestProtocol(&req.Header, protocol)
 		}
 		req.SetBodyStream(strings.NewReader(body), size)
 		_ = req.Header.AddTrailer("X-Sum")
@@ -4011,7 +4076,7 @@ func TestStreamedMessageOfMultiplexedProtocolIsWrittenWithItsTrailers(t *testing
 	writeResponse := func(protocol, body string, size int) (string, error) {
 		var resp Response
 		if protocol != "" {
-			resp.Header.SetProtocol([]byte(protocol))
+			setResponseProtocol(&resp.Header, protocol)
 		}
 		resp.SetBodyStream(strings.NewReader(body), size)
 		_ = resp.Header.AddTrailer("X-Sum")
@@ -4057,7 +4122,7 @@ func TestStreamedMessageOfMultiplexedProtocolIsWrittenWithItsTrailers(t *testing
 	t.Run("response without a body", func(t *testing.T) {
 		t.Parallel()
 		var resp Response
-		resp.Header.SetProtocol([]byte("HTTP/2"))
+		setResponseProtocol(&resp.Header, "HTTP/2")
 		resp.SkipBody = true
 		resp.SetBodyStream(strings.NewReader("hi"), 2)
 		_ = resp.Header.AddTrailer("X-Sum")

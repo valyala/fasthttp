@@ -8469,44 +8469,27 @@ func TestRequestHeaderContentEncodingDisableNormalizing(t *testing.T) {
 	})
 }
 
-// A message a protocol populated serializes over HTTP/1 as HTTP/1.1; HTTP/1.0
-// stays what it is.
-func TestHeaderProtocolSerializesAsHTTP1(t *testing.T) {
-	var req RequestHeader
-	req.SetMethod(MethodGet)
-	req.SetRequestURI("/x")
-	req.SetHost("example.com")
-	req.SetProtocol("HTTP/2")
-	if got := string(req.Protocol()); got != "HTTP/2" {
-		t.Fatalf("Protocol() = %q", got)
-	}
-	if s := req.String(); !strings.HasPrefix(s, "GET /x HTTP/1.1\r\n") {
-		t.Fatalf("request line = %q", s)
-	}
-	req.SetProtocol("HTTP/1.0")
-	if s := req.String(); !strings.HasPrefix(s, "GET /x HTTP/1.0\r\n") {
-		t.Fatalf("HTTP/1.0 request line = %q", s)
-	}
-	req.SetProtocol("HTTP/3")
-	if s := req.String(); !strings.HasPrefix(s, "GET /x HTTP/1.1\r\n") {
-		t.Fatalf("HTTP/3 request line = %q", s)
-	}
-	// Any other value is written as set.
-	req.SetProtocol("HTTP/3.3")
-	if s := req.String(); !strings.HasPrefix(s, "GET /x HTTP/3.3\r\n") {
-		t.Fatalf("HTTP/3.3 request line = %q", s)
-	}
-	var resp ResponseHeader
-	resp.SetProtocol([]byte("HTTP/2"))
-	resp.SetStatusCode(StatusOK)
-	if got := string(resp.Protocol()); got != "HTTP/2" {
-		t.Fatalf("Protocol() = %q", got)
-	}
-	if s := resp.String(); !strings.HasPrefix(s, "HTTP/1.1 200 OK\r\n") {
-		t.Fatalf("status line = %q", s)
-	}
-	resp.SetProtocol([]byte("HTTP/1.0"))
-	if s := resp.String(); !strings.HasPrefix(s, "HTTP/1.0 200 OK\r\n") {
-		t.Fatalf("HTTP/1.0 status line = %q", s)
+// A protocol name set by the application goes out as set.
+func TestHeaderProtocolSerializesAsSet(t *testing.T) {
+	t.Parallel()
+	for _, version := range []string{"HTTP/1.0", "HTTP/1.1", "HTTP/2", "HTTP/3", "HTTP/3.3"} {
+		var req RequestHeader
+		req.SetHost("example.com")
+		req.SetRequestURI("/x")
+		req.SetProtocol(version)
+		if got := req.String(); !strings.HasPrefix(got, "GET /x "+version+"\r\n") {
+			t.Fatalf("SetProtocol(%q) wrote %q", version, got)
+		}
+		req.Reset()
+		req.SetHost("example.com")
+		req.SetProtocolBytes([]byte(version))
+		if got := req.String(); !strings.HasPrefix(got, "GET / "+version+"\r\n") {
+			t.Fatalf("SetProtocolBytes(%q) wrote %q", version, got)
+		}
+		var resp ResponseHeader
+		resp.SetProtocol([]byte(version))
+		if got := resp.String(); !strings.HasPrefix(got, version+" 200 OK\r\n") {
+			t.Fatalf("SetProtocol(%q) wrote %q", version, got)
+		}
 	}
 }

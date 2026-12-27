@@ -1035,7 +1035,7 @@ func populateRequest(
 	}
 
 	ctx.Request.Header.SetMethod(method)
-	ctx.Request.Header.SetProtocol(protocolName)
+	requestHooks.SetProtocol(&ctx.Request.Header, protocolName)
 	ctx.Request.Header.SetHost(authority)
 	switch {
 	case path != "":
@@ -1089,7 +1089,7 @@ func parseRequestURI(ctx *fasthttp.RequestCtx, scheme string) error {
 // is left out rather than reported.
 func populateTruncatedRequest(ctx *fasthttp.RequestCtx, fields []hpack.HeaderField) {
 	header := &ctx.Request.Header
-	header.SetProtocol(protocolName)
+	requestHooks.SetProtocol(header, protocolName)
 	for _, field := range fields {
 		if !field.IsPseudo() {
 			return

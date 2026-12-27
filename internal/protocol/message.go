@@ -16,6 +16,7 @@ var (
 // RequestHooks applies the request parser's and writer's rules to a
 // request a protocol receives or sends.
 type RequestHooks[Request, Header any] struct {
+	SetProtocol          func(*Header, string)
 	ParseURI             func(*Request) error
 	Prepare              func(*Request) (body, defaultContentType []byte, err error)
 	Authorization        func(*Request, []byte) ([]byte, bool)

@@ -1780,6 +1780,7 @@ func (h *fsHandler) resetResponse(ctx *RequestCtx) {
 	hdr.statusMessage = hdr.statusMessage[:0]
 	hdr.protocol = hdr.protocol[:0]
 	hdr.noHTTP11 = false
+	hdr.multiplexed = false
 	hdr.contentType = hdr.contentType[:0]
 	hdr.contentEncoding = hdr.contentEncoding[:0]
 	hdr.contentLength = 0

@@ -8,6 +8,7 @@ import (
 
 func init() { //nolint:gochecknoinits // the protocol packages take the tables at initialization
 	protocol.Request = protocol.RequestHooks[Request, RequestHeader]{
+		SetProtocol:          setRequestProtocol,
 		ParseURI:             (*Request).parseURI,
 		Prepare:              prepareProtocolRequest,
 		Authorization:        protocolRequestAuthorization,
@@ -260,15 +261,21 @@ func protocolRequestBodyReader(req *Request) io.Reader {
 	return sizedBodyStream(req.bodyStream, contentLength)
 }
 
-// setResponseProtocol records in h the protocol its response was received
-// over, as the HTTP/1 response parser records the version it reads: Protocol
-// returns the name, and IsHTTP11 reports whether it is HTTP/1.1.
-// ResponseHeader.SetProtocol sets the name alone. An HTTP/1 serialization of
-// the response is written as HTTP/1.1 all the same. Like parseResponseTrailer, this
-// reads no connection state.
-func setResponseProtocol(h *ResponseHeader, protocol string) {
-	h.SetProtocol(s2b(protocol))
-	h.noHTTP11 = protocol != "HTTP/1.1"
+// setRequestProtocol records how a request arrived. A message received on
+// a multiplexed stream keeps its version for the handler but is written as
+// HTTP/1.1 when relayed. A version set by the application goes out as set.
+func setRequestProtocol(h *RequestHeader, version string) {
+	h.SetProtocol(version)
+	h.multiplexed = isMultiplexedProtocol(h.protocol)
+}
+
+// setResponseProtocol records the version as the response parser does,
+// including what IsHTTP11 reports. ResponseHeader.SetProtocol sets only
+// the version string.
+func setResponseProtocol(h *ResponseHeader, version string) {
+	h.SetProtocol(s2b(version))
+	h.noHTTP11 = version != "HTTP/1.1"
+	h.multiplexed = isMultiplexedProtocol(h.protocol)
 }
 
 // parseResponseTrailer records the names of a received Trailer field as the HTTP/1
