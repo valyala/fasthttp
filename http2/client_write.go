@@ -267,7 +267,7 @@ func (c *clientConn) refuseHeadersLocked(stream *clientStream, deadline time.Tim
 		c.failStreamLocked(stream, errClientConnClosed, failureConnection)
 		return errClientConnClosed
 	case !deadline.IsZero() && !time.Now().Before(deadline):
-		c.failStreamLocked(stream, fasthttp.ErrTimeout, stream.sendFailureKind(fasthttp.ErrTimeout))
+		c.failStreamLocked(stream, fasthttp.ErrTimeout, stream.sendFailureKind(fasthttp.ErrTimeout, deadline))
 		return fasthttp.ErrTimeout
 	case c.goAway || c.nextStreamID > math.MaxInt32:
 		// Retried on a fresh connection, like the streams a GOAWAY refuses.

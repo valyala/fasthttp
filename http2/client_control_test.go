@@ -318,7 +318,7 @@ func TestRequestRefusalStandsThroughControlFlush(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		err := c.writeRequestHeaders(s, true, &req, wireOnlyFields{}, time.Time{})
-		c.finishRequestSend(s, err)
+		c.finishRequestSend(s, err, time.Time{})
 		done <- c.waitResult(s, time.Time{}, failureLocal).err
 	}()
 	select {

@@ -467,8 +467,13 @@ func (t *Transport) acquireStream(
 			continue
 		}
 		if waitForSlot && p.hc.MaxConnWaitTimeout <= 0 {
-			p.mu.Unlock()
-			return nil, nil, fasthttp.ErrNoFreeConns
+			// Like a dial, a probe either supplies capacity or frees a
+			// slot. Its own timer bounds the wait.
+			if !p.probingLocked() {
+				p.mu.Unlock()
+				return nil, nil, fasthttp.ErrNoFreeConns
+			}
+			waitForSlot = false
 		}
 		if waiter == nil {
 			waiter = &poolWaiter{ready: make(chan struct{}, 1)}
@@ -512,6 +517,18 @@ func (t *Transport) acquireStream(
 		p.streamFreed()
 	}
 	return nil, nil, waiter.expiry
+}
+
+func (p *clientPool) probingLocked() bool {
+	for _, c := range p.conns {
+		c.mu.Lock()
+		probing := c.probing != nil
+		c.mu.Unlock()
+		if probing {
+			return true
+		}
+	}
+	return false
 }
 
 // pickConnLocked chooses the connection to reserve on as HTTP/1's idle list

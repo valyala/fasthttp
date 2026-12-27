@@ -1,6 +1,7 @@
 package http2
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,51 @@ type decodedClientHeaders struct {
 
 // healthCheckPing is the payload of the ReadIdleTimeout PING.
 var healthCheckPing = [8]byte{'f', 'a', 's', 't', 'h', '2', 0, 2}
+
+type clientProbe struct {
+	timer *time.Timer
+	ping  [8]byte
+	sent  bool
+}
+
+// probeAfterTimeoutLocked queues one PING behind the reset if the
+// connection has been silent since this request went out.
+func (c *clientConn) probeAfterTimeoutLocked(stream *clientStream) {
+	if stream.remoteClosed || stream.isOpenStream || stream.pushState != pushNone {
+		return
+	}
+	if c.goAway || c.expired || c.probing != nil || c.probeBlocked || stream.id < c.readBeforeStreamID {
+		return
+	}
+	// The stream ID distinguishes this ACK from earlier ones. Bound
+	// the wait for the writer separately from the wait for the ACK.
+	probe := &clientProbe{ping: [8]byte{'f', 'h', '2', 'r'}}
+	binary.BigEndian.PutUint32(probe.ping[4:], stream.id)
+	c.probing = probe
+	probe.timer = time.AfterFunc(c.config.writeByteTimeout, func() {
+		c.failIfProbing(errPingTimeout, probe)
+	})
+	c.queueControlLocked(controlFrame{kind: controlProbe, ping: probe.ping})
+}
+
+func (c *clientConn) ackProbe(ping [8]byte) {
+	// Serialize with a pool scan that found c unavailable and is
+	// deciding whether to wait for the probe at MaxConns.
+	c.pool.mu.Lock()
+	c.mu.Lock()
+	probe := c.probing
+	matched := probe != nil && probe.sent && probe.ping == ping
+	if matched {
+		probe.timer.Stop()
+		c.probing = nil
+		c.probeBlocked = true
+	}
+	c.mu.Unlock()
+	c.pool.mu.Unlock()
+	if matched {
+		c.pool.capacityChanged()
+	}
+}
 
 func (c *clientConn) readLoop() {
 	go c.sendControl()
@@ -138,6 +184,7 @@ func (c *clientConn) checkHealth() {
 // error (RFC 9113, Section 5.4.2).
 func (c *clientConn) processFramerStreamError(streamErr xhttp2.StreamError) error {
 	c.mu.Lock()
+	c.readBeforeStreamID = c.nextStreamID
 	stream, idle := c.streamStateLocked(streamErr.StreamID)
 	if stream == nil {
 		c.mu.Unlock()
@@ -151,11 +198,17 @@ func (c *clientConn) processFramerStreamError(streamErr xhttp2.StreamError) erro
 }
 
 func (c *clientConn) processFrame(frame xhttp2.Frame) error {
+	// HEADERS and DATA record the read under the lock they take to
+	// look up the stream. Control frames also show the peer is alive.
+	if data, ok := frame.(*xhttp2.DataFrame); ok {
+		return c.processResponseData(data)
+	}
+	c.mu.Lock()
+	c.readBeforeStreamID = c.nextStreamID
+	c.mu.Unlock()
 	switch frame := frame.(type) {
 	case *xhttp2.SettingsFrame:
 		return c.processSettings(frame)
-	case *xhttp2.DataFrame:
-		return c.processResponseData(frame)
 	case *xhttp2.RSTStreamFrame:
 		c.mu.Lock()
 		stream, idle := c.streamStateLocked(frame.StreamID)
@@ -183,6 +236,8 @@ func (c *clientConn) processFrame(frame xhttp2.Frame) error {
 	case *xhttp2.PingFrame:
 		if !frame.IsAck() {
 			c.queueControl(controlFrame{kind: controlPingAck, ping: frame.Data})
+		} else if frame.Data != healthCheckPing {
+			c.ackProbe(frame.Data)
 		}
 		return nil
 	case *xhttp2.GoAwayFrame:
@@ -374,11 +429,18 @@ func (c *clientConn) waitForExtendedConnect(deadline time.Time) (bool, error) {
 	}
 }
 
+// Even a late frame on a reset stream counts as a response frame.
+func (c *clientConn) receivedHeaderOrDataLocked() {
+	c.readBeforeStreamID = c.nextStreamID
+	c.probeBlocked = false
+}
+
 func (c *clientConn) processResponseHeaders(frame *decodedClientHeaders) error {
 	if frame.truncated {
 		return c.rejectHeaderBlock(frame.streamID, xhttp2.ErrCodeEnhanceYourCalm, errInvalidResponseHeaders)
 	}
 	c.mu.Lock()
+	c.receivedHeaderOrDataLocked()
 	stream := c.streams[frame.streamID]
 	if stream == nil {
 		_, idle := c.streamStateLocked(frame.streamID)
@@ -525,6 +587,7 @@ func (c *clientConn) processResponseHeaders(frame *decodedClientHeaders) error {
 
 func (c *clientConn) rejectHeaderBlock(streamID uint32, code xhttp2.ErrCode, cause error) error {
 	c.mu.Lock()
+	c.receivedHeaderOrDataLocked()
 	stream, idle := c.streamStateLocked(streamID)
 	c.mu.Unlock()
 	if stream != nil {
@@ -557,6 +620,7 @@ func (c *clientConn) processResponseData(frame *xhttp2.DataFrame) error {
 	flowLength := int64(frame.Header().Length)
 	data := frame.Data()
 	c.mu.Lock()
+	c.receivedHeaderOrDataLocked()
 	stream := c.streams[frame.StreamID]
 	if stream == nil {
 		_, idle := c.streamStateLocked(frame.StreamID)
@@ -711,6 +775,7 @@ type controlKind uint8
 
 const (
 	controlPingAck controlKind = iota
+	controlProbe
 	controlSettingsAck
 	controlReset
 	controlEndStream
@@ -789,6 +854,19 @@ func (c *clientConn) writeControlFrame(frame *controlFrame) error {
 	switch frame.kind {
 	case controlPingAck:
 		return c.framer.WritePing(true, frame.ping)
+	case controlProbe:
+		c.mu.Lock()
+		probe := c.probing
+		if probe == nil || !probe.timer.Stop() {
+			// Closed, or the wait for the write slot already timed out.
+			c.mu.Unlock()
+			return nil
+		}
+		// The ACK can arrive before the flush returns.
+		probe.sent = true
+		probe.timer.Reset(c.config.probeTimeout)
+		c.mu.Unlock()
+		return c.framer.WritePing(false, frame.ping)
 	case controlSettingsAck:
 		if frame.updateEncoderTable {
 			// The encoder signals the smallest size as well as the last one

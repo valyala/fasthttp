@@ -126,10 +126,17 @@ type ClientConfig struct {
 	// the connection for this long. Zero disables the health check.
 	ReadIdleTimeout time.Duration
 
-	// PingTimeout bounds how long the connection may stay silent after a
-	// health-check PING before it is torn down. Any frame from the server in
-	// that time shows the connection alive, not only the PING's
-	// acknowledgment. Zero means 15 seconds.
+	// PingTimeout bounds the wait for a health-check PING. Any frame
+	// answers a ReadIdleTimeout check. An unanswered check closes the
+	// connection.
+	//
+	// A read timeout or request deadline can also trigger a PING if no
+	// frame arrived since the request was sent. The connection takes no
+	// new requests until the server acknowledges the probe. The client
+	// then waits for HEADERS or DATA before sending another timeout probe.
+	//
+	// Zero means 15 seconds for an idle check and HostClient.ReadTimeout
+	// bounded to 1 through 15 seconds for a timeout probe.
 	PingTimeout time.Duration
 
 	// WriteByteTimeout bounds each write to the connection, of at most two
@@ -165,6 +172,7 @@ type clientConfig struct {
 	streamWindowSize      int32
 	readIdleTimeout       time.Duration
 	pingTimeout           time.Duration
+	probeTimeout          time.Duration
 	writeByteTimeout      time.Duration
 	enableExtendedConnect bool
 	pushHandler           PushHandler
@@ -217,8 +225,13 @@ func normalizeClientConfig(hc *fasthttp.HostClient, cfg *ClientConfig) (clientCo
 	if result.streamWindowSize < 1 {
 		return clientConfig{}, errors.New("http2: stream response window must be positive")
 	}
+	result.probeTimeout = result.pingTimeout
 	if result.pingTimeout == 0 {
 		result.pingTimeout = defaultPingTimeout
+		result.probeTimeout = defaultPingTimeout
+		if hc != nil {
+			result.probeTimeout = min(defaultPingTimeout, max(time.Second, hc.ReadTimeout))
+		}
 	}
 	if result.writeByteTimeout == 0 && hc != nil {
 		result.writeByteTimeout = hc.WriteTimeout

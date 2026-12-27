@@ -70,8 +70,7 @@ func installTestWriter(t testing.TB, c *clientConn) *clientConn {
 	t.Cleanup(func() {
 		c.mu.Lock()
 		if !c.closed {
-			c.closed = true
-			close(c.done)
+			c.closeLocked()
 		}
 		c.mu.Unlock()
 		// The sender frames under the write slot and takes it no more once
@@ -3698,7 +3697,11 @@ func newGatedClientConn(t *testing.T) (conn *clientConn, open func(), finish fun
 		hc:      &fasthttp.HostClient{},
 		conn:    gated,
 		streams: make(map[uint32]*clientStream),
-		config:  clientConfig{maxConcurrentStreams: defaultMaxConcurrentStreams},
+		config: clientConfig{
+			maxConcurrentStreams: defaultMaxConcurrentStreams,
+			writeByteTimeout:     defaultWriteByteTimeout,
+			probeTimeout:         defaultPingTimeout,
+		},
 		connFlowState: connFlowState{
 			peerMaxFrameSize:         defaultMaxFrameSize,
 			peerMaxHeaderListSize:    1<<32 - 1,
@@ -5700,6 +5703,7 @@ func TestClientPreHeaderFailuresFollowRetryPolicy(t *testing.T) {
 				ln := listenPeer(t)
 				hc := &fasthttp.HostClient{Addr: ln.Addr().String(), MaxIdemponentCallAttempts: maxAttempts}
 				if h2 {
+					hc.MaxConns = 1 // Count all attempts on the peer that answers the probe.
 					if err := ConfigureHostClient(hc, ClientConfig{Mode: PriorKnowledge}); err != nil {
 						t.Fatalf("ConfigureHostClient() error: %v", err)
 					}
@@ -5862,6 +5866,7 @@ func TestClientDeadlineExpiryRetryEligibility(t *testing.T) {
 			ln := listenPeer(t)
 			hc, transport := newPeerClient(t, ln, &ClientConfig{})
 			hc.StreamResponseBody = tc.streaming
+			hc.MaxConns = 1 // The same peer fires each timer and answers its probe.
 			hc.MaxIdemponentCallAttempts = maxAttempts
 			hc.ReadTimeout = tc.readTimeout
 			var offered atomic.Int32
@@ -6357,6 +6362,10 @@ func startPausingPeer(t *testing.T, ln net.Listener) *pausingPeer {
 				if !frame.IsAck() {
 					_ = framer.WriteSettingsAck()
 				}
+			case *xhttp2.PingFrame:
+				if !frame.IsAck() {
+					_ = framer.WritePing(true, frame.Data)
+				}
 			case *xhttp2.MetaHeadersFrame:
 				block.Reset()
 				_ = encoder.WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
@@ -6379,6 +6388,7 @@ func TestRequestDeadlineDoesNotFailPausedConnection(t *testing.T) {
 	ln := listenPeer(t)
 	peer := startPausingPeer(t, ln)
 	hc, transport := newPeerClient(t, ln, &ClientConfig{})
+	hc.MaxConns = 1 // Wait for the resumed peer to answer any pending probe.
 	if err := waitResultOf(t, doAsync(hc, fasthttp.MethodGet, "/", nil, nil)); err != nil {
 		t.Fatalf("Do() error: %v", err)
 	}
@@ -8734,6 +8744,7 @@ func TestClientPostHeaderFailuresFollowRetryPolicy(t *testing.T) {
 				ln := listenPeer(t)
 				hc := &fasthttp.HostClient{Addr: ln.Addr().String(), MaxIdemponentCallAttempts: maxAttempts}
 				if h2 {
+					hc.MaxConns = 1 // Count all attempts on the peer that answers the probe.
 					if err := ConfigureHostClient(hc, ClientConfig{Mode: PriorKnowledge}); err != nil {
 						t.Fatalf("ConfigureHostClient() error: %v", err)
 					}
@@ -9966,6 +9977,7 @@ func TestClientPostHeaderFailureKindsAreRetried(t *testing.T) {
 	t.Run("read timeout after headers", func(t *testing.T) {
 		ln, hc := newClient(t)
 		hc.ReadTimeout = 80 * time.Millisecond
+		hc.MaxConns = 1 // answerUntilDone follows a single connection.
 		done := doAsync(hc, fasthttp.MethodGet, "/", nil, nil)
 		peer := acceptPeer(t, ln)
 		attempts, err := answerUntilDone(t, peer, done, func(streamID uint32) {

@@ -159,15 +159,16 @@ type clientResult struct {
 	err        error
 }
 
-// failureKind is where a stream failure originated. Every kind but a local
-// one is one HostClient's policy may retry, as it may retry every HTTP/1
-// write and read error; retryClass applies the exclusions.
+// failureKind records where a stream failure originated. It determines
+// whether to probe the connection and whether HostClient may retry.
 type failureKind uint8
 
 const (
 	// failureLocal is the caller's: a cancellation, a closed body or
 	// StreamConn, a request that can't be prepared or encoded.
 	failureLocal failureKind = iota
+	// A caller deadline can warrant a probe but leaves no time to retry.
+	failureRequestDeadline
 	// failureWriteTimeout is a write deadline passed waiting for the write
 	// slot, the peer's window or an interruptible request body.
 	failureWriteTimeout
@@ -258,7 +259,8 @@ type clientStream struct {
 // retryClass keeps a stream's first failure under the caller's policy.
 // A response, even an informational one, contradicts a later refusal.
 func (s *clientStream) retryClass(kind failureKind, cause error) protocol.Retry {
-	if kind == failureLocal || s.hasBodyStream || s.isOpenStream || errors.Is(cause, fasthttp.ErrBodyTooLarge) {
+	if kind == failureLocal || kind == failureRequestDeadline || s.hasBodyStream || s.isOpenStream ||
+		errors.Is(cause, fasthttp.ErrBodyTooLarge) {
 		return protocol.NoRetry
 	}
 	if kind == failureUnprocessed && !s.responseHeader && s.informationalResponses == 0 {
@@ -322,6 +324,16 @@ type clientConn struct {
 	lastFrameAt     atomic.Int64
 	pingSentAt      time.Duration
 	pingOutstanding bool
+
+	// A probe takes the connection out of service until the peer
+	// acknowledges this particular PING.
+	probing *clientProbe
+	// Requests with lower IDs have seen a frame on the connection
+	// since committing their HEADERS.
+	readBeforeStreamID uint32
+	// gRPC limits PINGs between response frames. After the peer
+	// answers a probe, wait for HEADERS or DATA before sending another.
+	probeBlocked bool
 
 	// settingsAcked is set once the peer acknowledged this client's SETTINGS;
 	// only then does a smaller HPACK table apply (RFC 9113, Section 6.5.3).
@@ -514,7 +526,7 @@ func (c *clientConn) reserveStream(
 // idle sequence; an over-age or exhausted connection is marked expired, so
 // that it frees its MaxConns slot once idle. c.mu must be held.
 func (c *clientConn) reservableLocked(now time.Time) (idleSeq uint64, ok bool) {
-	if c.closed || c.goAway {
+	if c.closed || c.goAway || c.probing != nil {
 		return 0, false
 	}
 	if c.expired || c.nextStreamID > math.MaxInt32 {
@@ -560,12 +572,12 @@ func (c *clientConn) roundTrip(
 	var writeDeadline time.Time
 	writeDeadline, stream.callerWriteDeadline = phaseDeadline(deadline, attempt.WriteTimeout)
 	if err := c.sendRequest(stream, writeDeadline); err != nil || stream.uploadPending {
-		c.finishRequestSend(stream, err)
+		c.finishRequestSend(stream, err, writeDeadline)
 	}
 	readDeadline, callerReadDeadline := phaseDeadline(deadline, attempt.ReadTimeout)
 	timeoutKind := failureReadTimeout
 	if callerReadDeadline {
-		timeoutKind = failureLocal
+		timeoutKind = failureRequestDeadline
 	}
 	if attempt.ReadTimeout > 0 && streaming {
 		c.armResponseReadTimeout(stream, readDeadline, timeoutKind)
@@ -604,9 +616,16 @@ func (c *clientConn) sendRequest(
 
 // A phase timeout can be retried. The caller's own deadline and local
 // errors, including a failure to prepare the request, end the call.
-func (s *clientStream) sendFailureKind(err error) failureKind {
-	if !s.callerWriteDeadline && !s.isOpenStream && errors.Is(err, fasthttp.ErrTimeout) {
+func (s *clientStream) sendFailureKind(err error, deadline time.Time) failureKind {
+	if s.isOpenStream || !errors.Is(err, fasthttp.ErrTimeout) {
+		return failureLocal
+	}
+	if !s.callerWriteDeadline {
 		return failureWriteTimeout
+	}
+	// A body reader can return ErrTimeout on its own.
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return failureRequestDeadline
 	}
 	return failureLocal
 }
@@ -614,13 +633,13 @@ func (s *clientStream) sendFailureKind(err error) failureKind {
 // finishRequestSend settles a send error before closing the producer. A
 // complete response stops an unfinished upload, but a body sent in full
 // still has to close successfully before its response can be handed out.
-func (c *clientConn) finishRequestSend(stream *clientStream, sendErr error) {
+func (c *clientConn) finishRequestSend(stream *clientStream, sendErr error, deadline time.Time) {
 	if sendErr != nil {
 		c.mu.Lock()
 		if stream.remoteClosed && stream.err == nil {
 			c.abandonRequestBodyAndUnlock(stream)
 		} else {
-			c.cancelStreamAndUnlock(stream, xhttp2.ErrCodeCancel, sendErr, stream.sendFailureKind(sendErr))
+			c.cancelStreamAndUnlock(stream, xhttp2.ErrCodeCancel, sendErr, stream.sendFailureKind(sendErr, deadline))
 		}
 	}
 	if !stream.uploadPending {
@@ -666,8 +685,7 @@ func (c *clientConn) expireRequestDeadline(stream *clientStream) {
 		c.mu.Unlock()
 		return
 	}
-	// The caller's deadline: not a phase timeout.
-	c.cancelStreamAndUnlock(stream, xhttp2.ErrCodeCancel, fasthttp.ErrTimeout, failureLocal)
+	c.cancelStreamAndUnlock(stream, xhttp2.ErrCodeCancel, fasthttp.ErrTimeout, failureRequestDeadline)
 }
 
 // armResponseReadTimeout bounds a streaming response by deadline; kind says
@@ -777,11 +795,16 @@ func (c *clientConn) cancelStream(stream *clientStream, cause error, kind failur
 func (c *clientConn) cancelStreamAndUnlock(stream *clientStream, code xhttp2.ErrCode, cause error, kind failureKind) {
 	streamID := stream.id
 	sendReset := c.resetAllowedLocked(stream)
-	c.failStreamLocked(stream, cause, kind)
 	if sendReset {
 		// Queued, never written here: the read loop is among the callers.
 		c.queueControlLocked(controlFrame{kind: controlReset, streamID: streamID, code: code})
+		if kind == failureReadTimeout || kind == failureRequestDeadline {
+			// Mark c before publishing the result. The next request can
+			// start as soon as the caller receives it.
+			c.probeAfterTimeoutLocked(stream)
+		}
 	}
+	c.failStreamLocked(stream, cause, kind)
 	c.mu.Unlock()
 }
 
@@ -1000,9 +1023,15 @@ func (c *clientConn) signalLocked() {
 // fail closes c with cause. Lock order: pool.mu, then c.mu; the socket is
 // closed with neither held, since a TLS close writes.
 func (c *clientConn) fail(cause error) {
+	c.failIfProbing(cause, nil)
+}
+
+// A probe timer can race its ACK, or even a later probe. With a non-nil
+// probe, only the connection still waiting for that ACK may be closed.
+func (c *clientConn) failIfProbing(cause error, probe *clientProbe) {
 	c.pool.mu.Lock()
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || probe != nil && c.probing != probe {
 		c.mu.Unlock()
 		c.pool.mu.Unlock()
 		return
@@ -1053,6 +1082,10 @@ func (c *clientConn) closeLocked() {
 	if c.healthTimer != nil {
 		c.healthTimer.Stop()
 	}
+	if c.probing != nil {
+		c.probing.timer.Stop()
+		c.probing = nil
+	}
 }
 
 // writeGoAway reports a connection error to the peer (RFC 9113, Section 5.4.1).
@@ -1076,7 +1109,7 @@ func (c *clientConn) writeGoAway(lastStreamID uint32, code xhttp2.ErrCode) {
 func (c *clientConn) isIdle() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return !c.closed && !c.expired && !c.goAway && c.activeStreams == 0
+	return !c.closed && !c.expired && !c.goAway && c.probing == nil && c.activeStreams == 0
 }
 
 // retiredIdle reports whether c is expired or draining with no stream left.
