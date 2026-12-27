@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1762,6 +1763,98 @@ func TestFSDirIndexLinks(t *testing.T) {
 	}
 	if href := link("/C%23%20notes/", ".."); href != "/" {
 		t.Fatalf("unexpected parent link %q. Expecting %q", href, "/")
+	}
+}
+
+// The links on an index page must lead to paths the client can request.
+func TestFSDirIndexLinksPathRewrite(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "example.com", "docs", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "example.com", "docs", "a.txt"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name        string
+		pathRewrite PathRewriteFunc
+		uri         string
+		links       []string
+	}{
+		{
+			name:        "virtual host",
+			pathRewrite: NewVHostPathRewriter(0),
+			uri:         "/docs/",
+			links:       []string{"/", "/docs/a.txt", "/docs/sub/"},
+		},
+		{
+			// The root of the host has no parent to link to.
+			name:        "virtual host root",
+			pathRewrite: NewVHostPathRewriter(0),
+			uri:         "/",
+			links:       []string{"/docs/"},
+		},
+		{
+			name:        "virtual host, stripped slashes",
+			pathRewrite: NewVHostPathRewriter(1),
+			uri:         "/static/docs/",
+			links:       []string{"/static/", "/static/docs/a.txt", "/static/docs/sub/"},
+		},
+		{
+			// Only "/" is mapped, so the links need the path it is mapped to.
+			name: "path set by PathRewrite",
+			pathRewrite: func(ctx *RequestCtx) []byte {
+				if string(ctx.Path()) == "/" {
+					ctx.URI().SetPath("/example.com/docs/")
+				}
+				return ctx.Path()
+			},
+			uri:   "/",
+			links: []string{"/example.com/", "/example.com/docs/a.txt", "/example.com/docs/sub/"},
+		},
+		{
+			name:        "stripped prefix",
+			pathRewrite: NewPathPrefixStripper(len("/static")),
+			uri:         "/static/example.com/docs/",
+			links:       []string{"/static/example.com/", "/static/example.com/docs/a.txt", "/static/example.com/docs/sub/"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := (&FS{Root: dir, GenerateIndexPages: true, PathRewrite: tt.pathRewrite}).NewRequestHandler()
+			get := func(uri string) string {
+				t.Helper()
+
+				var ctx RequestCtx
+				var req Request
+				req.Header.SetHost("example.com")
+				req.SetRequestURI(uri)
+				ctx.Init(&req, nil, TestLogger{t})
+				h(&ctx)
+				resp := readResponseFromCtx(t, &ctx, false)
+				if resp.StatusCode() != StatusOK {
+					t.Fatalf("unexpected status code %d for %q. Expecting %d", resp.StatusCode(), uri, StatusOK)
+				}
+				return string(resp.Body())
+			}
+
+			var links []string
+			for _, s := range strings.Split(get(tt.uri), `<a href="`)[1:] {
+				href, _, _ := strings.Cut(s, `"`)
+				links = append(links, html.UnescapeString(href))
+			}
+			if !slices.Equal(links, tt.links) {
+				t.Fatalf("unexpected links %q. Expecting %q", links, tt.links)
+			}
+			for _, link := range links {
+				get(link)
+			}
+		})
 	}
 }
 
