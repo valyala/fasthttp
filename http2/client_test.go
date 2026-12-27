@@ -1570,11 +1570,13 @@ func serveTLSEcho(t *testing.T, h2 bool, config *tls.Config, hello func(*tls.Cli
 	if err != nil {
 		t.Fatalf("X509KeyPair() error: %v", err)
 	}
-	config.GetCertificate = func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
-		if hello != nil {
+	config.Certificates = []tls.Certificate{certificate}
+	if hello != nil {
+		// Before the server selects a version: every ClientHello it gets.
+		config.GetConfigForClient = func(info *tls.ClientHelloInfo) (*tls.Config, error) {
 			hello(info)
+			return nil, nil //nolint:nilnil // the listener's config
 		}
-		return &certificate, nil
 	}
 	server := &fasthttp.Server{
 		TLSConfig: config,
