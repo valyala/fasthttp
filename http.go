@@ -136,6 +136,11 @@ type Response struct {
 	bodyStream       io.Reader
 	bodyStreamWriter *fixedSizeBodyWriter
 
+	// protocolCtx is the RequestCtx of a response on a multiplexed protocol's
+	// stream, which keeps what runs behind the response's body. It is nil
+	// for any other response, a copy of such a response included.
+	protocolCtx *RequestCtx
+
 	// Remote TCPAddr from concurrently net.Conn.
 	raddr net.Addr
 	// Local TCPAddr from concurrently net.Conn.
@@ -225,7 +230,6 @@ type Response struct {
 
 	preserveBodyBuffer    bool
 	secureErrorLogMessage bool
-	protocolStream        bool
 
 	// headResponse and connectResponse are set by the clients when the
 	// response answers a HEAD or CONNECT request. Unlike SkipBody they are
@@ -451,10 +455,9 @@ func (req *Request) SetBodyStreamWriter(sw StreamWriter) {
 //
 // See also SetBodyStream.
 func (resp *Response) SetBodyStreamWriter(sw StreamWriter) {
-	if resp.protocolStream {
+	if ctx := resp.protocolCtx; ctx != nil {
 		sr := newLazyStreamReader(sw)
 		resp.SetBodyStream(sr, -1)
-		ctx := resp.protocolRequestCtx()
 		ctx.bodyProducers = append(ctx.bodyProducers, bodyProducer{writer: sr})
 		return
 	}
@@ -3036,7 +3039,7 @@ func (resp *Response) zstdBody(level int) {
 
 func (resp *Response) compressStream(level int, compress compressBodyStream) {
 	resp.bodyStream = newCompressedBodyStream(resp.bodyStream, level, compress)
-	asCompressedBodyStream(resp.bodyStream).protocolStream = resp.protocolStream
+	asCompressedBodyStream(resp.bodyStream).protocolStream = resp.protocolCtx != nil
 }
 
 type compressedBodyStream struct {
@@ -3691,7 +3694,7 @@ func (resp *Response) closeBodyStream(wErr error) error {
 	if resp.bodyStream == nil {
 		return nil
 	}
-	if resp.protocolStream && resp.interruptActiveCompressor() {
+	if resp.protocolCtx != nil && resp.interruptActiveCompressor() {
 		return nil
 	}
 	err := closeBodyStreamReader(resp.bodyStream, wErr)

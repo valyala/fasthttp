@@ -560,7 +560,7 @@ func (ctx *ProtocolServerContext) acquireStreamRequestCtx(c net.Conn, stream Pro
 	requestCtx.connRequestNum = connRequestNum
 	requestCtx.protocolStream = stream
 	requestCtx.protocolOwner = ctx
-	requestCtx.Response.protocolStream = true
+	requestCtx.Response.protocolCtx = requestCtx
 
 	ctx.stateMu.Lock()
 	ctx.active++
@@ -713,7 +713,7 @@ func (ctx *ProtocolServerContext) detachRequestCtx(requestCtx *RequestCtx) {
 
 func (ctx *ProtocolServerContext) recycleRequestCtx(requestCtx *RequestCtx) {
 	requestCtx.reset()
-	requestCtx.Response.protocolStream = false
+	requestCtx.Response.protocolCtx = nil
 	retainedBytes := requestCtxRetainedBytes(requestCtx)
 	ctx.requestMu.Lock()
 	cacheBytes := ctx.requestCtxCacheBytes()
@@ -1741,19 +1741,11 @@ func (r *lazyStreamReader) wait() {
 // A protocol response can have several producers if the handler replaces
 // its body. Each entry is either a writer that may still need starting
 // or the result of an asynchronous body close. The request owns them, also
-// the ones of a response that the handler replaces before it returns, and
-// its RequestCtx has them: a Response has no room for them in the size it
-// is allocated in.
+// the ones of a response that the handler replaces before it returns: its
+// RequestCtx has them, which the response has a pointer to.
 type bodyProducer struct {
 	writer *lazyStreamReader
 	closed <-chan error
-}
-
-// protocolRequestCtx returns the RequestCtx that resp is the Response of.
-// Only the response of a context that was acquired for a protocol stream
-// has protocolStream set, which a copy of it doesn't get.
-func (resp *Response) protocolRequestCtx() *RequestCtx {
-	return (*RequestCtx)(unsafe.Add(unsafe.Pointer(resp), -int(unsafe.Offsetof(RequestCtx{}.Response)))) // #nosec G103
 }
 
 // interruptActiveCompressor hands off the close of a compressed body the
@@ -1770,7 +1762,7 @@ func (resp *Response) interruptActiveCompressor() bool {
 		return false
 	default:
 	}
-	resp.protocolRequestCtx().discardResponseBodyAsync()
+	resp.protocolCtx.discardResponseBodyAsync()
 	return true
 }
 

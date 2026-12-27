@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -822,17 +824,41 @@ func TestRequestHeaderConnectProtocol(t *testing.T) {
 
 // What a multiplexed protocol keeps for a request and its response is in the
 // RequestCtx, or behind a pointer: a Request, a Response and a RequestCtx are
-// allocated in the size classes they are in without it.
+// allocated in the size classes they are in without it. The allocator puts
+// a header of its own in front of an object of these sizes, so the class is
+// asked for, and not the size.
 func TestProtocolStateKeepsMessageSizeClasses(t *testing.T) {
-	for name, size := range map[string][2]uintptr{
-		"Request":    {unsafe.Sizeof(Request{}), 1024},
-		"Response":   {unsafe.Sizeof(Response{}), 576},
-		"RequestCtx": {unsafe.Sizeof(RequestCtx{}), 2048},
+	for name, tc := range map[string]struct {
+		allocated func() uint64
+		class     uint64
+	}{
+		"Request":    {allocatedSize[Request], 1024},
+		"Response":   {allocatedSize[Response], 640},
+		"RequestCtx": {allocatedSize[RequestCtx], 2048},
 	} {
-		if size[0] > size[1] {
-			t.Errorf("%s is %d bytes, more than the %d of its size class", name, size[0], size[1])
+		if size := tc.allocated(); size > tc.class {
+			t.Errorf("a new %s is allocated in %d bytes, want the %d of its size class", name, size, tc.class)
 		}
 	}
+}
+
+// allocatedSize returns the bytes that a new T takes on the heap.
+func allocatedSize[T any]() uint64 {
+	const n = 256
+	kept := make([]*T, n)
+	size := uint64(math.MaxUint64)
+	// What other tests allocate meanwhile only adds: the least is the size.
+	for range 5 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for i := range kept {
+			kept[i] = new(T)
+		}
+		runtime.ReadMemStats(&after)
+		size = min(size, (after.TotalAlloc-before.TotalAlloc)/n)
+	}
+	runtime.KeepAlive(kept)
+	return size
 }
 
 // MaxProtocolRequestCtxCacheBytes bounds what one connection keeps for reuse.

@@ -7228,7 +7228,9 @@ func TestResponseCompressedBodyStreamReadFailureOrder(t *testing.T) {
 			// A protocol's response is the one of a RequestCtx.
 			var ctx RequestCtx
 			resp := &ctx.Response
-			resp.protocolStream = protocol
+			if protocol {
+				resp.protocolCtx = &ctx
+			}
 			resp.Header.SetContentType("text/plain")
 			resp.SetBodyStream(newCloseReaderWithError(iotest.ErrReader(readErr), func(error) error {
 				close(closing)
