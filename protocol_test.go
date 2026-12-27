@@ -429,8 +429,9 @@ func TestProtocolReleaseAbandonsTimedOutRequestCtx(t *testing.T) {
 
 // A request of a multiplexed protocol shares its connection with the other
 // requests on it. What RequestCtx.Conn returns for it has the connection's
-// addresses, and its state if it is a TLS connection, and doesn't let one
-// request read, write, close or time the connection for all of them.
+// addresses, and doesn't let one request read, write, close or time the
+// connection for all of them: not its handler, and not a handler that timed
+// out and still has the context after the protocol released it.
 func TestProtocolRequestCtxConnIsNotTheSharedConnection(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
@@ -441,35 +442,38 @@ func TestProtocolRequestCtxConnIsNotTheSharedConnection(t *testing.T) {
 			conn = tls.Server(serverConn, &tls.Config{MinVersion: tls.VersionTLS12})
 		}
 		protocolContext := newTestProtocolServerContext(&Server{}, conn)
-		protocolContext.isTLS = isTLS
 		requestCtx := protocolContext.AcquireRequestCtx(conn, &testProtocolStream{Context: context.Background()})
-		got := requestCtx.Conn()
-		if got == conn || got.RemoteAddr() != conn.RemoteAddr() || got.LocalAddr() != conn.LocalAddr() {
-			t.Fatalf("TLS=%v: Conn() is %T with the addresses %v and %v, want another than the connection with its addresses", isTLS, got, got.RemoteAddr(), got.LocalAddr())
-		}
-		_, readErr := got.Read(make([]byte, 1))
-		_, writeErr := got.Write([]byte("x"))
-		for name, err := range map[string]error{
-			"Read": readErr, "Write": writeErr, "Close": got.Close(), "SetDeadline": got.SetDeadline(time.Now()),
-			"SetReadDeadline": got.SetReadDeadline(time.Now()), "SetWriteDeadline": got.SetWriteDeadline(time.Now()),
-		} {
-			if !errors.Is(err, ErrProtocolNotSupported) {
-				t.Errorf("TLS=%v: %s of Conn() returned %v, want ErrProtocolNotSupported", isTLS, name, err)
+		check := func(when string) {
+			t.Helper()
+			got := requestCtx.Conn()
+			if got == conn || got.RemoteAddr() != conn.RemoteAddr() || got.LocalAddr() != conn.LocalAddr() {
+				t.Fatalf("TLS=%v, %s: Conn() is %T with the addresses %v and %v, want another than the connection with its addresses",
+					isTLS, when, got, got.RemoteAddr(), got.LocalAddr())
+			}
+			_, readErr := got.Read(make([]byte, 1))
+			_, writeErr := got.Write([]byte("x"))
+			for name, err := range map[string]error{
+				"Read": readErr, "Write": writeErr, "Close": got.Close(), "SetDeadline": got.SetDeadline(time.Now()),
+				"SetReadDeadline": got.SetReadDeadline(time.Now()), "SetWriteDeadline": got.SetWriteDeadline(time.Now()),
+			} {
+				if !errors.Is(err, ErrProtocolNotSupported) {
+					t.Errorf("TLS=%v, %s: %s of Conn() returned %v, want ErrProtocolNotSupported", isTLS, when, name, err)
+				}
+			}
+			if requestCtx.IsTLS() != isTLS {
+				t.Errorf("TLS=%v, %s: IsTLS() = %v", isTLS, when, requestCtx.IsTLS())
+			}
+			if allocs := testing.AllocsPerRun(100, func() { _ = requestCtx.Conn() }); allocs != 0 {
+				t.Errorf("TLS=%v, %s: Conn() allocates %v times", isTLS, when, allocs)
 			}
 		}
-		if _, ok := got.(interface{ ConnectionState() tls.ConnectionState }); ok != isTLS {
-			t.Errorf("TLS=%v: Conn() has a ConnectionState: %v", isTLS, ok)
+		check("in the handler")
+		// As a handler that timed out keeps its context.
+		requestCtx.TimeoutErrorWithResponse(&Response{})
+		if got := protocolContext.ReleaseRequestCtx(requestCtx, nil); got != RequestCtxRetained {
+			t.Fatalf("TLS=%v: release = %v, want RequestCtxRetained", isTLS, got)
 		}
-		if requestCtx.IsTLS() != isTLS {
-			t.Errorf("TLS=%v: IsTLS() = %v", isTLS, requestCtx.IsTLS())
-		}
-		if allocs := testing.AllocsPerRun(100, func() { _ = requestCtx.Conn() }); allocs != 0 {
-			t.Errorf("TLS=%v: Conn() allocates %v times", isTLS, allocs)
-		}
-		protocolContext.ReleaseRequestCtx(requestCtx, nil)
-		if requestCtx.Conn() != nil && requestCtx.protocolOwner != nil {
-			t.Errorf("TLS=%v: the context kept its protocol's connection after its release", isTLS)
-		}
+		check("after the protocol released the context")
 	}
 	// The connection is as the requests left it.
 	go func() { _, _ = clientConn.Write([]byte("x")) }()

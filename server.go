@@ -823,6 +823,10 @@ type RequestCtx struct {
 	// that is released later.
 	protocolReleased func(ProtocolStream)
 	protocolOwner    *ProtocolServerContext
+	// protocolConn is what Conn returns for a protocol stream's request, for
+	// as long as the context is the request's: also once the protocol has
+	// released it, to a handler that timed out and still runs.
+	protocolConn *protocolSharedConn
 	// Set by StartUserValueCleanup when a protocol abandons a response
 	// before its pump or body stream has returned.
 	userValuesDone <-chan struct{}
@@ -1251,11 +1255,11 @@ func (ctx *RequestCtx) TLSConnectionState() *tls.ConnectionState {
 //
 // A request that a multiplexed protocol serves shares its connection with
 // the other requests on it. Conn returns a net.Conn with the connection's
-// addresses for it, and with its ConnectionState if it is a TLS connection;
-// its other methods return ErrProtocolNotSupported.
+// addresses for it, whose other methods return ErrProtocolNotSupported. Its
+// TLS state is TLSConnectionState's.
 func (ctx *RequestCtx) Conn() net.Conn {
-	if owner := ctx.protocolOwner; owner != nil {
-		return owner.sharedConn()
+	if conn := ctx.protocolConn; conn != nil {
+		return conn
 	}
 	return ctx.c
 }
@@ -1376,6 +1380,7 @@ func (ctx *RequestCtx) resetConn() {
 	if ctx.protocolStream != nil {
 		ctx.protocolStream = nil
 		ctx.protocolOwner = nil
+		ctx.protocolConn = nil
 	}
 }
 
@@ -4184,6 +4189,7 @@ func (ctx *RequestCtx) Init2(conn net.Conn, logger Logger, reduceMemoryUsage boo
 	ctx.remoteAddr = nil
 	ctx.protocolStream = nil
 	ctx.protocolOwner = nil
+	ctx.protocolConn = nil
 	ctx.Response.protocolCtx = nil
 	ctx.logger.logger = logger
 	ctx.Request.logger = logger
