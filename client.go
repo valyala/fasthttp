@@ -4007,6 +4007,9 @@ func hasSurplus(br *bufio.Reader) bool {
 }
 
 func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (retry bool, err error) {
+	customSkipBody := resp.SkipBody
+	customStreamBody := resp.StreamBody
+
 	var deadline time.Time
 	if req.timeout > 0 {
 		deadline = time.Now().Add(req.timeout)
@@ -4016,19 +4019,6 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 	if err != nil {
 		return false, err
 	}
-	return t.roundTripConn(hc, cc, req, resp, deadline)
-}
-
-func (t *transport) roundTripConn(
-	hc *HostClient,
-	cc *clientConn,
-	req *Request,
-	resp *Response,
-	deadline time.Time,
-) (retry bool, err error) {
-	customSkipBody := resp.SkipBody
-	customStreamBody := resp.StreamBody
-
 	conn := cc.c
 
 	resp.ParseNetConn(conn)

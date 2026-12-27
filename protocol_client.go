@@ -130,14 +130,18 @@ func (c *protocolClientConn) RoundTripHTTP1(req *Request, resp *Response) (bool,
 	if !c.isReleased.CompareAndSwap(false, true) {
 		return false, errors.New("fasthttp: protocol client connection is already released")
 	}
-	if builtIn, ok := c.hostClient.transport().(*transport); ok {
+	if _, ok := c.hostClient.transport().(*transport); ok {
+		// The connection joins the HostClient's idle connections with the
+		// slot it has, and the request takes it from there as any HTTP/1
+		// request takes one: the transport's RoundTrip stays as it is.
 		cc := acquireClientConn(c.conn)
 		cc.createdTime = c.createdTime
-		return builtIn.roundTripConn(c.hostClient, cc, req, resp, c.deadline)
+		c.hostClient.releaseConn(cc)
+	} else {
+		// A custom transport cannot adopt an already-dialed connection.
+		_ = c.conn.Close()
+		c.hostClient.releaseProtocolConnSlot()
 	}
-	// A custom transport cannot adopt an already-dialed connection.
-	_ = c.conn.Close()
-	c.hostClient.releaseProtocolConnSlot()
 	return roundTripHTTP1Fallback(c.hostClient, req, resp, c.deadline)
 }
 
