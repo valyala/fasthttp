@@ -175,22 +175,26 @@ func (cc *LBClient) get() *lbClient {
 		return nil
 	}
 
-	minC := cs[0]
-	minN := minC.PendingRequests()
-	minU := atomic.LoadUint64(&minC.lastUse)
-	maxU := minU
-	for _, c := range cs[1:] {
-		n := c.PendingRequests()
-		u := atomic.LoadUint64(&c.lastUse)
-		if n < minN || (n == minN && u < minU) {
-			minC = c
-			minN = n
-			minU = u
+	for {
+		minC := cs[0]
+		minN := minC.PendingRequests()
+		minU := atomic.LoadUint64(&minC.lastUse)
+		maxU := minU
+		for _, c := range cs[1:] {
+			n := c.PendingRequests()
+			u := atomic.LoadUint64(&c.lastUse)
+			if n < minN || (n == minN && u < minU) {
+				minC = c
+				minN = n
+				minU = u
+			}
+			maxU = max(maxU, u)
 		}
-		maxU = max(maxU, u)
+		// Look again if another goroutine has picked the same client meanwhile.
+		if atomic.CompareAndSwapUint64(&minC.lastUse, minU, maxU+1) {
+			return minC
+		}
 	}
-	atomic.StoreUint64(&minC.lastUse, maxU+1)
-	return minC
 }
 
 type lbClient struct {
@@ -198,7 +202,7 @@ type lbClient struct {
 	healthCheck func(req *Request, resp *Response, err error) bool
 	penalty     uint32
 
-	// lastUse is higher the more recently get picked the client.
+	// lastUse is higher for a client that was picked more recently.
 	//
 	// Don't compare the number of handled requests instead. A client that was
 	// added later or was unhealthy for a while has handled fewer, and would get

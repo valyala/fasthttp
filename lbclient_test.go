@@ -3,6 +3,7 @@ package fasthttp
 import (
 	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 )
@@ -349,4 +350,36 @@ func TestLBClientAddedOrRecoveredClient(t *testing.T) {
 			t.Fatalf("the client got %d of 100 requests after its penalty. Expecting about 50", b.requests)
 		}
 	})
+}
+
+func TestLBClientConcurrentGet(t *testing.T) {
+	t.Parallel()
+
+	lbc := &LBClient{Clients: []BalancingClient{&mockBalancingClient{}, &mockBalancingClient{}, &mockBalancingClient{}}}
+
+	const goroutines, gets = 8, 30000
+	var mu sync.Mutex
+	picked := make(map[*lbClient]int)
+	var wg sync.WaitGroup
+	for range goroutines {
+		wg.Go(func() {
+			n := make(map[*lbClient]int)
+			for range gets {
+				n[lbc.get()]++
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for c := range n {
+				picked[c] += n[c]
+			}
+		})
+	}
+	wg.Wait()
+
+	const fair = goroutines * gets / 3
+	for i, c := range lbc.cs {
+		if n := picked[c]; n < fair*9/10 || n > fair*11/10 {
+			t.Errorf("client %d was picked %d times. Expecting about %d", i, n, fair)
+		}
+	}
 }
