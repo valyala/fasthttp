@@ -2301,7 +2301,7 @@ func (resp *Response) ReadBody(r *bufio.Reader, maxBodySize int) (err error) {
 
 	switch {
 	case contentLength >= 0:
-		bodyBuf.B, err = readBody(r, contentLength, maxBodySize, bodyBuf.B)
+		bodyBuf.B, err = readResponseBody(r, contentLength, maxBodySize, bodyBuf.B)
 	case contentLength == -1:
 		bodyBuf.B, err = readBodyChunked(r, maxBodySize, bodyBuf.B)
 	default:
@@ -4003,6 +4003,15 @@ func readBody(r *bufio.Reader, contentLength, maxBodySize int, dst []byte) ([]by
 	return appendBodyFixedSize(r, dst, contentLength)
 }
 
+// readResponseBody is readBody for the client, where bytes after the body must
+// end up in r so the connection isn't reused.
+func readResponseBody(r *bufio.Reader, contentLength, maxBodySize int, dst []byte) ([]byte, error) {
+	if maxBodySize > 0 && contentLength > maxBodySize {
+		return dst, ErrBodyTooLarge
+	}
+	return appendBodyFixedSizeFunc(r, dst, contentLength, readUpTo)
+}
+
 func readBodyIdentity(r *bufio.Reader, maxBodySize int, dst []byte) ([]byte, error) {
 	dst = dst[:cap(dst)]
 	if len(dst) == 0 {
@@ -4037,7 +4046,8 @@ func readBodyIdentity(r *bufio.Reader, maxBodySize int, dst []byte) ([]byte, err
 	}
 }
 
-// readUpTo reads at most n bytes from r into p.
+// readUpTo reads at most n bytes from r into p, for the body of a client
+// response.
 //
 // bufio.Reader reads directly into p when p is at least as large as its
 // buffer. Such a read stops at the end of the body, so r.Buffered doesn't show
@@ -4047,7 +4057,7 @@ func readBodyIdentity(r *bufio.Reader, maxBodySize int, dst []byte) ([]byte, err
 // buffer. p may be written to up to n+1 bytes.
 func readUpTo(r *bufio.Reader, p []byte, n int) (int, error) {
 	if n < r.Size() || len(p) < n {
-		return r.Read(p[:min(n, len(p))])
+		return readAtMost(r, p, n)
 	}
 	if len(p) == n {
 		return r.Read(p[:n-1])
@@ -4062,7 +4072,18 @@ func readUpTo(r *bufio.Reader, p []byte, n int) (int, error) {
 	return nn, err
 }
 
+// readAtMost reads at most n bytes from r into p.
+func readAtMost(r *bufio.Reader, p []byte, n int) (int, error) {
+	return r.Read(p[:min(n, len(p))])
+}
+
 func appendBodyFixedSize(r *bufio.Reader, dst []byte, n int) ([]byte, error) {
+	return appendBodyFixedSizeFunc(r, dst, n, readAtMost)
+}
+
+func appendBodyFixedSizeFunc(
+	r *bufio.Reader, dst []byte, n int, read func(r *bufio.Reader, p []byte, n int) (int, error),
+) ([]byte, error) {
 	if n == 0 {
 		return dst, nil
 	}
@@ -4077,7 +4098,7 @@ func appendBodyFixedSize(r *bufio.Reader, dst []byte, n int) ([]byte, error) {
 	dst = dst[:dstLen]
 
 	for {
-		nn, err := readUpTo(r, dst[offset:cap(dst)], dstLen-offset)
+		nn, err := read(r, dst[offset:cap(dst)], dstLen-offset)
 		if nn <= 0 {
 			switch {
 			case errors.Is(err, io.EOF):

@@ -34,6 +34,9 @@ type requestStream struct {
 	// server loop once it has drained what the handler left unread, so a
 	// response body streaming from it must not release it.
 	releaseOnClose bool
+	// detectSurplus is set on a client response stream, see readUpTo. A request
+	// stream doesn't need it, and it can cost an extra read.
+	detectSurplus bool
 	// failed is set once a Read returns an error other than io.EOF. The
 	// stream is then at an unknown offset in the body, so the connection can't
 	// be reused, and a later Read that happens to succeed doesn't change that.
@@ -126,10 +129,14 @@ func (rs *requestStream) read(p []byte) (int, error) {
 		}
 		return n, err
 	}
-	if left := contentLength - rs.totalBytesRead; left > 0 {
-		n, err = readUpTo(rs.reader, p, left)
-	} else {
+	left := contentLength - rs.totalBytesRead
+	switch {
+	case left <= 0:
 		n, err = rs.reader.Read(p)
+	case rs.detectSurplus:
+		n, err = readUpTo(rs.reader, p, left)
+	default:
+		n, err = readAtMost(rs.reader, p, left)
 	}
 	rs.totalBytesRead += n
 	if err != nil {
@@ -195,6 +202,7 @@ func acquireRequestStream(b *bytebufferpool.ByteBuffer, r *bufio.Reader, h bodyS
 func acquireResponseStream(b *bytebufferpool.ByteBuffer, r *bufio.Reader, h bodyStreamHeader) *requestStream {
 	rs := acquireRequestStream(b, r, h)
 	rs.releaseOnClose = true
+	rs.detectSurplus = true
 	return rs
 }
 
@@ -214,6 +222,7 @@ func releaseRequestStream(rs *requestStream) {
 	rs.eof = false
 	rs.serverOwned = false
 	rs.releaseOnClose = false
+	rs.detectSurplus = false
 	requestStreamPool.Put(rs)
 }
 
