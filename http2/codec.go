@@ -11,15 +11,34 @@ import (
 )
 
 const (
-	maxCachedHeaderNames     = 128
-	maxCachedHeaderValues    = 256
+	maxCachedHeaderNames  = 128
+	maxCachedHeaderValues = 256
+	// A name or a value up to this length is cached in a map, where each
+	// kind holds 8 and 16 KiB at most: ordinary header fields are found
+	// there, and strings that differ in every message, which fill a cache
+	// without being found in it again, don't amount to much.
+	maxCachedHeaderStringSize = 64
+	// A longer value, up to maxCachedHeaderValueSize, is one of the few
+	// cachedLongValues the cache keeps.
 	maxCachedHeaderValueSize = 4 << 10
+	cachedLongValues         = 8
 	maxContinuationFrames    = 64
 )
 
+// headerStringCache has the strings of a connection's header fields, for a
+// message not to allocate the ones the messages before it had.
 type headerStringCache struct {
 	names  map[string]string
 	values map[string]string
+
+	// long has the longer values. One that every message has, a policy or
+	// a user agent, stays in it: longUsed marks the ones that were found
+	// since longHand last passed them, and those are kept. Values that are
+	// never found again, a nonce or a signed URL, take each other's places,
+	// so the cache never holds more than these few.
+	long     [cachedLongValues]string
+	longUsed uint8
+	longHand uint8
 }
 
 func (c *headerStringCache) name(name []byte) string {
@@ -28,6 +47,9 @@ func (c *headerStringCache) name(name []byte) string {
 	}
 	original := string(name)
 	lower := asciiLower(original)
+	if len(original) > maxCachedHeaderStringSize {
+		return lower
+	}
 	if c.names == nil {
 		c.names = make(map[string]string, 16)
 	} else if len(c.names) >= maxCachedHeaderNames {
@@ -41,6 +63,9 @@ func (c *headerStringCache) value(value []byte, sensitive bool) string {
 	if sensitive || len(value) > maxCachedHeaderValueSize {
 		return string(value)
 	}
+	if len(value) > maxCachedHeaderStringSize {
+		return c.longValue(value)
+	}
 	if cached, ok := c.values[string(value)]; ok {
 		return cached
 	}
@@ -52,6 +77,26 @@ func (c *headerStringCache) value(value []byte, sensitive bool) string {
 	}
 	c.values[stable] = stable
 	return stable
+}
+
+func (c *headerStringCache) longValue(value []byte) string {
+	for i := range c.long {
+		if c.long[i] == string(value) {
+			c.longUsed |= 1 << i
+			return c.long[i]
+		}
+	}
+	stable := string(value)
+	for {
+		i := c.longHand % cachedLongValues
+		c.longHand++
+		if c.longUsed&(1<<i) == 0 {
+			c.long[i] = stable
+			return stable
+		}
+		// It gets one more round to be found in.
+		c.longUsed &^= 1 << i
+	}
 }
 
 // asciiLower lowers ASCII letters only: a non-ASCII byte is never valid in a

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/valyala/fasthttp"
 	"golang.org/x/net/http/httpguts"
@@ -1071,5 +1072,51 @@ func TestDefaultServerGoesByTheHeaderSection(t *testing.T) {
 				t.Fatalf("server fields of the header block = %q, want one, %q", got, scenario.want)
 			}
 		})
+	}
+}
+
+// The strings a connection keeps of its header fields are bounded whatever
+// its messages have. Values that are a message's own, a nonce of 4000 bytes
+// or a trace id, don't add up, and they don't cost the value every message
+// has its place: a long one is never allocated again, and a short one only
+// when the short ones are dropped together.
+func TestHeaderStringCacheIsBounded(t *testing.T) {
+	var cache headerStringCache
+	held := func() (n int) {
+		for original, lower := range cache.names {
+			n += len(original) + len(lower)
+		}
+		for value := range cache.values {
+			n += len(value)
+		}
+		for _, value := range cache.long {
+			n += len(value)
+		}
+		return n
+	}
+	const limit = maxCachedHeaderNames*2*maxCachedHeaderStringSize +
+		maxCachedHeaderValues*maxCachedHeaderStringSize + cachedLongValues*maxCachedHeaderValueSize
+	policy := []byte(strings.Repeat("p", 2000))
+	contentType := []byte("text/html; charset=utf-8")
+	policyString, contentTypeString := cache.value(policy, false), cache.value(contentType, false)
+	const messages = 1000
+	contentTypes := 1
+	for i := range messages {
+		cache.value(fmt.Appendf(nil, "%04d%s", i, strings.Repeat("n", 3996)), false)
+		cache.value(fmt.Appendf(nil, "trace-%d", i), false)
+		cache.name(fmt.Appendf(nil, "X-Name-%d", i))
+		if got := cache.value(policy, false); unsafe.StringData(got) != unsafe.StringData(policyString) {
+			t.Fatalf("message %d: the long value every message has was allocated again", i+1)
+		}
+		if got := cache.value(contentType, false); unsafe.StringData(got) != unsafe.StringData(contentTypeString) {
+			contentTypeString = got
+			contentTypes++
+		}
+		if n := held(); n > limit {
+			t.Fatalf("message %d: the cache holds %d bytes of strings, want %d at most", i+1, n, limit)
+		}
+	}
+	if want := messages/maxCachedHeaderValues + 2; contentTypes > want {
+		t.Fatalf("the short value every message has was allocated %d times in %d messages, want %d at most", contentTypes, messages, want)
 	}
 }
