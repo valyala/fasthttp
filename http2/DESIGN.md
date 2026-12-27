@@ -467,10 +467,12 @@ for whichever connection takes it next, and without them under
 128 MiB of them until it closed, which is what an idle connection then held
 after a burst of uploads: 129 MiB after 240 concurrent 512 KiB POSTs, 1 MiB
 now, with the pool emptied by the collections that follow. The shared pool
-costs the 1 MiB POST benchmark about 12 KB/op and 3% (15 KB/op against 3 KB/op
-with the cache); requests without a body, and with a body of 4 KiB, are
-unchanged. The x/net HTTP/2 data buffer pools chunks in five size
-classes from 1 through 16 KiB.
+costs the benchmarks whose requests make megabytes of garbage, since a
+collection empties it: the 1 MiB POST allocates 7 to 15 KB/op where the
+cache had it at 3 KB/op, and the 1 MiB GET about six objects more per
+request (24 against 18). Their times stay within the benchmarks' noise, and
+requests without a body, and with a body of 4 KiB, are unchanged. The x/net
+HTTP/2 data buffer pools chunks in five size classes from 1 through 16 KiB.
 
 The HPACK decoder is `golang.org/x/net`'s. It takes a second table size
 update at the start of a block for one that follows a field, unless its table
