@@ -20,7 +20,6 @@ type (
 func init() { //nolint:gochecknoinits // the protocol packages take the table at initialization
 	protocol.Client = protocol.ClientHooks[HostClient, Request, Response, StreamConn]{
 		Register:       (*HostClient).registerProtocolTransport,
-		AcquireConn:    (*HostClient).acquireProtocolConn,
 		TryReserveConn: (*HostClient).tryReserveConnSlot,
 		DialReserved:   (*HostClient).dialReservedProtocolConn,
 		MaxConns:       (*HostClient).protocolMaxConns,
@@ -44,23 +43,8 @@ func (c *HostClient) registerProtocolTransport(transport *protocolTransport) err
 	return nil
 }
 
-// acquireProtocolConn reserves a physical connection slot and dials within
-// the request's remaining time. Close or RoundTripHTTP1 takes the slot back.
-func (c *HostClient) acquireProtocolConn(deadline time.Time, nextProtos []string) (protocolLease, error) {
-	timeout := time.Duration(0)
-	if !deadline.IsZero() {
-		timeout = time.Until(deadline)
-		if timeout <= 0 {
-			return nil, ErrTimeout
-		}
-	}
-
-	if err := c.reserveProtocolConn(timeout); err != nil {
-		return nil, err
-	}
-	return c.dialReservedProtocolConn(deadline, nextProtos)
-}
-
+// dialReservedProtocolConn dials within the remaining request time. On
+// success the lease owns the slot until Close or RoundTripHTTP1.
 func (c *HostClient) dialReservedProtocolConn(deadline time.Time, nextProtos []string) (protocolLease, error) {
 	// The slot wait counted against the deadline.
 	var timeout time.Duration
@@ -192,6 +176,8 @@ func (c *HostClient) roundTripProtocol(req *Request, resp *Response) (protocol.R
 	return retry, err
 }
 
+// tryReserveConnSlot claims a physical connection slot without queuing.
+// The wait for connsLock counts against the caller's capacity wait.
 func (c *HostClient) tryReserveConnSlot(waitDeadline time.Time) bool {
 	c.connsLock.Lock()
 	defer c.connsLock.Unlock()
@@ -202,54 +188,10 @@ func (c *HostClient) tryReserveConnSlot(waitDeadline time.Time) bool {
 	return true
 }
 
-func (c *HostClient) reserveProtocolConn(reqTimeout time.Duration) error {
-	if c.tryReserveConnSlot(time.Time{}) {
-		return nil
-	}
-	if c.MaxConnWaitTimeout <= 0 {
-		return ErrNoFreeConns
-	}
-
-	timeout := c.MaxConnWaitTimeout
-	timeoutErr := ErrNoFreeConns
-	if reqTimeout > 0 && reqTimeout < timeout {
-		timeout = reqTimeout
-		timeoutErr = ErrTimeout
-	}
-	tc := AcquireTimer(timeout)
-	defer ReleaseTimer(tc)
-
-	// Wait in the same FIFO as HTTP/1 requests.
-	w := &wantConn{ready: make(chan struct{}, 1), slotOnly: true}
-	c.queueForIdle(w, false)
-
-	select {
-	case <-w.ready:
-		return w.err
-	case <-tc.C:
-		w.cancel(c, ErrTimeout)
-		return timeoutErr
-	}
-}
-
 func (c *HostClient) releaseProtocolConnSlot() {
 	// Protocol and HTTP/1 connections share connsCount, so freeing a protocol
 	// slot must serve queued waiters too.
 	c.decConnsCount()
-}
-
-// tryDeliverSlot transfers ownership of one connection slot to a slotOnly
-// waiter and reports whether it succeeded.
-func (w *wantConn) tryDeliverSlot() bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if w.conn != nil || w.err != nil || w.slotDelivered {
-		return false
-	}
-	w.slotDelivered = true
-	close(w.ready)
-	return true
 }
 
 // protocolIdleConnsCount is IdleConnsCount with a protocol transport.

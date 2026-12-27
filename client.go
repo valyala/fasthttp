@@ -2116,13 +2116,6 @@ func (c *HostClient) maxConnsLocked() int {
 func (c *HostClient) serveWaiterLocked() bool {
 	for q := c.connsWait; q != nil && q.len() > 0; {
 		if w := q.popFront(); w.waiting() {
-			if w.slotOnly {
-				// A slot waiter dials its own connection.
-				if w.tryDeliverSlot() {
-					return true
-				}
-				continue
-			}
 			go c.dialConnFor(w)
 			return true
 		}
@@ -2243,13 +2236,6 @@ func (c *HostClient) queueForIdle(w *wantConn, _ bool) {
 			return
 		}
 		c.connsLock.Unlock()
-		if w.slotOnly {
-			// The waiter inherits cc's slot; the idle HTTP/1 connection retires.
-			w.tryDeliverSlot()
-			cc.c.Close()
-			releaseClientConn(cc)
-			return
-		}
 		w.tryDeliver(cc, nil)
 		return
 	}
@@ -2261,12 +2247,6 @@ func (c *HostClient) queueForIdle(w *wantConn, _ bool) {
 	// later returned to the idle pool.
 	if c.connsCount < c.maxConnsLocked() {
 		c.connsCount++
-		if w.slotOnly {
-			// A slot waiter dials its own connection.
-			c.connsLock.Unlock()
-			w.tryDeliverSlot()
-			return
-		}
 		c.connsLock.Unlock()
 		go c.dialConnFor(w)
 		return
@@ -2460,7 +2440,6 @@ func (c *HostClient) ReleaseConn(cc *clientConn) {
 func (c *HostClient) releaseConn(cc *clientConn) {
 	cc.lastUseTime = time.Now()
 	startCleaner := false
-	retire := false
 	c.connsLock.Lock()
 	if c.MaxConnWaitTimeout <= 0 {
 		c.conns = append(c.conns, cc)
@@ -2471,16 +2450,6 @@ func (c *HostClient) releaseConn(cc *clientConn) {
 			for q.len() > 0 {
 				w := q.popFront()
 				if w.waiting() {
-					if w.slotOnly {
-						// The waiter inherits cc's slot and dials its own
-						// connection; the idle HTTP/1 connection retires.
-						if w.tryDeliverSlot() {
-							delivered = true
-							retire = true
-							break
-						}
-						continue
-					}
 					delivered = w.tryDeliver(cc, nil)
 					// This is the last resort to hand over conCount sema.
 					// We must ensure that there are no valid waiters in connsWait
@@ -2510,10 +2479,6 @@ func (c *HostClient) releaseConn(cc *clientConn) {
 	c.connsLock.Unlock()
 	if startCleaner {
 		go c.connsCleaner()
-	}
-	if retire {
-		cc.c.Close()
-		releaseClientConn(cc)
 	}
 }
 
@@ -2840,11 +2805,6 @@ type wantConn struct {
 	// deadline is when the waiting request times out, if it has a timeout.
 	deadline time.Time
 	mu       sync.Mutex // protects conn, err, close(ready)
-
-	// slotOnly marks a waiter that wants a connection slot without a dialed
-	// connection: protocol transports dial with their own TLS setup.
-	slotOnly      bool
-	slotDelivered bool // protected by mu
 }
 
 // waiting reports whether w is still waiting for an answer (connection or error).
@@ -2875,25 +2835,20 @@ func (w *wantConn) tryDeliver(conn *clientConn, err error) bool {
 }
 
 // cancel marks w as no longer wanting a result (for example, due to cancellation).
-// A connection or slot that was delivered already is returned to c.
+// If a connection has been delivered already, cancel returns it with c.releaseConn.
 func (w *wantConn) cancel(c *HostClient, err error) {
 	w.mu.Lock()
-	if w.conn == nil && w.err == nil && !w.slotDelivered {
+	if w.conn == nil && w.err == nil {
 		close(w.ready) // catch misbehavior in future delivery
 	}
 
 	conn := w.conn
-	slot := w.slotDelivered
 	w.conn = nil
-	w.slotDelivered = false
 	w.err = err
 	w.mu.Unlock()
 
 	if conn != nil {
 		c.ReleaseConn(conn)
-	}
-	if slot {
-		c.decConnsCount()
 	}
 }
 

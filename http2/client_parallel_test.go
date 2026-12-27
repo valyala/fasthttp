@@ -219,7 +219,7 @@ func TestClientParallelDialPendingFailure(t *testing.T) {
 	id := peer.nextHeaders().streamID
 	p := clientPoolFor(t, tr, hc)
 	p.mu.Lock()
-	p.dialing = &dialCall{reserved: true}
+	p.dialing = &dialCall{}
 	call := p.startDialLocked(nil, false)
 	p.dialing = nil
 	p.mu.Unlock()

@@ -47,14 +47,13 @@ type clientPool struct {
 // publishes its error under pool.mu before waking those requests. They can
 // still see it after another dial has started or the pool has been removed.
 type dialCall struct {
-	err      error
-	reserved bool
+	err error
 }
 
 // A timeout at the initiating request's deadline only ends that request.
 // The dialer's own timeout, like any other dial failure, reaches the waiters.
 func (d *dialCall) finish(err error, deadline time.Time) {
-	if err == nil || errors.Is(err, fasthttp.ErrNoFreeConns) {
+	if err == nil {
 		return
 	}
 	if !deadline.IsZero() && !time.Now().Before(deadline) &&
@@ -397,7 +396,7 @@ func (t *transport) acquireStream(
 				queued = false
 			}
 			p.mu.Unlock()
-			conn, fallback, err := p.dial(deadline, call.reserved)
+			conn, fallback, err := p.dial(deadline)
 			p.mu.Lock()
 			call.finish(err, deadline)
 			if p.dialing == call {
@@ -527,19 +526,13 @@ func (p *clientPool) pickConnLocked(now time.Time) (chosen *clientConn, expired 
 	return chosen, expired
 }
 
-// startDialLocked runs after the scan found no stream. The first dial
-// discovers ALPN on its own. To expand a busy pool, claim the physical slot
-// here, without joining the HostClient queue while holding the pool lock.
+// startDialLocked runs after the scan found no stream. Claim the physical
+// slot before publishing the dial. Requests wait in the pool so a stream
+// becoming available can wake them too.
 func (p *clientPool) startDialLocked(waiter *poolWaiter, queued bool) *dialCall {
-	if len(p.conns) == 0 {
-		if p.dialing != nil || p.hc.ConnsCount() >= clientHooks.MaxConns(p.hc) || waiter.expired() {
-			return nil
-		}
-		p.dialing = &dialCall{}
-		return p.dialing
-	}
 	if p.dialing != nil {
-		if p.parallel != nil {
+		// The first dial discovers ALPN on its own.
+		if len(p.conns) == 0 || p.parallel != nil {
 			return nil
 		}
 		// The dialer takes the first stream. Count this request once.
@@ -567,7 +560,7 @@ func (p *clientPool) startDialLocked(waiter *poolWaiter, queued bool) *dialCall 
 	if !clientHooks.TryReserveConn(p.hc, until) {
 		return nil
 	}
-	call := &dialCall{reserved: true}
+	call := &dialCall{}
 	if p.dialing == nil {
 		p.dialing = call
 	} else {
@@ -576,16 +569,12 @@ func (p *clientPool) startDialLocked(waiter *poolWaiter, queued bool) *dialCall 
 	return call
 }
 
-func (p *clientPool) dial(deadline time.Time, reserved bool) (*clientConn, clientLease, error) {
+func (p *clientPool) dial(deadline time.Time) (*clientConn, clientLease, error) {
 	var nextProtos []string
 	if p.hc.IsTLS {
 		nextProtos = []string{"h2", "http/1.1"}
 	}
-	dial := clientHooks.AcquireConn
-	if reserved {
-		dial = clientHooks.DialReserved
-	}
-	lease, err := dial(p.hc, deadline, nextProtos)
+	lease, err := clientHooks.DialReserved(p.hc, deadline, nextProtos)
 	if err != nil {
 		return nil, nil, err
 	}

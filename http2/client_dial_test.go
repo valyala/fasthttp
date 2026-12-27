@@ -12,10 +12,34 @@ import (
 	xhttp2 "golang.org/x/net/http2"
 )
 
+// The first dial must own a slot before the pool lock is dropped.
+// Even if the limit grows while it dials, ALPN discovery stays serialized.
+func TestClientColdDialReservesSlot(t *testing.T) {
+	hc := &fasthttp.HostClient{MaxConns: 1}
+	p := &clientPool{hc: hc, config: clientConfig{mode: PreferHTTP2, maxConcurrentStreams: 1}}
+	p.mu.Lock()
+	first := p.startDialLocked(nil, false)
+	slots := hc.ConnsCount()
+	hc.SetMaxConns(2)
+	second := p.startDialLocked(nil, false)
+	p.mu.Unlock()
+	if first == nil || slots != 1 {
+		t.Fatalf("first dial = %v with %d slots, want a dial with one slot", first, slots)
+	}
+	if second != nil || hc.ConnsCount() != 1 {
+		t.Fatal("started a second dial before ALPN discovery")
+	}
+	if _, err := clientHooks.DialReserved(hc, time.Now().Add(-time.Second), nil); err != fasthttp.ErrTimeout || hc.ConnsCount() != 0 {
+		t.Fatalf("expired cold dial: %v with %d slots, want ErrTimeout and 0 slots", err, hc.ConnsCount())
+	}
+}
+
 // A failed cold dial belongs to the requests that waited for it. A later
 // request makes a fresh attempt, even if the failed pool was unregistered.
 func TestClientSharesDialFailure(t *testing.T) {
-	for _, failure := range []error{errors.New("dial failed"), fasthttp.ErrDialTimeout, fasthttp.ErrTLSHandshakeTimeout} {
+	for _, failure := range []error{
+		errors.New("dial failed"), fasthttp.ErrDialTimeout, fasthttp.ErrTLSHandshakeTimeout, fasthttp.ErrNoFreeConns,
+	} {
 		t.Run(failure.Error(), func(t *testing.T) {
 			var dials atomic.Int32
 			gate := make(chan struct{})

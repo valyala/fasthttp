@@ -853,6 +853,7 @@ func TestProtocolStateKeepsMessageSizeClasses(t *testing.T) {
 		"Response":   {allocatedSize[Response], 640},
 		"RequestCtx": {allocatedSize[RequestCtx], 2048},
 		"Server":     {allocatedSize[Server], 512},
+		"wantConn":   {allocatedSize[wantConn], 64},
 	} {
 		if size := tc.allocated(); size > tc.class {
 			t.Errorf("a new %s is allocated in %d bytes, want the %d of its size class", name, size, tc.class)

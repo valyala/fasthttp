@@ -11,7 +11,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -202,45 +201,37 @@ func TestHostClientProtocolResponseKnowsItsRequestMethod(t *testing.T) {
 	}
 }
 
-func TestSetMaxConnsWakesQueuedSlotWaiters(t *testing.T) {
-	hc := &HostClient{
-		Addr:               "example.com:80",
-		MaxConns:           1,
-		MaxConnWaitTimeout: 5 * time.Second,
+// A protocol waiter takes the signal before trying to reserve a slot.
+// Growth between a failed reservation and the wait must still wake it.
+func TestSetMaxConnsWakesProtocolWaiters(t *testing.T) {
+	hc := &HostClient{MaxConns: 1}
+	if !hc.tryReserveConnSlot(time.Time{}) {
+		t.Fatal("couldn't take the only slot")
 	}
-	if err := hc.reserveProtocolConn(0); err != nil {
-		t.Fatalf("reserving the only slot: %v", err)
-	}
+	defer hc.releaseProtocolConnSlot()
 
-	result := make(chan error, 1)
-	go func() { result <- hc.reserveProtocolConn(0) }()
-	for i := 0; ; i++ {
-		hc.connsLock.Lock()
-		queued := hc.connsWait != nil && hc.connsWait.len() > 0
-		hc.connsLock.Unlock()
-		if queued {
-			break
-		}
-		if i > 1000 {
-			t.Fatal("slot waiter never queued")
-		}
-		time.Sleep(time.Millisecond)
+	grown := hc.protocolMaxConnsGrown()
+	if hc.tryReserveConnSlot(time.Time{}) {
+		t.Fatal("reserved a slot past MaxConns")
 	}
-
 	hc.SetMaxConns(2)
 	select {
-	case err := <-result:
-		if err != nil {
-			t.Fatalf("queued reservation error: %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("SetMaxConns() didn't wake the queued slot waiter")
+	case <-grown:
+	default:
+		t.Fatal("SetMaxConns didn't signal the new capacity")
 	}
-	if got := hc.ConnsCount(); got != 2 {
-		t.Fatalf("ConnsCount() = %d, want 2", got)
+	if !hc.tryReserveConnSlot(time.Time{}) || hc.ConnsCount() != 2 {
+		t.Fatal("couldn't reserve the newly available slot")
 	}
-	hc.releaseProtocolConnSlot()
-	hc.releaseProtocolConnSlot()
+	defer hc.releaseProtocolConnSlot()
+
+	next := hc.protocolMaxConnsGrown()
+	hc.SetMaxConns(1)
+	select {
+	case <-next:
+		t.Fatal("a waiter saw the previous growth or was woken by a decrease")
+	default:
+	}
 }
 
 type timeoutRecordingTransport struct {
@@ -276,7 +267,7 @@ func TestHostClientProtocolTransportKeepsCustomHTTP1Fallback(t *testing.T) {
 	}
 }
 
-func TestProtocolClientContextAcquireConnALPN(t *testing.T) {
+func TestProtocolDialReservedConnALPN(t *testing.T) {
 	certData, keyData, err := GenerateTestCertificate("localhost")
 	if err != nil {
 		t.Fatalf("generating certificate: %v", err)
@@ -317,9 +308,13 @@ func TestProtocolClientContextAcquireConnALPN(t *testing.T) {
 			return clientConn, nil
 		},
 	}
-	conn, err := hc.acquireProtocolConn(time.Now().Add(time.Second), []string{"h2", "http/1.1"})
+	deadline := time.Now().Add(time.Second)
+	if !hc.tryReserveConnSlot(deadline) {
+		t.Fatal("couldn't reserve a slot")
+	}
+	conn, err := hc.dialReservedProtocolConn(deadline, []string{"h2", "http/1.1"})
 	if err != nil {
-		t.Fatalf("AcquireConn() error: %v", err)
+		t.Fatalf("dialReservedProtocolConn() error: %v", err)
 	}
 	if got := conn.NegotiatedProtocol(); got != "h2" {
 		t.Fatalf("NegotiatedProtocol() = %q, want %q", got, "h2")
@@ -356,9 +351,12 @@ func TestProtocolClientConnRoundTripHTTP1(t *testing.T) {
 			return clientConn, nil
 		},
 	}
-	conn, err := hc.acquireProtocolConn(time.Time{}, nil)
+	if !hc.tryReserveConnSlot(time.Time{}) {
+		t.Fatal("couldn't reserve a slot")
+	}
+	conn, err := hc.dialReservedProtocolConn(time.Time{}, nil)
 	if err != nil {
-		t.Fatalf("AcquireConn() error: %v", err)
+		t.Fatalf("dialReservedProtocolConn() error: %v", err)
 	}
 
 	var req Request
@@ -419,8 +417,8 @@ func TestReleaseProtocolConnSlotServesHTTP1Waiters(t *testing.T) {
 		MaxConnWaitTimeout: 2 * time.Second,
 	}
 	// Take the only slot the way a protocol connection would.
-	if err := hc.reserveProtocolConn(0); err != nil {
-		t.Fatalf("reserveProtocolConn() error: %v", err)
+	if !hc.tryReserveConnSlot(time.Time{}) {
+		t.Fatal("couldn't reserve the only slot")
 	}
 
 	done := make(chan error, 1)
@@ -477,42 +475,45 @@ func TestProtocolClientContextMaxConns(t *testing.T) {
 	}
 }
 
-func TestProtocolClientContextAcquireConnDialTimeoutAfterSlotWait(t *testing.T) {
-	var mu sync.Mutex
-	var dialTimeouts []time.Duration
-	hc := &HostClient{
-		Addr:               "127.0.0.1:1",
-		MaxConns:           1,
-		MaxConnWaitTimeout: time.Second,
-		DialTimeout: func(_ string, timeout time.Duration) (net.Conn, error) {
-			mu.Lock()
-			dialTimeouts = append(dialTimeouts, timeout)
-			mu.Unlock()
-			return nil, errors.New("test: no dial")
-		},
-	}
-	if !hc.tryReserveConnSlot(time.Time{}) {
-		t.Fatal("couldn't take the only slot")
-	}
-	req := &Request{}
-	req.SetTimeout(300 * time.Millisecond)
-	attempt := hc.protocolAttempt(req)
-	time.AfterFunc(150*time.Millisecond, hc.releaseProtocolConnSlot)
-	if _, err := hc.acquireProtocolConn(attempt.Deadline, nil); err == nil {
-		t.Fatal("AcquireConn() succeeded without a dialer")
-	}
-	mu.Lock()
-	got := slices.Clone(dialTimeouts)
-	mu.Unlock()
-	if len(got) != 1 {
-		t.Fatalf("dial attempts = %d, want 1", len(got))
-	}
-	if got[0] <= 0 || got[0] > 200*time.Millisecond {
-		t.Fatalf("dial timeout = %v after a 150ms slot wait on a 300ms deadline", got[0])
-	}
-	if n := hc.ConnsCount(); n != 0 {
-		t.Fatalf("ConnsCount() = %d after the failed dial, want 0", n)
-	}
+func TestProtocolDialReservedConnAfterSlotWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const budget = 300 * time.Millisecond
+		const wait = 150 * time.Millisecond
+		errDial := errors.New("dial failed")
+		var dialTimeouts []time.Duration
+		hc := &HostClient{
+			Addr:     "127.0.0.1:1",
+			MaxConns: 1,
+			DialTimeout: func(_ string, timeout time.Duration) (net.Conn, error) {
+				dialTimeouts = append(dialTimeouts, timeout)
+				return nil, errDial
+			},
+		}
+		if !hc.tryReserveConnSlot(time.Time{}) {
+			t.Fatal("couldn't take the only slot")
+		}
+		var req Request
+		req.SetTimeout(budget)
+		deadline := hc.protocolAttempt(&req).Deadline
+		if hc.tryReserveConnSlot(deadline) {
+			t.Fatal("reserved a slot at capacity")
+		}
+		// The transport waits in its own pool before trying again.
+		time.Sleep(wait)
+		hc.releaseProtocolConnSlot()
+		if !hc.tryReserveConnSlot(deadline) {
+			t.Fatal("couldn't take the released slot")
+		}
+		if _, err := hc.dialReservedProtocolConn(deadline, nil); err != errDial {
+			t.Fatalf("dial error = %v, want %v", err, errDial)
+		}
+		if len(dialTimeouts) != 1 || dialTimeouts[0] != budget-wait {
+			t.Fatalf("dial timeouts = %v, want one attempt with %v", dialTimeouts, budget-wait)
+		}
+		if n := hc.ConnsCount(); n != 0 {
+			t.Fatalf("ConnsCount() = %d after the failed dial, want 0", n)
+		}
+	})
 }
 
 func TestProtocolClientContextPrepareRequestMatchesWrite(t *testing.T) {
@@ -1074,7 +1075,7 @@ func TestProtocolRetryKeepsOriginalBodyAndTime(t *testing.T) {
 	}
 }
 
-func TestProtocolExpansionSlotDeadline(t *testing.T) {
+func TestProtocolConnSlotDeadline(t *testing.T) {
 	hc := &HostClient{Addr: "test.local:80", MaxConns: 1, Dial: func(string) (net.Conn, error) {
 		t.Fatal("dial after deadline")
 		return nil, ErrTimeout
