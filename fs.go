@@ -1689,7 +1689,7 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	contentLength := ff.contentLength
 	if h.acceptByteRange {
 		hdr.setNonSpecial(strAcceptRanges, strBytes)
-		if isSingleByteRange(byteRange) && fsIfRangeMatch(fsHeader(&ctx.Request.Header, strIfRange), ff.lastModified) {
+		if isSingleByteRange(byteRange) && fsIfRangeMatch(ctx, ff) {
 			startPos, endPos, err := ParseByteRange(byteRange, contentLength)
 			if err != nil {
 				_ = r.(io.Closer).Close() //nolint:forcetypeassert
@@ -1904,11 +1904,7 @@ func fsFileUnchanged(ctx *RequestCtx, ff *fsFile) bool {
 	ifMatch, ifUnmodifiedSince := fsConditions(&ctx.Request.Header, strIfMatch, strIfUnmodifiedSince)
 	if len(ifMatch) > 0 {
 		// If-Unmodified-Since is ignored when If-Match is present.
-		etag := ff.etag
-		if len(etag) == 0 {
-			etag = fsResponseETag(&ctx.Response.Header)
-		}
-		return fsETagMatch(ifMatch, etag, true)
+		return fsETagMatch(ifMatch, fsResponseETag(&ctx.Response.Header, ff), true)
 	}
 	if len(ifUnmodifiedSince) == 0 || !fsModTimeKnown(ff.lastModified) {
 		return true
@@ -1917,8 +1913,12 @@ func fsFileUnchanged(ctx *RequestCtx, ff *fsFile) bool {
 	return err != nil || !ff.lastModified.Truncate(time.Second).After(t)
 }
 
-// fsResponseETag returns the application's ETag in any spelling.
-func fsResponseETag(h *ResponseHeader) []byte {
+// fsResponseETag returns the ETag a 200 response would send.
+// The generated tag takes precedence over the application's ETag in any spelling.
+func fsResponseETag(h *ResponseHeader, ff *fsFile) []byte {
+	if len(ff.etag) > 0 {
+		return ff.etag
+	}
 	for _, fields := range [2][]argsKV{h.h, h.trailerH} {
 		for i := range fields {
 			if caseInsensitiveCompare(fields[i].key, strETag) {
@@ -1930,15 +1930,20 @@ func fsResponseETag(h *ResponseHeader) []byte {
 }
 
 // fsIfRangeMatch reports whether the Range header may be served given
-// the If-Range header value. If-Range uses the strong comparison and FS
-// only generates weak entity tags, so only a date equal to Last-Modified
-// matches. See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.5
-func fsIfRangeMatch(ifRange []byte, lastModified time.Time) bool {
+// the If-Range header value. Only a single strong entity tag or a date
+// equal to Last-Modified can match.
+// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.5
+func fsIfRangeMatch(ctx *RequestCtx, ff *fsFile) bool {
+	ifRange := fsHeader(&ctx.Request.Header, strIfRange)
 	if len(ifRange) == 0 {
 		return true
 	}
+	if ifRange[0] == '"' {
+		tag, rest, ok := nextETag(ifRange)
+		return ok && len(rest) == 0 && bytes.Equal(tag, fsResponseETag(&ctx.Response.Header, ff))
+	}
 	t, err := ParseHTTPDate(ifRange)
-	return err == nil && fsModTimeKnown(lastModified) && t.Equal(lastModified.Truncate(time.Second))
+	return err == nil && fsModTimeKnown(ff.lastModified) && t.Equal(ff.lastModified.Truncate(time.Second))
 }
 
 // fsModTimeKnown reports whether t is a modification time to tell clients
