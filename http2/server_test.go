@@ -5317,6 +5317,36 @@ func TestServerOwnResetsDontCountAsRapidResets(t *testing.T) {
 	}
 }
 
+// A RequestCtx goes from a request of one protocol to a request of the other
+// through the server's pool. Each request finds it as its own protocol's:
+// the protocol's name, the connection or what a request of several has of
+// it, and whether the connection takes a deadline from one request.
+func TestRequestCtxGoesFromOneProtocolToTheOther(t *testing.T) {
+	testServer := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		_, own := ctx.Conn().(*net.TCPConn)
+		fmt.Fprintf(ctx, "%s, the connection itself: %v, deadline: %v",
+			ctx.Request.Header.Protocol(), own, ctx.SetWriteDeadline(time.Time{}))
+	}}, ServerConfig{})
+	// A connection per request: its RequestCtx is taken from the pool, and
+	// goes back there.
+	transport := &stdhttp.Transport{DisableKeepAlives: true}
+	t.Cleanup(transport.CloseIdleConnections)
+	http1 := &stdhttp.Client{Transport: transport, Timeout: 5 * time.Second}
+	for i := range 64 {
+		for _, tc := range []struct {
+			client *stdhttp.Client
+			want   string
+		}{
+			{http1, "HTTP/1.1, the connection itself: true, deadline: <nil>"},
+			{testServer.client, "HTTP/2, the connection itself: false, deadline: " + fasthttp.ErrProtocolNotSupported.Error()},
+		} {
+			if got := doProtocolRequest(t, tc.client, stdhttp.MethodGet, testServer.URL("/"), nil); got.status != 200 || got.body != tc.want {
+				t.Fatalf("round %d: status %d with %q, want %q", i, got.status, got.body, tc.want)
+			}
+		}
+	}
+}
+
 // A request's handler has the connection's addresses from RequestCtx.Conn,
 // and can't close the connection or set its deadlines, which would end the
 // other requests on it: the next stream of the connection is answered.
