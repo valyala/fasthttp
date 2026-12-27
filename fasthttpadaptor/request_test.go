@@ -3,6 +3,7 @@ package fasthttpadaptor
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -2537,5 +2539,300 @@ func TestConvertRequestOutgoingTrailersAreChunked(t *testing.T) {
 	wire := buf.String()
 	if !strings.Contains(wire, "Transfer-Encoding: chunked\r\n") || !strings.HasSuffix(wire, "0\r\nX-Sum: 123\r\n\r\n") {
 		t.Fatalf("wire = %q, want a chunked body followed by the trailer", wire)
+	}
+}
+
+// parseOriginForm parses a target as url.ParseRequestURI does, or not at all.
+func FuzzParseOriginForm(f *testing.F) {
+	for _, target := range []string{
+		"/", "/a/b.c", "/a?b=c", "/a?", "/a??", "/?", "//a/b", "/a%2Fb", "/a%", "/a b", "/a\tb",
+		"/a?b c", "/a?b\x00c", "/a?b\x7fc", "/a\x7f", "/über", "/a?q=ü", "/-_.~$&+,:;=@", "/a!b", "/a*b",
+		"/a[b]", "/a\"b", "/a\\b", "/a?b#c", "/a#b", "*", "", "a/b", "http://example.com/a?b", "/a?b=%zz",
+	} {
+		f.Add(target)
+	}
+	f.Fuzz(func(t *testing.T, target string) {
+		got := parseOriginForm(target)
+		if got == nil {
+			return
+		}
+		want, err := url.ParseRequestURI(target)
+		if err != nil {
+			t.Fatalf("parseOriginForm(%q) accepted a target url.ParseRequestURI refuses: %v", target, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("parseOriginForm(%q) = %#v, want %#v", target, *got, *want)
+		}
+	})
+}
+
+// appendTCPAddr spells an address as its String method does, or not at all.
+func TestAppendTCPAddr(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		addr net.Addr
+		ok   bool
+	}{
+		{&net.TCPAddr{IP: net.IPv4(203, 0, 113, 7), Port: 54321}, true},
+		{&net.TCPAddr{IP: net.IPv4(203, 0, 113, 7).To4(), Port: 65535}, true},
+		{&net.TCPAddr{IP: net.ParseIP("2001:db8::8a2e:370:7334")}, true},
+		{&net.TCPAddr{IP: net.ParseIP("::ffff:192.0.2.1"), Port: 80}, true},
+		{&net.TCPAddr{IP: net.ParseIP("fe80::1"), Port: 80, Zone: "eth0"}, false},
+		{&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: -1}, false},
+		{&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 65536}, false},
+		{&net.TCPAddr{Port: 80}, false},
+		{(*net.TCPAddr)(nil), false},
+		{&net.UnixAddr{Name: "/tmp/sock", Net: "unix"}, false},
+	} {
+		want := ""
+		if tc.ok {
+			want = tc.addr.String()
+		}
+		if got, ok := appendTCPAddr(nil, tc.addr); string(got) != want || ok != tc.ok {
+			t.Errorf("appendTCPAddr(%#v) = (%q, %v), want (%q, %v)", tc.addr, got, ok, want, tc.ok)
+		}
+	}
+}
+
+type convertContextKey struct{}
+
+// A reused request keeps its context and its header map, and nothing else of
+// the request it held before.
+func TestConvertRequestResetsReusedRequest(t *testing.T) {
+	t.Parallel()
+
+	for _, base := range []context.Context{
+		context.Background(),
+		context.WithValue(context.Background(), convertContextKey{}, "v"),
+	} {
+		var ctx fasthttp.RequestCtx
+		ctx.Request.SetRequestURI("/first?a=1")
+		ctx.Request.Header.Set("X-First", "1")
+		ctx.Request.Header.Set(fasthttp.HeaderTransferEncoding, "gzip")
+		r := new(http.Request).WithContext(base)
+		if err := ConvertRequest(&ctx, r, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		r.SetPathValue("id", "42")
+		header := r.Header
+
+		ctx.Request.Reset()
+		ctx.Request.SetRequestURI("/second")
+		ctx.Request.Header.Set("X-Second", "2")
+		if err := ConvertRequest(&ctx, r, true); err != nil {
+			t.Fatal(err)
+		}
+		if r.Context() != base {
+			t.Errorf("Context() = %v, want the context of the reused request", r.Context())
+		}
+		if r.Form != nil || r.PathValue("id") != "" || len(r.TransferEncoding) != 0 {
+			t.Errorf("form %v, path value %q, transfer encoding %q left from the request before", r.Form, r.PathValue("id"), r.TransferEncoding)
+		}
+		if want := (http.Header{"X-Second": {"2"}}); !reflect.DeepEqual(r.Header, want) || !reflect.DeepEqual(header, want) {
+			t.Errorf("Header = %v in the same map = %v, want %v in both", r.Header, header, want)
+		}
+	}
+}
+
+// A server request without a body has http.NoBody, as net/http's server sets
+// it. A client request keeps a body of length zero, which net/http writes as
+// it did before.
+func TestConvertRequestEmptyBody(t *testing.T) {
+	t.Parallel()
+
+	var ctx fasthttp.RequestCtx
+	ctx.Request.SetRequestURI("http://example.com/")
+	var r http.Request
+	if err := ConvertRequest(&ctx, &r, true); err != nil {
+		t.Fatal(err)
+	}
+	if r.Body != http.NoBody || r.ContentLength != 0 {
+		t.Errorf("server request: body %T, length %d, want http.NoBody", r.Body, r.ContentLength)
+	}
+	if err := ConvertRequest(&ctx, &r, false); err != nil {
+		t.Fatal(err)
+	}
+	if r.Body == nil || r.Body == http.NoBody {
+		t.Errorf("client request: body %v, want a reader", r.Body)
+	}
+	if b, err := io.ReadAll(r.Body); err != nil || len(b) != 0 {
+		t.Errorf("client request: read %q, %v", b, err)
+	}
+}
+
+// A common header name is stored as it is, so it has to be spelled the way
+// net/http spells it.
+func TestCommonHeaderNamesAreCanonical(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range commonHeaderNames {
+		if got := commonHeaderKey([]byte(name)); got != http.CanonicalHeaderKey(name) {
+			t.Errorf("commonHeaderKey(%q) = %q, want %q", name, got, http.CanonicalHeaderKey(name))
+		}
+		if got := commonHeaderKey([]byte(strings.ToLower(name))); got != "" {
+			t.Errorf("commonHeaderKey(%q) = %q, want none", strings.ToLower(name), got)
+		}
+	}
+}
+
+func FuzzCanonicalHeaderKey(f *testing.F) {
+	for _, key := range []string{"X-Custom", "x-custom", "X-custom", "Content-MD5", "X Y", ""} {
+		f.Add(key)
+	}
+	f.Fuzz(func(t *testing.T, key string) {
+		if got, want := canonicalHeaderKey(key), http.CanonicalHeaderKey(key); got != want {
+			t.Fatalf("canonicalHeaderKey(%q) = %q, want %q", key, got, want)
+		}
+	})
+}
+
+// The header map is what net/http's Header.Add builds of the same lines:
+// with common and other names, names that repeat, and names fasthttp did not
+// normalize.
+func TestConvertRequestHeaderMatchesAdd(t *testing.T) {
+	t.Parallel()
+
+	type line struct{ key, value string }
+	for name, tc := range map[string]struct {
+		lines     []line
+		normalize bool
+	}{
+		"common":          {[]line{{"Accept", "*/*"}, {"Accept-Language", "en"}, {"X-Request-Id", "1"}, {"Referer", "r"}}, true},
+		"custom":          {[]line{{"X-One", "1"}, {"X-Two", "2"}, {"X_three", "3"}}, true},
+		"repeated":        {[]line{{"X-A", "1"}, {"Accept", "a"}, {"X-A", "2"}, {"X-B", "3"}, {"Accept", "b"}, {"X-A", "4"}}, true},
+		"repeated in row": {[]line{{"Via", "1"}, {"Via", "2"}, {"Via", "3"}, {"X-A", "4"}, {"Via", "5"}}, true},
+		"not normalized":  {[]line{{"x-lower", "1"}, {"X-UPPER", "2"}, {"accept", "3"}, {"X-Mixed-case", "4"}, {"x y", "5"}}, false},
+		"folded together": {[]line{{"x-a", "1"}, {"X-A", "2"}, {"X-a", "3"}}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var ctx fasthttp.RequestCtx
+			if !tc.normalize {
+				ctx.Request.Header.DisableNormalizing()
+			}
+			ctx.Request.SetRequestURI("/")
+			ctx.Request.Header.SetHost("example.com")
+			want := http.Header{"Host": {"example.com"}}
+			for _, l := range tc.lines {
+				ctx.Request.Header.Add(l.key, l.value)
+				want.Add(l.key, l.value)
+			}
+			// Into a new request and into one that is reused.
+			var reused http.Request
+			for range 2 {
+				for _, r := range []*http.Request{new(http.Request), &reused} {
+					if err := ConvertRequest(&ctx, r, true); err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(r.Header, want) {
+						t.Fatalf("Header = %v, want %v", r.Header, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A Transfer-Encoding that was received is in Request.TransferEncoding and not
+// in the header map, and neither is the announcement of trailers.
+func TestConvertRequestTransferEncoding(t *testing.T) {
+	t.Parallel()
+
+	raw := "POST / HTTP/1.1\r\nHost: a\r\nX-A: 1\r\nTransfer-Encoding: chunked\r\nTrailer: X-T\r\nX-A: 2\r\n\r\n4\r\nbody\r\n0\r\nX-T: t\r\n\r\n"
+	var ctx fasthttp.RequestCtx
+	if err := ctx.Request.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatal(err)
+	}
+	var r http.Request
+	for range 2 { // into a new request, and into one that is reused
+		if err := ConvertRequest(&ctx, &r, true); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(r.TransferEncoding, []string{"chunked"}) {
+			t.Errorf("TransferEncoding = %q, want [chunked]", r.TransferEncoding)
+		}
+		if want := (http.Header{"Host": {"a"}, "X-A": {"1", "2"}}); !reflect.DeepEqual(r.Header, want) {
+			t.Errorf("Header = %v, want %v", r.Header, want)
+		}
+	}
+}
+
+// The target of a request that has only a URL is what net/http writes for it,
+// URL.RequestURI with any "#" escaped, whichever way it is put together.
+func TestConvertNetHTTPRequestTargetMatchesRequestURI(t *testing.T) {
+	t.Parallel()
+
+	for _, u := range []*url.URL{
+		{Path: "/"},
+		{Path: "/a/b.c", RawQuery: "x=1&y=2"},
+		{Path: "/a", RawQuery: "b#c"},
+		{Path: "/a b", RawQuery: "c"},
+		{Path: "/a%b", RawQuery: "c"},
+		{Path: "/a/b", RawPath: "/a%2Fb", RawQuery: "c"},
+		{Path: "/a", ForceQuery: true},
+		{Path: "", RawQuery: "b"},
+		{Path: "a/b", RawQuery: "c"},
+		{Path: "*", RawQuery: "c"},
+		{Opaque: "opaque", Path: "/a", RawQuery: "b"},
+		{Path: "/-_.~$&+,:;=@", RawQuery: "-_.~$&+,:;=@/?ü"},
+		{Path: "/a", RawQuery: strings.Repeat("b", maxStackTarget)},
+	} {
+		var req fasthttp.Request
+		ConvertNetHTTPRequestToFastHTTPRequest(&http.Request{Method: http.MethodGet, URL: u, Host: "example.com"}, &req)
+		want := strings.ReplaceAll(u.RequestURI(), "#", "%23")
+		if got := string(req.Header.RequestURI()); got != want {
+			t.Errorf("%#v: target %q, want %q", *u, got, want)
+		}
+	}
+}
+
+func TestIsFramingHeader(t *testing.T) {
+	t.Parallel()
+
+	for name, want := range map[string]bool{
+		"Host": true, "content-length": true, "Transfer-ENCODING": true, "trailer": true,
+		"": false, "Hosts": false, "Date": false, "Traile-": false, "Content-Lengtx": false, "Transfer-Encodinx": false,
+	} {
+		if got := isFramingHeader(name); got != want {
+			t.Errorf("isFramingHeader(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+// Trailers that follow an empty body survive the conversion to net/http and
+// back: a handler that forwards such a request passes them on.
+func TestConvertRequestEmptyBodyKeepsTrailers(t *testing.T) {
+	t.Parallel()
+
+	for _, announcement := range []string{"Trailer: X-Result\r\n", ""} {
+		raw := "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n" + announcement + "\r\n0\r\nX-Result: done\r\n\r\n"
+		var ctx fasthttp.RequestCtx
+		if err := ctx.Request.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+			t.Fatal(err)
+		}
+		var wire bytes.Buffer
+		NewFastHTTPHandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			var req fasthttp.Request
+			ConvertNetHTTPRequestToFastHTTPRequest(r, &req)
+			w := bufio.NewWriter(&wire)
+			if err := errors.Join(req.Write(w), w.Flush()); err != nil {
+				t.Error(err)
+			}
+		})(&ctx)
+		got, err := http.ReadRequest(bufio.NewReader(&wire))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body, err := io.ReadAll(got.Body); err != nil || len(body) != 0 {
+			t.Errorf("body = %q, %v, want an empty one", body, err)
+		}
+		if value := got.Trailer.Get("X-Result"); value != "done" {
+			t.Errorf("announced with %q: trailer = %q, want %q", announcement, value, "done")
+		}
 	}
 }

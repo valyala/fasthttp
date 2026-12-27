@@ -2,17 +2,24 @@ package fasthttpadaptor
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
 
 	"github.com/valyala/fasthttp"
 )
+
+// maxStackTarget is the length of the longest target setPathAndQuery puts
+// together.
+const maxStackTarget = 256
 
 // ConvertRequest converts a fasthttp.Request to an http.Request.
 // A successful conversion overwrites r, preserving its context.
@@ -24,30 +31,39 @@ import (
 // string may keep the other request strings alive too.
 //
 // r.Body still refers to ctx and must not be read after the handler returns.
+// With forServer, the body of a request that has neither a body nor trailers is
+// http.NoBody, as it is in a handler of net/http's server.
 //
 // Note: ConvertRequest consumes the full request body via ctx.PostBody(),
 // buffering it into r.Body even when StreamRequestBody is enabled. As a result,
 // adapted handlers calling http.ResponseController.SetReadDeadline cannot
 // control the upload timeout for the incoming request body.
 func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) error {
-	body, err := convertRequest(ctx, r, forServer)
-	if err != nil {
-		return err
-	}
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	return nil
+	return convertRequest(ctx, r, forServer, nil)
 }
 
-// convertRequest is ConvertRequest without r.Body: it returns the bytes of
-// the body, which still belong to ctx, for the caller to make one of.
-func convertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) ([]byte, error) {
+// convertRequest is ConvertRequest. With handlerBody, r is a request the
+// caller just made, which holds nothing but its context: the body of the
+// converted request, if it has one, is handlerBody, and r is not reset.
+func convertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool, handlerBody *requestBody) error {
 	body := ctx.PostBody()
 	// Share one allocation for the strings that would otherwise refer to
 	// buffers reused by ctx on the next request.
 	uri := ctx.RequestURI()
-	n := len(uri) + len(ctx.Method()) + len(ctx.Request.Header.Protocol()) + len(ctx.Request.Header.Host())
+	var addrBuf [64]byte
+	remoteAddr, remoteAddrOK := appendTCPAddr(addrBuf[:0], ctx.RemoteAddr())
+	n := len(uri) + len(ctx.Method()) + len(ctx.Request.Header.Host()) + len(remoteAddr)
+	nLines := 0
 	for k, v := range ctx.Request.Header.All() {
-		n += len(k) + len(v)
+		if string(k) == fasthttp.HeaderTrailer {
+			// The announcement lives in r.Trailer, not in the header map.
+			continue
+		}
+		if commonHeaderKey(k) == "" {
+			n += len(k)
+		}
+		n += len(v)
+		nLines++
 	}
 	var buf strings.Builder
 	buf.Grow(n)
@@ -56,7 +72,6 @@ func convertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) (
 		buf.Write(b)
 		return buf.String()[start:]
 	}
-
 	strRequestURI := copyString(uri)
 
 	// A raw fragment ends the path or query in fasthttp. ParseRequestURI
@@ -81,28 +96,42 @@ func convertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) (
 		}
 	}
 
-	rURL, err := url.ParseRequestURI(target)
-	if err != nil {
-		return nil, err
+	rURL := parseOriginForm(target)
+	if rURL == nil {
+		var err error
+		if rURL, err = url.ParseRequestURI(target); err != nil {
+			return err
+		}
 	}
 	if authorityForm {
 		rURL.Scheme = ""
 	}
 
-	// Reuse the header map and transfer encoding storage, but discard parsed
-	// forms, routing state and other data from the previous request.
-	fresh := http.Request{Header: r.Header, TransferEncoding: r.TransferEncoding[:0]}
-	*r = *fresh.WithContext(r.Context())
+	if handlerBody == nil {
+		// r is the caller's request, which may hold another one. Reuse the
+		// header map and transfer encoding storage, but discard parsed forms,
+		// routing state and other data from the previous request. Only a
+		// context that was set has to be carried over, which takes a copy of
+		// the request.
+		fresh := http.Request{Header: r.Header, TransferEncoding: r.TransferEncoding[:0]}
+		if rctx := r.Context(); rctx == context.Background() {
+			*r = fresh
+		} else {
+			*r = *fresh.WithContext(rctx)
+		}
+	}
+
 	r.Method = copyString(ctx.Method())
 	// net/http spells the HTTP/2 version "HTTP/2.0", and its minor version is 0.
-	switch r.Proto = copyString(ctx.Request.Header.Protocol()); r.Proto {
+	switch proto := ctx.Request.Header.Protocol(); string(proto) {
 	case "HTTP/1.1":
-		r.ProtoMajor, r.ProtoMinor = 1, 1
+		r.Proto, r.ProtoMajor, r.ProtoMinor = "HTTP/1.1", 1, 1
 	case "HTTP/1.0":
-		r.ProtoMajor, r.ProtoMinor = 1, 0
+		r.Proto, r.ProtoMajor, r.ProtoMinor = "HTTP/1.0", 1, 0
 	case "HTTP/2", "HTTP/2.0":
 		r.Proto, r.ProtoMajor, r.ProtoMinor = "HTTP/2.0", 2, 0
 	default:
+		r.Proto = string(proto)
 		var ok bool
 		if r.ProtoMajor, r.ProtoMinor, ok = http.ParseHTTPVersion(r.Proto); !ok {
 			r.ProtoMajor, r.ProtoMinor = 1, 1
@@ -110,7 +139,11 @@ func convertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) (
 	}
 	r.ContentLength = int64(len(body))
 	r.Close = ctx.Request.ConnectionClose()
-	r.RemoteAddr = ctx.RemoteAddr().String()
+	if remoteAddrOK {
+		r.RemoteAddr = copyString(remoteAddr)
+	} else {
+		r.RemoteAddr = ctx.RemoteAddr().String()
+	}
 	if authorityForm && rURL.Host != "" {
 		// Like net/http, take the host of a CONNECT tunnel from its target.
 		r.Host = rURL.Host
@@ -118,32 +151,53 @@ func convertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) (
 		r.Host = copyString(ctx.Host())
 	}
 	r.TLS = ctx.TLSConnectionState()
+	switch {
+	case forServer && len(body) == 0 && len(ctx.Request.Header.PeekTrailerKeys()) == 0:
+		// What net/http's server hands a handler for a request without a body.
+		// One with trailers has a body there even if it is empty: trailers
+		// follow a body, and are dropped from a request with http.NoBody when
+		// it is written or converted back.
+		r.Body = http.NoBody
+	case handlerBody != nil:
+		handlerBody.data = body
+		r.Body = handlerBody
+	default:
+		// A bytes.Reader in io.NopCloser, and no type of our own: net/http's
+		// transport knows the two for a body that is in memory, which it
+		// writes along with the header of a request it forwards.
+		r.Body = io.NopCloser(bytes.NewReader(body))
+	}
 	r.URL = rURL
 
 	if forServer {
 		r.RequestURI = strRequestURI
 	}
 
+	clear(r.Header)
 	if r.Header == nil {
-		r.Header = make(http.Header)
-	} else if len(r.Header) > 0 {
-		for k := range r.Header {
-			delete(r.Header, k)
-		}
+		r.Header = make(http.Header, nLines)
 	}
-
+	// The first value of every name is a slice of one array, which is capped
+	// at that value so that appending to it never reaches the next one.
+	values := make([]string, 0, nLines)
 	for k, v := range ctx.Request.Header.All() {
-		sk := copyString(k)
-		sv := copyString(v)
-
-		switch sk {
-		case "Transfer-Encoding":
-			r.TransferEncoding = append(r.TransferEncoding, sv)
-		case fasthttp.HeaderTrailer:
-			// The announcement lives in r.Trailer, not in the header map.
-		default:
-			r.Header.Add(sk, sv)
+		if string(k) == fasthttp.HeaderTrailer {
+			continue
 		}
+		name, value := commonHeaderKey(k), copyString(v)
+		switch name {
+		case fasthttp.HeaderTransferEncoding:
+			r.TransferEncoding = append(r.TransferEncoding, value)
+			continue
+		case "":
+			name = canonicalHeaderKey(copyString(k))
+		}
+		if vv, ok := r.Header[name]; ok {
+			r.Header[name] = append(vv, value)
+			continue
+		}
+		values = append(values, value)
+		r.Header[name] = values[len(values)-1 : len(values) : len(values)]
 	}
 
 	// net/http keeps trailers in Request.Trailer, out of the header map. All()
@@ -171,7 +225,146 @@ func convertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) (
 		}
 	}
 
-	return body, nil
+	return nil
+}
+
+// commonHeaderNames are the header names most requests carry, in the
+// canonical spelling of net/http, which is also the one fasthttp gives them.
+var commonHeaderNames = [...]string{
+	"Accept", "Accept-Encoding", "Accept-Language", "Authorization", "Cache-Control", "Connection",
+	"Content-Encoding", "Content-Length", "Content-Type", "Cookie", "Dnt", "Host", "If-Modified-Since",
+	"If-None-Match", "Origin", "Pragma", "Priority", "Range", "Referer", "Sec-Ch-Ua", "Sec-Ch-Ua-Mobile",
+	"Sec-Ch-Ua-Platform", "Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site", "Sec-Fetch-User", "Te",
+	"Traceparent", "Transfer-Encoding", "Upgrade", "Upgrade-Insecure-Requests", "User-Agent", "Via",
+	"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-Ip", "X-Request-Id", "X-Requested-With",
+}
+
+// commonHeaderByLen holds commonHeaderNames by their length, of which there
+// are few for any one length.
+var commonHeaderByLen = func() (t [32][]string) {
+	for _, name := range commonHeaderNames {
+		t[len(name)] = append(t[len(name)], name)
+	}
+	return t
+}()
+
+// commonHeaderKey returns k as a constant if it is one of commonHeaderNames,
+// and "" for any other name.
+func commonHeaderKey(k []byte) string {
+	if len(k) < len(commonHeaderByLen) {
+		for _, name := range commonHeaderByLen[len(k)] {
+			if string(k) == name {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+// canonicalKeyByte holds whether net/http's canonical spelling of a header
+// name leaves a byte as it is: at index 1 for a byte that begins a word, which
+// has to be a token byte that is no lower-case letter, and at index 0 for one
+// inside of a word, which has to be one that is no upper-case letter.
+var canonicalKeyByte = func() (t [2][256]bool) {
+	const tchar = "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	for i := range len(tchar) {
+		c := tchar[i]
+		t[0][c] = c < 'A' || c > 'Z'
+		t[1][c] = c < 'a' || c > 'z'
+	}
+	return t
+}()
+
+// canonicalHeaderKey is http.CanonicalHeaderKey. A name fasthttp has
+// normalized is in that spelling already, which a pass over this table tells
+// faster than net/http's own check; any other name is left to net/http.
+func canonicalHeaderKey(s string) string {
+	begins := 1
+	for i := range len(s) {
+		c := s[i]
+		if !canonicalKeyByte[begins][c] {
+			return http.CanonicalHeaderKey(s)
+		}
+		begins = 0
+		if c == '-' {
+			begins = 1
+		}
+	}
+	return s
+}
+
+// plainPathByte holds the bytes that net/url neither decodes nor encodes in
+// a path: the unreserved characters and the delimiters a path may hold.
+var plainPathByte = func() (t [256]bool) {
+	for c := range 256 {
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+			t[c] = true
+		case strings.IndexByte("-_.~/$&+,:;=@", byte(c)) >= 0:
+			t[c] = true
+		}
+	}
+	return t
+}()
+
+// plainPathLen returns the length of the path target begins with if net/url
+// neither decodes nor encodes any of it, up to its end or to the first byte
+// that is not such a one. It returns 0 if target begins with no path.
+func plainPathLen(target string) int {
+	if target == "" || target[0] != '/' {
+		return 0
+	}
+	n := 1
+	for n < len(target) && plainPathByte[target[n]] {
+		n++
+	}
+	return n
+}
+
+// parseOriginForm returns what url.ParseRequestURI returns for target. It
+// handles the targets nearly every request has, an absolute path that needs
+// no decoding with an optional query, without the passes of the general
+// parser. It returns nil for any other target, which the caller parses with
+// url.ParseRequestURI.
+func parseOriginForm(target string) *url.URL {
+	n := plainPathLen(target)
+	if n == 0 {
+		return nil
+	}
+	query := ""
+	if n < len(target) {
+		if target[n] != '?' {
+			return nil
+		}
+		query = target[n+1:]
+		if query == "" {
+			// A lone "?" sets URL.ForceQuery.
+			return nil
+		}
+		for i := range len(query) {
+			// net/url refuses control characters.
+			if c := query[i]; c < ' ' || c == 0x7f {
+				return nil
+			}
+		}
+	}
+	return &url.URL{Path: target[:n], RawQuery: query}
+}
+
+// appendTCPAddr appends addr as its String method spells it, and reports
+// whether it did: it handles the TCP addresses connections have, without the
+// strings that String builds along the way.
+func appendTCPAddr(dst []byte, addr net.Addr) ([]byte, bool) {
+	tcp, ok := addr.(*net.TCPAddr)
+	if !ok || tcp == nil || tcp.Zone != "" || tcp.Port < 0 || tcp.Port > 0xffff {
+		return dst, false
+	}
+	ip, ok := netip.AddrFromSlice(tcp.IP)
+	if !ok {
+		return dst, false
+	}
+	// net.IP spells an IPv4-mapped address as the IPv4 address.
+	return netip.AddrPortFrom(ip.Unmap(), uint16(tcp.Port)).AppendTo(dst), true
 }
 
 // ConvertNetHTTPRequestToFastHTTPRequest converts an http.Request to a
@@ -312,14 +505,17 @@ func ConvertNetHTTPRequestToFastHTTPRequest(r *http.Request, req *fasthttp.Reque
 	}
 
 	target := ""
-	if r.RequestURI != "" {
+	switch {
+	case r.RequestURI != "":
 		target = r.RequestURI
 		if r.Method == http.MethodConnect && target[0] != '/' && !targetIsAbsoluteForm(target) {
 			if at := strings.LastIndexByte(target, '@'); at >= 0 {
 				target = target[at+1:]
 			}
 		}
-	} else if r.URL != nil {
+	case r.URL == nil || setPathAndQuery(req, r.URL):
+		// No target, or one that is set already.
+	default:
 		target = r.URL.RequestURI()
 		if r.Method == http.MethodConnect && r.URL.Path == "" {
 			if r.URL.Opaque != "" {
@@ -336,15 +532,12 @@ func ConvertNetHTTPRequestToFastHTTPRequest(r *http.Request, req *fasthttp.Reque
 		req.SetRequestURI(target)
 	}
 
-	if r.Header.Get(fasthttp.HeaderContentType) == "" {
+	if firstValue(r.Header[fasthttp.HeaderContentType]) == "" {
 		req.Header.SetNoDefaultContentType(true)
 	}
 
 	for k, values := range r.Header {
-		if strings.EqualFold(k, fasthttp.HeaderHost) ||
-			strings.EqualFold(k, fasthttp.HeaderContentLength) ||
-			strings.EqualFold(k, fasthttp.HeaderTransferEncoding) ||
-			strings.EqualFold(k, fasthttp.HeaderTrailer) {
+		if isFramingHeader(k) {
 			continue
 		}
 		for _, v := range values {
@@ -421,7 +614,7 @@ func ConvertNetHTTPRequestToFastHTTPRequest(r *http.Request, req *fasthttp.Reque
 		req.URI().SetScheme(scheme)
 	}
 
-	if r.Header.Get(fasthttp.HeaderAuthorization) != "" {
+	if firstValue(r.Header[fasthttp.HeaderAuthorization]) != "" {
 		if targetIsAbsoluteForm(r.RequestURI) {
 			uri := req.URI()
 			uri.SetUsername("")
@@ -440,6 +633,50 @@ func ConvertNetHTTPRequestToFastHTTPRequest(r *http.Request, req *fasthttp.Reque
 	if restoreTarget {
 		req.SetRequestURI(target)
 	}
+}
+
+// isFramingHeader reports whether a header of a net/http request is one the
+// conversion derives from the dedicated fields of the request instead: Host,
+// Content-Length, Transfer-Encoding or Trailer, in any case. Only a name of
+// one of their lengths is compared.
+func isFramingHeader(k string) bool {
+	switch len(k) {
+	case len(fasthttp.HeaderHost):
+		return strings.EqualFold(k, fasthttp.HeaderHost)
+	case len(fasthttp.HeaderTrailer):
+		return strings.EqualFold(k, fasthttp.HeaderTrailer)
+	case len(fasthttp.HeaderContentLength):
+		return strings.EqualFold(k, fasthttp.HeaderContentLength)
+	case len(fasthttp.HeaderTransferEncoding):
+		return strings.EqualFold(k, fasthttp.HeaderTransferEncoding)
+	}
+	return false
+}
+
+// setPathAndQuery sets the target of req to u.RequestURI() and reports
+// whether it did. It handles the URL of nearly every request that has a
+// query, a path that needs no escaping followed by the query, without the
+// string RequestURI builds of the two; the caller calls RequestURI for any
+// other URL, which for a path that stands alone returns the path itself, and
+// for a target that is too long for the stack allocates it once.
+func setPathAndQuery(req *fasthttp.Request, u *url.URL) bool {
+	if u.RawQuery == "" || u.Opaque != "" || u.RawPath != "" ||
+		len(u.Path)+len("?")+len(u.RawQuery) > maxStackTarget {
+		return false
+	}
+	if n := plainPathLen(u.Path); n == 0 || n < len(u.Path) {
+		return false
+	}
+	if strings.IndexByte(u.RawQuery, '#') >= 0 {
+		// Escaped by the caller.
+		return false
+	}
+	var scratch [maxStackTarget]byte
+	target := append(scratch[:0], u.Path...)
+	target = append(target, '?')
+	target = append(target, u.RawQuery...)
+	req.SetRequestURIBytes(target)
+	return true
 }
 
 // targetIsAbsoluteForm reports whether a request target is absolute-form,
