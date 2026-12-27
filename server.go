@@ -254,35 +254,21 @@ type Server struct {
 	FormValueFunc FormValueFunc
 
 	nextProtos map[string]ServeHandler
-	protocols  []*registeredProtocol
+	protocols  *serverProtocols // published under idleConnsMu
 
-	concurrencyCh     chan struct{}
-	concurrencyChOnce sync.Once
+	concurrencyCh chan struct{}
 
 	idleConns map[net.Conn]*atomic.Int64
-
-	protocolConns map[net.Conn]struct{}
-
-	// The registered protocols' TLS requirements and the user's
-	// GetConfigForClient, which registerProtocol wraps.
-	protocolTLS            protocolTLSTable
-	protocolTLSCallback    func(*tls.ClientHelloInfo) (*tls.Config, error)
-	protocolTLSCallbackSet bool
 
 	// done is written under mu, but RequestCtx.Done() reads it without mu,
 	// possibly after the handler has returned, so it must be atomic.
 	done atomic.Pointer[chan struct{}]
 
+	concurrencyChOnce sync.Once
+
 	// Whether done was already closed. A ShutdownWithContext that gives up on
 	// its context leaves it closed but in place, and it must not be closed twice.
 	doneClosed bool
-
-	// protocolDone is the shutdown signal protocol connections watch. Unlike
-	// done, it is never reused: a protocol acts on it at once, so one left
-	// closed by a timed-out shutdown would drain every later connection.
-	protocolMu       sync.Mutex
-	protocolDone     chan struct{}
-	protocolStopping bool
 
 	// Server name for sending in response headers.
 	//
@@ -3025,6 +3011,13 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolSe
 		s.idleConns[c] = idleConnTime
 	}
 
+	// Registration finishes before serving. A direct protocol connection
+	// may still be the first to give this server its protocol state.
+	var protocols protocolList
+	if s.protocols != nil {
+		protocols = s.protocols.registered
+	}
+
 	// The grace period covers the TLS handshake and first request headers.
 	// Like net/http.Server, track new connections in whole seconds.
 	// https://github.com/golang/go/blob/85d7bab91d9a3ed1f76842e4328973ea75efef54/src/net/http/server.go#L2834-L2836
@@ -3050,15 +3043,15 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolSe
 			}
 		}
 
-		return s.protocolForALPN(proto) != nil, handler(c)
+		return protocols.forALPN(proto) != nil, handler(c)
 	}
 
 	firstByteReported := false
 	var prefixReader *protocolPrefaceReader
 	drainReplay := false
 	var cleartextReadDeadline time.Time
-	if len(s.protocols) != 0 && proto == "" {
-		detection, detectErr := s.detectCleartextProtocol(c, idleConnTime, firstRequestDeadline)
+	if len(protocols) != 0 && proto == "" {
+		detection, detectErr := s.detectCleartextProtocol(protocols, c, idleConnTime, firstRequestDeadline)
 		if detection.deadlineFailed || detection.claimed {
 			s.removeIdleConn(c)
 			return false, detectErr
@@ -3552,8 +3545,8 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolSe
 
 		// If a client denies a request the handler should not be called
 		if continueReadingRequest {
-			if len(s.protocols) != 0 {
-				if protocol := s.matchProtocolUpgrade(ctx, br, bw); protocol != nil {
+			if len(protocols) != 0 {
+				if protocol := protocols.matchUpgrade(ctx, br, bw); protocol != nil {
 					// The protocol sets its own deadlines; the HTTP/1 request
 					// deadline would kill an otherwise active connection.
 					if err = c.SetDeadline(zeroTime); err != nil {
@@ -4499,8 +4492,10 @@ func (s *Server) closeIdleConns() {
 	now := time.Now().Unix()
 	for c, ict := range s.idleConns {
 		// A protocol connection winds itself down once Done closes.
-		if _, ok := s.protocolConns[c]; ok {
-			continue
+		if s.protocols != nil {
+			if _, ok := s.protocols.conns[c]; ok {
+				continue
+			}
 		}
 		t := ict.Load()
 		switch {

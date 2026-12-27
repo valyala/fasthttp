@@ -220,10 +220,10 @@ func TestServerRegisterProtocolCopiesSelectors(t *testing.T) {
 
 	alpn[0] = "changed"
 	preface[0] = 'X'
-	if got := s.protocols[0].alpn[0]; got != "example" {
+	if got := s.protocols.registered[0].alpn[0]; got != "example" {
 		t.Fatalf("registered ALPN = %q, want %q", got, "example")
 	}
-	if got := string(s.protocols[0].cleartextPreface); got != "PROTOCOL" {
+	if got := string(s.protocols.registered[0].cleartextPreface); got != "PROTOCOL" {
 		t.Fatalf("registered preface = %q, want %q", got, "PROTOCOL")
 	}
 }
@@ -269,7 +269,7 @@ func TestServerRegisterProtocolTLSFailureDoesNotMutateServer(t *testing.T) {
 	if server.TLSConfig != original {
 		t.Fatal("registerProtocol() replaced TLSConfig after a failed registration")
 	}
-	if len(server.protocols) != 0 {
+	if server.protocols != nil {
 		t.Fatal("a failed registration left a protocol registered")
 	}
 	if original.MinVersion != tls.VersionTLS10 || !slices.Equal(original.NextProtos, []string{"custom"}) {
@@ -367,15 +367,16 @@ func TestDetectCleartextProtocolReadsAvailablePrefixInOneCall(t *testing.T) {
 	defer serverConn.Close()
 	defer clientConn.Close()
 	counted := &readCountingConn{Conn: serverConn}
-	server := &Server{protocols: []*registeredProtocol{{
+	server := &Server{}
+	protocols := protocolList{{
 		cleartextPreface: []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
-	}}}
+	}}
 	writeDone := make(chan error, 1)
 	go func() {
 		_, err := io.WriteString(clientConn, "PRI * HTTP/2.0\r\n\r\nSX\r\n\r\n")
 		writeDone <- err
 	}()
-	detection, err := server.detectCleartextProtocol(counted, new(atomic.Int64), 0)
+	detection, err := server.detectCleartextProtocol(protocols, counted, new(atomic.Int64), 0)
 	if err != nil {
 		t.Fatalf("detectCleartextProtocol() error: %v", err)
 	}
@@ -594,7 +595,7 @@ func TestDetectCleartextProtocolStopsAfterEmptyReads(t *testing.T) {
 		t.Fatalf("registerProtocol() error: %v", err)
 	}
 
-	_, err := server.detectCleartextProtocol(conn, new(atomic.Int64), 0)
+	_, err := server.detectCleartextProtocol(server.protocols.registered, conn, new(atomic.Int64), 0)
 	if !errors.Is(err, io.ErrNoProgress) {
 		t.Fatalf("detectCleartextProtocol() error = %v, want io.ErrNoProgress", err)
 	}
@@ -804,6 +805,7 @@ func TestProtocolStateKeepsMessageSizeClasses(t *testing.T) {
 		"Request":    {allocatedSize[Request], 1024},
 		"Response":   {allocatedSize[Response], 640},
 		"RequestCtx": {allocatedSize[RequestCtx], 2048},
+		"Server":     {allocatedSize[Server], 512},
 	} {
 		if size := tc.allocated(); size > tc.class {
 			t.Errorf("a new %s is allocated in %d bytes, want the %d of its size class", name, size, tc.class)
@@ -2292,6 +2294,76 @@ func TestServerShutdownWithoutListenerLeavesHTTP1Conns(t *testing.T) {
 	clientConn.Close()
 	if err := <-serveDone; err != nil {
 		t.Fatalf("ServeConn() error: %v", err)
+	}
+}
+
+// A server's first protocol connection can arrive on its own, while
+// Shutdown waits for a listener's HTTP/1 connections. None of these
+// connections waits for Shutdown to release the server's lock.
+func TestFirstDirectProtocolConnectionsDuringShutdown(t *testing.T) {
+	server := &Server{}
+	server.NextProto("custom", func(net.Conn) error { return nil })
+	if err := server.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if server.protocols != nil {
+		t.Fatal("NextProto or Shutdown gave the server protocol state")
+	}
+
+	// Hold Shutdown open as a request on the listener would.
+	server.ln = []net.Listener{}
+	server.open.Add(1)
+	shutdown := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), testTimeout(5*time.Second))
+	defer cancel()
+	go func() { shutdown <- server.ShutdownWithContext(ctx) }()
+	waitFor(t, "shutdown to start", func() bool { return server.stop.Load() != 0 })
+	const n = 16
+	started := make(chan bool, n)
+	finish := make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish); server.open.Add(-1) })
+	defer release()
+	served := make(chan error, n)
+	for range n {
+		c, peer := net.Pipe()
+		go func() {
+			defer peer.Close()
+			served <- server.serveDirectProtocolConn(c, func(owner protocolServerConn, _ net.Conn) error {
+				select {
+				case <-owner.Done():
+					started <- true
+				default:
+					started <- false
+				}
+				<-finish
+				return nil
+			})
+		}()
+	}
+	for range n {
+		select {
+		case stopped := <-started:
+			if !stopped {
+				t.Error("a connection started during shutdown got an open Done")
+			}
+		case <-ctx.Done():
+			t.Fatal("a direct serve waited for shutdown")
+		}
+	}
+	if got := server.protocolConnCount(); got != n {
+		t.Fatalf("registered %d connections, want %d", got, n)
+	}
+	release()
+	for range n {
+		if err := <-served; err != nil {
+			t.Error(err)
+		}
+	}
+	if err := <-shutdown; err != nil {
+		t.Fatal(err)
+	}
+	if got := server.protocolConnCount(); got != 0 {
+		t.Fatalf("still tracking %d connections", got)
 	}
 }
 

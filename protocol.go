@@ -50,6 +50,23 @@ func init() { //nolint:gochecknoinits // the protocol packages take the table at
 	}
 }
 
+// serverProtocols is made at the first registration or for the first
+// connection served directly. Registration and TLS preparation are over
+// before serving starts. Server.idleConnsMu protects conns and done.
+type serverProtocols struct {
+	registered             protocolList
+	protocolTLS            protocolTLSTable
+	protocolTLSCallback    func(*tls.ClientHelloInfo) (*tls.Config, error)
+	protocolTLSCallbackSet bool
+
+	conns map[net.Conn]struct{}
+	// A connection acts on done at once. After a shutdown, even one
+	// that timed out, a new connection needs a fresh channel.
+	done chan struct{}
+}
+
+type protocolList []*registeredProtocol
+
 type registeredProtocol struct {
 	alpn             []string
 	cleartextPreface []byte
@@ -535,7 +552,13 @@ func (s *Server) registerProtocol(registration *protocolRegistration) error {
 			return fmt.Errorf("fasthttp: protocol ALPN %q is already registered", name)
 		}
 	}
-	for _, existing := range s.protocols {
+	s.idleConnsMu.Lock()
+	defer s.idleConnsMu.Unlock()
+	state := s.protocols
+	if state == nil {
+		state = &serverProtocols{}
+	}
+	for _, existing := range state.registered {
 		if prefacesConflict(existing.cleartextPreface, preface) {
 			return errors.New("fasthttp: protocol cleartext prefaces conflict")
 		}
@@ -546,7 +569,7 @@ func (s *Server) registerProtocol(registration *protocolRegistration) error {
 	}
 
 	var tlsConfig *tls.Config
-	tlsTable := s.protocolTLS
+	tlsTable := state.protocolTLS
 	if len(alpn) != 0 {
 		tlsTable.alpn = append(slices.Clone(tlsTable.alpn), alpn...)
 		tlsTable.fallback = slices.Clone(tlsTable.fallback)
@@ -576,7 +599,8 @@ func (s *Server) registerProtocol(registration *protocolRegistration) error {
 		serve:            registration.Serve,
 		upgrade:          registration.Upgrade,
 	}
-	s.protocols = append(s.protocols, protocol)
+	state.registered = append(state.registered, protocol)
+	s.protocols = state
 	// ALPN dispatch goes through the same table as NextProto handlers; the
 	// TLS NextProtos ordering is owned by prepareProtocolTLSConfig above.
 	if len(alpn) != 0 && s.nextProtos == nil {
@@ -590,14 +614,14 @@ func (s *Server) registerProtocol(registration *protocolRegistration) error {
 	if tlsConfig != nil {
 		// Configs GetConfigForClient returns get the same preparation; the
 		// wrapper is rebuilt around the user's callback for every registration.
-		if !s.protocolTLSCallbackSet {
-			s.protocolTLSCallback = tlsConfig.GetConfigForClient
-			s.protocolTLSCallbackSet = true
+		if !state.protocolTLSCallbackSet {
+			state.protocolTLSCallback = tlsConfig.GetConfigForClient
+			state.protocolTLSCallbackSet = true
 		}
-		if s.protocolTLSCallback != nil {
-			tlsConfig.GetConfigForClient = tlsTable.wrap(s.protocolTLSCallback)
+		if state.protocolTLSCallback != nil {
+			tlsConfig.GetConfigForClient = tlsTable.wrap(state.protocolTLSCallback)
 		}
-		s.protocolTLS = tlsTable
+		state.protocolTLS = tlsTable
 		s.TLSConfig = tlsConfig
 	}
 
@@ -809,10 +833,10 @@ func protocolServeError(err error) error {
 	return err
 }
 
-// protocolForALPN is the registered protocol serving the negotiated ALPN
+// forALPN is the registered protocol serving the negotiated ALPN
 // protocol; nil for a NextProto handler.
-func (s *Server) protocolForALPN(proto string) *registeredProtocol {
-	for _, candidate := range s.protocols {
+func (protocols protocolList) forALPN(proto string) *registeredProtocol {
+	for _, candidate := range protocols {
 		if slices.Contains(candidate.alpn, proto) {
 			return candidate
 		}
@@ -820,7 +844,7 @@ func (s *Server) protocolForALPN(proto string) *registeredProtocol {
 	return nil
 }
 
-func (s *Server) matchProtocolUpgrade(ctx *RequestCtx, br *bufio.Reader, bw *bufio.Writer) *registeredProtocol {
+func (protocols protocolList) matchUpgrade(ctx *RequestCtx, br *bufio.Reader, bw *bufio.Writer) *registeredProtocol {
 	// RFC 9110, Section 7.8: an Upgrade field in an HTTP/1.0 request must be
 	// ignored.
 	if !ctx.Request.Header.IsHTTP11() {
@@ -841,15 +865,15 @@ func (s *Server) matchProtocolUpgrade(ctx *RequestCtx, br *bufio.Reader, bw *buf
 	if len(token) == 0 {
 		return nil
 	}
-	return s.protocolForUpgradeToken(token)
+	return protocols.forUpgradeToken(token)
 }
 
-// protocolForUpgradeToken matches the Upgrade field's protocol list.
-func (s *Server) protocolForUpgradeToken(upgrade []byte) *registeredProtocol {
+// forUpgradeToken matches the Upgrade field's protocol list.
+func (protocols protocolList) forUpgradeToken(upgrade []byte) *registeredProtocol {
 	var values headerValueScanner
 	values.b = upgrade
 	for values.next() {
-		for _, candidate := range s.protocols {
+		for _, candidate := range protocols {
 			if len(candidate.upgradeToken) != 0 && upgradeTokenMatches(values.value, candidate.upgradeToken) {
 				return candidate
 			}
@@ -893,19 +917,29 @@ func (s *Server) serveUpgradedProtocolConn(
 	return handled, protocolServeError(err)
 }
 
-// registerProtocolConn records c and returns the shutdown signal it must
-// watch; both happen under protocolMu so a connection that registers while
-// Shutdown runs sees a closed channel.
+// registerProtocolConn records c and takes its shutdown signal under the
+// same lock. Shutdown holds s.mu while it waits for connections to finish,
+// so a connection that starts meanwhile mustn't take it.
 func (s *Server) registerProtocolConn(c net.Conn) <-chan struct{} {
-	s.protocolMu.Lock()
-	defer s.protocolMu.Unlock()
 	s.idleConnsMu.Lock()
-	if s.protocolConns == nil {
-		s.protocolConns = make(map[net.Conn]struct{})
+	defer s.idleConnsMu.Unlock()
+	if s.protocols == nil {
+		s.protocols = &serverProtocols{}
 	}
-	s.protocolConns[c] = struct{}{}
-	s.idleConnsMu.Unlock()
-	return s.protocolDoneLocked()
+	p := s.protocols
+	if p.conns == nil {
+		p.conns = make(map[net.Conn]struct{})
+	}
+	p.conns[c] = struct{}{}
+	// A listener can already be shutting down when the first direct
+	// connection arrives, before there was a done channel to close.
+	if s.stop.Load() != 0 {
+		return closedProtocolDone
+	}
+	if p.done == nil {
+		p.done = make(chan struct{})
+	}
+	return p.done
 }
 
 var closedProtocolDone = func() chan struct{} {
@@ -914,53 +948,53 @@ var closedProtocolDone = func() chan struct{} {
 	return done
 }()
 
-// protocolDoneLocked returns the shutdown signal for a protocol connection;
-// protocolMu must be held.
-func (s *Server) protocolDoneLocked() <-chan struct{} {
-	if s.protocolStopping {
-		return closedProtocolDone
+// stopProtocolConns reports whether the server has protocol state.
+// Until resumeProtocolConns a new connection gets a closed channel.
+func (s *Server) stopProtocolConns() bool {
+	s.idleConnsMu.Lock()
+	defer s.idleConnsMu.Unlock()
+	p := s.protocols
+	if p == nil {
+		return false
 	}
-	if s.protocolDone == nil {
-		s.protocolDone = make(chan struct{})
+	if p.done != nil {
+		close(p.done)
 	}
-	return s.protocolDone
-}
-
-// stopProtocolConns closes the shutdown signal. Until resumeProtocolConns a
-// connection that registers gets a closed one.
-func (s *Server) stopProtocolConns() {
-	s.protocolMu.Lock()
-	s.protocolStopping = true
-	if s.protocolDone != nil {
-		close(s.protocolDone)
-		s.protocolDone = nil
-	}
-	s.protocolMu.Unlock()
+	p.done = closedProtocolDone
+	return true
 }
 
 func (s *Server) resumeProtocolConns() {
-	s.protocolMu.Lock()
-	s.protocolStopping = false
-	s.protocolMu.Unlock()
+	s.idleConnsMu.Lock()
+	if s.protocols != nil {
+		s.protocols.done = nil
+	}
+	s.idleConnsMu.Unlock()
 }
 
 func (s *Server) protocolConnCount() int {
 	s.idleConnsMu.Lock()
 	defer s.idleConnsMu.Unlock()
-	return len(s.protocolConns)
+	if s.protocols == nil {
+		return 0
+	}
+	return len(s.protocols.conns)
 }
 
 func (s *Server) unregisterProtocolConn(c net.Conn) {
 	s.idleConnsMu.Lock()
-	delete(s.protocolConns, c)
+	delete(s.protocols.conns, c)
 	s.idleConnsMu.Unlock()
 }
 
 func (s *Server) closeProtocolConns() {
 	s.idleConnsMu.Lock()
-	conns := make([]net.Conn, 0, len(s.protocolConns))
-	for conn := range s.protocolConns {
-		conns = append(conns, conn)
+	var conns []net.Conn
+	if p := s.protocols; p != nil {
+		conns = make([]net.Conn, 0, len(p.conns))
+		for conn := range p.conns {
+			conns = append(conns, conn)
+		}
 	}
 	s.idleConnsMu.Unlock()
 	for _, conn := range conns {
@@ -971,7 +1005,9 @@ func (s *Server) closeProtocolConns() {
 // shutdownProtocolConns is ShutdownWithContext for a Server without a
 // listener: it waits for the protocol connections only. s.mu must be held.
 func (s *Server) shutdownProtocolConns(ctx context.Context) error {
-	s.stopProtocolConns()
+	if !s.stopProtocolConns() {
+		return nil
+	}
 	defer s.resumeProtocolConns()
 
 	ticker := time.NewTicker(time.Millisecond * 100)
@@ -1120,6 +1156,7 @@ type cleartextDetection struct {
 // matched protocol gets it back at zero; the HTTP/1 loop takes it over as is,
 // reading the first request's headers.
 func (s *Server) detectCleartextProtocol(
+	protocols protocolList,
 	c net.Conn,
 	idleConnTime *atomic.Int64,
 	firstRequestDeadline int64,
@@ -1128,9 +1165,9 @@ func (s *Server) detectCleartextProtocol(
 		return result, nil
 	}
 
-	candidates := make([]*registeredProtocol, 0, len(s.protocols))
+	candidates := make([]*registeredProtocol, 0, len(protocols))
 	maxPrefaceLen := 0
-	for _, protocol := range s.protocols {
+	for _, protocol := range protocols {
 		preface := protocol.cleartextPreface
 		if len(preface) == 0 {
 			continue
