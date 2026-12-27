@@ -3612,6 +3612,32 @@ func contentTypeValues(t *testing.T, h http.HandlerFunc) (adaptor, std []string)
 	return adaptor, get(c)
 }
 
+func TestHandlerFlushBeforeBodyContentType(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, contentType, prefix string
+	}{
+		{name: "flush before body"},
+		{name: "explicit type", contentType: "application/octet-stream"},
+		{name: "body before flush", prefix: "<html>"},
+	} {
+		adaptor, std := contentTypeValues(t, func(w http.ResponseWriter, _ *http.Request) {
+			if tc.contentType != "" {
+				w.Header().Set("Content-Type", tc.contentType)
+			}
+			if tc.prefix != "" {
+				_, _ = io.WriteString(w, tc.prefix)
+			}
+			w.(http.Flusher).Flush() //nolint:forcetypeassert
+			_, _ = io.WriteString(w, "body")
+		})
+		if !slices.Equal(adaptor, std) {
+			t.Errorf("%s: adaptor sent Content-Type %q, net/http sent %q", tc.name, adaptor, std)
+		}
+	}
+}
+
 // A handler turns the Content-Type header off by setting it to nil, as the
 // http.ResponseWriter docs describe and http.ServeContent honors; net/http
 // then sends none. The adaptor must not send fasthttp's default in its place.
