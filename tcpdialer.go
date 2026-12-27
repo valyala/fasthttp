@@ -144,7 +144,8 @@ type TCPDialer struct {
 	// If nil, a local address is automatically chosen.
 	LocalAddr *net.TCPAddr
 
-	concurrencyCh chan struct{}
+	concurrencyCh   chan struct{}
+	dialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	tcpAddrsMap    sync.Map
 	cleanerRunning atomic.Bool
@@ -448,17 +449,24 @@ func (d *TCPDialer) tryDialContext(
 		defer func() { <-concurrencyCh }()
 	}
 
-	dialer := net.Dialer{}
-	if d.LocalAddr != nil {
-		dialer.LocalAddr = d.LocalAddr
-	}
-	if d.KeepAlive != 0 {
-		dialer.KeepAlive = d.KeepAlive
-	}
-
 	dialCtx, cancelCtx := context.WithDeadline(ctx, deadline)
 	defer cancelCtx()
-	conn, err := dialer.DialContext(dialCtx, network, addr)
+	var (
+		conn net.Conn
+		err  error
+	)
+	if d.dialContextFunc != nil {
+		conn, err = d.dialContextFunc(dialCtx, network, addr)
+	} else {
+		dialer := net.Dialer{}
+		if d.LocalAddr != nil {
+			dialer.LocalAddr = d.LocalAddr
+		}
+		if d.KeepAlive != 0 {
+			dialer.KeepAlive = d.KeepAlive
+		}
+		conn, err = dialer.DialContext(dialCtx, network, addr)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

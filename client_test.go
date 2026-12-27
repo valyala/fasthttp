@@ -14176,65 +14176,111 @@ func (c *testNonTimeoutDeadlineTLSConn) HandshakeContext(ctx context.Context) er
 	return testWrappedError{err: ctx.Err()}
 }
 
+type delayedDeadlineContext struct {
+	deadline time.Time
+}
+
+func (c delayedDeadlineContext) Deadline() (time.Time, bool) { return c.deadline, true }
+func (delayedDeadlineContext) Done() <-chan struct{}         { return nil }
+func (delayedDeadlineContext) Err() error                    { return nil }
+func (delayedDeadlineContext) Value(any) any                 { return nil }
+
 func TestTCPDialer_DialContextConcurrentDeadlineExceeded(t *testing.T) {
 	t.Parallel()
 
-	const addr = "192.0.2.1:81"
-	d := &TCPDialer{DisableDNSResolution: true}
-
-	probeCtx, probeCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	probeConn, probeErr := d.DialContext(probeCtx, addr)
-	probeCancel()
-	if probeConn != nil {
-		_ = probeConn.Close()
-		t.Skipf("address %s unexpectedly accepted a connection", addr)
-	}
-	if probeErr != nil && !errors.Is(probeErr, context.DeadlineExceeded) && !errors.Is(probeErr, ErrDialTimeout) {
-		var netErr net.Error
-		if !errors.As(probeErr, &netErr) || !netErr.Timeout() {
-			t.Skipf("non-responding address %s returned immediately: %v", addr, probeErr)
+	const (
+		goroutines = 100
+		iterations = 10
+	)
+	runConcurrent := func(t *testing.T, d *TCPDialer, addr string, makeCtx func() (context.Context, context.CancelFunc)) {
+		t.Helper()
+		errCh := make(chan error, 1)
+		var wg sync.WaitGroup
+		wg.Add(goroutines)
+		for range goroutines {
+			go func() {
+				defer wg.Done()
+				for i := range iterations {
+					ctx, cancel := makeCtx()
+					conn, err := d.DialContext(ctx, addr)
+					cancel()
+					if conn != nil {
+						_ = conn.Close()
+						select {
+						case errCh <- fmt.Errorf("iteration %d: unexpected connection to %s", i, addr):
+						default:
+						}
+						return
+					}
+					if !errors.Is(err, context.DeadlineExceeded) {
+						select {
+						case errCh <- fmt.Errorf("iteration %d: expected context.DeadlineExceeded, got %T: %v", i, err, err):
+						default:
+						}
+						return
+					}
+					if errors.Is(err, ErrDialTimeout) {
+						select {
+						case errCh <- fmt.Errorf("iteration %d: expected context.DeadlineExceeded rather than ErrDialTimeout, got %T: %v", i, err, err):
+						default:
+						}
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		select {
+		case err := <-errCh:
+			t.Fatal(err)
+		default:
 		}
 	}
 
-	const (
-		goroutines = 100
-		iterations = 20
-	)
-	errCh := make(chan error, 1)
-	var wg sync.WaitGroup
-	wg.Add(goroutines)
-	for range goroutines {
-		go func() {
-			defer wg.Done()
-			for i := range iterations {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-				conn, err := d.DialContext(ctx, addr)
-				cancel()
-				if conn != nil {
-					_ = conn.Close()
-					select {
-					case errCh <- fmt.Errorf("iteration %d: unexpected connection to %s", i, addr):
-					default:
-					}
-					return
-				}
-				if !errors.Is(err, context.DeadlineExceeded) {
-					select {
-					case errCh <- fmt.Errorf("iteration %d: expected context.DeadlineExceeded, got %T: %v", i, err, err):
-					default:
-					}
-					return
-				}
-			}
-		}()
+	withTimeout := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), 5*time.Millisecond)
 	}
-	wg.Wait()
+	withDelayedDeadline := func() (context.Context, context.CancelFunc) {
+		return delayedDeadlineContext{deadline: time.Now().Add(5 * time.Millisecond)}, func() {}
+	}
 
-	select {
-	case err := <-errCh:
-		t.Fatal(err)
-	default:
-	}
+	t.Run("dial_with_timeout", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int64
+		d := &TCPDialer{
+			DisableDNSResolution: true,
+			dialContextFunc: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				calls.Add(1)
+				<-ctx.Done()
+				return nil, &net.OpError{Op: "dial", Net: network, Err: os.ErrDeadlineExceeded}
+			},
+		}
+		runConcurrent(t, d, "127.0.0.1:0", withTimeout)
+		if calls.Load() == 0 {
+			t.Fatal("expected dialContextFunc to be invoked")
+		}
+	})
+	t.Run("dial_delayed_ctx_err", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int64
+		d := &TCPDialer{
+			DisableDNSResolution: true,
+			dialContextFunc: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				calls.Add(1)
+				<-ctx.Done()
+				return nil, &net.OpError{Op: "dial", Net: network, Err: os.ErrDeadlineExceeded}
+			},
+		}
+		runConcurrent(t, d, "127.0.0.1:0", withDelayedDeadline)
+		if calls.Load() == 0 {
+			t.Fatal("expected dialContextFunc to be invoked")
+		}
+	})
+	t.Run("resolve_delayed_ctx_err", func(t *testing.T) {
+		t.Parallel()
+		d := &TCPDialer{Resolver: blockingResolver{}}
+		runConcurrent(t, d, "example.invalid:80", withDelayedDeadline)
+	})
 }
 
 func TestHostClientDo_TLSClientIncompleteHandshakeWriteTimeout(t *testing.T) {
