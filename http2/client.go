@@ -267,7 +267,7 @@ type clientConn struct {
 	pool          *clientPool
 	hc            *fasthttp.HostClient
 	config        clientConfig
-	lease         *fasthttp.ProtocolClientConn
+	lease         clientLease
 	conn          net.Conn
 	framer        *xhttp2.Framer
 	frames        *frameReader
@@ -349,7 +349,7 @@ type goAwayFrame struct {
 	code         xhttp2.ErrCode
 }
 
-func newClientConn(pool *clientPool, lease *fasthttp.ProtocolClientConn) (*clientConn, error) {
+func newClientConn(pool *clientPool, lease clientLease) (*clientConn, error) {
 	if err := validateTLSConnection(lease.Conn()); err != nil {
 		return nil, err
 	}
@@ -540,24 +540,24 @@ func (c *clientConn) responseBodyLimit(streaming bool) int {
 }
 
 func (c *clientConn) roundTrip(
-	ctx *fasthttp.ProtocolClientContext,
+	attempt clientAttempt,
 	stream *clientStream,
 ) (bool, error) {
-	deadline, _ := ctx.Deadline()
+	deadline := attempt.Deadline
 	// Read before the stream is registered: processResponseHeaders clears it
 	// for a bodyless status.
 	streaming := stream.isStreaming
 	var writeDeadline time.Time
-	writeDeadline, stream.callerWriteDeadline = phaseDeadline(deadline, ctx.WriteTimeout())
+	writeDeadline, stream.callerWriteDeadline = phaseDeadline(deadline, attempt.WriteTimeout)
 	if err := c.sendRequest(stream, writeDeadline); err != nil || stream.uploadPending {
 		c.finishRequestSend(stream, err)
 	}
-	readDeadline, callerReadDeadline := phaseDeadline(deadline, ctx.ReadTimeout())
+	readDeadline, callerReadDeadline := phaseDeadline(deadline, attempt.ReadTimeout)
 	timeoutKind := failureReadTimeout
 	if callerReadDeadline {
 		timeoutKind = failureLocal
 	}
-	if ctx.ReadTimeout() > 0 && streaming {
+	if attempt.ReadTimeout > 0 && streaming {
 		c.armResponseReadTimeout(stream, readDeadline, timeoutKind)
 	}
 	result := c.waitResult(stream, readDeadline, timeoutKind)
@@ -578,7 +578,7 @@ func (c *clientConn) sendRequest(
 	wire.authorization, _ = requestHooks.Authorization(stream.req, nil)
 	// Before the write, as HTTP/1 does: RetryIfErrUpstream names the peer
 	// for a failure that precedes the response.
-	stream.resp.ParseNetConn(c.lease.Conn())
+	stream.resp.ParseNetConn(c.conn)
 	if c.config.pushHandler != nil {
 		c.attachParentRequest(stream)
 	}
@@ -674,11 +674,11 @@ func (c *clientConn) armResponseReadTimeout(stream *clientStream, deadline time.
 }
 
 func (c *clientConn) openStream(
-	ctx *fasthttp.ProtocolClientContext,
+	attempt clientAttempt,
 	stream *clientStream,
 ) clientResult {
-	deadline, _ := ctx.Deadline()
-	writeDeadline, _ := phaseDeadline(deadline, ctx.WriteTimeout())
+	deadline := attempt.Deadline
+	writeDeadline, _ := phaseDeadline(deadline, attempt.WriteTimeout)
 	if len(stream.req.Header.ConnectProtocol()) == 0 || !stream.isConnect {
 		c.cancelStream(stream, errors.New("http2: OpenStream requires an extended CONNECT request"), failureLocal)
 		return c.waitResult(stream, deadline, failureLocal)
@@ -703,7 +703,7 @@ func (c *clientConn) openStream(
 	if err := c.writeRequest(stream, nil, wire, nil, true, writeDeadline); err != nil {
 		c.cancelStream(stream, err, failureLocal)
 	}
-	readDeadline, _ := phaseDeadline(deadline, ctx.ReadTimeout())
+	readDeadline, _ := phaseDeadline(deadline, attempt.ReadTimeout)
 	return c.waitResult(stream, readDeadline, failureLocal)
 }
 

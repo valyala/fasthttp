@@ -32,8 +32,8 @@ func (t *testProtocolTransport) RoundTrip(
 	return false, nil
 }
 
-func (t *testProtocolTransport) RoundTripWithContext(
-	_ *ProtocolClientContext,
+func (t *testProtocolTransport) roundTrip(
+	_ protocolAttempt,
 	_ *HostClient,
 	_ *Request,
 	_ *Response,
@@ -49,10 +49,14 @@ func (t *testProtocolTransport) CloseIdleConnections(_ *HostClient) {
 func TestHostClientProtocolRoundTripper(t *testing.T) {
 	transport := &testProtocolTransport{}
 	hc := &HostClient{
-		Addr: "example.com:80",
+		Addr:      "example.com:80",
+		Transport: transport,
 	}
-	if err := hc.RegisterProtocolTransport(transport); err != nil {
-		t.Fatalf("RegisterProtocolTransport() error: %v", err)
+	if err := hc.registerProtocolTransport(&protocolTransport{
+		RoundTrip:            transport.roundTrip,
+		CloseIdleConnections: transport.CloseIdleConnections,
+	}); err != nil {
+		t.Fatalf("registerProtocolTransport() error: %v", err)
 	}
 	req := AcquireRequest()
 	defer ReleaseRequest(req)
@@ -64,7 +68,7 @@ func TestHostClientProtocolRoundTripper(t *testing.T) {
 		t.Fatalf("Do() error: %v", err)
 	}
 	if !transport.protocolRoundTripCalled.Load() {
-		t.Fatal("Do() didn't call ProtocolRoundTripper")
+		t.Fatal("Do() didn't call the protocol transport")
 	}
 	if transport.roundTripCalled.Load() {
 		t.Fatal("Do() called the legacy RoundTripper path")
@@ -80,8 +84,8 @@ type respondingProtocolTransport struct {
 	testProtocolTransport
 }
 
-func (t *respondingProtocolTransport) RoundTripWithContext(
-	_ *ProtocolClientContext,
+func (t *respondingProtocolTransport) roundTrip(
+	_ protocolAttempt,
 	_ *HostClient,
 	req *Request,
 	resp *Response,
@@ -93,13 +97,13 @@ func (t *respondingProtocolTransport) RoundTripWithContext(
 	return false, nil
 }
 
-func (t *respondingProtocolTransport) OpenStreamWithContext(
-	ctx *ProtocolClientContext,
+func (t *respondingProtocolTransport) openStream(
+	ctx protocolAttempt,
 	hc *HostClient,
 	req *Request,
 	resp *Response,
 ) (StreamConn, error) {
-	_, err := t.RoundTripWithContext(ctx, hc, req, resp)
+	_, err := t.roundTrip(ctx, hc, req, resp)
 	return nil, err
 }
 
@@ -111,12 +115,12 @@ type streamBodyTransport struct {
 	during []bool
 }
 
-func (t *streamBodyTransport) RoundTripWithContext(_ *ProtocolClientContext, _ *HostClient, _ *Request, resp *Response) (bool, error) {
+func (t *streamBodyTransport) roundTrip(_ protocolAttempt, _ *HostClient, _ *Request, resp *Response) (bool, error) {
 	t.during = append(t.during, resp.StreamBody)
 	return false, nil
 }
 
-func (t *streamBodyTransport) OpenStreamWithContext(_ *ProtocolClientContext, _ *HostClient, _ *Request, resp *Response) (StreamConn, error) {
+func (t *streamBodyTransport) openStream(_ protocolAttempt, _ *HostClient, _ *Request, resp *Response) (StreamConn, error) {
 	t.during = append(t.during, resp.StreamBody)
 	return nil, nil //nolint:nilnil // the test has no use for a stream
 }
@@ -127,7 +131,10 @@ func (t *streamBodyTransport) OpenStreamWithContext(_ *ProtocolClientContext, _ 
 func TestHostClientProtocolTransportLeavesTheCallersStreamBody(t *testing.T) {
 	transport := &streamBodyTransport{}
 	hc := &HostClient{Addr: "example.com:80", StreamResponseBody: true}
-	if err := hc.RegisterProtocolTransport(transport); err != nil {
+	if err := hc.registerProtocolTransport(&protocolTransport{
+		RoundTrip:  transport.roundTrip,
+		OpenStream: transport.openStream,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	var req Request
@@ -154,7 +161,11 @@ func TestHostClientProtocolTransportLeavesTheCallersStreamBody(t *testing.T) {
 // response to CONNECT does too.
 func TestHostClientProtocolResponseKnowsItsRequestMethod(t *testing.T) {
 	hc := &HostClient{Addr: "example.com:80"}
-	if err := hc.RegisterProtocolTransport(&respondingProtocolTransport{}); err != nil {
+	transport := &respondingProtocolTransport{}
+	if err := hc.registerProtocolTransport(&protocolTransport{
+		RoundTrip:  transport.roundTrip,
+		OpenStream: transport.openStream,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	req := AcquireRequest()
@@ -244,15 +255,14 @@ func TestHostClientProtocolTransportKeepsCustomHTTP1Fallback(t *testing.T) {
 		Addr:      "example.com:80",
 		Transport: roundTripper,
 	}
-	if err := hc.RegisterProtocolTransport(&testProtocolTransport{}); err != nil {
-		t.Fatalf("RegisterProtocolTransport() error: %v", err)
+	if err := hc.registerProtocolTransport(&protocolTransport{RoundTrip: (&testProtocolTransport{}).roundTrip}); err != nil {
+		t.Fatalf("registerProtocolTransport() error: %v", err)
 	}
 
 	var req Request
 	var resp Response
 	req.timeout = 5 * time.Second
-	ctx := &ProtocolClientContext{hostClient: hc, deadline: time.Now().Add(time.Second)}
-	if _, err := ctx.RoundTripHTTP1(&req, &resp); err != nil {
+	if _, err := roundTripHTTP1Fallback(hc, &req, &resp, time.Now().Add(time.Second)); err != nil {
 		t.Fatalf("RoundTripHTTP1() error: %v", err)
 	}
 	if roundTripper.seen <= 0 || roundTripper.seen > time.Second {
@@ -304,11 +314,7 @@ func TestProtocolClientContextAcquireConnALPN(t *testing.T) {
 			return clientConn, nil
 		},
 	}
-	ctx := ProtocolClientContext{
-		hostClient: hc,
-		deadline:   time.Now().Add(time.Second),
-	}
-	conn, err := ctx.AcquireConn([]string{"h2", "http/1.1"})
+	conn, err := hc.acquireProtocolConn(time.Now().Add(time.Second), []string{"h2", "http/1.1"})
 	if err != nil {
 		t.Fatalf("AcquireConn() error: %v", err)
 	}
@@ -347,8 +353,7 @@ func TestProtocolClientConnRoundTripHTTP1(t *testing.T) {
 			return clientConn, nil
 		},
 	}
-	ctx := ProtocolClientContext{hostClient: hc}
-	conn, err := ctx.AcquireConn(nil)
+	conn, err := hc.acquireProtocolConn(time.Time{}, nil)
 	if err != nil {
 		t.Fatalf("AcquireConn() error: %v", err)
 	}
@@ -460,13 +465,11 @@ func TestReleaseProtocolConnSlotServesHTTP1Waiters(t *testing.T) {
 
 func TestProtocolClientContextMaxConns(t *testing.T) {
 	hc := &HostClient{Addr: "example.com:80"}
-	ctx := hc.acquireProtocolClientContext(&Request{})
-	defer releaseProtocolClientContext(ctx)
-	if got := ctx.MaxConns(); got != DefaultMaxConnsPerHost {
+	if got := hc.protocolMaxConns(); got != DefaultMaxConnsPerHost {
 		t.Fatalf("MaxConns() = %d, want the default %d", got, DefaultMaxConnsPerHost)
 	}
 	hc.SetMaxConns(3)
-	if got := ctx.MaxConns(); got != 3 {
+	if got := hc.protocolMaxConns(); got != 3 {
 		t.Fatalf("MaxConns() = %d, want 3", got)
 	}
 }
@@ -490,10 +493,9 @@ func TestProtocolClientContextAcquireConnDialTimeoutAfterSlotWait(t *testing.T) 
 	}
 	req := &Request{}
 	req.SetTimeout(300 * time.Millisecond)
-	ctx := hc.acquireProtocolClientContext(req)
-	defer releaseProtocolClientContext(ctx)
+	attempt := hc.protocolAttempt(req)
 	time.AfterFunc(150*time.Millisecond, hc.releaseProtocolConnSlot)
-	if _, err := ctx.AcquireConn(nil); err == nil {
+	if _, err := hc.acquireProtocolConn(attempt.Deadline, nil); err == nil {
 		t.Fatal("AcquireConn() succeeded without a dialer")
 	}
 	mu.Lock()
@@ -738,7 +740,10 @@ func TestClientCleanerClosesDroppedHostClients(t *testing.T) {
 	transport := &testProtocolTransport{}
 	client := &Client{
 		ConfigureClient: func(hc *HostClient) error {
-			return hc.RegisterProtocolTransport(transport)
+			return hc.registerProtocolTransport(&protocolTransport{
+				RoundTrip:            transport.roundTrip,
+				CloseIdleConnections: transport.CloseIdleConnections,
+			})
 		},
 	}
 	req := AcquireRequest()

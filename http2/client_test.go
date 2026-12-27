@@ -135,6 +135,42 @@ func TestClientRequestResponse(t *testing.T) {
 	}
 }
 
+func TestTransportConfigureHostClient(t *testing.T) {
+	tr := NewTransport(ClientConfig{Mode: PriorKnowledge})
+	if err := tr.ConfigureHostClient(nil); err == nil {
+		t.Fatal("accepted a nil host client")
+	}
+	if err := (*Transport)(nil).ConfigureHostClient(&fasthttp.HostClient{}); err == nil {
+		t.Fatal("installed a nil transport")
+	}
+	host := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetBody(ctx.Request.Header.Protocol()) }}, ServerConfig{})
+	clients := [2]*fasthttp.HostClient{}
+	for i := range clients {
+		hc := &fasthttp.HostClient{Addr: host.listener.Addr().String()}
+		clients[i] = hc
+		if err := tr.ConfigureHostClient(hc); err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.ConfigureHostClient(hc); err == nil {
+			t.Fatal("installed the transport twice")
+		}
+		t.Cleanup(hc.CloseIdleConnections)
+		var req fasthttp.Request
+		var resp fasthttp.Response
+		req.SetRequestURI(host.URL("/"))
+		if err := hc.Do(&req, &resp); err != nil {
+			t.Fatal(err)
+		}
+		if string(resp.Body()) != "HTTP/2" || tr.loadPool(hc) == nil {
+			t.Fatal("request did not use the transport")
+		}
+	}
+	clients[0].CloseIdleConnections()
+	if tr.loadPool(clients[0]) != nil || tr.loadPool(clients[1]) == nil {
+		t.Fatal("closing the first client's pool affected the wrong clients")
+	}
+}
+
 func TestTransportSkipsUnusedPool(t *testing.T) {
 	t.Run("HTTP/1", func(t *testing.T) {
 		server := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
@@ -142,7 +178,7 @@ func TestTransportSkipsUnusedPool(t *testing.T) {
 		}}, ServerConfig{})
 		hc := &fasthttp.HostClient{Addr: server.listener.Addr().String()}
 		transport := NewTransport(ClientConfig{})
-		if err := hc.RegisterProtocolTransport(transport); err != nil {
+		if err := transport.ConfigureHostClient(hc); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(hc.CloseIdleConnections)
@@ -169,7 +205,7 @@ func TestTransportSkipsUnusedPool(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			hc := &fasthttp.HostClient{Addr: "example.com:80"}
 			transport := NewTransport(tc.config)
-			if err := hc.RegisterProtocolTransport(transport); err != nil {
+			if err := transport.ConfigureHostClient(hc); err != nil {
 				t.Fatal(err)
 			}
 			var req fasthttp.Request
@@ -207,7 +243,7 @@ func TestTransportValidatesBeforeSkippingPool(t *testing.T) {
 			if want == nil {
 				t.Fatal("ConfigureHostClient accepted invalid settings")
 			}
-			if err := hc.RegisterProtocolTransport(NewTransport(tc.config)); err != nil {
+			if err := NewTransport(tc.config).register(hc); err != nil {
 				t.Fatal(err)
 			}
 			var req fasthttp.Request
@@ -1655,8 +1691,8 @@ func TestClientRegisteredTransportRejectsUnservableMode(t *testing.T) {
 				IsTLS: tc.isTLS,
 				Dial:  func(string) (net.Conn, error) { return nil, errDial },
 			}
-			if err := hc.RegisterProtocolTransport(NewTransport(ClientConfig{Mode: tc.mode})); err != nil {
-				t.Fatalf("RegisterProtocolTransport() error: %v", err)
+			if err := NewTransport(ClientConfig{Mode: tc.mode}).register(hc); err != nil {
+				t.Fatalf("register() error: %v", err)
 			}
 			var req fasthttp.Request
 			var resp fasthttp.Response
@@ -1851,7 +1887,7 @@ func closedPort(t *testing.T) string {
 func TestPoolRemovedAfterFailedDial(t *testing.T) {
 	hc := &fasthttp.HostClient{Addr: closedPort(t)}
 	transport := NewTransport(ClientConfig{Mode: PriorKnowledge})
-	if err := configureHostClientTransport(hc, transport); err != nil {
+	if err := transport.ConfigureHostClient(hc); err != nil {
 		t.Fatal(err)
 	}
 	for range 3 {
@@ -1877,7 +1913,7 @@ func TestPoolRemovedWhenLastWaiterLeaves(t *testing.T) {
 			return nil, errDial
 		}
 		transport := NewTransport(ClientConfig{Mode: PriorKnowledge})
-		if err := configureHostClientTransport(hc, transport); err != nil {
+		if err := transport.ConfigureHostClient(hc); err != nil {
 			t.Fatal(err)
 		}
 		first := doAsync(hc, fasthttp.MethodGet, "/", nil, nil)
@@ -1981,7 +2017,7 @@ func TestPoolKeepsHTTP1FallbackUntilCloseIdleConnections(t *testing.T) {
 		},
 	}
 	transport := NewTransport(ClientConfig{})
-	if err := configureHostClientTransport(hc, transport); err != nil {
+	if err := transport.ConfigureHostClient(hc); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(hc.CloseIdleConnections)
@@ -2064,7 +2100,7 @@ func TestClientCleanerReleasesTransportPools(t *testing.T) {
 		TLSConfig:           &tls.Config{InsecureSkipVerify: true},
 		MaxIdleConnDuration: 100 * time.Millisecond,
 	}
-	c.ConfigureClient = func(hc *fasthttp.HostClient) error { return configureHostClientTransport(hc, transport) }
+	c.ConfigureClient = func(hc *fasthttp.HostClient) error { return transport.ConfigureHostClient(hc) }
 	t.Cleanup(c.CloseIdleConnections)
 	do := func() {
 		req := fasthttp.AcquireRequest()
@@ -2175,8 +2211,8 @@ func TestClientRedialsAtStreamIDExhaustion(t *testing.T) {
 		},
 	}
 	transport := NewTransport(ClientConfig{Mode: PriorKnowledge})
-	if err := hc.RegisterProtocolTransport(transport); err != nil {
-		t.Fatalf("RegisterProtocolTransport() error: %v", err)
+	if err := transport.ConfigureHostClient(hc); err != nil {
+		t.Fatalf("register() error: %v", err)
 	}
 	t.Cleanup(hc.CloseIdleConnections)
 
@@ -3327,7 +3363,7 @@ func newPeerClient(t testing.TB, ln net.Listener, config *ClientConfig) (*fastht
 	config.Mode = PriorKnowledge
 	hc := &fasthttp.HostClient{Addr: ln.Addr().String()}
 	transport := NewTransport(*config)
-	if err := configureHostClientTransport(hc, transport); err != nil {
+	if err := transport.ConfigureHostClient(hc); err != nil {
 		t.Fatalf("configuring the client: %v", err)
 	}
 	t.Cleanup(hc.CloseIdleConnections)
@@ -4294,7 +4330,7 @@ func TestMaxConnsWaitersWakeWhenSetMaxConnsRaisesTheLimit(t *testing.T) {
 		},
 	}
 	transport := NewTransport(ClientConfig{Mode: PriorKnowledge, MaxConcurrentStreams: 1})
-	if err := hc.RegisterProtocolTransport(transport); err != nil {
+	if err := transport.ConfigureHostClient(hc); err != nil {
 		t.Fatal(err)
 	}
 	defer hc.CloseIdleConnections()
@@ -4353,7 +4389,7 @@ func TestMaxConnWaitTimeoutOutlastsARaisedLimit(t *testing.T) {
 		},
 	}
 	transport := NewTransport(ClientConfig{Mode: PriorKnowledge, MaxConcurrentStreams: 1})
-	if err := hc.RegisterProtocolTransport(transport); err != nil {
+	if err := transport.ConfigureHostClient(hc); err != nil {
 		t.Fatal(err)
 	}
 	defer hc.CloseIdleConnections()
@@ -4557,7 +4593,7 @@ func TestMaxConnWaitTimeoutStartsAtTheFullPool(t *testing.T) {
 		},
 	}
 	tr := NewTransport(ClientConfig{Mode: PriorKnowledge, MaxConcurrentStreams: 1})
-	if err := hc.RegisterProtocolTransport(tr); err != nil {
+	if err := tr.ConfigureHostClient(hc); err != nil {
 		t.Fatal(err)
 	}
 	defer hc.CloseIdleConnections()

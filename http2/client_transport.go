@@ -72,9 +72,8 @@ type Transport struct {
 	pools sync.Map // map[*fasthttp.HostClient]*clientPool
 }
 
-// NewTransport returns an HTTP/2 transport for
-// HostClient.RegisterProtocolTransport, which keeps the HTTP/1 transport as
-// the fallback.
+// NewTransport returns a transport that ConfigureHostClient can install on
+// several HostClients. Each keeps its own HTTP/1 fallback and connection pool.
 func NewTransport(config ClientConfig) *Transport { //nolint:gocritic // config by value is the public contract
 	_, err := normalizeClientConfig(nil, &config)
 	return &Transport{
@@ -88,11 +87,7 @@ func NewTransport(config ClientConfig) *Transport { //nolint:gocritic // config 
 //
 //nolint:gocritic // config by value is the public contract
 func ConfigureHostClient(hc *fasthttp.HostClient, config ClientConfig) error {
-	if hc == nil {
-		return errors.New("http2: host client is nil")
-	}
-	transport := NewTransport(config)
-	return configureHostClientTransport(hc, transport)
+	return NewTransport(config).ConfigureHostClient(hc)
 }
 
 // ConfigureClient arranges for every HostClient lazily created by c to use a
@@ -112,7 +107,7 @@ func ConfigureClient(c *fasthttp.Client, config ClientConfig) error { //nolint:g
 				return err
 			}
 		}
-		return configureHostClientTransport(hc, transport)
+		return transport.ConfigureHostClient(hc)
 	}
 	return nil
 }
@@ -128,11 +123,29 @@ func validateClientMode(hc *fasthttp.HostClient, mode ClientMode) error {
 	return nil
 }
 
-func configureHostClientTransport(hc *fasthttp.HostClient, transport *Transport) error {
-	if _, err := transport.configFor(hc); err != nil {
+// ConfigureHostClient installs t on hc before its first use. When discarding
+// hc, call hc.CloseIdleConnections to release its pool.
+func (t *Transport) ConfigureHostClient(hc *fasthttp.HostClient) error {
+	if hc == nil {
+		return errors.New("http2: host client is nil")
+	}
+	if t == nil {
+		return errors.New("http2: transport is nil")
+	}
+	if _, err := t.configFor(hc); err != nil {
 		return err
 	}
-	return hc.RegisterProtocolTransport(transport)
+	return t.register(hc)
+}
+
+func (t *Transport) register(hc *fasthttp.HostClient) error {
+	return clientHooks.Register(hc, &clientTransport{
+		RoundTrip:            t.roundTrip,
+		OpenStream:           t.openStream,
+		IdleConnsCount:       t.IdleConnsCount,
+		CloseIdleConnections: t.CloseIdleConnections,
+		MinTLSVersion:        tls.VersionTLS12,
+	})
 }
 
 // A Transport registered directly must make the same checks as
@@ -176,9 +189,8 @@ func (t *Transport) poolFor(hc *fasthttp.HostClient) (*clientPool, error) {
 	return pool, nil
 }
 
-// RoundTripWithContext implements fasthttp.ProtocolRoundTripper.
-func (t *Transport) RoundTripWithContext(
-	ctx *fasthttp.ProtocolClientContext,
+func (t *Transport) roundTrip(
+	attempt clientAttempt,
 	hc *fasthttp.HostClient,
 	req *fasthttp.Request,
 	resp *fasthttp.Response,
@@ -187,9 +199,9 @@ func (t *Transport) RoundTripWithContext(
 		if _, err := t.configFor(hc); err != nil {
 			return false, err
 		}
-		return ctx.RoundTripHTTP1(req, resp)
+		return clientHooks.RoundTripHTTP1(hc, req, resp, attempt.Deadline)
 	}
-	stream, fallback, err := t.acquireStream(ctx, hc, req, resp, false)
+	stream, fallback, err := t.acquireStream(attempt.Deadline, hc, req, resp, false)
 	if err != nil {
 		return false, err
 	}
@@ -197,14 +209,13 @@ func (t *Transport) RoundTripWithContext(
 		return fallback.RoundTripHTTP1(req, resp)
 	}
 	if stream == nil {
-		return ctx.RoundTripHTTP1(req, resp)
+		return clientHooks.RoundTripHTTP1(hc, req, resp, attempt.Deadline)
 	}
-	return stream.conn.roundTrip(ctx, stream)
+	return stream.conn.roundTrip(attempt, stream)
 }
 
-// OpenStreamWithContext implements fasthttp.StreamRoundTripper.
-func (t *Transport) OpenStreamWithContext(
-	ctx *fasthttp.ProtocolClientContext,
+func (t *Transport) openStream(
+	attempt clientAttempt,
 	hc *fasthttp.HostClient,
 	req *fasthttp.Request,
 	resp *fasthttp.Response,
@@ -215,7 +226,7 @@ func (t *Transport) OpenStreamWithContext(
 		}
 		return nil, fasthttp.ErrProtocolNotSupported
 	}
-	stream, fallback, err := t.acquireStream(ctx, hc, req, resp, true)
+	stream, fallback, err := t.acquireStream(attempt.Deadline, hc, req, resp, true)
 	if err != nil {
 		return nil, err
 	}
@@ -226,14 +237,8 @@ func (t *Transport) OpenStreamWithContext(
 	if stream == nil {
 		return nil, fasthttp.ErrProtocolNotSupported
 	}
-	result := stream.conn.openStream(ctx, stream)
+	result := stream.conn.openStream(attempt, stream)
 	return result.streamConn, result.err
-}
-
-// MinTLSVersion returns the minimum TLS version RFC 9113, Section 9.2
-// requires; HostClient's dialer reads it through an optional interface.
-func (t *Transport) MinTLSVersion() uint16 {
-	return tls.VersionTLS12
 }
 
 // IdleConnsCount reports the open HTTP/2 connections owned for hc with no
@@ -289,17 +294,16 @@ func (t *Transport) removePoolIfEmpty(hc *fasthttp.HostClient, pool *clientPool,
 }
 
 func (t *Transport) acquireStream(
-	ctx *fasthttp.ProtocolClientContext,
+	deadline time.Time,
 	hc *fasthttp.HostClient,
 	req *fasthttp.Request,
 	resp *fasthttp.Response,
 	isOpenStream bool,
-) (*clientStream, *fasthttp.ProtocolClientConn, error) {
+) (*clientStream, clientLease, error) {
 	p, err := t.poolFor(hc)
 	if err != nil {
 		return nil, nil, err
 	}
-	deadline, _ := ctx.Deadline()
 	var waiter *poolWaiter
 	queued := false
 	defer func() {
@@ -312,7 +316,7 @@ func (t *Transport) acquireStream(
 		// the channel the wait below has.
 		var limitGrown <-chan struct{}
 		if queued {
-			limitGrown = ctx.MaxConnsGrown()
+			limitGrown = clientHooks.MaxConnsGrown(hc)
 		}
 		p.mu.Lock()
 		if waiter.expired() {
@@ -373,7 +377,7 @@ func (t *Transport) acquireStream(
 			continue
 		}
 
-		atLimit := !p.dialing && p.hc.ConnsCount() >= ctx.MaxConns()
+		atLimit := !p.dialing && p.hc.ConnsCount() >= clientHooks.MaxConns(hc)
 		if waiter.expired() {
 			// A connection lock or the limit check took the rest of
 			// the wait. Don't start a dial now.
@@ -394,7 +398,7 @@ func (t *Transport) acquireStream(
 				p.stopWaiting(waiter)
 				queued = false
 			}
-			conn, fallback, err := p.dial(ctx)
+			conn, fallback, err := p.dial(deadline)
 			p.mu.Lock()
 			p.dialing = false
 			if fallback != nil {
@@ -497,12 +501,12 @@ func (p *clientPool) pickConnLocked(now time.Time) (chosen *clientConn, expired 
 	return chosen, expired
 }
 
-func (p *clientPool) dial(ctx *fasthttp.ProtocolClientContext) (*clientConn, *fasthttp.ProtocolClientConn, error) {
+func (p *clientPool) dial(deadline time.Time) (*clientConn, clientLease, error) {
 	var nextProtos []string
 	if p.hc.IsTLS {
 		nextProtos = []string{"h2", "http/1.1"}
 	}
-	lease, err := ctx.AcquireConn(nextProtos)
+	lease, err := clientHooks.AcquireConn(p.hc, deadline, nextProtos)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -652,13 +656,3 @@ func (w *poolWaiter) wait(limitGrown <-chan struct{}) (bool, error) {
 		return false, w.expiry
 	}
 }
-
-var (
-	_ fasthttp.ProtocolRoundTripper       = (*Transport)(nil)
-	_ fasthttp.StreamRoundTripper         = (*Transport)(nil)
-	_ fasthttp.ProtocolTransportCloser    = (*Transport)(nil)
-	_ interface{ MinTLSVersion() uint16 } = (*Transport)(nil)
-	_ interface {
-		IdleConnsCount(*fasthttp.HostClient) int
-	} = (*Transport)(nil)
-)

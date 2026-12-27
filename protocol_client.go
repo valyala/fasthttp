@@ -5,53 +5,31 @@ import (
 	"errors"
 	"net"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/valyala/fasthttp/internal/protocol"
 )
 
-// ProtocolRoundTripper is a transport installed with
-// HostClient.RegisterProtocolTransport that owns multiplexed or otherwise
-// protocol-specific connections. ctx is valid only until the call returns.
-type ProtocolRoundTripper interface {
-	RoundTripWithContext(
-		ctx *ProtocolClientContext,
-		hc *HostClient,
-		req *Request,
-		resp *Response,
-	) (retry bool, err error)
+type (
+	protocolTransport = protocol.Transport[HostClient, Request, Response, StreamConn]
+	protocolAttempt   = protocol.Attempt
+	protocolLease     = protocol.Lease[Request, Response]
+)
+
+func init() { //nolint:gochecknoinits // the protocol packages take the table at initialization
+	protocol.Client = protocol.ClientHooks[HostClient, Request, Response, StreamConn]{
+		Register:       (*HostClient).registerProtocolTransport,
+		AcquireConn:    (*HostClient).acquireProtocolConn,
+		MaxConns:       (*HostClient).protocolMaxConns,
+		MaxConnsGrown:  (*HostClient).protocolMaxConnsGrown,
+		RoundTripHTTP1: roundTripHTTP1Fallback,
+	}
 }
 
-// StreamRoundTripper is implemented by transports that can open a
-// bidirectional request stream. ctx is valid only until the call returns.
-type StreamRoundTripper interface {
-	OpenStreamWithContext(
-		ctx *ProtocolClientContext,
-		hc *HostClient,
-		req *Request,
-		resp *Response,
-	) (StreamConn, error)
-}
-
-// ProtocolTransportCloser is implemented by protocol transports that retain
-// idle connections outside HostClient's HTTP/1 connection pool.
-type ProtocolTransportCloser interface {
-	CloseIdleConnections(hc *HostClient)
-}
-
-// RegisterProtocolTransport installs a protocol transport while preserving
-// HostClient.Transport as its fallback. It must be called before the
-// HostClient is used.
-//
-// A transport may additionally implement StreamRoundTripper for OpenStream,
-// interface{ MinTLSVersion() uint16 } to enforce a minimum TLS version on the
-// connections dialed for it, interface{ IdleConnsCount(*HostClient) int } to
-// be counted by IdleConnsCount, and ProtocolTransportCloser to release
-// per-HostClient state: CloseIdleConnections reaches it, and Client calls it
-// for a HostClient it discards. An application that discards a HostClient
-// with a protocol transport should call CloseIdleConnections first.
-func (c *HostClient) RegisterProtocolTransport(transport ProtocolRoundTripper) error {
-	if isNilOrTypedNil(transport) {
+// registerProtocolTransport leaves HostClient.Transport as the HTTP/1 fallback.
+func (c *HostClient) registerProtocolTransport(transport *protocolTransport) error {
+	if transport == nil || transport.RoundTrip == nil {
 		return errors.New("fasthttp: protocol transport is nil")
 	}
 	if c.protocolTransport != nil {
@@ -64,103 +42,68 @@ func (c *HostClient) RegisterProtocolTransport(transport ProtocolRoundTripper) e
 	return nil
 }
 
-// ProtocolClientContext supplies one request attempt with its deadline and a
-// HostClient-aware connection dialer.
-type ProtocolClientContext struct {
-	hostClient   *HostClient
-	deadline     time.Time
-	readTimeout  time.Duration
-	writeTimeout time.Duration
-}
-
-// Deadline returns the absolute request deadline, if one was configured.
-func (ctx *ProtocolClientContext) Deadline() (time.Time, bool) {
-	return ctx.deadline, !ctx.deadline.IsZero()
-}
-
-// ReadTimeout returns the HostClient read timeout for this request attempt.
-func (ctx *ProtocolClientContext) ReadTimeout() time.Duration {
-	return ctx.readTimeout
-}
-
-// WriteTimeout returns the HostClient write timeout for this request attempt.
-func (ctx *ProtocolClientContext) WriteTimeout() time.Duration {
-	return ctx.writeTimeout
-}
-
-// RoundTripHTTP1 executes the request with HostClient's configured HTTP/1
-// transport. Protocol transports use it after a host has previously selected
-// HTTP/1 with ALPN.
-func (ctx *ProtocolClientContext) RoundTripHTTP1(req *Request, resp *Response) (bool, error) {
-	return roundTripHTTP1Fallback(ctx.hostClient, req, resp, ctx.deadline)
-}
-
-// AcquireConn reserves one of HostClient's physical connection slots and
-// dials a connection. nextProtos is advertised with ALPN for TLS clients.
-// The caller owns the returned connection until it calls Close or
-// RoundTripHTTP1.
-func (ctx *ProtocolClientContext) AcquireConn(nextProtos []string) (*ProtocolClientConn, error) {
+// acquireProtocolConn reserves a physical connection slot and dials within
+// the request's remaining time. Close or RoundTripHTTP1 takes the slot back.
+func (c *HostClient) acquireProtocolConn(deadline time.Time, nextProtos []string) (protocolLease, error) {
 	timeout := time.Duration(0)
-	if !ctx.deadline.IsZero() {
-		timeout = time.Until(ctx.deadline)
+	if !deadline.IsZero() {
+		timeout = time.Until(deadline)
 		if timeout <= 0 {
 			return nil, ErrTimeout
 		}
 	}
 
-	if err := ctx.hostClient.reserveProtocolConn(timeout); err != nil {
+	if err := c.reserveProtocolConn(timeout); err != nil {
 		return nil, err
 	}
 	// The slot wait counted against the deadline.
-	if !ctx.deadline.IsZero() {
-		timeout = time.Until(ctx.deadline)
+	if !deadline.IsZero() {
+		timeout = time.Until(deadline)
 		if timeout <= 0 {
-			ctx.hostClient.releaseProtocolConnSlot()
+			c.releaseProtocolConnSlot()
 			return nil, ErrTimeout
 		}
 	}
-	conn, negotiatedProtocol, err := ctx.hostClient.dialHostHardWithALPN(timeout, nextProtos)
+	conn, negotiatedProtocol, err := c.dialHostHardWithALPN(timeout, nextProtos)
 	if err != nil {
-		ctx.hostClient.releaseProtocolConnSlot()
+		c.releaseProtocolConnSlot()
 		return nil, err
 	}
 
-	return &ProtocolClientConn{
-		hostClient:         ctx.hostClient,
+	return &protocolClientConn{
+		hostClient:         c,
 		conn:               conn,
 		negotiatedProtocol: negotiatedProtocol,
 		createdTime:        time.Now(),
-		deadline:           ctx.deadline,
+		deadline:           deadline,
 	}, nil
 }
 
-// MaxConns returns the HostClient's effective connection limit, which
+// protocolMaxConns returns the HostClient's effective connection limit, which
 // SetMaxConns may change concurrently.
-func (ctx *ProtocolClientContext) MaxConns() int {
-	hc := ctx.hostClient
-	hc.connsLock.Lock()
-	defer hc.connsLock.Unlock()
-	return hc.maxConnsLocked()
+func (c *HostClient) protocolMaxConns() int {
+	c.connsLock.Lock()
+	defer c.connsLock.Unlock()
+	return c.maxConnsLocked()
 }
 
-// MaxConnsGrown returns a channel that is closed when SetMaxConns next
+// protocolMaxConnsGrown returns a channel that is closed when SetMaxConns next
 // raises the HostClient's connection limit. A request that waits in a
 // transport's own queue for a connection it may not dial yet takes the
 // channel before it reads the limit, and reads the limit again when the
 // channel is closed: HostClient wakes the requests in its own queue, and
 // doesn't know of a transport's.
-func (ctx *ProtocolClientContext) MaxConnsGrown() <-chan struct{} {
-	hc := ctx.hostClient
-	hc.connsLock.Lock()
-	defer hc.connsLock.Unlock()
-	if hc.maxConnsGrown == nil {
-		hc.maxConnsGrown = make(chan struct{})
+func (c *HostClient) protocolMaxConnsGrown() <-chan struct{} {
+	c.connsLock.Lock()
+	defer c.connsLock.Unlock()
+	if c.maxConnsGrown == nil {
+		c.maxConnsGrown = make(chan struct{})
 	}
-	return hc.maxConnsGrown
+	return c.maxConnsGrown
 }
 
-// ProtocolClientConn is a physical connection leased from a HostClient.
-type ProtocolClientConn struct {
+// protocolClientConn is a physical connection leased from a HostClient.
+type protocolClientConn struct {
 	hostClient         *HostClient
 	conn               net.Conn
 	negotiatedProtocol string
@@ -170,18 +113,18 @@ type ProtocolClientConn struct {
 }
 
 // Conn returns the physical connection.
-func (c *ProtocolClientConn) Conn() net.Conn {
+func (c *protocolClientConn) Conn() net.Conn {
 	return c.conn
 }
 
 // NegotiatedProtocol returns the TLS ALPN result. It is empty for cleartext
 // connections.
-func (c *ProtocolClientConn) NegotiatedProtocol() string {
+func (c *protocolClientConn) NegotiatedProtocol() string {
 	return c.negotiatedProtocol
 }
 
 // Close closes the physical connection and releases its HostClient slot.
-func (c *ProtocolClientConn) Close() error {
+func (c *protocolClientConn) Close() error {
 	if !c.isReleased.CompareAndSwap(false, true) {
 		return nil
 	}
@@ -191,8 +134,8 @@ func (c *ProtocolClientConn) Close() error {
 }
 
 // RoundTripHTTP1 transfers the connection to HostClient's HTTP/1 transport.
-// The ProtocolClientConn must not be used after this method returns.
-func (c *ProtocolClientConn) RoundTripHTTP1(req *Request, resp *Response) (bool, error) {
+// The protocolClientConn must not be used after this method returns.
+func (c *protocolClientConn) RoundTripHTTP1(req *Request, resp *Response) (bool, error) {
 	if !c.isReleased.CompareAndSwap(false, true) {
 		return false, errors.New("fasthttp: protocol client connection is already released")
 	}
@@ -222,29 +165,24 @@ func roundTripHTTP1Fallback(hc *HostClient, req *Request, resp *Response, deadli
 	return hc.transport().RoundTrip(hc, req, resp)
 }
 
-var protocolClientContextPool sync.Pool
-
-// acquireProtocolClientContext pools the context, which escapes because it is
-// only reached through an interface method. Transports must not retain it.
-func (c *HostClient) acquireProtocolClientContext(req *Request) *ProtocolClientContext {
-	ctx, _ := protocolClientContextPool.Get().(*ProtocolClientContext)
-	if ctx == nil {
-		ctx = &ProtocolClientContext{}
-	}
-	*ctx = ProtocolClientContext{
-		hostClient:   c,
-		readTimeout:  c.ReadTimeout,
-		writeTimeout: c.WriteTimeout,
-	}
+// protocolAttempt takes the timeouts before the transport starts waiting
+// for a stream. The same deadline applies to the wait, dial and exchange.
+func (c *HostClient) protocolAttempt(req *Request) protocolAttempt {
+	a := protocolAttempt{ReadTimeout: c.ReadTimeout, WriteTimeout: c.WriteTimeout}
 	if req.timeout > 0 {
-		ctx.deadline = time.Now().Add(req.timeout)
+		a.Deadline = time.Now().Add(req.timeout)
 	}
-	return ctx
+	return a
 }
 
-func releaseProtocolClientContext(ctx *ProtocolClientContext) {
-	*ctx = ProtocolClientContext{}
-	protocolClientContextPool.Put(ctx)
+// roundTripProtocol records which method the response answers, as the
+// HTTP/1 parser does. The transport can hand the request back as soon as
+// the response starts streaming.
+func (c *HostClient) roundTripProtocol(req *Request, resp *Response) (bool, error) {
+	isHead, isConnect := req.Header.IsHead(), req.Header.IsConnect()
+	retry, err := c.protocolTransport.RoundTrip(c.protocolAttempt(req), c, req, resp)
+	resp.headResponse, resp.connectResponse = isHead, isConnect
+	return retry, err
 }
 
 func (c *HostClient) tryReserveConnSlot() bool {
@@ -313,8 +251,8 @@ func (c *HostClient) protocolIdleConnsCount() int {
 	n := len(c.conns)
 	c.connsLock.Unlock()
 
-	if counter, ok := c.protocolTransport.(interface{ IdleConnsCount(*HostClient) int }); ok {
-		n += counter.IdleConnsCount(c)
+	if count := c.protocolTransport.IdleConnsCount; count != nil {
+		n += count(c)
 	}
 	return n
 }
@@ -335,8 +273,8 @@ func (c *HostClient) dialHostHardWithALPN(
 		if c.IsTLS {
 			tlsConfig = tlsConfig.Clone()
 			tlsConfig.NextProtos = mergeNextProtos(nextProtos, tlsConfig.NextProtos)
-			if minVersion := protocolMinTLSVersion(c.protocolTransport); tlsConfig.MinVersion < minVersion {
-				tlsConfig.MinVersion = minVersion
+			if p := c.protocolTransport; p != nil && tlsConfig.MinVersion < p.MinTLSVersion {
+				tlsConfig.MinVersion = p.MinTLSVersion
 			}
 		}
 		conn, err := dialAddr(addr, c.Dial, c.DialTimeout, c.DialDualStack, c.IsTLS, tlsConfig, dialTimeout, c.WriteTimeout)
@@ -376,16 +314,6 @@ func finishTLSHandshake(conn net.Conn, deadline time.Time) (string, error) {
 	return tlsConnection.ConnectionState().NegotiatedProtocol, nil
 }
 
-// protocolMinTLSVersion reports the minimum TLS version a protocol transport
-// requires for its dialed connections, or zero when it doesn't declare one
-// through the optional interface{ MinTLSVersion() uint16 } interface.
-func protocolMinTLSVersion(transport ProtocolRoundTripper) uint16 {
-	if versioner, ok := transport.(interface{ MinTLSVersion() uint16 }); ok {
-		return versioner.MinTLSVersion()
-	}
-	return 0
-}
-
 func mergeNextProtos(preferred, existing []string) []string {
 	merged := make([]string, 0, len(preferred)+len(existing))
 	for _, protocol := range preferred {
@@ -405,9 +333,8 @@ func mergeNextProtos(preferred, existing []string) []string {
 // transport. resp must be non-nil and remains owned by the caller for the
 // stream lifetime.
 //
-// It needs a protocol transport that implements StreamRoundTripper, and
-// returns ErrProtocolNotSupported without one, or where the transport or
-// the server doesn't offer what the request asks for. The http2 package's
+// It returns ErrProtocolNotSupported without a protocol transport, or
+// when the transport or server lacks the requested protocol. The http2 package's
 // transport opens an extended CONNECT (RFC 8441): the request is a CONNECT
 // whose protocol Header.SetConnectProtocol names, without a body, and both
 // ClientConfig.EnableExtendedConnect and the server's SETTINGS have to
@@ -431,16 +358,14 @@ func (c *HostClient) OpenStream(req *Request, resp *Response) (StreamConn, error
 	// As after a round trip, resp is left with the caller's setting.
 	defer func() { resp.StreamBody = customStreamBody }()
 
-	transport, ok := c.protocolTransport.(StreamRoundTripper)
-	if !ok {
+	transport := c.protocolTransport
+	if transport == nil || transport.OpenStream == nil {
 		return nil, ErrProtocolNotSupported
 	}
 	atomic.AddInt32(&c.pendingRequests, 1)
 	defer atomic.AddInt32(&c.pendingRequests, -1)
 	isConnect := req.Header.IsConnect()
-	ctx := c.acquireProtocolClientContext(req)
-	stream, err := transport.OpenStreamWithContext(ctx, c, req, resp)
-	releaseProtocolClientContext(ctx)
+	stream, err := transport.OpenStream(c.protocolAttempt(req), c, req, resp)
 	// As readLimitBody records it for HTTP/1.
 	resp.connectResponse = isConnect
 	return stream, err

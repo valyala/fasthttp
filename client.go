@@ -735,7 +735,9 @@ func (c *Client) cleanHostClients(m map[string]*HostClient) bool {
 		v.connsLock.Lock()
 		if v.connsCount == 0 && atomic.LoadInt32(&v.pendingClientRequests) == 0 {
 			delete(m, k)
-			dropped = append(dropped, v)
+			if v.protocolTransport != nil {
+				dropped = append(dropped, v)
+			}
 		}
 		v.connsLock.Unlock()
 	}
@@ -1058,7 +1060,7 @@ type HostClient struct {
 	// known-length bodies for connection reuse and closes other body streams.
 	StreamResponseBody bool
 
-	protocolTransport ProtocolRoundTripper
+	protocolTransport *protocolTransport
 
 	// The fields below change while requests run, many of them on every
 	// request. The padding keeps them off the cache lines of the fields above,
@@ -1958,12 +1960,7 @@ func (c *HostClient) doNonNilReqResp(req *Request, resp *Response) (bool, error)
 
 	var retry bool
 	if c.protocolTransport != nil {
-		isHead, isConnect := req.Header.IsHead(), req.Header.IsConnect()
-		ctx := c.acquireProtocolClientContext(req)
-		retry, err = c.protocolTransport.RoundTripWithContext(ctx, c, req, resp)
-		releaseProtocolClientContext(ctx)
-		// As readLimitBody records them for HTTP/1.
-		resp.headResponse, resp.connectResponse = isHead, isConnect
+		retry, err = c.roundTripProtocol(req, resp)
 	} else {
 		retry, err = c.transport().RoundTrip(c, req, resp)
 	}
@@ -2315,8 +2312,8 @@ func (c *HostClient) CloseIdleConnections() {
 	for _, cc := range scratch {
 		c.CloseConn(cc)
 	}
-	if closer, ok := c.protocolTransport.(ProtocolTransportCloser); ok {
-		closer.CloseIdleConnections(c)
+	if p := c.protocolTransport; p != nil && p.CloseIdleConnections != nil {
+		p.CloseIdleConnections(c)
 	}
 }
 

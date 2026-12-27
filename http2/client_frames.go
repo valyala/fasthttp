@@ -453,7 +453,7 @@ func (c *clientConn) processResponseHeaders(frame *decodedClientHeaders) error {
 	}
 	stream.expectedResponseBytes = contentLength
 	stream.responseHeader = true
-	stream.resp.ParseNetConn(c.lease.Conn())
+	stream.resp.ParseNetConn(c.conn)
 	if !stream.discardResponseBody && stream.maxResponseBodySize > 0 &&
 		contentLength > int64(stream.maxResponseBodySize) {
 		c.mu.Unlock()
@@ -497,7 +497,7 @@ func (c *clientConn) processResponseHeaders(frame *decodedClientHeaders) error {
 				stream.timer.Stop()
 				stream.timer = nil
 			}
-			c.sendResultLocked(stream, clientResult{streamConn: newClientStreamConn(c.lease.Conn(), stream)})
+			c.sendResultLocked(stream, clientResult{streamConn: newClientStreamConn(c.conn, stream)})
 		}
 	} else if stream.isStreaming {
 		c.maybeSendResponseLocked(stream)
