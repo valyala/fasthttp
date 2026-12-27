@@ -20,8 +20,12 @@ type Attempt struct {
 // dialer and HTTP/1 fallback. The caller takes MaxConnsGrown before reading
 // MaxConns so a change between the check and the wait isn't missed.
 type ClientHooks[Host, Request, Response, StreamConn any] struct {
-	Register       func(*Host, *Transport[Host, Request, Response, StreamConn]) error
-	AcquireConn    func(*Host, time.Time, []string) (Lease[Request, Response], error)
+	Register    func(*Host, *Transport[Host, Request, Response, StreamConn]) error
+	AcquireConn func(*Host, time.Time, []string) (Lease[Request, Response], error)
+	// TryReserveConn never queues. A successful reservation must be
+	// passed to DialReserved, which releases it on every failure.
+	TryReserveConn func(*Host, time.Time) bool
+	DialReserved   func(*Host, time.Time, []string) (Lease[Request, Response], error)
 	MaxConns       func(*Host) int
 	MaxConnsGrown  func(*Host) <-chan struct{}
 	RoundTripHTTP1 func(*Host, *Request, *Response, time.Time) (bool, error)

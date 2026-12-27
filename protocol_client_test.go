@@ -491,7 +491,7 @@ func TestProtocolClientContextAcquireConnDialTimeoutAfterSlotWait(t *testing.T) 
 			return nil, errors.New("test: no dial")
 		},
 	}
-	if !hc.tryReserveConnSlot() {
+	if !hc.tryReserveConnSlot(time.Time{}) {
 		t.Fatal("couldn't take the only slot")
 	}
 	req := &Request{}
@@ -1071,5 +1071,22 @@ func TestProtocolRetryKeepsOriginalBodyAndTime(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestProtocolExpansionSlotDeadline(t *testing.T) {
+	hc := &HostClient{Addr: "test.local:80", MaxConns: 1, Dial: func(string) (net.Conn, error) {
+		t.Fatal("dial after deadline")
+		return nil, ErrTimeout
+	}}
+	past := time.Now().Add(-time.Second)
+	if hc.tryReserveConnSlot(past) || hc.ConnsCount() != 0 {
+		t.Fatal("expired waiter took a slot")
+	}
+	if !hc.tryReserveConnSlot(time.Time{}) || hc.tryReserveConnSlot(time.Time{}) {
+		t.Fatal("didn't reserve exactly one slot")
+	}
+	if _, err := hc.dialReservedProtocolConn(past, nil); err != ErrTimeout || hc.ConnsCount() != 0 {
+		t.Fatalf("expired dial: %v, %d slots, want ErrTimeout and 0 slots", err, hc.ConnsCount())
 	}
 }

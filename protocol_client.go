@@ -21,6 +21,8 @@ func init() { //nolint:gochecknoinits // the protocol packages take the table at
 	protocol.Client = protocol.ClientHooks[HostClient, Request, Response, StreamConn]{
 		Register:       (*HostClient).registerProtocolTransport,
 		AcquireConn:    (*HostClient).acquireProtocolConn,
+		TryReserveConn: (*HostClient).tryReserveConnSlot,
+		DialReserved:   (*HostClient).dialReservedProtocolConn,
 		MaxConns:       (*HostClient).protocolMaxConns,
 		MaxConnsGrown:  (*HostClient).protocolMaxConnsGrown,
 		RoundTripHTTP1: roundTripHTTP1Fallback,
@@ -56,7 +58,12 @@ func (c *HostClient) acquireProtocolConn(deadline time.Time, nextProtos []string
 	if err := c.reserveProtocolConn(timeout); err != nil {
 		return nil, err
 	}
+	return c.dialReservedProtocolConn(deadline, nextProtos)
+}
+
+func (c *HostClient) dialReservedProtocolConn(deadline time.Time, nextProtos []string) (protocolLease, error) {
 	// The slot wait counted against the deadline.
+	var timeout time.Duration
 	if !deadline.IsZero() {
 		timeout = time.Until(deadline)
 		if timeout <= 0 {
@@ -185,10 +192,10 @@ func (c *HostClient) roundTripProtocol(req *Request, resp *Response) (protocol.R
 	return retry, err
 }
 
-func (c *HostClient) tryReserveConnSlot() bool {
+func (c *HostClient) tryReserveConnSlot(waitDeadline time.Time) bool {
 	c.connsLock.Lock()
 	defer c.connsLock.Unlock()
-	if c.connsCount >= c.maxConnsLocked() {
+	if c.connsCount >= c.maxConnsLocked() || !waitDeadline.IsZero() && !time.Now().Before(waitDeadline) {
 		return false
 	}
 	c.connsCount++
@@ -196,7 +203,7 @@ func (c *HostClient) tryReserveConnSlot() bool {
 }
 
 func (c *HostClient) reserveProtocolConn(reqTimeout time.Duration) error {
-	if c.tryReserveConnSlot() {
+	if c.tryReserveConnSlot(time.Time{}) {
 		return nil
 	}
 	if c.MaxConnWaitTimeout <= 0 {

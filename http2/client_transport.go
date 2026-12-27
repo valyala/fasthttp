@@ -21,9 +21,10 @@ type clientPool struct {
 	// orders them by it.
 	idleSeq atomic.Uint64
 
-	mu      sync.Mutex
-	conns   []*clientConn
-	dialing *dialCall
+	mu       sync.Mutex
+	conns    []*clientConn
+	dialing  *dialCall
+	parallel *dialCall // a second expansion dial, only while dialing is set
 	// retiring counts connections closing outside mu; their HostClient slots
 	// free once they finish.
 	retiring int
@@ -46,7 +47,8 @@ type clientPool struct {
 // publishes its error under pool.mu before waking those requests. They can
 // still see it after another dial has started or the pool has been removed.
 type dialCall struct {
-	err error
+	err      error
+	reserved bool
 }
 
 // A timeout at the initiating request's deadline only ends that request.
@@ -366,10 +368,6 @@ func (t *Transport) acquireStream(
 			}
 			continue
 		}
-		if p.h1Only {
-			p.mu.Unlock()
-			return nil, nil, nil
-		}
 		now := time.Now()
 		var expired []*clientConn
 		if len(p.conns) == 1 {
@@ -405,13 +403,20 @@ func (t *Transport) acquireStream(
 			continue
 		}
 
-		atLimit := p.dialing == nil && p.hc.ConnsCount() >= clientHooks.MaxConns(hc)
-		if waiter.expired() {
+		// ALPN can differ between expansion dials. A fallback applies
+		// to future dials, after trying the established HTTP/2 connections.
+		if p.h1Only {
+			p.mu.Unlock()
+			return nil, nil, nil
+		}
+		call := p.startDialLocked(waiter, queued)
+		if call == nil && waiter.expired() {
 			// A connection lock or the limit check took the rest of
 			// the wait. Don't start a dial now.
 			p.mu.Unlock()
 			break
 		}
+		atLimit := p.dialing == nil
 		if atLimit && len(p.conns) == 0 && p.retiring == 0 && p.config.mode == PreferHTTP2 {
 			// Every slot is an HTTP/1 connection: the request is HTTP/1's.
 			p.mu.Unlock()
@@ -419,18 +424,19 @@ func (t *Transport) acquireStream(
 		}
 		// A retiring connection frees its slot, like a dial in progress.
 		waitForSlot := atLimit && p.retiring == 0
-		if p.dialing == nil && !atLimit {
-			call := &dialCall{}
-			p.dialing = call
-			p.mu.Unlock()
+		if call != nil {
 			if queued {
-				p.stopWaiting(waiter)
+				p.unlinkWaiter(waiter)
 				queued = false
 			}
-			conn, fallback, err := p.dial(deadline)
+			p.mu.Unlock()
+			conn, fallback, err := p.dial(deadline, call.reserved)
 			p.mu.Lock()
 			call.finish(err, deadline)
-			p.dialing = nil
+			if p.dialing == call {
+				p.dialing = p.parallel
+			}
+			p.parallel = nil
 			if fallback != nil {
 				p.h1Only = true
 			}
@@ -473,7 +479,12 @@ func (t *Transport) acquireStream(
 			// the queue. A later dial or retirement has what is left.
 			waiter.limit(now.Add(p.hc.MaxConnWaitTimeout), fasthttp.ErrNoFreeConns)
 		}
-		waitingOn = p.dialing
+		if waitingOn == nil || waitingOn != p.dialing && waitingOn != p.parallel {
+			waitingOn = p.dialing
+			if p.parallel != nil {
+				waitingOn = p.parallel
+			}
+		}
 		if !queued {
 			// Queued before the state is checked again, so a change in
 			// between can't be missed.
@@ -532,12 +543,65 @@ func (p *clientPool) pickConnLocked(now time.Time) (chosen *clientConn, expired 
 	return chosen, expired
 }
 
-func (p *clientPool) dial(deadline time.Time) (*clientConn, clientLease, error) {
+// startDialLocked runs after the scan found no stream. The first dial
+// discovers ALPN on its own. To expand a busy pool, claim the physical slot
+// here, without joining the HostClient queue while holding the pool lock.
+func (p *clientPool) startDialLocked(waiter *poolWaiter, queued bool) *dialCall {
+	if len(p.conns) == 0 {
+		if p.dialing != nil || p.hc.ConnsCount() >= clientHooks.MaxConns(p.hc) || waiter.expired() {
+			return nil
+		}
+		p.dialing = &dialCall{}
+		return p.dialing
+	}
+	if p.dialing != nil {
+		if p.parallel != nil {
+			return nil
+		}
+		// The dialer takes the first stream. Count this request once.
+		// It may have taken its wakeup before wakeLocked published
+		// the shorter queue.
+		p.wakeMu.Lock()
+		demand := len(p.queue) - p.queueHead
+		p.wakeMu.Unlock()
+		if !queued {
+			demand++
+		}
+		if demand < int(min(provisionalStreams, p.config.maxConcurrentStreams)) {
+			return nil
+		}
+		// A failed dial releases its slot before it can publish its
+		// error under mu. Count it until its waiters have a result.
+		if len(p.conns)+1 >= clientHooks.MaxConns(p.hc) {
+			return nil
+		}
+	}
+	var until time.Time
+	if waiter != nil {
+		until = waiter.deadline
+	}
+	if !clientHooks.TryReserveConn(p.hc, until) {
+		return nil
+	}
+	call := &dialCall{reserved: true}
+	if p.dialing == nil {
+		p.dialing = call
+	} else {
+		p.parallel = call
+	}
+	return call
+}
+
+func (p *clientPool) dial(deadline time.Time, reserved bool) (*clientConn, clientLease, error) {
 	var nextProtos []string
 	if p.hc.IsTLS {
 		nextProtos = []string{"h2", "http/1.1"}
 	}
-	lease, err := clientHooks.AcquireConn(p.hc, deadline, nextProtos)
+	dial := clientHooks.AcquireConn
+	if reserved {
+		dial = clientHooks.DialReserved
+	}
+	lease, err := dial(p.hc, deadline, nextProtos)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -575,6 +639,13 @@ func (p *clientPool) startWaiting(waiter *poolWaiter) {
 // but didn't take passes to the next waiter. The last waiter to leave retries
 // the cleanup a failed dial couldn't finish while requests were queued.
 func (p *clientPool) stopWaiting(waiter *poolWaiter) {
+	if p.unlinkWaiter(waiter) {
+		p.transport.removePoolIfEmpty(p.hc, p, false)
+	}
+}
+
+// unlinkWaiter reports whether the queue is now empty.
+func (p *clientPool) unlinkWaiter(waiter *poolWaiter) bool {
 	p.wakeMu.Lock()
 	if i := slices.Index(p.queue[p.queueHead:], waiter); i >= 0 {
 		p.queue = slices.Delete(p.queue, p.queueHead+i, p.queueHead+i+1)
@@ -589,9 +660,7 @@ func (p *clientPool) stopWaiting(waiter *poolWaiter) {
 	}
 	last := p.waiters.Load() == 0
 	p.wakeMu.Unlock()
-	if last {
-		p.transport.removePoolIfEmpty(p.hc, p, false)
-	}
+	return last
 }
 
 func (p *clientPool) wakeLocked(n int) {

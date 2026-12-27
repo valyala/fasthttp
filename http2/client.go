@@ -356,6 +356,9 @@ type goAwayFrame struct {
 	code         xhttp2.ErrCode
 }
 
+// A new connection can carry this many requests before its first SETTINGS.
+const provisionalStreams = 100
+
 func newClientConn(pool *clientPool, lease clientLease) (*clientConn, error) {
 	if err := validateTLSConnection(lease.Conn()); err != nil {
 		return nil, err
@@ -378,7 +381,7 @@ func newClientConn(pool *clientPool, lease clientLease) (*clientConn, error) {
 		idleSeq:       pool.idleSeq.Add(1),
 	}
 	// x/net's pre-SETTINGS assumption for new client connections.
-	conn.peerMaxConcurrentStreams = 100
+	conn.peerMaxConcurrentStreams = provisionalStreams
 	writeBufferSize := pool.hc.WriteBufferSize
 	if writeBufferSize <= 0 {
 		writeBufferSize = defaultWriteBufferSize
