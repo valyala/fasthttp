@@ -14,9 +14,10 @@ const (
 	maxCachedHeaderNames  = 128
 	maxCachedHeaderValues = 256
 	// A name or a value up to this length is cached in a map, where each
-	// kind holds 8 and 16 KiB at most: ordinary header fields are found
-	// there, and strings that differ in every message, which fill a cache
-	// without being found in it again, don't amount to much.
+	// kind holds 16 KiB at most, a name with its lowercase form: ordinary
+	// header fields are found there, and strings that differ in every
+	// message, which fill a cache without being found in it again, don't
+	// amount to much.
 	maxCachedHeaderStringSize = 64
 	// A longer value, up to maxCachedHeaderValueSize, is one of the few
 	// cachedLongValues the cache keeps.

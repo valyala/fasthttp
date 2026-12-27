@@ -324,9 +324,10 @@ type ServerConfig struct {
 	// an exchange, plus the RST_STREAM responses induced by invalid peer
 	// input, per second before the connection is closed with
 	// ENHANCE_YOUR_CALM, mitigating rapid-cancellation and reset-oracle
-	// attacks. A peer's RST_STREAM for a stream whose response is complete,
-	// or which the server has reset already, cancels nothing and isn't
-	// counted. Zero means 1000; a negative value turns the limit off.
+	// attacks. A peer's RST_STREAM for a stream that is closed in both
+	// directions, or which the server has reset already, cancels nothing
+	// and isn't counted. Zero means 1000; a negative value turns the limit
+	// off.
 	MaxRapidResetsPerSecond int32
 
 	// MaxUploadBufferPerConnection is the connection-level flow-control

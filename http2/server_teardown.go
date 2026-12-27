@@ -76,16 +76,16 @@ func (c *serverConn) processRST(event *incomingFrame) error {
 		// the peer's reset has nothing left to cancel.
 		return nil
 	}
-	if stream.resetSent || stream.isReset() {
+	// A stream that is closed in both directions, as one that was reset, has
+	// nothing left on the wire for a reset to end: what still runs for it
+	// finishes as it would have, and the reset isn't one of those the limit
+	// is for. A stream whose response is complete while the peer still
+	// sends, as one that a handler accepted and reads on, is ended by it.
+	if stream.wireClosed || stream.resetSent || stream.isReset() {
 		return nil
 	}
-	// A reset counts if it cancels an exchange. One that follows the end of
-	// the response, as clients send for a request they are done with, costs
-	// the server nothing it hasn't done already.
-	if !stream.sendClosed() {
-		if err := c.recordRapidReset(); err != nil {
-			return err
-		}
+	if err := c.recordRapidReset(); err != nil {
+		return err
 	}
 	c.teardownStream(stream, peerResetError{code: event.errCode})
 	return nil

@@ -5373,10 +5373,12 @@ func TestRequestConnIsNotTheConnectionOfAllStreams(t *testing.T) {
 	}
 }
 
-// A reset of the peer's counts toward the rapid reset limit when it cancels
-// an exchange. One for a stream that is over, or whose response is complete
-// while its handler still runs, is what a client sends for a request it is
-// done with, and doesn't count, however often it comes.
+// A reset of the peer's counts toward the rapid reset limit when it ends an
+// exchange. One for a stream that is over, or that is closed in both
+// directions while its handler still runs, is what a client sends for a
+// request it is done with, and doesn't count, however often it comes. A
+// stream whose response is complete while the peer still sends on it, as one
+// that a handler accepted and reads on, is ended by its reset, which counts.
 func TestPeerResetsOfEndedStreamsDontCountAsRapidResets(t *testing.T) {
 	var wire bytes.Buffer
 	conn := &serverConn{
@@ -5402,6 +5404,8 @@ func TestPeerResetsOfEndedStreamsDontCountAsRapidResets(t *testing.T) {
 	ended := newServerStream(conn, 3)
 	ended.responseState, ended.remoteClosed, ended.handlerStarted = responseEnded, true, true
 	conn.streams[3] = ended
+	conn.openStreams++
+	conn.closeOnWire(ended)
 	for range 3 {
 		for _, id := range []uint32{1, 3} {
 			if err := reset(id); err != nil {
@@ -5412,12 +5416,14 @@ func TestPeerResetsOfEndedStreamsDontCountAsRapidResets(t *testing.T) {
 	if conn.rapidResetCount != 0 {
 		t.Fatalf("rapid reset count = %d after resets of streams that had ended, want 0", conn.rapidResetCount)
 	}
-	// With a response to come, as the streams the limit is for.
+	// With a response to come, or with the peer still to send, as the
+	// streams the limit is for.
 	for _, id := range []uint32{5, 7} {
 		stream := newServerStream(conn, id)
 		stream.handlerStarted = true
 		conn.streams[id] = stream
 	}
+	conn.streams[7].responseState = responseEnded
 	if err := reset(5); err != nil || conn.rapidResetCount != 1 {
 		t.Fatalf("reset of an open stream: %v, with a count of %d; want it counted", err, conn.rapidResetCount)
 	}
