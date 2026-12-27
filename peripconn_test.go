@@ -101,6 +101,70 @@ func TestPerIPConnCounterIPv6(t *testing.T) {
 	}
 }
 
+type perIPPanicCloseConn struct {
+	net.Conn
+
+	panics int
+}
+
+func (c *perIPPanicCloseConn) Write(b []byte) (int, error) { return len(b), nil }
+func (c *perIPPanicCloseConn) Close() error {
+	c.panics++
+	panic("perIPPanicCloseConn.Close")
+}
+
+// A connection whose underlying Close panics still gives its place under
+// MaxConnsPerIP back, so a recovered panic cannot leak the per-IP slot.
+func TestPerIPConnClosePanicReleasesCounter(t *testing.T) {
+	t.Parallel()
+
+	key := perIPKey{10, 0, 0, 1}
+	for _, tt := range []struct {
+		name string
+		tls  bool
+	}{
+		{name: "plain"},
+		{name: "TLS", tls: true},
+	} {
+		var counter perIPConnCounter
+		counter.Register(key)
+
+		inner := &perIPPanicCloseConn{}
+		var conn net.Conn = inner
+		if tt.tls {
+			conn = tls.Server(inner, &tls.Config{})
+		}
+		wrapped := newPerIPConn(conn, key, &counter)
+
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("%s: Close did not panic", tt.name)
+				}
+			}()
+			_ = wrapped.Close()
+		}()
+
+		if tt.tls && inner.panics == 0 {
+			t.Fatalf("%s: underlying Close was not reached", tt.name)
+		}
+		counter.lock.Lock()
+		leaked := counter.m[key]
+		counter.lock.Unlock()
+		if leaked != 0 {
+			t.Fatalf("%s: per-IP counter leaked: got %d, want 0", tt.name, leaked)
+		}
+		if len(counter.m) != 0 {
+			t.Fatalf("%s: %d addresses are still counted", tt.name, len(counter.m))
+		}
+
+		// A second Close is still a no-op and must not unregister twice.
+		if err := wrapped.Close(); err != nil {
+			t.Fatalf("%s: second Close: %v", tt.name, err)
+		}
+	}
+}
+
 type perIPCloseCountConn struct {
 	net.Conn
 

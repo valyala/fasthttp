@@ -82,18 +82,16 @@ func (c *perIPConn) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
-	err := c.Conn.Close()
-	c.perIPConnCounter.Unregister(c.ip)
-	return err
+	defer c.perIPConnCounter.Unregister(c.ip)
+	return c.Conn.Close()
 }
 
 func (c *perIPTLSConn) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
-	err := c.Conn.Close()
-	c.perIPConnCounter.Unregister(c.ip)
-	return err
+	defer c.perIPConnCounter.Unregister(c.ip)
+	return c.Conn.Close()
 }
 
 // getPerIPKey returns the counter key for the client c comes from. ok is
