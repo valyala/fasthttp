@@ -1548,6 +1548,10 @@ var ErrMissingFile = errors.New("fasthttp: there is no uploaded file associated 
 // The path is used as-is and must be a server-trusted destination filename.
 // Do not pass the attacker-controlled fh.Filename directly without validating
 // it and constraining it to the intended destination directory.
+//
+// Large uploads can be saved with mode 0600, as their temporary file may be
+// renamed to path. Callers who need other permissions should use os.Chmod
+// after saving.
 func SaveMultipartFile(fh *multipart.FileHeader, path string) (err error) {
 	var (
 		f  multipart.File
