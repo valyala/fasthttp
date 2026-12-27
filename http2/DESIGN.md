@@ -120,11 +120,58 @@ CONTINUATION payloads are decoded into pooled buffers by this package,
 because the x/net path allocates per message and its frame cache only covers
 DATA frames.
 
+## The bridge to fasthttp
+
+The package uses fasthttp through its public API and through
+`internal/protocol`, which holds what only a protocol implementation needs:
+
+- `ServerHooks`, `Registration` and `ServerConn`: registering with a `Server`,
+  serving its connections, and a connection's requests, from acquiring a
+  `RequestCtx` to releasing it;
+- `Stream`: what a handler asks of its request's stream (early hints, push,
+  `AcceptStream`);
+- `ClientHooks`, `Transport`, `Lease` and `Attempt`: installing a transport
+  on a `HostClient`, and sharing its connection limit, dialer and HTTP/1
+  fallback;
+- `RequestHooks` and `ResponseHooks`: the parser's and the writer's rules for
+  a message, none of which needs a connection.
+
+The tables are generic over fasthttp's types, which an internal package
+can't import. fasthttp sets them when it is initialized, as it sets
+`internal/hijack` and `internal/trailer`, and this package takes them once,
+in `bridge.go`.
+
+None of that is public API. What the root package exports for HTTP/2 is what
+an application calls: `RequestCtx.Push`, `RequestCtx.AcceptStream`,
+`RequestCtx.TryHijack`, `Client.OpenStream` and `HostClient.OpenStream`,
+`RequestHeader.ConnectProtocol` and `SetConnectProtocol`, with their types
+and errors.
+
+A `Server` without a registered protocol and a `HostClient` without a
+transport pay nothing for it. The server's protocol state is behind one
+pointer that the first registration allocates; a `Server`, a `Request`, a
+`Response` and a `RequestCtx` are allocated in the size classes they have
+without this package; and the HTTP/1 serve loop reads the registrations once
+per connection, under the lock it already holds.
+
+A message that this package fills in keeps `HTTP/2` as its protocol, for the
+handler to read, and is marked as received from a multiplexed protocol.
+Relayed over HTTP/1, with `CopyTo`, `Swap` or as it is, it is written as
+HTTP/1.1, with a chunked body for the trailers it has. A version that the
+application sets with `SetProtocol` is written as it is set.
+
 ## Negotiation
 
 - TLS: ALPN. `PreferHTTP2` offers `h2` and `http/1.1`; if the peer picks
   HTTP/1.1 the connection is handed to the HTTP/1 client without redialing.
   `RequireHTTP2` returns `ErrHTTP2Required` instead.
+- TLS server: `ConfigureServer` gives the server a copy of its TLS config
+  that offers `h2` ahead of `http/1.1`. The config that was set isn't
+  changed, so another server that has it doesn't offer a protocol it can't
+  serve, and the copy keeps its minimum version: a client the config allows
+  on TLS 1.0 or 1.1 is served over HTTP/1.1 as before. A connection that
+  negotiates `h2` below TLS 1.2 is refused with `INADEQUATE_SECURITY`, and
+  a config that can't negotiate TLS 1.2 doesn't offer `h2`.
 - Cleartext server: prior knowledge (preface detection on the same listener
   as HTTP/1). The `Upgrade: h2c` handshake is off unless
   `ServerConfig.EnableUpgrade` is set: RFC 9113 dropped it, and behind a
@@ -182,6 +229,13 @@ a `Connection: close` response header) starts the graceful close once the
 response is framed: GOAWAY, in-flight streams finish, the connection closes;
 the header itself stays off the wire. `MaxRequestsPerConn` stays HTTP/1-only.
 
+A request has no connection of its own. `RequestCtx.Conn` returns one that
+reports the connection's addresses and refuses the rest with
+`ErrProtocolNotSupported`: a read, a write, a `Close` or a deadline would be
+every request's on the connection. `RequestCtx.Hijack` is answered with a
+501 for the same reason; `TryHijack` returns `ErrHijackNotSupported` and
+leaves the response to the handler.
+
 Push and extended CONNECT exist but are off by default. Push is same-origin
 GET/HEAD, promised only on client-initiated streams and limited to 16
 pushes at a time within the concurrent stream count. A promise counts
@@ -208,8 +262,8 @@ holds for a body the server compresses too, whose stream is read and closed
 on the compressor's goroutine.
 Handler panics outside the body stream stay process-fatal, as in HTTP/1.
 
-The client reads a request body stream the same way, through
-`ProtocolClientContext.RequestBodyReader` with `Request.Write`'s rules, and
+The client reads a request body stream the same way, through the request
+hooks' `BodyReader` with `Request.Write`'s rules, and
 completes the upload only on the bare `io.EOF`: bytes returned with a wrapped
 EOF go out without END_STREAM and the reader's error fails the request
 locally (not normalized as a connection error, not retried). The default
@@ -270,10 +324,19 @@ See `examples/grpcserver`.
 ## Limits
 
 Bounded: concurrent streams, event/command queues, frame size, HPACK tables,
-header list size, cached header strings, push depth (fixed at one level), pending priority
-updates, closed-stream tombstones. More than 1000 peer or peer-induced
-RST_STREAM/s, or a CONTINUATION run longer than 64 frames, closes the
-connection with `ENHANCE_YOUR_CALM`. `SETTINGS_MAX_CONCURRENT_STREAMS` counts
+header list size, cached header strings, push depth (fixed at one level),
+pending priority updates, closed-stream tombstones. A connection caches the
+strings of its header fields, for a message not to allocate what the ones
+before it had: names and values of up to 64 bytes in two maps (128 names,
+256 values), and eight longer values of up to 4 KiB, where one that is found
+again stays and the ones that never are, a nonce or a signed URL, take each
+other's places. That is 64 KiB at most.
+
+More than `MaxRapidResetsPerSecond` (1000 by default, off with a negative
+value) of the peer's RST_STREAM frames that cancel an exchange and of the
+resets its invalid input induces in a second, or a CONTINUATION run longer
+than 64 frames, closes the connection with `ENHANCE_YOUR_CALM`.
+`SETTINGS_MAX_CONCURRENT_STREAMS` counts
 streams open on the wire. A reset by the peer frees a stream's place there
 and ends nothing that runs for it, so the same number is also a bound on
 jobs: on the requests that have started and aren't released, with later
@@ -286,8 +349,9 @@ It doesn't give the slot up in between and take it again, which would let
 another request in and the bound be exceeded when it came back. The bytes of
 a buffered body are charged the same way, and a push has a bound of its own
 for work that outlasts its stream. Refusals for capacity don't count as rapid
-resets, and neither do the peer's resets of streams the server has reset
-already.
+resets, and neither do the peer's resets of a stream that is closed in both
+directions or that the server has reset already, which cancel nothing: a
+client that resets every stream once it has the response isn't cut off.
 
 One consequence is intended: a handler that has returned keeps its slot
 while its response waits for the peer's flow-control credit. With one stream
@@ -419,8 +483,8 @@ returns to the pool only after the handler and the response pump have
 finished and the wire state is terminal; a stream whose job set a timeout
 response and may still be using its RequestCtx stays out of the pool.
 
-The finalizer returns the RequestCtx to the Server through
-`ProtocolServerContext.ReleaseRequestCtx`. The result determines when the
+The finalizer returns the RequestCtx to the Server through its connection's
+`ReleaseRequestCtx`. The result determines when the
 connection can refund the job slot, buffered request bytes and push work.
 
 - **Pooled.** The Server reset the context. The connection refunds the
@@ -552,10 +616,10 @@ the retirement does.
 
 ## HTTP/3
 
-The protocol hooks in the root package (request lifecycle, push,
-informational responses, bidirectional streams) don't expose any
-HTTP/2 types. An HTTP/3 package can implement them with QUIC streams and
-QPACK directly.
+The contracts in `internal/protocol` (request lifecycle, push, informational
+responses, bidirectional streams, the client transport) don't name any
+HTTP/2 type. An HTTP/3 package in this module can implement them with QUIC
+streams and QPACK directly.
 
 ## Testing
 
