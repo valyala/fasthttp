@@ -4008,8 +4008,13 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 		hc.CloseConn(cc)
 		// Return ErrTimeout on any timeout. The header reader only does so
 		// for a timeout before the first byte.
+		// ErrBrokenChunk has no Unwrap, so look at the error inside it.
+		cause := err
+		if broken, ok := err.(ErrBrokenChunk); ok {
+			cause = broken.error
+		}
 		var x interface{ Timeout() bool }
-		if errors.As(err, &x) && x.Timeout() {
+		if errors.As(cause, &x) && x.Timeout() {
 			err = ErrTimeout
 		}
 		// Don't retry in case of ErrBodyTooLarge since we will just get the same again.

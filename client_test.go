@@ -8082,6 +8082,8 @@ func TestClientPartialResponseTimeout(t *testing.T) {
 		{name: "fixed size body", response: "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n12345"},
 		{name: "inside a chunk", response: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n12345"},
 		{name: "between chunks", response: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n"},
+		{name: "chunk extension", response: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext"},
+		{name: "chunk size line end", response: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n0\r"},
 		{name: "trailer", response: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n0\r\nX-Tr"},
 		{name: "body until close", response: "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n12345"},
 	} {
