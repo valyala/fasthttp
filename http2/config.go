@@ -496,17 +496,19 @@ func ConfigureServer(s *fasthttp.Server, cfg ServerConfig) error {
 	if err != nil {
 		return err
 	}
-	registration := fasthttp.ProtocolRegistration{
+	handler := &serverHandler{config: normalized}
+	registration := serverRegistration{
 		ALPN:             []string{"h2"},
 		FallbackALPN:     []string{"http/1.1"},
 		CleartextPreface: []byte(clientPreface),
 		MinTLSVersion:    tls.VersionTLS12,
-		Handler:          &serverHandler{config: normalized},
+		Serve:            handler.ServeConn,
 	}
 	if cfg.EnableUpgrade {
 		registration.CleartextUpgradeToken = "h2c"
+		registration.Upgrade = handler.UpgradeConn
 	}
-	return s.RegisterProtocol(registration)
+	return serverHooks.Register(s, &registration)
 }
 
 // ServeConn serves one HTTP/2 prior-knowledge connection. It doesn't accept
@@ -522,5 +524,6 @@ func ServeConn(s *fasthttp.Server, c net.Conn, cfg ServerConfig) error {
 	if err != nil {
 		return err
 	}
-	return s.ServeProtocolConn(c, &serverHandler{config: normalized})
+	handler := &serverHandler{config: normalized}
+	return serverHooks.ServeConn(s, c, handler.ServeConn)
 }

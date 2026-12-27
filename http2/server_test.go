@@ -105,7 +105,7 @@ type ownedServerHandler struct {
 	wrap func(net.Conn) net.Conn
 }
 
-func (h *ownedServerHandler) ServeConn(ctx *fasthttp.ProtocolServerContext, c net.Conn) error {
+func (h *ownedServerHandler) ServeConn(ctx serverContext, c net.Conn) error {
 	if h.wrap != nil {
 		c = h.wrap(c)
 	}
@@ -149,7 +149,7 @@ func newTunedTestServer(
 			if err != nil {
 				return
 			}
-			go func() { _ = server.ServeProtocolConn(c, handler) }()
+			go func() { _ = serverHooks.ServeConn(server, c, handler.ServeConn) }()
 		}
 	}()
 	dials := new(atomic.Int64)
@@ -265,27 +265,29 @@ func (c *stallConn) CloseWrite() error {
 	return nil
 }
 
-// testProtocolContext is a Server's ProtocolServerContext, for tests that
-// call the request parser directly.
-func testProtocolContext(tb testing.TB) *fasthttp.ProtocolServerContext {
+// testProtocolContext keeps the server's connection open until the test
+// has finished using its context.
+func testProtocolContext(tb testing.TB) serverContext {
 	tb.Helper()
-	contexts := make(chan *fasthttp.ProtocolServerContext, 1)
-	handler := protocolContextCapture{contexts: contexts}
-	pipe := fasthttputil.NewPipeConns()
-	defer pipe.Conn1().Close()
-	if err := (&fasthttp.Server{}).ServeProtocolConn(pipe.Conn2(), handler); err != nil {
-		tb.Fatalf("ServeProtocolConn() error: %v", err)
-	}
-	return <-contexts
-}
-
-type protocolContextCapture struct {
-	contexts chan *fasthttp.ProtocolServerContext
-}
-
-func (h protocolContextCapture) ServeConn(ctx *fasthttp.ProtocolServerContext, _ net.Conn) error {
-	h.contexts <- ctx
-	return nil
+	serverSide, peer := net.Pipe()
+	ctxs := make(chan serverContext, 1)
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- serverHooks.ServeConn(&fasthttp.Server{}, serverSide, func(ctx serverContext, _ net.Conn) error {
+			ctxs <- ctx
+			<-release
+			return nil
+		})
+	}()
+	tb.Cleanup(func() {
+		close(release)
+		_ = peer.Close()
+		if err := <-done; err != nil {
+			tb.Errorf("serving test connection: %v", err)
+		}
+	})
+	return <-ctxs
 }
 
 // inspectOwner runs fn on conn's event loop and waits for it.
@@ -7195,19 +7197,6 @@ func TestLimitedReaderBodyStreamDeclaresItsLength(t *testing.T) {
 	}
 }
 
-// contextCapturingHandler hands its ProtocolServerContext to the test and
-// holds the connection until released.
-type contextCapturingHandler struct {
-	contexts chan *fasthttp.ProtocolServerContext
-	release  chan struct{}
-}
-
-func (h *contextCapturingHandler) ServeConn(ctx *fasthttp.ProtocolServerContext, _ net.Conn) error {
-	h.contexts <- ctx
-	<-h.release
-	return nil
-}
-
 type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
@@ -7216,30 +7205,17 @@ func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write fa
 // whose PUSH_PROMISE cannot be written after encoding ends the connection,
 // since the peer's decoder would otherwise fall out of sync.
 func TestPushPromiseWriteFailureFailsConnection(t *testing.T) {
-	server := &fasthttp.Server{Handler: func(*fasthttp.RequestCtx) {}}
-	handler := &contextCapturingHandler{
-		contexts: make(chan *fasthttp.ProtocolServerContext, 1),
-		release:  make(chan struct{}),
-	}
-	serverSide, clientSide := net.Pipe()
-	t.Cleanup(func() { _ = clientSide.Close() })
-	served := make(chan error, 1)
-	go func() { served <- server.ServeProtocolConn(serverSide, handler) }()
-	t.Cleanup(func() {
-		close(handler.release)
-		if err := <-served; err != nil {
-			t.Errorf("ServeProtocolConn() error: %v", err)
-		}
-	})
-	protocolContext := <-handler.contexts
+	protocolContext := testProtocolContext(t)
+	server := protocolContext.Server()
+	server.Handler = func(*fasthttp.RequestCtx) {}
 	config, err := normalizeServerConfig(server, &ServerConfig{EnablePush: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn := newServerConn(protocolContext, serverSide, &config)
+	conn := newServerConn(protocolContext, nil, &config)
 	conn.framer = xhttp2.NewFramer(failingWriter{}, nil)
 	parent := newServerStream(conn, 1)
-	parent.request = protocolContext.AcquireRequestCtx(serverSide, parent)
+	parent.request = protocolContext.AcquireRequestCtx(parent)
 	parent.request.Request.SetRequestURI("http://example.com/")
 	conn.streams[1] = parent
 	t.Cleanup(func() { protocolContext.ReleaseRequestCtx(parent.request, nil) })

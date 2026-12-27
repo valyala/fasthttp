@@ -264,7 +264,7 @@ type Server struct {
 	protocolConns map[net.Conn]struct{}
 
 	// The registered protocols' TLS requirements and the user's
-	// GetConfigForClient, which RegisterProtocol wraps.
+	// GetConfigForClient, which registerProtocol wraps.
 	protocolTLS            protocolTLSTable
 	protocolTLSCallback    func(*tls.ClientHelloInfo) (*tls.Config, error)
 	protocolTLSCallbackSet bool
@@ -822,7 +822,7 @@ type RequestCtx struct {
 	// protocolReleased is what ReleaseRequestCtx was given for a context
 	// that is released later.
 	protocolReleased func(protocolStream)
-	protocolOwner    *ProtocolServerContext
+	protocolOwner    *protocolServerContext
 	// protocolConn is what Conn returns for a protocol stream's request, for
 	// as long as the context is the request's: also once the protocol has
 	// released it, to a handler that timed out and still runs.
@@ -2355,7 +2355,7 @@ func (ctx *RequestCtx) reportProtocolRelease() {
 // connection is established.
 //
 // This function can only be called before the server is started.
-// A key registered through RegisterProtocol must not be reused here.
+// Don't reuse a key a protocol has already registered.
 func (s *Server) NextProto(key string, nph ServeHandler) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

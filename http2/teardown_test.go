@@ -124,7 +124,7 @@ func TestTeardownPoolsStreamWhileWorkerPostsCompletion(t *testing.T) {
 	conn.commands = make(chan serverCommand)
 	conn.handlerGen = 7
 	stream := newServerStream(conn, 1)
-	stream.request = protocol.AcquireRequestCtx(nil, stream)
+	stream.request = protocol.AcquireRequestCtx(stream)
 	conn.streams[stream.id] = stream
 	conn.openStreams++
 	conn.startJob(stream, jobHandler)

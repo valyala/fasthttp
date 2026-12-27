@@ -18,17 +18,13 @@ import (
 	"testing"
 	"time"
 	"weak"
+
+	"github.com/valyala/fasthttp/internal/protocol"
 )
 
-type protocolHandlerFunc func(*ProtocolServerContext, net.Conn) error
+func serveTestProtocol(protocolServerConn, net.Conn) error { return nil }
 
-func (f protocolHandlerFunc) ServeConn(ctx *ProtocolServerContext, c net.Conn) error {
-	return f(ctx, c)
-}
-
-type upgraderHandlerFunc struct{ protocolHandlerFunc }
-
-func (upgraderHandlerFunc) UpgradeConn(*ProtocolServerContext, net.Conn, *Request, RequestConfig) (bool, error) {
+func declineTestUpgrade(protocolServerConn, net.Conn, *Request, RequestConfig) (bool, error) {
 	return false, nil
 }
 
@@ -111,79 +107,79 @@ func (s *testProtocolStream) AcceptStream(_ any) error {
 }
 
 func TestServerRegisterProtocol(t *testing.T) {
-	validHandler := protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil })
+	validHandler := serveTestProtocol
 	tests := []struct {
 		name          string
-		registrations []ProtocolRegistration
+		registrations []protocolRegistration
 		wantError     bool
 	}{
 		{
 			name: "missing handler",
-			registrations: []ProtocolRegistration{{
+			registrations: []protocolRegistration{{
 				ALPN: []string{"example"},
 			}},
 			wantError: true,
 		},
 		{
 			name: "missing selector",
-			registrations: []ProtocolRegistration{{
-				Handler: validHandler,
+			registrations: []protocolRegistration{{
+				Serve: validHandler,
 			}},
 			wantError: true,
 		},
 		{
 			name: "duplicate alpn in registration",
-			registrations: []ProtocolRegistration{{
-				ALPN:    []string{"example", "example"},
-				Handler: validHandler,
+			registrations: []protocolRegistration{{
+				ALPN:  []string{"example", "example"},
+				Serve: validHandler,
 			}},
 			wantError: true,
 		},
 		{
 			name: "two protocols",
-			registrations: []ProtocolRegistration{
-				{ALPN: []string{"example"}, Handler: validHandler},
-				{ALPN: []string{"other"}, Handler: validHandler},
+			registrations: []protocolRegistration{
+				{ALPN: []string{"example"}, Serve: validHandler},
+				{ALPN: []string{"other"}, Serve: validHandler},
 			},
 		},
 		{
 			name: "duplicate registered alpn",
-			registrations: []ProtocolRegistration{
-				{ALPN: []string{"example"}, Handler: validHandler},
-				{ALPN: []string{"example"}, Handler: validHandler},
+			registrations: []protocolRegistration{
+				{ALPN: []string{"example"}, Serve: validHandler},
+				{ALPN: []string{"example"}, Serve: validHandler},
 			},
 			wantError: true,
 		},
 		{
 			name: "conflicting prefaces",
-			registrations: []ProtocolRegistration{
-				{CleartextPreface: []byte("PROTO"), Handler: validHandler},
-				{CleartextPreface: []byte("PROTOCOL"), Handler: validHandler},
+			registrations: []protocolRegistration{
+				{CleartextPreface: []byte("PROTO"), Serve: validHandler},
+				{CleartextPreface: []byte("PROTOCOL"), Serve: validHandler},
 			},
 			wantError: true,
 		},
 		{
 			name: "duplicate upgrade token",
-			registrations: []ProtocolRegistration{
-				{ALPN: []string{"a"}, CleartextUpgradeToken: "example", Handler: upgraderHandlerFunc{validHandler}},
-				{ALPN: []string{"b"}, CleartextUpgradeToken: "example", Handler: upgraderHandlerFunc{validHandler}},
+			registrations: []protocolRegistration{
+				{ALPN: []string{"a"}, CleartextUpgradeToken: "example", Serve: validHandler, Upgrade: declineTestUpgrade},
+				{ALPN: []string{"b"}, CleartextUpgradeToken: "example", Serve: validHandler, Upgrade: declineTestUpgrade},
 			},
 			wantError: true,
 		},
 		{
 			name: "alpn and preface",
-			registrations: []ProtocolRegistration{{
+			registrations: []protocolRegistration{{
 				ALPN:             []string{"example"},
 				CleartextPreface: []byte("PROTOCOL"),
-				Handler:          validHandler,
+				Serve:            validHandler,
 			}},
 		},
 		{
 			name: "upgrade token without upgrader",
-			registrations: []ProtocolRegistration{{
+			registrations: []protocolRegistration{{
 				ALPN:                  []string{"example"},
 				CleartextUpgradeToken: "example",
-				Handler:               validHandler,
+				Serve:                 validHandler,
 			}},
 			wantError: true,
 		},
@@ -194,16 +190,16 @@ func TestServerRegisterProtocol(t *testing.T) {
 			s := &Server{}
 			var err error
 			for _, registration := range tt.registrations {
-				err = s.RegisterProtocol(registration)
+				err = s.registerProtocol(&registration)
 				if err != nil {
 					break
 				}
 			}
 			if (err != nil) != tt.wantError {
-				t.Fatalf("RegisterProtocol() error = %v, wantError = %v", err, tt.wantError)
+				t.Fatalf("registerProtocol() error = %v, wantError = %v", err, tt.wantError)
 			}
 			if err == nil && !slices.Contains(s.TLSConfig.NextProtos, "example") {
-				t.Fatal("RegisterProtocol() didn't add the ALPN protocol")
+				t.Fatal("registerProtocol() didn't add the ALPN protocol")
 			}
 		})
 	}
@@ -213,13 +209,13 @@ func TestServerRegisterProtocolCopiesSelectors(t *testing.T) {
 	alpn := []string{"example"}
 	preface := []byte("PROTOCOL")
 	s := &Server{}
-	err := s.RegisterProtocol(ProtocolRegistration{
+	err := s.registerProtocol(&protocolRegistration{
 		ALPN:             alpn,
 		CleartextPreface: preface,
-		Handler:          protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil }),
+		Serve:            serveTestProtocol,
 	})
 	if err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 
 	alpn[0] = "changed"
@@ -235,16 +231,16 @@ func TestServerRegisterProtocolCopiesSelectors(t *testing.T) {
 func TestServerRegisterProtocolPreservesAndOrdersTLSConfig(t *testing.T) {
 	original := &tls.Config{NextProtos: []string{"custom", "http/1.1"}}
 	server := &Server{TLSConfig: original}
-	err := server.RegisterProtocol(ProtocolRegistration{
+	err := server.registerProtocol(&protocolRegistration{
 		ALPN:         []string{"h2"},
 		FallbackALPN: []string{"http/1.1"},
-		Handler:      protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil }),
+		Serve:        serveTestProtocol,
 	})
 	if err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 	if server.TLSConfig != original {
-		t.Fatal("RegisterProtocol() replaced the caller's TLS config")
+		t.Fatal("registerProtocol() replaced the caller's TLS config")
 	}
 	if got := server.TLSConfig.NextProtos; !slices.Equal(got, []string{"custom", "h2", "http/1.1"}) {
 		t.Fatalf("NextProtos = %v, want [custom h2 http/1.1]", got)
@@ -261,17 +257,17 @@ func TestServerRegisterProtocolTLSFailureDoesNotMutateServer(t *testing.T) {
 		NextProtos: []string{"custom"},
 	}
 	server := &Server{TLSConfig: original}
-	err := server.RegisterProtocol(ProtocolRegistration{
+	err := server.registerProtocol(&protocolRegistration{
 		ALPN:          []string{"h2"},
 		FallbackALPN:  []string{"http/1.1"},
 		MinTLSVersion: tls.VersionTLS12,
-		Handler:       protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil }),
+		Serve:         serveTestProtocol,
 	})
 	if err == nil {
-		t.Fatal("RegisterProtocol() succeeded with an incompatible TLS maximum version")
+		t.Fatal("registerProtocol() succeeded with an incompatible TLS maximum version")
 	}
 	if server.TLSConfig != original {
-		t.Fatal("RegisterProtocol() replaced TLSConfig after a failed registration")
+		t.Fatal("registerProtocol() replaced TLSConfig after a failed registration")
 	}
 	if len(server.protocols) != 0 {
 		t.Fatal("a failed registration left a protocol registered")
@@ -326,23 +322,23 @@ func TestServerCleartextProtocolDispatch(t *testing.T) {
 			}
 		},
 	}
-	err := s.RegisterProtocol(ProtocolRegistration{
+	err := s.registerProtocol(&protocolRegistration{
 		CleartextPreface: []byte(preface),
-		Handler: protocolHandlerFunc(func(ctx *ProtocolServerContext, c net.Conn) error {
+		Serve: func(ctx protocolServerConn, c net.Conn) error {
 			if !ctx.CleartextPrefaceConsumed() {
 				return errors.New("protocol preface wasn't marked consumed")
 			}
 
 			stream := &testProtocolStream{Context: context.Background()}
-			requestCtx := ctx.AcquireRequestCtx(c, stream)
+			requestCtx := ctx.AcquireRequestCtx(stream)
 			requestCtx.Request.Header.SetProtocol("EXAMPLE/1")
 			ctx.Server().Handler(requestCtx)
 			ctx.ReleaseRequestCtx(requestCtx, nil)
 			return nil
-		}),
+		},
 	})
 	if err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 
 	serveError := make(chan error, 1)
@@ -400,13 +396,13 @@ func TestProtocolReleaseAbandonsTimedOutRequestCtx(t *testing.T) {
 	defer clientConn.Close()
 
 	server := &Server{}
-	protocolContext := &ProtocolServerContext{
+	protocolContext := &protocolServerContext{
 		server:       server,
 		conn:         serverConn,
 		idleConnTime: new(atomic.Int64),
 	}
 	stream := &testProtocolStream{Context: context.Background()}
-	requestCtx := protocolContext.AcquireRequestCtx(serverConn, stream)
+	requestCtx := protocolContext.AcquireRequestCtx(stream)
 	requestCtx.TimeoutError("timeout")
 
 	protocolContext.ReleaseRequestCtx(requestCtx, nil)
@@ -433,7 +429,7 @@ func TestProtocolRequestCtxConnIsNotTheSharedConnection(t *testing.T) {
 			conn = tls.Server(serverConn, &tls.Config{MinVersion: tls.VersionTLS12})
 		}
 		protocolContext := newTestProtocolServerContext(&Server{}, conn)
-		requestCtx := protocolContext.AcquireRequestCtx(conn, &testProtocolStream{Context: context.Background()})
+		requestCtx := protocolContext.AcquireRequestCtx(&testProtocolStream{Context: context.Background()})
 		check := func(when string) {
 			t.Helper()
 			got := requestCtx.Conn()
@@ -461,8 +457,8 @@ func TestProtocolRequestCtxConnIsNotTheSharedConnection(t *testing.T) {
 		check("in the handler")
 		// As a handler that timed out keeps its context.
 		requestCtx.TimeoutErrorWithResponse(&Response{})
-		if got := protocolContext.ReleaseRequestCtx(requestCtx, nil); got != RequestCtxRetained {
-			t.Fatalf("TLS=%v: release = %v, want RequestCtxRetained", isTLS, got)
+		if got := protocolContext.ReleaseRequestCtx(requestCtx, nil); got != protocol.Retained {
+			t.Fatalf("TLS=%v: release = %v, want protocol.Retained", isTLS, got)
 		}
 		check("after the protocol released the context")
 	}
@@ -485,14 +481,14 @@ func TestProtocolConnectionKeepsNoReleasedRequestCtx(t *testing.T) {
 	// As many requests as the connection has at a time, each with a body.
 	contexts := make([]*RequestCtx, 64)
 	for i := range contexts {
-		contexts[i] = protocolContext.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
+		contexts[i] = protocolContext.AcquireRequestCtx(&testProtocolStream{Context: context.Background()})
 		contexts[i].Request.SetBody(make([]byte, 64<<10))
 	}
 	released := make([]weak.Pointer[RequestCtx], len(contexts))
 	for i, requestCtx := range contexts {
 		released[i] = weak.Make(requestCtx)
-		if got := protocolContext.ReleaseRequestCtx(requestCtx, nil); got != RequestCtxPooled {
-			t.Fatalf("release = %v, want RequestCtxPooled", got)
+		if got := protocolContext.ReleaseRequestCtx(requestCtx, nil); got != protocol.Pooled {
+			t.Fatalf("release = %v, want protocol.Pooled", got)
 		}
 		contexts[i] = nil
 	}
@@ -519,7 +515,7 @@ func TestRequestCtxInit2ClearsProtocolState(t *testing.T) {
 
 	requestCtx := &RequestCtx{
 		protocolStream: &testProtocolStream{Context: context.Background()},
-		protocolOwner:  &ProtocolServerContext{},
+		protocolOwner:  &protocolServerContext{},
 	}
 	requestCtx.Init2(serverConn, nil, false)
 	if requestCtx.protocolStream != nil || requestCtx.protocolOwner != nil {
@@ -549,14 +545,14 @@ func TestServerCleartextProtocolFallsBackToHTTP1(t *testing.T) {
 			}
 		},
 	}
-	err := s.RegisterProtocol(ProtocolRegistration{
+	err := s.registerProtocol(&protocolRegistration{
 		CleartextPreface: []byte("PROTOCOL-PREFACE"),
-		Handler: protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error {
+		Serve: func(protocolServerConn, net.Conn) error {
 			return errors.New("unexpected protocol dispatch")
-		}),
+		},
 	})
 	if err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 
 	serveError := make(chan error, 1)
@@ -589,13 +585,13 @@ func TestDetectCleartextProtocolStopsAfterEmptyReads(t *testing.T) {
 
 	conn := &emptyReadConn{Conn: pipeServerConn}
 	server := &Server{}
-	if err := server.RegisterProtocol(ProtocolRegistration{
+	if err := server.registerProtocol(&protocolRegistration{
 		CleartextPreface: []byte("PROTOCOL-PREFACE"),
-		Handler: protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error {
+		Serve: func(protocolServerConn, net.Conn) error {
 			return nil
-		}),
+		},
 	}); err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 
 	_, err := server.detectCleartextProtocol(conn, new(atomic.Int64), 0)
@@ -625,9 +621,9 @@ func TestServerShutdownDeadlineClosesProtocolConnections(t *testing.T) {
 			}
 		},
 	}
-	if err := server.RegisterProtocol(ProtocolRegistration{
+	if err := server.registerProtocol(&protocolRegistration{
 		CleartextPreface: []byte(preface),
-		Handler: protocolHandlerFunc(func(ctx *ProtocolServerContext, conn net.Conn) error {
+		Serve: func(ctx protocolServerConn, conn net.Conn) error {
 			defer close(handlerDone)
 			if !ctx.CleartextPrefaceConsumed() {
 				return errors.New("protocol preface wasn't marked consumed")
@@ -636,9 +632,9 @@ func TestServerShutdownDeadlineClosesProtocolConnections(t *testing.T) {
 			var one [1]byte
 			_, err := conn.Read(one[:])
 			return err
-		}),
+		},
 	}); err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- server.Serve(listener) }()
@@ -845,14 +841,14 @@ func TestProtocolAcquireRequestCtxAppliesServerDefaults(t *testing.T) {
 		SecureErrorLogMessage:         true,
 		DisableHeaderNamesNormalizing: true,
 	}
-	protocolContext := &ProtocolServerContext{
+	protocolContext := &protocolServerContext{
 		server:       server,
 		conn:         serverConn,
 		idleConnTime: new(atomic.Int64),
 		isTLS:        true,
 	}
 	stream := &testProtocolStream{Context: context.Background()}
-	requestCtx := protocolContext.AcquireRequestCtx(serverConn, stream)
+	requestCtx := protocolContext.AcquireRequestCtx(stream)
 	defer protocolContext.ReleaseRequestCtx(requestCtx, nil)
 
 	if !requestCtx.Request.isTLS {
@@ -887,8 +883,8 @@ func TestIsTLSConnUnwrapsPerIPConn(t *testing.T) {
 	}
 }
 
-func newTestProtocolServerContext(server *Server, conn net.Conn) *ProtocolServerContext {
-	return &ProtocolServerContext{server: server, conn: conn, idleConnTime: new(atomic.Int64)}
+func newTestProtocolServerContext(server *Server, conn net.Conn) *protocolServerContext {
+	return &protocolServerContext{server: server, conn: conn, idleConnTime: new(atomic.Int64)}
 }
 
 func TestProtocolReleaseTwicePanicsAfterTimeout(t *testing.T) {
@@ -896,9 +892,9 @@ func TestProtocolReleaseTwicePanicsAfterTimeout(t *testing.T) {
 	defer serverConn.Close()
 	defer clientConn.Close()
 	protocolContext := newTestProtocolServerContext(&Server{}, serverConn)
-	other := protocolContext.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
+	other := protocolContext.AcquireRequestCtx(&testProtocolStream{Context: context.Background()})
 	defer protocolContext.ReleaseRequestCtx(other, nil)
-	requestCtx := protocolContext.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
+	requestCtx := protocolContext.AcquireRequestCtx(&testProtocolStream{Context: context.Background()})
 	requestCtx.TimeoutError("timeout")
 	protocolContext.ReleaseRequestCtx(requestCtx, nil)
 	defer func() {
@@ -915,7 +911,7 @@ func TestProtocolRequestCtxDeadlinesDontReachSharedConn(t *testing.T) {
 	defer clientConn.Close()
 	conn := &protocolDeadlineConn{Conn: serverConn}
 	protocolContext := newTestProtocolServerContext(&Server{}, conn)
-	requestCtx := protocolContext.AcquireRequestCtx(conn, &testProtocolStream{Context: context.Background()})
+	requestCtx := protocolContext.AcquireRequestCtx(&testProtocolStream{Context: context.Background()})
 	defer protocolContext.ReleaseRequestCtx(requestCtx, nil)
 	deadline := time.Now().Add(time.Second)
 	if err := requestCtx.SetReadDeadline(deadline); !errors.Is(err, ErrProtocolNotSupported) {
@@ -939,7 +935,7 @@ func TestProtocolIdleAccountingWithConcurrentStreams(t *testing.T) {
 	for range 4 {
 		wg.Go(func() {
 			for range 2000 {
-				requestCtx := protocolContext.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
+				requestCtx := protocolContext.AcquireRequestCtx(&testProtocolStream{Context: context.Background()})
 				if protocolContext.idleConnTime.Load() != 0 {
 					idleWhileActive.Add(1)
 				}
@@ -958,13 +954,13 @@ func TestProtocolIdleAccountingWithConcurrentStreams(t *testing.T) {
 
 func registerTestCleartextProtocol(t *testing.T, server *Server) {
 	t.Helper()
-	if err := server.RegisterProtocol(ProtocolRegistration{
+	if err := server.registerProtocol(&protocolRegistration{
 		CleartextPreface: []byte("PROTOCOL-PREFACE"),
-		Handler: protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error {
+		Serve: func(protocolServerConn, net.Conn) error {
 			return nil
-		}),
+		},
 	}); err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 }
 
@@ -1063,12 +1059,13 @@ func TestServerDeclinedUpgradeKeepsConnActive(t *testing.T) {
 		server.idleConnsMu.Unlock()
 		idleDuringHandler <- idleConnTime.Load()
 	}
-	if err := server.RegisterProtocol(ProtocolRegistration{
+	if err := server.registerProtocol(&protocolRegistration{
 		CleartextPreface:      []byte("PROTOCOL-PREFACE"),
 		CleartextUpgradeToken: "test-protocol",
-		Handler:               upgraderHandlerFunc{},
+		Serve:                 serveTestProtocol,
+		Upgrade:               declineTestUpgrade,
 	}); err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 	serverConn, clientConn := net.Pipe()
 	defer clientConn.Close()
@@ -1082,12 +1079,8 @@ func TestServerDeclinedUpgradeKeepsConnActive(t *testing.T) {
 	}
 }
 
-type acceptingUpgrader struct{}
-
-func (acceptingUpgrader) ServeConn(*ProtocolServerContext, net.Conn) error { return nil }
-
-func (acceptingUpgrader) UpgradeConn(ctx *ProtocolServerContext, c net.Conn, _ *Request, _ RequestConfig) (bool, error) {
-	ctx.ReleaseRequestCtx(ctx.AcquireRequestCtx(c, &testProtocolStream{Context: context.Background()}), nil)
+func acceptTestUpgrade(ctx protocolServerConn, _ net.Conn, _ *Request, _ RequestConfig) (bool, error) {
+	ctx.ReleaseRequestCtx(ctx.AcquireRequestCtx(&testProtocolStream{Context: context.Background()}), nil)
 	return true, nil
 }
 
@@ -1102,12 +1095,13 @@ func TestServerAcceptedUpgradeReportsActiveOnce(t *testing.T) {
 			mu.Unlock()
 		},
 	}
-	if err := server.RegisterProtocol(ProtocolRegistration{
+	if err := server.registerProtocol(&protocolRegistration{
 		CleartextPreface:      []byte("PROTOCOL-PREFACE"),
 		CleartextUpgradeToken: "test-protocol",
-		Handler:               acceptingUpgrader{},
+		Serve:                 serveTestProtocol,
+		Upgrade:               acceptTestUpgrade,
 	}); err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 	serverConn, clientConn := net.Pipe()
 	go func() {
@@ -1140,26 +1134,26 @@ func TestServeProtocolConnRejectsTLSWithoutHandshake(t *testing.T) {
 	defer clientConn.Close()
 	served := make(chan error, 1)
 	go func() {
-		served <- server.ServeProtocolConn(tls.Server(serverConn, &tls.Config{}), protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error {
+		served <- server.serveDirectProtocolConn(tls.Server(serverConn, &tls.Config{}), func(protocolServerConn, net.Conn) error {
 			return nil
-		}))
+		})
 	}()
 	select {
 	case err := <-served:
 		if !errors.Is(err, ErrConcurrencyLimit) {
-			t.Fatalf("ServeProtocolConn() error = %v, want %v", err, ErrConcurrencyLimit)
+			t.Fatalf("serveDirectProtocolConn() error = %v, want %v", err, ErrConcurrencyLimit)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("rejecting a TLS connection waited for its handshake")
 	}
 }
 
-// ServeProtocolConn closes the connection it refuses for a nil handler.
+// serveDirectProtocolConn closes the connection it refuses for a nil handler.
 func TestServeProtocolConnClosesConnWithoutHandler(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	defer clientConn.Close()
-	if err := (&Server{}).ServeProtocolConn(serverConn, nil); err == nil {
-		t.Fatal("ServeProtocolConn() accepted a nil handler")
+	if err := (&Server{}).serveDirectProtocolConn(serverConn, nil); err == nil {
+		t.Fatal("serveDirectProtocolConn() accepted a nil handler")
 	}
 	_ = clientConn.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := clientConn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
@@ -1170,9 +1164,9 @@ func TestServeProtocolConnClosesConnWithoutHandler(t *testing.T) {
 func TestProtocolConnStartedBeforeServeObservesShutdown(t *testing.T) {
 	const preface = "PROTOCOL-PREFACE"
 	server := &Server{Handler: func(*RequestCtx) {}, Logger: &testLogger{}}
-	if err := server.RegisterProtocol(ProtocolRegistration{
+	if err := server.registerProtocol(&protocolRegistration{
 		CleartextPreface: []byte(preface),
-		Handler: protocolHandlerFunc(func(ctx *ProtocolServerContext, _ net.Conn) error {
+		Serve: func(ctx protocolServerConn, _ net.Conn) error {
 			done := ctx.Done()
 			if done == nil {
 				return errors.New("Done() returned nil")
@@ -1183,9 +1177,9 @@ func TestProtocolConnStartedBeforeServeObservesShutdown(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				return errors.New("shutdown wasn't signaled")
 			}
-		}),
+		},
 	}); err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 	serverConn, clientConn := net.Pipe()
 	defer clientConn.Close()
@@ -1234,9 +1228,9 @@ func TestServerReuseAfterTimedOutShutdownResetsProtocolDone(t *testing.T) {
 	var mu sync.Mutex
 	var doneClosedAtStart []bool
 	server := &Server{Handler: func(*RequestCtx) {}, Logger: &testLogger{}}
-	if err := server.RegisterProtocol(ProtocolRegistration{
+	if err := server.registerProtocol(&protocolRegistration{
 		CleartextPreface: []byte(preface),
-		Handler: protocolHandlerFunc(func(ctx *ProtocolServerContext, c net.Conn) error {
+		Serve: func(ctx protocolServerConn, c net.Conn) error {
 			closed := false
 			select {
 			case <-ctx.Done():
@@ -1249,9 +1243,9 @@ func TestServerReuseAfterTimedOutShutdownResetsProtocolDone(t *testing.T) {
 			var one [1]byte
 			_, err := c.Read(one[:])
 			return err
-		}),
+		},
 	}); err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 	started := func(n int) func() bool {
 		return func() bool {
@@ -1325,7 +1319,7 @@ func TestServerCleartextDetectionReportsFirstByte(t *testing.T) {
 			var mu sync.Mutex
 			var states []ConnState
 			var serverSide net.Conn
-			handlerStarted := make(chan *ProtocolServerContext, 1)
+			handlerStarted := make(chan *protocolServerContext, 1)
 			server := &Server{
 				Handler: func(ctx *RequestCtx) { ctx.SetBodyString("ok") },
 				ConnState: func(c net.Conn, state ConnState) {
@@ -1338,16 +1332,16 @@ func TestServerCleartextDetectionReportsFirstByte(t *testing.T) {
 				},
 				Logger: &testLogger{},
 			}
-			if err := server.RegisterProtocol(ProtocolRegistration{
+			if err := server.registerProtocol(&protocolRegistration{
 				CleartextPreface: []byte(preface),
-				Handler: protocolHandlerFunc(func(ctx *ProtocolServerContext, c net.Conn) error {
-					handlerStarted <- ctx
+				Serve: func(ctx protocolServerConn, c net.Conn) error {
+					handlerStarted <- ctx.(*protocolServerContext) //nolint:forcetypeassert // the server made this context
 					var one [1]byte
 					_, err := c.Read(one[:])
 					return err
-				}),
+				},
 			}); err != nil {
-				t.Fatalf("RegisterProtocol() error: %v", err)
+				t.Fatalf("registerProtocol() error: %v", err)
 			}
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
@@ -1436,17 +1430,17 @@ func TestProtocolLateReleaseAfterServeConnReturned(t *testing.T) {
 		states = append(states, state)
 		mu.Unlock()
 	}}
-	var protoCtx *ProtocolServerContext
+	var protoCtx protocolServerConn
 	var requestCtx *RequestCtx
 	serverConn, clientConn := net.Pipe()
 	defer clientConn.Close()
-	err := server.ServeProtocolConn(serverConn, protocolHandlerFunc(func(ctx *ProtocolServerContext, c net.Conn) error {
+	err := server.serveDirectProtocolConn(serverConn, func(ctx protocolServerConn, c net.Conn) error {
 		protoCtx = ctx
-		requestCtx = ctx.AcquireRequestCtx(c, &testProtocolStream{Context: context.Background()})
+		requestCtx = ctx.AcquireRequestCtx(&testProtocolStream{Context: context.Background()})
 		return nil
-	}))
+	})
 	if err != nil {
-		t.Fatalf("ServeProtocolConn() error: %v", err)
+		t.Fatalf("serveDirectProtocolConn() error: %v", err)
 	}
 	// ServeConn returned: the connection is closed and its idle time pooled.
 	protoCtx.ReleaseRequestCtx(requestCtx, nil)
@@ -1531,7 +1525,7 @@ func TestProtocolRequestLogsLikeHTTP1(t *testing.T) {
 	defer clientConn.Close()
 	defer serverConn.Close()
 	ctx := newTestProtocolServerContext(server, serverConn)
-	requestCtx := ctx.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
+	requestCtx := ctx.AcquireRequestCtx(&testProtocolStream{Context: context.Background()})
 	requestCtx.Request.SetBodyStream(strings.NewReader("abc"), 3)
 	_ = requestCtx.Request.Body()
 	ctx.ReleaseRequestCtx(requestCtx, nil)
@@ -1541,22 +1535,6 @@ func TestProtocolRequestLogsLikeHTTP1(t *testing.T) {
 	if !strings.Contains(out, "Request.Body() reads the entire stream") {
 		t.Fatalf("the HTTP/1 warning wasn't logged for a protocol request; log = %q", out)
 	}
-}
-
-type numberingUpgrader struct {
-	protocolHandlerFunc
-
-	mu   *sync.Mutex
-	nums *[]uint64
-}
-
-func (u numberingUpgrader) UpgradeConn(ctx *ProtocolServerContext, c net.Conn, _ *Request, _ RequestConfig) (bool, error) {
-	requestCtx := ctx.AcquireRequestCtx(c, &testProtocolStream{Context: context.Background()})
-	u.mu.Lock()
-	*u.nums = append(*u.nums, requestCtx.ConnRequestNum())
-	u.mu.Unlock()
-	ctx.ReleaseRequestCtx(requestCtx, nil)
-	return true, nil
 }
 
 // An upgraded connection's first stream is the Upgrade request itself and
@@ -1569,16 +1547,20 @@ func TestUpgradedProtocolContinuesConnRequestNum(t *testing.T) {
 		nums = append(nums, ctx.ConnRequestNum())
 		mu.Unlock()
 	}}
-	if err := server.RegisterProtocol(ProtocolRegistration{
+	if err := server.registerProtocol(&protocolRegistration{
 		CleartextPreface:      []byte("PROTOCOL-PREFACE"),
 		CleartextUpgradeToken: "test-protocol",
-		Handler: numberingUpgrader{
-			protocolHandlerFunc: func(*ProtocolServerContext, net.Conn) error { return nil },
-			mu:                  &mu,
-			nums:                &nums,
+		Serve:                 serveTestProtocol,
+		Upgrade: func(ctx protocolServerConn, _ net.Conn, _ *Request, _ RequestConfig) (bool, error) {
+			requestCtx := ctx.AcquireRequestCtx(&testProtocolStream{})
+			mu.Lock()
+			nums = append(nums, requestCtx.ConnRequestNum())
+			mu.Unlock()
+			ctx.ReleaseRequestCtx(requestCtx, nil)
+			return true, nil
 		},
 	}); err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 	serverConn, clientConn := net.Pipe()
 	clientErr := make(chan error, 1)
@@ -1654,7 +1636,7 @@ func TestProtocolAcquireRequestCtxLazyRequestTime(t *testing.T) {
 	defer serverConn.Close()
 	for _, lazy := range []bool{false, true} {
 		ctx := newTestProtocolServerContext(&Server{LazyRequestTime: lazy}, serverConn)
-		requestCtx := ctx.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
+		requestCtx := ctx.AcquireRequestCtx(&testProtocolStream{Context: context.Background()})
 		if got := requestCtx.time.IsZero(); got != lazy {
 			t.Fatalf("LazyRequestTime=%v: time unset = %v", lazy, got)
 		}
@@ -1664,12 +1646,6 @@ func TestProtocolAcquireRequestCtxLazyRequestTime(t *testing.T) {
 		}
 		ctx.ReleaseRequestCtx(requestCtx, nil)
 	}
-}
-
-type closedErrUpgrader struct{ protocolHandlerFunc }
-
-func (closedErrUpgrader) UpgradeConn(*ProtocolServerContext, net.Conn, *Request, RequestConfig) (bool, error) {
-	return true, fmt.Errorf("read: %w", net.ErrClosed)
 }
 
 // A connection the server closed itself ends without an error, as for HTTP/1.
@@ -1685,14 +1661,17 @@ func TestProtocolServerCloseErrorIsMappedToNil(t *testing.T) {
 		return server.ServeConn(serverConn)
 	}
 	server := &Server{}
-	if err := server.RegisterProtocol(ProtocolRegistration{
+	if err := server.registerProtocol(&protocolRegistration{
 		CleartextPreface:      []byte("PROTOCOL-PREFACE"),
 		CleartextUpgradeToken: "test-protocol",
-		Handler: closedErrUpgrader{protocolHandlerFunc: func(*ProtocolServerContext, net.Conn) error {
+		Serve: func(protocolServerConn, net.Conn) error {
 			return fmt.Errorf("read: %w", net.ErrClosed)
-		}},
+		},
+		Upgrade: func(protocolServerConn, net.Conn, *Request, RequestConfig) (bool, error) {
+			return true, fmt.Errorf("read: %w", net.ErrClosed)
+		},
 	}); err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 	if err := serve(t, server, "PROTOCOL-PREFACE"); err != nil {
 		t.Fatalf("direct protocol: ServeConn() error = %v, want nil", err)
@@ -1702,15 +1681,11 @@ func TestProtocolServerCloseErrorIsMappedToNil(t *testing.T) {
 	}
 }
 
-type countingUpgrader struct {
-	protocolHandlerFunc
-
-	calls *atomic.Int64
-}
-
-func (u countingUpgrader) UpgradeConn(*ProtocolServerContext, net.Conn, *Request, RequestConfig) (bool, error) {
-	u.calls.Add(1)
-	return true, nil
+func countTestUpgrades(calls *atomic.Int64) func(protocolServerConn, net.Conn, *Request, RequestConfig) (bool, error) {
+	return func(protocolServerConn, net.Conn, *Request, RequestConfig) (bool, error) {
+		calls.Add(1)
+		return true, nil
+	}
 }
 
 // Upgrade lists protocol names, compared case-insensitively (RFC 9110,
@@ -1731,15 +1706,13 @@ func TestServerUpgradeTokenMatching(t *testing.T) {
 		calls := new(atomic.Int64)
 		served := new(atomic.Int64)
 		server := &Server{Handler: func(*RequestCtx) { served.Add(1) }}
-		if err := server.RegisterProtocol(ProtocolRegistration{
+		if err := server.registerProtocol(&protocolRegistration{
 			CleartextPreface:      []byte("PROTOCOL-PREFACE"),
 			CleartextUpgradeToken: "test-protocol",
-			Handler: countingUpgrader{
-				protocolHandlerFunc: func(*ProtocolServerContext, net.Conn) error { return nil },
-				calls:               calls,
-			},
+			Serve:                 serveTestProtocol,
+			Upgrade:               countTestUpgrades(calls),
 		}); err != nil {
-			t.Fatalf("RegisterProtocol() error: %v", err)
+			t.Fatalf("registerProtocol() error: %v", err)
 		}
 		serverConn, clientConn := net.Pipe()
 		go func() {
@@ -1763,14 +1736,13 @@ func TestServerUpgradeTokenMatching(t *testing.T) {
 
 func TestServerRegisterProtocolUpgradeTokenCaseInsensitive(t *testing.T) {
 	server := &Server{}
-	handler := upgraderHandlerFunc{protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil })}
-	if err := server.RegisterProtocol(ProtocolRegistration{
-		CleartextPreface: []byte("AAAA"), CleartextUpgradeToken: "test-protocol", Handler: handler,
+	if err := server.registerProtocol(&protocolRegistration{
+		CleartextPreface: []byte("AAAA"), CleartextUpgradeToken: "test-protocol", Serve: serveTestProtocol, Upgrade: declineTestUpgrade,
 	}); err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
-	err := server.RegisterProtocol(ProtocolRegistration{
-		CleartextPreface: []byte("BBBB"), CleartextUpgradeToken: "TEST-PROTOCOL", Handler: handler,
+	err := server.registerProtocol(&protocolRegistration{
+		CleartextPreface: []byte("BBBB"), CleartextUpgradeToken: "TEST-PROTOCOL", Serve: serveTestProtocol, Upgrade: declineTestUpgrade,
 	})
 	if err == nil {
 		t.Fatal("registering an upgrade token that differs only in case succeeded")
@@ -1791,7 +1763,7 @@ func TestProtocolAcquireReplacementRequestCtx(t *testing.T) {
 	ctx := newTestProtocolServerContext(server, serverConn)
 	stream := &testProtocolStream{Context: context.Background()}
 
-	first := ctx.AcquireRequestCtx(serverConn, stream)
+	first := ctx.AcquireRequestCtx(stream)
 	replacement := ctx.AcquireReplacementRequestCtx(stream, first)
 	if replacement == first {
 		t.Fatal("the replacement is the replaced context")
@@ -1803,7 +1775,7 @@ func TestProtocolAcquireReplacementRequestCtx(t *testing.T) {
 		t.Fatal("the replacement doesn't share the replaced context's connection")
 	}
 	ctx.ReleaseRequestCtx(replacement, nil)
-	next := ctx.AcquireRequestCtx(serverConn, stream)
+	next := ctx.AcquireRequestCtx(stream)
 	if got := next.ConnRequestNum(); got != first.ConnRequestNum()+1 {
 		t.Fatalf("the request after a replacement is number %d, want %d", got, first.ConnRequestNum()+1)
 	}
@@ -1838,11 +1810,11 @@ func TestServerRegisterProtocolWrapsGetConfigForClient(t *testing.T) {
 			return want, wantErr
 		},
 	}}
-	handler := protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil })
-	if err := server.RegisterProtocol(ProtocolRegistration{
-		ALPN: []string{"h2"}, FallbackALPN: []string{"http/1.1"}, MinTLSVersion: tls.VersionTLS12, Handler: handler,
+	handler := serveTestProtocol
+	if err := server.registerProtocol(&protocolRegistration{
+		ALPN: []string{"h2"}, FallbackALPN: []string{"http/1.1"}, MinTLSVersion: tls.VersionTLS12, Serve: handler,
 	}); err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 	callback := server.TLSConfig.GetConfigForClient
 	hello := &tls.ClientHelloInfo{}
@@ -1880,10 +1852,10 @@ func TestServerRegisterProtocolWrapsGetConfigForClient(t *testing.T) {
 	}
 
 	// A later registration rebuilds the wrapper around the user's callback.
-	if err := server.RegisterProtocol(ProtocolRegistration{
-		ALPN: []string{"foo"}, Handler: handler,
+	if err := server.registerProtocol(&protocolRegistration{
+		ALPN: []string{"foo"}, Serve: handler,
 	}); err != nil {
-		t.Fatalf("second RegisterProtocol() error: %v", err)
+		t.Fatalf("second registerProtocol() error: %v", err)
 	}
 	want = user
 	got, err = server.TLSConfig.GetConfigForClient(hello)
@@ -1901,13 +1873,13 @@ func TestServerRegisterProtocolOrdersALPNAlike(t *testing.T) {
 	server := &Server{TLSConfig: &tls.Config{
 		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return &tls.Config{}, nil },
 	}}
-	handler := protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil })
-	for _, registration := range []ProtocolRegistration{
-		{ALPN: []string{"h2"}, FallbackALPN: []string{"http/1.1"}, Handler: handler},
-		{ALPN: []string{"foo"}, Handler: handler},
+	handler := serveTestProtocol
+	for _, registration := range []protocolRegistration{
+		{ALPN: []string{"h2"}, FallbackALPN: []string{"http/1.1"}, Serve: handler},
+		{ALPN: []string{"foo"}, Serve: handler},
 	} {
-		if err := server.RegisterProtocol(registration); err != nil {
-			t.Fatalf("RegisterProtocol() error: %v", err)
+		if err := server.registerProtocol(&registration); err != nil {
+			t.Fatalf("registerProtocol() error: %v", err)
 		}
 	}
 	returned, err := server.TLSConfig.GetConfigForClient(&tls.ClientHelloInfo{})
@@ -1980,11 +1952,11 @@ func dialDetectionServer(t *testing.T, server *Server, preface string) (client n
 	}
 	halfClosed = new(atomic.Bool)
 	if preface != "" {
-		if err := server.RegisterProtocol(ProtocolRegistration{
+		if err := server.registerProtocol(&protocolRegistration{
 			CleartextPreface: []byte(preface),
-			Handler:          protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil }),
+			Serve:            serveTestProtocol,
 		}); err != nil {
-			t.Fatalf("RegisterProtocol() error: %v", err)
+			t.Fatalf("registerProtocol() error: %v", err)
 		}
 	}
 	serveDone := make(chan error, 1)
@@ -2119,9 +2091,9 @@ func TestServerDetectionReplaysPrefixAheadOfIdleWait(t *testing.T) {
 				Handler: func(ctx *RequestCtx) { ctx.SetBody(ctx.Method()) },
 				Logger:  &testLogger{},
 			}
-			if err := server.RegisterProtocol(ProtocolRegistration{
+			if err := server.registerProtocol(&protocolRegistration{
 				CleartextPreface: []byte(preface),
-				Handler:          protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil }),
+				Serve:            serveTestProtocol,
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -2183,9 +2155,9 @@ func TestServerDetectionReplayStaysWithHijackedConnection(t *testing.T) {
 			})
 		},
 	}
-	if err := server.RegisterProtocol(ProtocolRegistration{
+	if err := server.registerProtocol(&protocolRegistration{
 		CleartextPreface: []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
-		Handler:          protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil }),
+		Serve:            serveTestProtocol,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -2227,10 +2199,10 @@ func TestServerShutdownWithoutListenerStopsProtocolConns(t *testing.T) {
 	defer clientConn.Close()
 	serveDone := make(chan error, 1)
 	go func() {
-		serveDone <- server.ServeProtocolConn(serverConn, protocolHandlerFunc(func(ctx *ProtocolServerContext, _ net.Conn) error {
+		serveDone <- server.serveDirectProtocolConn(serverConn, func(ctx protocolServerConn, _ net.Conn) error {
 			<-ctx.Done()
 			return nil
-		}))
+		})
 	}()
 	waitFor(t, "protocol connection registered", func() bool { return server.protocolConnCount() == 1 })
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -2241,10 +2213,10 @@ func TestServerShutdownWithoutListenerStopsProtocolConns(t *testing.T) {
 	select {
 	case err := <-serveDone:
 		if err != nil {
-			t.Fatalf("ServeProtocolConn() error: %v", err)
+			t.Fatalf("serveDirectProtocolConn() error: %v", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("ServeProtocolConn() didn't return after Shutdown")
+		t.Fatal("serveDirectProtocolConn() didn't return after Shutdown")
 	}
 
 	// A handler that ignores Done is closed at the deadline, without an error
@@ -2268,11 +2240,11 @@ func TestServerShutdownWithoutListenerStopsProtocolConns(t *testing.T) {
 	defer tcpClient.Close()
 	serverConn = <-accepted
 	go func() {
-		serveDone <- server.ServeProtocolConn(serverConn, protocolHandlerFunc(func(_ *ProtocolServerContext, c net.Conn) error {
+		serveDone <- server.serveDirectProtocolConn(serverConn, func(_ protocolServerConn, c net.Conn) error {
 			var one [1]byte
 			_, err := c.Read(one[:])
 			return err
-		}))
+		})
 	}()
 	waitFor(t, "protocol connection registered", func() bool { return server.protocolConnCount() == 1 })
 	ctx, cancel = context.WithTimeout(context.Background(), 30*time.Millisecond)
@@ -2283,7 +2255,7 @@ func TestServerShutdownWithoutListenerStopsProtocolConns(t *testing.T) {
 	select {
 	case err := <-serveDone:
 		if err != nil {
-			t.Fatalf("ServeProtocolConn() error after the deadline close: %v", err)
+			t.Fatalf("serveDirectProtocolConn() error after the deadline close: %v", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("the protocol connection wasn't closed at the deadline")
@@ -2333,10 +2305,10 @@ func TestProtocolConnRegisteringDuringShutdownSeesDone(t *testing.T) {
 	secondDone := make(chan bool, 1)
 	serveDone := make(chan error, 1)
 	go func() {
-		serveDone <- server.ServeProtocolConn(first, protocolHandlerFunc(func(ctx *ProtocolServerContext, _ net.Conn) error {
+		serveDone <- server.serveDirectProtocolConn(first, func(ctx protocolServerConn, _ net.Conn) error {
 			<-ctx.Done()
 			// Shutdown is waiting for this connection now.
-			return server.ServeProtocolConn(second, protocolHandlerFunc(func(ctx *ProtocolServerContext, _ net.Conn) error {
+			return server.serveDirectProtocolConn(second, func(ctx protocolServerConn, _ net.Conn) error {
 				select {
 				case <-ctx.Done():
 					secondDone <- true
@@ -2344,8 +2316,8 @@ func TestProtocolConnRegisteringDuringShutdownSeesDone(t *testing.T) {
 					secondDone <- false
 				}
 				return nil
-			}))
-		}))
+			})
+		})
 	}()
 	waitFor(t, "protocol connection registered", func() bool { return server.protocolConnCount() == 1 })
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -2354,7 +2326,7 @@ func TestProtocolConnRegisteringDuringShutdownSeesDone(t *testing.T) {
 		t.Fatalf("ShutdownWithContext() error: %v", err)
 	}
 	if err := <-serveDone; err != nil {
-		t.Fatalf("ServeProtocolConn() error: %v", err)
+		t.Fatalf("serveDirectProtocolConn() error: %v", err)
 	}
 	if !<-secondDone {
 		t.Fatal("a protocol connection started during Shutdown got an open Done")
@@ -2395,15 +2367,15 @@ func TestServerShutdownClosesDetectedConnectionPastItsGrace(t *testing.T) {
 					}
 				},
 			}
-			err := s.RegisterProtocol(ProtocolRegistration{
+			err := s.registerProtocol(&protocolRegistration{
 				CleartextPreface: []byte("PROTOCOL"),
-				Handler: protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error {
+				Serve: func(protocolServerConn, net.Conn) error {
 					handled <- "protocol"
 					return nil
-				}),
+				},
 			})
 			if err != nil {
-				t.Fatalf("RegisterProtocol() error: %v", err)
+				t.Fatalf("registerProtocol() error: %v", err)
 			}
 			// The rest arrives only once Shutdown closes the connection.
 			conn := newNextRequestOnCloseConn(tc.first, tc.rest)
@@ -2451,7 +2423,7 @@ func TestProtocolReleaseReportsLateRetention(t *testing.T) {
 	defer serverConn.Close()
 	ctx := newTestProtocolServerContext(&Server{}, serverConn)
 	stream := &testProtocolStream{Context: context.Background()}
-	requestCtx := ctx.AcquireRequestCtx(serverConn, stream)
+	requestCtx := ctx.AcquireRequestCtx(stream)
 	var closes atomic.Int32
 	requestCtx.SetUserValue("closer", countingCloser{closes: &closes})
 	proceed := make(chan struct{})
@@ -2464,8 +2436,8 @@ func TestProtocolReleaseReportsLateRetention(t *testing.T) {
 		t.Fatal("the handler didn't time out")
 	}
 	reported := make(chan protocolStream, 2)
-	if got := ctx.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }); got != RequestCtxReleasing {
-		t.Fatalf("ReleaseRequestCtx() = %d under a handler that still runs, want RequestCtxReleasing", got)
+	if got := ctx.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }); got != protocol.Releasing {
+		t.Fatalf("ReleaseRequestCtx() = %d under a handler that still runs, want protocol.Releasing", got)
 	}
 	close(proceed)
 	select {
@@ -2486,10 +2458,10 @@ func TestProtocolReleaseReportsLateRetention(t *testing.T) {
 	}
 
 	// One kept from the start has no end to report.
-	kept := ctx.AcquireRequestCtx(serverConn, stream)
+	kept := ctx.AcquireRequestCtx(stream)
 	kept.TimeoutError("timeout")
-	if got := ctx.ReleaseRequestCtx(kept, func(protocolStream) { reported <- nil }); got != RequestCtxRetained {
-		t.Fatalf("ReleaseRequestCtx() = %d for a context kept with TimeoutError, want RequestCtxRetained", got)
+	if got := ctx.ReleaseRequestCtx(kept, func(protocolStream) { reported <- nil }); got != protocol.Retained {
+		t.Fatalf("ReleaseRequestCtx() = %d for a context kept with TimeoutError, want protocol.Retained", got)
 	}
 	select {
 	case <-reported:
@@ -2507,10 +2479,10 @@ func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 	server := &Server{Logger: &testLogger{}}
 	conn, peer := net.Pipe()
 	defer peer.Close()
-	err := server.ServeProtocolConn(conn, protocolHandlerFunc(func(ctx *ProtocolServerContext, c net.Conn) error {
+	err := server.serveDirectProtocolConn(conn, func(ctx protocolServerConn, c net.Conn) error {
 		stream := &testProtocolStream{Context: context.Background()}
 
-		requestCtx := ctx.AcquireRequestCtx(c, stream)
+		requestCtx := ctx.AcquireRequestCtx(stream)
 		started := make(chan struct{})
 		requestCtx.SetBodyStreamWriter(func(w *bufio.Writer) {
 			close(started)
@@ -2525,11 +2497,11 @@ func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 		if err != nil || string(body) != "data" {
 			return fmt.Errorf("body = %q, %v", body, err)
 		}
-		if ctx.ReleaseRequestCtx(requestCtx, nil) != RequestCtxPooled {
+		if ctx.ReleaseRequestCtx(requestCtx, nil) != protocol.Pooled {
 			return errors.New("a finished writer kept its context out of the pool")
 		}
 
-		requestCtx = ctx.AcquireRequestCtx(c, stream)
+		requestCtx = ctx.AcquireRequestCtx(stream)
 		started = make(chan struct{})
 		flushed := make(chan error, 1)
 		finish := make(chan struct{})
@@ -2548,7 +2520,7 @@ func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 		case <-time.After(wait):
 		}
 		reported := make(chan protocolStream, 1)
-		if ctx.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }) != RequestCtxReleasing {
+		if ctx.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }) != protocol.Releasing {
 			return errors.New("a context its writer may still use wasn't reported as being released")
 		}
 		select {
@@ -2559,7 +2531,7 @@ func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 		case <-time.After(testTimeout(time.Second)):
 			return errors.New("the replaced writer never ran")
 		}
-		next := ctx.AcquireRequestCtx(c, stream)
+		next := ctx.AcquireRequestCtx(stream)
 		defer ctx.ReleaseRequestCtx(next, nil)
 		if next == requestCtx {
 			return errors.New("the replaced writer's context was reused")
@@ -2582,7 +2554,7 @@ func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 			return fmt.Errorf("the context's user value was closed %d times when its release was reported, want once", closes.Load())
 		}
 		return nil
-	}))
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2621,15 +2593,13 @@ func TestServerUpgradeTokenVersionIsCaseSensitive(t *testing.T) {
 	} {
 		calls := new(atomic.Int64)
 		server := &Server{Handler: func(*RequestCtx) {}}
-		if err := server.RegisterProtocol(ProtocolRegistration{
+		if err := server.registerProtocol(&protocolRegistration{
 			CleartextPreface:      []byte("PROTOCOL-PREFACE"),
 			CleartextUpgradeToken: "example/RevA",
-			Handler: countingUpgrader{
-				protocolHandlerFunc: func(*ProtocolServerContext, net.Conn) error { return nil },
-				calls:               calls,
-			},
+			Serve:                 serveTestProtocol,
+			Upgrade:               countTestUpgrades(calls),
 		}); err != nil {
-			t.Fatalf("RegisterProtocol() error: %v", err)
+			t.Fatalf("registerProtocol() error: %v", err)
 		}
 		serverConn, clientConn := net.Pipe()
 		go func() {
@@ -2647,19 +2617,18 @@ func TestServerUpgradeTokenVersionIsCaseSensitive(t *testing.T) {
 	}
 	// Distinct versions of one protocol coexist; the same version doesn't.
 	server := &Server{}
-	handler := upgraderHandlerFunc{protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil })}
-	if err := server.RegisterProtocol(ProtocolRegistration{
-		CleartextPreface: []byte("AAAA"), CleartextUpgradeToken: "example/RevA", Handler: handler,
+	if err := server.registerProtocol(&protocolRegistration{
+		CleartextPreface: []byte("AAAA"), CleartextUpgradeToken: "example/RevA", Serve: serveTestProtocol, Upgrade: declineTestUpgrade,
 	}); err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
-	if err := server.RegisterProtocol(ProtocolRegistration{
-		CleartextPreface: []byte("BBBB"), CleartextUpgradeToken: "EXAMPLE/reva", Handler: handler,
+	if err := server.registerProtocol(&protocolRegistration{
+		CleartextPreface: []byte("BBBB"), CleartextUpgradeToken: "EXAMPLE/reva", Serve: serveTestProtocol, Upgrade: declineTestUpgrade,
 	}); err != nil {
 		t.Fatalf("registering a different version failed: %v", err)
 	}
-	if err := server.RegisterProtocol(ProtocolRegistration{
-		CleartextPreface: []byte("CCCC"), CleartextUpgradeToken: "EXAMPLE/RevA", Handler: handler,
+	if err := server.registerProtocol(&protocolRegistration{
+		CleartextPreface: []byte("CCCC"), CleartextUpgradeToken: "EXAMPLE/RevA", Serve: serveTestProtocol, Upgrade: declineTestUpgrade,
 	}); err == nil {
 		t.Fatal("registering the same version with another case succeeded")
 	}
@@ -2673,13 +2642,13 @@ func TestProtocolReusedRequestCtxLazyRequestTime(t *testing.T) {
 	server := &Server{}
 	ctx := newTestProtocolServerContext(server, serverConn)
 	stream := &testProtocolStream{Context: context.Background()}
-	first := ctx.AcquireRequestCtx(serverConn, stream)
+	first := ctx.AcquireRequestCtx(stream)
 	if first.time.IsZero() {
 		t.Fatal("eager acquisition left the time unset")
 	}
 	ctx.ReleaseRequestCtx(first, nil)
 	server.LazyRequestTime = true
-	second := ctx.AcquireRequestCtx(serverConn, stream)
+	second := ctx.AcquireRequestCtx(stream)
 	defer ctx.ReleaseRequestCtx(second, nil)
 	if !second.time.IsZero() {
 		t.Fatalf("a context kept its old time %v under LazyRequestTime", second.time)
@@ -2689,13 +2658,13 @@ func TestProtocolReusedRequestCtxLazyRequestTime(t *testing.T) {
 // ServeConn doesn't report a connection the protocol closed itself.
 func TestServeConnIgnoresTheProtocolsOwnClose(t *testing.T) {
 	server := &Server{}
-	if err := server.RegisterProtocol(ProtocolRegistration{
+	if err := server.registerProtocol(&protocolRegistration{
 		CleartextPreface: []byte("PROTOCOL-PREFACE"),
-		Handler: protocolHandlerFunc(func(_ *ProtocolServerContext, c net.Conn) error {
+		Serve: func(_ protocolServerConn, c net.Conn) error {
 			return c.Close()
-		}),
+		},
 	}); err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 	// A TCP connection: its second Close reports net.ErrClosed (a pipe's is silent).
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -2778,12 +2747,13 @@ func TestServeConnReportsHTTP1CloseErrors(t *testing.T) {
 	}
 
 	server := &Server{Handler: handler}
-	if err := server.RegisterProtocol(ProtocolRegistration{
+	if err := server.registerProtocol(&protocolRegistration{
 		CleartextPreface:      []byte("PROTOCOL-PREFACE"),
 		CleartextUpgradeToken: "example",
-		Handler:               acceptingUpgrader{},
+		Serve:                 serveTestProtocol,
+		Upgrade:               acceptTestUpgrade,
 	}); err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 	if err := serve(t, server, request); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("HTTP/1 request with a protocol registered: ServeConn() error = %v, want the wrapper's net.ErrClosed", err)
@@ -2805,12 +2775,13 @@ func TestServeConnReportsHTTP1CloseErrors(t *testing.T) {
 
 	// A declined upgrade is served as HTTP/1.
 	declining := &Server{Handler: handler}
-	if err := declining.RegisterProtocol(ProtocolRegistration{
+	if err := declining.registerProtocol(&protocolRegistration{
 		CleartextPreface:      []byte("PROTOCOL-PREFACE"),
 		CleartextUpgradeToken: "example",
-		Handler:               upgraderHandlerFunc{protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil })},
+		Serve:                 serveTestProtocol,
+		Upgrade:               declineTestUpgrade,
 	}); err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 	if err := serve(t, declining, upgrade); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("declined upgrade: ServeConn() error = %v, want the wrapper's net.ErrClosed", err)
@@ -2819,14 +2790,14 @@ func TestServeConnReportsHTTP1CloseErrors(t *testing.T) {
 	// A serving error keeps precedence over the Close error.
 	failing := &Server{Handler: handler}
 	errServe := errors.New("protocol failed")
-	if err := failing.RegisterProtocol(ProtocolRegistration{
+	if err := failing.registerProtocol(&protocolRegistration{
 		CleartextPreface: []byte("PROTOCOL-PREFACE"),
-		Handler: protocolHandlerFunc(func(_ *ProtocolServerContext, c net.Conn) error {
+		Serve: func(_ protocolServerConn, c net.Conn) error {
 			_ = c.Close()
 			return errServe
-		}),
+		},
 	}); err != nil {
-		t.Fatalf("RegisterProtocol() error: %v", err)
+		t.Fatalf("registerProtocol() error: %v", err)
 	}
 	if err := serve(t, failing, "PROTOCOL-PREFACE"); !errors.Is(err, errServe) {
 		t.Fatalf("failing protocol: ServeConn() error = %v, want the serving error", err)
@@ -2836,7 +2807,7 @@ func TestServeConnReportsHTTP1CloseErrors(t *testing.T) {
 // The protocol sees the final HijackSetNoResponse setting whatever the
 // order of the calls. TryHijack alone doesn't ask it for an error response.
 func TestRequestCtxHijackFinalNoResponseSetting(t *testing.T) {
-	owner := &ProtocolServerContext{}
+	owner := &protocolServerContext{}
 	for _, before := range []bool{false, true} {
 		ctx := &RequestCtx{protocolStream: &testProtocolStream{}}
 		ctx.HijackSetNoResponse(before)
@@ -2906,9 +2877,9 @@ func TestProtocolReleaseRacesLateRetention(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
 	defer clientConn.Close()
-	protocol := newTestProtocolServerContext(&Server{}, serverConn)
+	owner := newTestProtocolServerContext(&Server{}, serverConn)
 	stream := &testProtocolStream{Context: context.Background()}
-	request := protocol.AcquireRequestCtx(serverConn, stream)
+	request := owner.AcquireRequestCtx(stream)
 	proceed := make(chan struct{})
 	returned := make(chan struct{})
 	handler := TimeoutHandler(func(ctx *RequestCtx) {
@@ -2922,16 +2893,16 @@ func TestProtocolReleaseRacesLateRetention(t *testing.T) {
 	}
 	reported := make(chan protocolStream, 2)
 	close(proceed)
-	disposition := protocol.ReleaseRequestCtx(request, func(released protocolStream) { reported <- released })
+	disposition := owner.ReleaseRequestCtx(request, func(released protocolStream) { reported <- released })
 	<-returned
 	switch disposition {
-	case RequestCtxReleasing:
+	case protocol.Releasing:
 		select {
 		case <-reported:
 		case <-time.After(time.Second):
 			t.Fatal("missing release callback")
 		}
-	case RequestCtxRetained:
+	case protocol.Retained:
 	default:
 		t.Fatal("pooled a retained context")
 	}
@@ -3221,9 +3192,9 @@ func TestProtocolTakeResponseBodyStream(t *testing.T) {
 			serverConn, clientConn := net.Pipe()
 			defer serverConn.Close()
 			defer clientConn.Close()
-			protocol := newTestProtocolServerContext(&Server{}, serverConn)
+			owner := newTestProtocolServerContext(&Server{}, serverConn)
 			setWriter := func(failed, finish chan struct{}) *RequestCtx {
-				requestCtx := protocol.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
+				requestCtx := owner.AcquireRequestCtx(&testProtocolStream{Context: context.Background()})
 				requestCtx.SetContentType("text/plain")
 				requestCtx.SetBodyStreamWriter(func(w *bufio.Writer) {
 					chunk := make([]byte, 32<<10)
@@ -3261,7 +3232,7 @@ func TestProtocolTakeResponseBodyStream(t *testing.T) {
 			if err := awaitClose(t, returned); err != nil {
 				t.Fatal(err)
 			}
-			protocol.ReleaseRequestCtx(started, nil)
+			owner.ReleaseRequestCtx(started, nil)
 
 			failed, finish = make(chan struct{}), make(chan struct{})
 			unread := setWriter(failed, finish)
@@ -3276,7 +3247,7 @@ func TestProtocolTakeResponseBodyStream(t *testing.T) {
 			// It runs when its context is released, its writes failing.
 			close(finish)
 			reported := make(chan protocolStream, 1)
-			protocol.ReleaseRequestCtx(unread, func(stream protocolStream) { reported <- stream })
+			owner.ReleaseRequestCtx(unread, func(stream protocolStream) { reported <- stream })
 			select {
 			case <-failed:
 			case <-time.After(testTimeout(time.Second)):
@@ -3299,7 +3270,7 @@ func TestProtocolReleaseRecoversResponseBodyClosePanic(t *testing.T) {
 		logger := &testLogger{}
 		serverConn, clientConn := net.Pipe()
 		ctx := newTestProtocolServerContext(&Server{Logger: logger}, serverConn)
-		requestCtx := ctx.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
+		requestCtx := ctx.AcquireRequestCtx(&testProtocolStream{Context: context.Background()})
 		var closes atomic.Int32
 		proceed := make(chan struct{})
 		handler := TimeoutHandler(func(ctx *RequestCtx) {
@@ -3315,8 +3286,8 @@ func TestProtocolReleaseRecoversResponseBodyClosePanic(t *testing.T) {
 			t.Fatal("the handler didn't time out")
 		}
 		reported := make(chan protocolStream, 1)
-		if got := ctx.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }); got != RequestCtxReleasing {
-			t.Fatalf("ReleaseRequestCtx() = %d under a handler that still runs, want RequestCtxReleasing", got)
+		if got := ctx.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }); got != protocol.Releasing {
+			t.Fatalf("ReleaseRequestCtx() = %d under a handler that still runs, want protocol.Releasing", got)
 		}
 		close(proceed)
 		select {
@@ -3346,15 +3317,15 @@ func timedOutProtocolRequest(t *testing.T, server *Server, inner RequestHandler)
 		serverConn.Close()
 		clientConn.Close()
 	})
-	protocol := newTestProtocolServerContext(server, serverConn)
-	requestCtx := protocol.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
+	owner := newTestProtocolServerContext(server, serverConn)
+	requestCtx := owner.AcquireRequestCtx(&testProtocolStream{Context: context.Background()})
 	TimeoutHandler(inner, 10*time.Millisecond, "timeout")(requestCtx)
 	if requestCtx.LastTimeoutErrorResponse() == nil {
 		t.Fatal("the handler didn't time out")
 	}
 	reported := make(chan protocolStream, 1)
-	if got := protocol.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }); got != RequestCtxReleasing {
-		t.Fatalf("ReleaseRequestCtx() = %d under a handler that still runs, want RequestCtxReleasing", got)
+	if got := owner.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }); got != protocol.Releasing {
+		t.Fatalf("ReleaseRequestCtx() = %d under a handler that still runs, want protocol.Releasing", got)
 	}
 	return reported
 }
@@ -3513,8 +3484,8 @@ func TestProtocolReplacementDoesNotJoinCompressorInHandler(t *testing.T) {
 	body := &heldStream{conn, make(chan struct{}), make(chan struct{})}
 	unblock := sync.OnceFunc(func() { close(body.released) })
 	defer unblock()
-	protocol := newTestProtocolServerContext(&Server{}, conn)
-	ctx := protocol.AcquireRequestCtx(conn, &testProtocolStream{Context: context.Background()})
+	owner := newTestProtocolServerContext(&Server{}, conn)
+	ctx := owner.AcquireRequestCtx(&testProtocolStream{Context: context.Background()})
 	ctx.SetContentType("text/plain")
 	ctx.SetBodyStream(body, -1)
 	ctx.Response.gzipBody(CompressDefaultCompression)
@@ -3531,7 +3502,7 @@ func TestProtocolReplacementDoesNotJoinCompressorInHandler(t *testing.T) {
 		t.Fatal("replacing the response waited for CloseWithError")
 	}
 	reported := make(chan protocolStream, 1)
-	if got := protocol.ReleaseRequestCtx(ctx, func(s protocolStream) { reported <- s }); got != RequestCtxReleasing {
+	if got := owner.ReleaseRequestCtx(ctx, func(s protocolStream) { reported <- s }); got != protocol.Releasing {
 		t.Fatalf("release = %v with CloseWithError still running", got)
 	}
 	select {
@@ -3721,14 +3692,14 @@ func TestProtocolReleaseRunsApplicationCodeOffTheCaller(t *testing.T) {
 			serverConn, clientConn := net.Pipe()
 			defer serverConn.Close()
 			defer clientConn.Close()
-			protocol := newTestProtocolServerContext(&Server{}, serverConn)
+			owner := newTestProtocolServerContext(&Server{}, serverConn)
 			stream := &testProtocolStream{Context: context.Background()}
-			requestCtx := protocol.AcquireRequestCtx(serverConn, stream)
+			requestCtx := owner.AcquireRequestCtx(stream)
 			cleanup := gatedCloser{entered: make(chan struct{}), gate: make(chan struct{})}
 			set(requestCtx, cleanup)
 			reported := make(chan protocolStream, 1)
-			if got := protocol.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }); got != RequestCtxReleasing {
-				t.Fatalf("ReleaseRequestCtx() = %d, want RequestCtxReleasing", got)
+			if got := owner.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }); got != protocol.Releasing {
+				t.Fatalf("ReleaseRequestCtx() = %d, want protocol.Releasing", got)
 			}
 			select {
 			case <-cleanup.entered:
@@ -3755,11 +3726,11 @@ func TestProtocolReleaseRunsApplicationCodeOffTheCaller(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
 	defer clientConn.Close()
-	protocol := newTestProtocolServerContext(&Server{}, serverConn)
-	requestCtx := protocol.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
+	owner := newTestProtocolServerContext(&Server{}, serverConn)
+	requestCtx := owner.AcquireRequestCtx(&testProtocolStream{Context: context.Background()})
 	requestCtx.Request.SetBodyStream(strings.NewReader("body"), -1)
-	if got := protocol.ReleaseRequestCtx(requestCtx, nil); got != RequestCtxPooled {
-		t.Fatalf("ReleaseRequestCtx() = %d for a request body stream without a Close, want RequestCtxPooled", got)
+	if got := owner.ReleaseRequestCtx(requestCtx, nil); got != protocol.Pooled {
+		t.Fatalf("ReleaseRequestCtx() = %d for a request body stream without a Close, want protocol.Pooled", got)
 	}
 }
 
@@ -3770,9 +3741,9 @@ func TestProtocolReleaseAfterBodyWriterRunsCompletionCallback(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
 	defer clientConn.Close()
-	protocol := newTestProtocolServerContext(&Server{}, serverConn)
+	owner := newTestProtocolServerContext(&Server{}, serverConn)
 	stream := &testProtocolStream{Context: context.Background()}
-	requestCtx := protocol.AcquireRequestCtx(serverConn, stream)
+	requestCtx := owner.AcquireRequestCtx(stream)
 	started, gate := make(chan struct{}), make(chan struct{})
 	requestCtx.SetBodyStreamWriter(func(*bufio.Writer) {
 		close(started)
@@ -3784,8 +3755,8 @@ func TestProtocolReleaseAfterBodyWriterRunsCompletionCallback(t *testing.T) {
 	var callbacks atomic.Int32
 	requestCtx.Response.SetCompletionCallback(func() { callbacks.Add(1) })
 	reported := make(chan protocolStream, 1)
-	if got := protocol.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }); got != RequestCtxReleasing {
-		t.Fatalf("ReleaseRequestCtx() = %d with a body writer to run, want RequestCtxReleasing", got)
+	if got := owner.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }); got != protocol.Releasing {
+		t.Fatalf("ReleaseRequestCtx() = %d with a body writer to run, want protocol.Releasing", got)
 	}
 	select {
 	case <-started:
@@ -3888,10 +3859,10 @@ func TestProtocolPreParseMultipartForm(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Run("parsed with its size", func(t *testing.T) {
-				protocol := &ProtocolServerContext{server: &Server{}}
+				owner := &protocolServerContext{server: &Server{}}
 				ctx := newRequest("multipart/form-data; boundary=front", form, streamed)
 				defer ctx.Request.RemoveMultipartFormFiles()
-				if err := protocol.PreParseMultipartForm(ctx); err != nil {
+				if err := owner.PreParseMultipartForm(ctx); err != nil {
 					t.Fatal(err)
 				}
 				_, limited := ctx.Request.MultipartFormWithLimit(len(form) - 1)
@@ -3917,10 +3888,10 @@ func TestProtocolPreParseMultipartForm(t *testing.T) {
 				}},
 			} {
 				t.Run("left as it came with "+tc.name, func(t *testing.T) {
-					protocol := &ProtocolServerContext{server: &Server{}}
+					owner := &protocolServerContext{server: &Server{}}
 					ctx := newRequest(tc.contentType, tc.body, streamed)
-					tc.configure(protocol.server, ctx)
-					err := protocol.PreParseMultipartForm(ctx)
+					tc.configure(owner.server, ctx)
+					err := owner.PreParseMultipartForm(ctx)
 					parsed := ctx.Request.multipartForm != nil
 					if body := string(ctx.Request.Body()); err != nil || parsed || body != tc.body {
 						t.Fatalf("PreParseMultipartForm() = %v, form parsed: %v, body %q; want the body untouched", err, parsed, body)
@@ -3930,12 +3901,12 @@ func TestProtocolPreParseMultipartForm(t *testing.T) {
 		})
 	}
 	t.Run("left as it came without a declared length", func(t *testing.T) {
-		protocol := &ProtocolServerContext{server: &Server{}}
+		owner := &protocolServerContext{server: &Server{}}
 		ctx := &RequestCtx{}
 		ctx.Request.Header.SetMethod(MethodPost)
 		ctx.Request.Header.SetContentType("multipart/form-data; boundary=front")
 		ctx.Request.SetBodyStream(strings.NewReader(form), -1)
-		err := protocol.PreParseMultipartForm(ctx)
+		err := owner.PreParseMultipartForm(ctx)
 		if err != nil || ctx.Request.multipartForm != nil || !ctx.Request.IsBodyStream() {
 			t.Fatalf("PreParseMultipartForm() = %v, form parsed: %v, body stream kept: %v; want the body on its stream",
 				err, ctx.Request.multipartForm != nil, ctx.Request.IsBodyStream())

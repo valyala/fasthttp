@@ -75,7 +75,7 @@ func (c *serverConn) processHeaders(event *incomingFrame) error {
 		stream.priority = hint
 	}
 	stream.recv.window = c.initialStreamRecvWindow()
-	requestCtx := c.protocolContext.AcquireRequestCtx(c.conn, stream)
+	requestCtx := c.protocolContext.AcquireRequestCtx(stream)
 	stream.request = requestCtx
 	if event.truncated {
 		return c.refuseOversizedRequest(stream, event)

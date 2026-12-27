@@ -3,7 +3,6 @@
 package fasthttp
 
 import (
-	"net"
 	"testing"
 )
 
@@ -19,9 +18,9 @@ func TestAllocationServeConnWithCleartextProtocol(t *testing.T) {
 			ctx.Response.Header.Set("Content-Type", "text/plain; charset=utf-8")
 		},
 	}
-	if err := s.RegisterProtocol(ProtocolRegistration{
+	if err := s.registerProtocol(&protocolRegistration{
 		CleartextPreface: []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
-		Handler:          protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil }),
+		Serve:            serveTestProtocol,
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -688,7 +688,7 @@ type recordingUpgradeHandler struct {
 	original chan *fasthttp.Request
 }
 
-func (handler *recordingUpgradeHandler) UpgradeConn(owner *fasthttp.ProtocolServerContext, conn net.Conn, req *fasthttp.Request, settings fasthttp.RequestConfig) (bool, error) {
+func (handler *recordingUpgradeHandler) UpgradeConn(owner serverContext, conn net.Conn, req *fasthttp.Request, settings fasthttp.RequestConfig) (bool, error) {
 	handler.original <- req
 	return handler.serverHandler.UpgradeConn(owner, conn, req, settings)
 }
@@ -708,7 +708,9 @@ func TestUpgradedRequestLeavesOneBodyBuffer(t *testing.T) {
 		t.Fatal(err)
 	}
 	handler := &recordingUpgradeHandler{serverHandler: &serverHandler{config: config}, original: original}
-	if err := server.RegisterProtocol(fasthttp.ProtocolRegistration{Handler: handler, CleartextPreface: []byte(clientPreface), CleartextUpgradeToken: "h2c"}); err != nil {
+	if err := serverHooks.Register(server, &serverRegistration{
+		Serve: handler.ServeConn, Upgrade: handler.UpgradeConn, CleartextPreface: []byte(clientPreface), CleartextUpgradeToken: "h2c",
+	}); err != nil {
 		t.Fatal(err)
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

@@ -130,6 +130,7 @@ func FuzzHPACKRequestHeaders(f *testing.F) {
 // HEADERS itself, on another path; FuzzServerConnection covers that one and
 // what follows from a request.
 func FuzzFrameSequence(f *testing.F) {
+	owner := testProtocolContext(f)
 	var seed bytes.Buffer
 	framer := xhttp2.NewFramer(&seed, nil)
 	if err := framer.WriteSettings(); err != nil {
@@ -148,7 +149,7 @@ func FuzzFrameSequence(f *testing.F) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		conn := newServerConn(&fasthttp.ProtocolServerContext{}, nil, &config)
+		conn := newServerConn(owner, nil, &config)
 		defer conn.cancel(nil)
 		conn.framer = xhttp2.NewFramer(io.Discard, nil)
 		for range 32 {

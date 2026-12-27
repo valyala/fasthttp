@@ -177,7 +177,7 @@ type serverConn struct {
 	connFlowState
 	headerEncoder
 
-	protocolContext *fasthttp.ProtocolServerContext
+	protocolContext serverContext
 	server          *fasthttp.Server
 	config          serverConfig
 	conn            net.Conn
@@ -289,12 +289,12 @@ type serverConn struct {
 }
 
 // ServeConn serves a connection that speaks HTTP/2 from its first byte.
-func (h *serverHandler) ServeConn(ctx *fasthttp.ProtocolServerContext, c net.Conn) error {
+func (h *serverHandler) ServeConn(ctx serverContext, c net.Conn) error {
 	conn := newServerConn(ctx, c, &h.config)
 	return conn.serve(nil)
 }
 
-func newServerConn(protocolContext *fasthttp.ProtocolServerContext, c net.Conn, config *serverConfig) *serverConn {
+func newServerConn(protocolContext serverContext, c net.Conn, config *serverConfig) *serverConn {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	conn := &serverConn{
 		protocolContext:     protocolContext,

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/internal/protocol"
 	xhttp2 "golang.org/x/net/http2"
 )
 
@@ -151,7 +152,7 @@ func (c *serverConn) handleHandlerDone(stream *serverStream, requestCtx *fasthtt
 		// And it keeps what the request is charged for, its slot and its
 		// body, until it returns: the stream goes on without them, with a
 		// timeout response to send.
-		if c.protocolContext.ReleaseRequestCtx(requestCtx, c.contextReleased) == fasthttp.RequestCtxReleasing {
+		if c.protocolContext.ReleaseRequestCtx(requestCtx, c.contextReleased) == protocol.Releasing {
 			c.deferCharges(stream)
 		}
 		requestCtx = replacement
@@ -201,7 +202,7 @@ func (c *serverConn) replaceRejectedHijack(stream *serverStream, requestCtx *fas
 	replacement.Response.SetBodyString("connection hijacking isn't supported for HTTP/2 requests")
 	stream.request = replacement
 	stream.closeOwnRequestBodyOf(requestCtx)
-	if c.protocolContext.ReleaseRequestCtx(requestCtx, c.contextReleased) == fasthttp.RequestCtxReleasing {
+	if c.protocolContext.ReleaseRequestCtx(requestCtx, c.contextReleased) == protocol.Releasing {
 		c.deferCharges(stream)
 	}
 	return replacement

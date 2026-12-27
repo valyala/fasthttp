@@ -104,7 +104,7 @@ func (c *serverConn) handlePush(parent *serverStream, target string, opts *fasth
 	stream.remoteClosed = true
 	stream.maxBody = parent.maxBody
 	stream.writeTimeout = c.server.WriteTimeout
-	requestCtx := c.protocolContext.AcquireRequestCtx(c.conn, stream)
+	requestCtx := c.protocolContext.AcquireRequestCtx(stream)
 	stream.request = requestCtx
 	if opts != nil && opts.Header != nil {
 		opts.Header.CopyTo(&requestCtx.Request.Header)

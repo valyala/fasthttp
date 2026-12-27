@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/internal/protocol"
 	xhttp2 "golang.org/x/net/http2"
 )
 
@@ -233,13 +234,13 @@ func (c *serverConn) maybeFinalizeStream(stream *serverStream) bool {
 	// still use it. Leave an unpumped body with the context. Its Close
 	// or a compressor started by the handler may need a user value closed
 	// or a deferred writer started by ReleaseRequestCtx.
-	release := fasthttp.RequestCtxPooled
+	release := protocol.Pooled
 	if stream.request != nil {
 		stream.closeOwnRequestBody()
 		release = c.protocolContext.ReleaseRequestCtx(stream.request, c.contextReleased)
 		stream.request = nil
 	}
-	if release == fasthttp.RequestCtxReleasing {
+	if release == protocol.Releasing {
 		// A body writer still runs with it, or the application's code is
 		// called to let go of what it holds: a user value or a body stream
 		// of the handler's is closed, a completion callback runs. Or a
@@ -250,7 +251,7 @@ func (c *serverConn) maybeFinalizeStream(stream *serverStream) bool {
 		c.returnCharges(stream)
 	}
 	// A RequestCtx left in use keeps referencing the stream.
-	if release == fasthttp.RequestCtxPooled && !stream.hasAbandonedRequest && !stream.hasStreamConn && !stream.hasDeferred {
+	if release == protocol.Pooled && !stream.hasAbandonedRequest && !stream.hasStreamConn && !stream.hasDeferred {
 		releaseServerStream(stream)
 	}
 	return true

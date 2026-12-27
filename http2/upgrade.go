@@ -29,7 +29,7 @@ type serverUpgrade struct {
 // HTTP/1. So does a body larger than the connection may buffer for its
 // requests, which the request would bring along as stream 1.
 func (h *serverHandler) UpgradeConn(
-	ctx *fasthttp.ProtocolServerContext,
+	ctx serverContext,
 	c net.Conn,
 	upgraded *fasthttp.Request,
 	config fasthttp.RequestConfig,
@@ -91,7 +91,7 @@ func (c *serverConn) bootstrapUpgradedStream(request *fasthttp.Request, config f
 	stream.priority = priority{urgency: defaultUrgency}
 	stream.remoteClosed = true
 	c.applyRequestConfig(stream, &config, false)
-	requestCtx := c.protocolContext.AcquireRequestCtx(c.conn, stream)
+	requestCtx := c.protocolContext.AcquireRequestCtx(stream)
 	stream.request = requestCtx
 	request.CopyTo(&requestCtx.Request)
 	// The stream holds its body like one buffered from DATA frames. The
@@ -110,5 +110,3 @@ func (c *serverConn) bootstrapUpgradedStream(request *fasthttp.Request, config f
 	c.lastProcessedID = 1
 	c.startJob(stream, jobHandler)
 }
-
-var _ fasthttp.ProtocolUpgrader = (*serverHandler)(nil)
