@@ -13677,6 +13677,8 @@ func TestHostClient_TLSHandshakeReadTimeoutWithoutWriteTimeout(t *testing.T) {
 		}()
 
 		var handshakeCalls atomic.Int32
+		readTimeout := testTimeout(100 * time.Millisecond)
+		uploadDelay := readTimeout * 2
 		tlsCfg := &tls.Config{
 			InsecureSkipVerify: true,
 			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
@@ -13686,7 +13688,7 @@ func TestHostClient_TLSHandshakeReadTimeoutWithoutWriteTimeout(t *testing.T) {
 		client := &HostClient{
 			Addr:                      tlsLnRaw.Addr().String(),
 			IsTLS:                     true,
-			ReadTimeout:               30 * time.Millisecond,
+			ReadTimeout:               readTimeout,
 			WriteTimeout:              0,
 			MaxIdemponentCallAttempts: 1,
 			Dial: func(addr string) (net.Conn, error) {
@@ -13712,7 +13714,7 @@ func TestHostClient_TLSHandshakeReadTimeoutWithoutWriteTimeout(t *testing.T) {
 		req.Header.SetMethod(MethodPost)
 		payload := []byte("slow-upload-payload")
 		req.SetBodyStream(&delayedReader{
-			delay: 100 * time.Millisecond,
+			delay: uploadDelay,
 			r:     bytes.NewReader(payload),
 		}, len(payload))
 
