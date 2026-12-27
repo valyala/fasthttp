@@ -516,9 +516,12 @@ func (ctx *protocolServerContext) applyRequestDefaults(requestCtx *RequestCtx) {
 // registerProtocol registers a connection-oriented HTTP protocol. It must be
 // called before the Server starts serving.
 //
-// A registration with ALPN names prepares Server.TLSConfig, created when nil:
-// its NextProtos, its MinVersion and the configs its GetConfigForClient
-// returns. Set TLSConfig before registering.
+// A registration with ALPN names replaces Server.TLSConfig with a copy that
+// offers them, in its NextProtos and in the configs its GetConfigForClient
+// returns. The config that was set, which another server may have too, isn't
+// changed, and neither is one that GetConfigForClient returns. Set TLSConfig
+// before registering, and make a TLS listener from Server.TLSConfig after
+// it: one made from the config that was set doesn't offer the protocol.
 func (s *Server) registerProtocol(registration *protocolRegistration) error {
 	if registration.Serve == nil {
 		return errors.New("fasthttp: protocol handler is nil")
@@ -579,16 +582,7 @@ func (s *Server) registerProtocol(registration *protocolRegistration) error {
 		}
 		tlsTable.minVersion = max(tlsTable.minVersion, registration.MinTLSVersion)
 		// With every registration's names, as prepareReturned orders them.
-		var err error
-		tlsConfig, err = prepareProtocolTLSConfig(
-			s.TLSConfig,
-			tlsTable.alpn,
-			tlsTable.fallback,
-			tlsTable.minVersion,
-		)
-		if err != nil {
-			return err
-		}
+		tlsConfig = tlsTable.prepare(s.TLSConfig)
 	}
 
 	protocol := &registeredProtocol{
@@ -601,7 +595,7 @@ func (s *Server) registerProtocol(registration *protocolRegistration) error {
 	state.registered = append(state.registered, protocol)
 	s.protocols = state
 	// ALPN dispatch goes through the same table as NextProto handlers; the
-	// TLS NextProtos ordering is owned by prepareProtocolTLSConfig above.
+	// order of the TLS NextProtos is tlsTable.prepare's above.
 	if len(alpn) != 0 && s.nextProtos == nil {
 		s.nextProtos = make(map[string]ServeHandler)
 	}
@@ -698,66 +692,59 @@ func orderNextProtos(existing, alpn, fallback []string) []string {
 	return ordered
 }
 
-// applyProtocolTLSVersion raises MinVersion to the registrations' floor.
-func applyProtocolTLSVersion(config *tls.Config, minVersion uint16) error {
-	if minVersion == 0 {
-		return nil
-	}
-	if config.MaxVersion != 0 && config.MaxVersion < minVersion {
-		return errors.New("fasthttp: protocol TLS maximum version is too low")
-	}
-	if config.MinVersion < minVersion {
-		config.MinVersion = minVersion
-	}
-	return nil
-}
-
-// prepareProtocolTLSConfig readies config, created when nil, in place: a
-// tls.Listener may already hold it. A failure leaves it untouched.
-func prepareProtocolTLSConfig(
-	config *tls.Config,
-	alpn []string,
-	fallback []string,
-	minVersion uint16,
-) (*tls.Config, error) {
-	if config == nil {
-		config = &tls.Config{}
-	}
-	if err := applyProtocolTLSVersion(config, minVersion); err != nil {
-		return nil, err
-	}
-	config.NextProtos = orderNextProtos(config.NextProtos, alpn, fallback)
-	return config, nil
-}
-
 // protocolTLSTable is what the registered protocols require of a TLS config.
 type protocolTLSTable struct {
-	alpn       []string
-	fallback   []string
+	alpn     []string
+	fallback []string
+	// minVersion is the lowest TLS version the protocols run on. A config
+	// keeps its own MinVersion, for the clients of other protocols; one
+	// that can't negotiate minVersion doesn't offer the protocols.
 	minVersion uint16
 }
 
-func (t protocolTLSTable) prepared(config *tls.Config) bool {
-	if t.minVersion != 0 && config.MinVersion < t.minVersion {
-		return false
+// nextProtos returns the ALPN names config offers with the registered
+// protocols: theirs ahead of its own, and none of theirs if its MaxVersion
+// rules out the version they need.
+func (t protocolTLSTable) nextProtos(config *tls.Config) []string {
+	if t.minVersion != 0 && config.MaxVersion != 0 && config.MaxVersion < t.minVersion {
+		return slices.DeleteFunc(slices.Clone(config.NextProtos), func(protocol string) bool {
+			return slices.Contains(t.alpn, protocol)
+		})
 	}
-	return slices.Equal(config.NextProtos, orderNextProtos(config.NextProtos, t.alpn, t.fallback))
+	return orderNextProtos(config.NextProtos, t.alpn, t.fallback)
+}
+
+// prepare returns a copy of config, an empty one for nil, that offers the
+// registered protocols. config itself is left as it is: it may be another
+// server's too.
+func (t protocolTLSTable) prepare(config *tls.Config) *tls.Config {
+	if config == nil {
+		config = &tls.Config{}
+	} else {
+		config = config.Clone()
+		// The server appends the certificates it is given to its config,
+		// and the copy has the array of the caller's.
+		config.Certificates = slices.Clip(config.Certificates)
+	}
+	config.NextProtos = t.nextProtos(config)
+	return config
+}
+
+func (t protocolTLSTable) prepared(config *tls.Config) bool {
+	return slices.Equal(config.NextProtos, t.nextProtos(config))
 }
 
 // prepareReturned readies a config GetConfigForClient returned the way
 // registerProtocol readies Server.TLSConfig: a prepared one is used as is,
 // any other is cloned, never mutated.
-func (t protocolTLSTable) prepareReturned(returned *tls.Config) (*tls.Config, error) {
+func (t protocolTLSTable) prepareReturned(returned *tls.Config) *tls.Config {
 	if t.prepared(returned) {
-		return returned, nil
+		return returned
 	}
 	config := returned.Clone()
 	config.GetConfigForClient = nil
-	if err := applyProtocolTLSVersion(config, t.minVersion); err != nil {
-		return nil, err
-	}
-	config.NextProtos = orderNextProtos(config.NextProtos, t.alpn, t.fallback)
-	return config, nil
+	config.NextProtos = t.nextProtos(config)
+	return config
 }
 
 func (t protocolTLSTable) wrap(
@@ -768,7 +755,7 @@ func (t protocolTLSTable) wrap(
 		if err != nil || returned == nil {
 			return returned, err
 		}
-		return t.prepareReturned(returned)
+		return t.prepareReturned(returned), nil
 	}
 }
 

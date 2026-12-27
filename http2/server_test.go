@@ -8292,6 +8292,84 @@ func TestInadequateTLSIsAnnouncedWithGoAway(t *testing.T) {
 	}
 }
 
+// ConfigureServer leaves the TLS versions that the server's config allows
+// as they are. A client that does TLS 1.1 at most is served over HTTP/1.1,
+// as it was before HTTP/2 was configured, and one that negotiates h2 on such
+// a connection is told that the connection is inadequate. The caller's
+// config, which another server may have too, doesn't offer h2.
+func TestConfigureServerKeepsTheTLSVersionsOfItsConfig(t *testing.T) {
+	certData, keyData, err := fasthttp.GenerateTestCertificate("localhost")
+	if err != nil {
+		t.Fatalf("GenerateTestCertificate() error: %v", err)
+	}
+	certificate, err := tls.X509KeyPair(certData, keyData)
+	if err != nil {
+		t.Fatalf("X509KeyPair() error: %v", err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen() error: %v", err)
+	}
+	callers := &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS10}
+	server := &fasthttp.Server{
+		TLSConfig: callers,
+		Logger:    &recordingLogger{},
+		Handler:   func(ctx *fasthttp.RequestCtx) { ctx.SetBody(ctx.Request.Header.Protocol()) },
+	}
+	if err := ConfigureServer(server, ServerConfig{}); err != nil {
+		t.Fatalf("ConfigureServer() error: %v", err)
+	}
+	if server.TLSConfig == callers || server.TLSConfig.MinVersion != tls.VersionTLS10 || len(callers.NextProtos) != 0 {
+		t.Fatalf("the server's config has MinVersion %#x, and the caller's NextProtos %v; want TLS 1.0 in a config of the server's own, and the caller's as it was",
+			server.TLSConfig.MinVersion, callers.NextProtos)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- server.Serve(tls.NewListener(listener, server.TLSConfig.Clone()))
+	}()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = server.ShutdownWithContext(ctx)
+		<-done
+	})
+	dial := func(protocol string) *tls.Conn {
+		t.Helper()
+		conn, err := tls.Dial("tcp", listener.Addr().String(), &tls.Config{
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS10,
+			MaxVersion:         tls.VersionTLS11,
+			NextProtos:         []string{protocol},
+		})
+		if err != nil {
+			t.Fatalf("Dial() error: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		if state := conn.ConnectionState(); state.Version != tls.VersionTLS11 || state.NegotiatedProtocol != protocol {
+			t.Fatalf("negotiated %q over %#x, want %q over TLS 1.1", state.NegotiatedProtocol, state.Version, protocol)
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		return conn
+	}
+
+	conn := dial("http/1.1")
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	var resp fasthttp.Response
+	if err := resp.Read(bufio.NewReader(conn)); err != nil || resp.StatusCode() != fasthttp.StatusOK || string(resp.Body()) != "HTTP/1.1" {
+		t.Fatalf("over TLS 1.1 and HTTP/1.1: status %d with %q, %v; want the handler's response", resp.StatusCode(), resp.Body(), err)
+	}
+
+	frame, err := xhttp2.NewFramer(nil, dial("h2")).ReadFrame()
+	if err != nil {
+		t.Fatalf("ReadFrame() error: %v, want GOAWAY", err)
+	}
+	if goAway, ok := frame.(*xhttp2.GoAwayFrame); !ok || goAway.ErrCode != xhttp2.ErrCodeInadequateSecurity {
+		t.Fatalf("over TLS 1.1 and h2 the first frame is %v, want GOAWAY(INADEQUATE_SECURITY)", frame)
+	}
+}
+
 // :scheme reaches the handler's URI as HTTP/1's absolute-form does, and a
 // push from such a request keeps its origin.
 func TestRequestSchemeComesFromThePseudoHeader(t *testing.T) {

@@ -486,8 +486,16 @@ type serverHandler struct {
 
 // ConfigureServer enables HTTP/2 on s through TLS ALPN and cleartext prior
 // knowledge, and with cfg.EnableUpgrade through the HTTP/1.1 h2c Upgrade
-// handshake as well. Existing TLS settings are preserved. The Server fields
-// cfg falls back to are read now: set them before the call.
+// handshake as well. The Server fields cfg falls back to are read now: set
+// them before the call.
+//
+// s.TLSConfig is replaced with a copy that offers h2. The config that was
+// set, which another server may have too, isn't changed, and a TLS listener
+// the application makes itself offers h2 if it is made from s.TLSConfig
+// after the call. The copy keeps the other settings, the minimum TLS
+// version among them: a client that the config allows on TLS 1.0 or 1.1 is
+// served over HTTP/1.1 as before, and a connection that negotiates h2 below
+// TLS 1.2 is refused with INADEQUATE_SECURITY.
 func ConfigureServer(s *fasthttp.Server, cfg ServerConfig) error {
 	if s == nil {
 		return errors.New("http2: server is nil")

@@ -13,7 +13,13 @@ type ServerHooks[S, Ctx, Request, Config any] struct {
 }
 
 // Registration selects Serve by ALPN or a cleartext connection preface.
-// Register copies the selectors and prepares the server's TLS config.
+// Register copies the selectors and gives the server a copy of its TLS
+// config that offers the ALPN names, ahead of FallbackALPN.
+//
+// MinTLSVersion is the lowest TLS version the protocol runs on. A config
+// whose MaxVersion is below it doesn't offer the names. Its MinVersion is
+// left as it is, for the clients of other protocols: the protocol refuses
+// a connection that negotiated less than it needs.
 type Registration[Conn, Request, Config any] struct {
 	ALPN                  []string
 	FallbackALPN          []string
