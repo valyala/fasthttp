@@ -392,8 +392,8 @@ func TestDetectCleartextProtocolReadsAvailablePrefixInOneCall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("detectCleartextProtocol() error: %v", err)
 	}
-	if detection.protocol != nil || len(detection.prefix) != len("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") {
-		t.Fatalf("detection = protocol:%v prefix:%q", detection.protocol, detection.prefix)
+	if detection.protocol != nil || detection.replay == nil || len(detection.replay.prefix) != len("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") {
+		t.Fatalf("detection = protocol:%v replay:%+v", detection.protocol, detection.replay)
 	}
 	if counted.reads != 1 {
 		t.Fatalf("connection reads = %d, want 1 for an available 24-byte prefix", counted.reads)
@@ -2163,6 +2163,64 @@ func TestServerDetectionReplaysPrefixAheadOfIdleWait(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// What replays a cleartext prefix is taken from a pool, and goes on reading
+// for whoever has the connection after the server: a hijack handler reads
+// the rest of its own connection through it, while other connections, which
+// take theirs from the same pool, come and go.
+func TestServerDetectionReplayStaysWithHijackedConnection(t *testing.T) {
+	proceed := make(chan struct{})
+	got := make(chan string, 1)
+	server := &Server{
+		Logger: &testLogger{},
+		Handler: func(ctx *RequestCtx) {
+			if string(ctx.Path()) != "/hijack" {
+				ctx.SetBodyString("ok")
+				return
+			}
+			ctx.Hijack(func(c net.Conn) {
+				<-proceed
+				rest := make([]byte, len("rest"))
+				_, err := io.ReadFull(c, rest)
+				got <- fmt.Sprint(string(rest), " ", err)
+			})
+		},
+	}
+	if err := server.RegisterProtocol(ProtocolRegistration{
+		CleartextPreface: []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
+		Handler:          protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil }),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	request := func(path string) net.Conn {
+		t.Helper()
+		serverConn, client := net.Pipe()
+		t.Cleanup(func() { _ = client.Close() })
+		go func() { _ = server.ServeConn(serverConn) }()
+		_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.WriteString(client, "GET "+path+" HTTP/1.1\r\nHost: example.com\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		var resp Response
+		if err := resp.Read(bufio.NewReader(client)); err != nil || resp.StatusCode() != StatusOK {
+			t.Fatalf("GET %s: status %d, %v", path, resp.StatusCode(), err)
+		}
+		return client
+	}
+	hijacked := request("/hijack")
+	// Each takes what replays its prefix from the pool, and gives it back.
+	for range 16 {
+		_ = request("/").Close()
+	}
+	// A pipe's write waits for its reader.
+	close(proceed)
+	if _, err := io.WriteString(hijacked, "rest"); err != nil {
+		t.Fatal(err)
+	}
+	if rest := <-got; rest != "rest <nil>" {
+		t.Fatalf("the hijack handler read %q of its connection, want what the client sent it", rest)
 	}
 }
 

@@ -3058,7 +3058,6 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolSe
 	}
 
 	firstByteReported := false
-	var cleartextPrefix []byte
 	var prefixReader *protocolPrefaceReader
 	drainReplay := false
 	var cleartextReadDeadline time.Time
@@ -3084,7 +3083,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolSe
 				active:       detection.active,
 			})
 		}
-		cleartextPrefix = detection.prefix
+		prefixReader = detection.replay
 		cleartextReadDeadline = detection.deadline
 		firstByteReported = detection.active
 	}
@@ -3137,9 +3136,8 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolSe
 		iw           *idleWaiter
 		noIdleWaiter bool
 	)
-	if len(cleartextPrefix) != 0 {
+	if prefixReader != nil {
 		br = acquireReader(ctx)
-		prefixReader = &protocolPrefaceReader{conn: c, prefix: cleartextPrefix}
 		br.Reset(prefixReader)
 	}
 	for {
@@ -3188,6 +3186,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolSe
 			ctx, br, bw, err = iw.wait(ctx, br, bw)
 			// br reads the connection through iw from here on, as the
 			// reader of the default case does.
+			releaseProtocolPrefaceReader(prefixReader)
 			prefixReader = nil
 			if err != nil && err != io.EOF {
 				if s.ReduceMemoryUsage {
@@ -3224,6 +3223,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolSe
 			// The reader that replayed the prefix was released with all of
 			// it read. This one reads the connection: a request that fails
 			// on it has nothing left behind a prefix.
+			releaseProtocolPrefaceReader(prefixReader)
 			prefixReader = nil
 		}
 
@@ -3871,6 +3871,8 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolSe
 	// Request cleanup may still use the reader.
 	if br != nil {
 		releaseReader(s, br)
+		// And the reader is what may still have read a replayed prefix.
+		releaseProtocolPrefaceReader(prefixReader)
 	}
 	// And the reader reads through iw.
 	if iw != nil {
@@ -4182,6 +4184,7 @@ func (ctx *RequestCtx) Init2(conn net.Conn, logger Logger, reduceMemoryUsage boo
 	ctx.remoteAddr = nil
 	ctx.protocolStream = nil
 	ctx.protocolOwner = nil
+	ctx.Response.protocolCtx = nil
 	ctx.logger.logger = logger
 	ctx.Request.logger = logger
 	ctx.connID = nextConnID()

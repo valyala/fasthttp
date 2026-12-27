@@ -1280,12 +1280,44 @@ func isTLSConn(c net.Conn) bool {
 	return ok
 }
 
+// protocolPrefaceReader reads the bytes that protocol detection took off a
+// connection, and then the connection: what the HTTP/1 parser reads the
+// first request from.
 type protocolPrefaceReader struct {
 	conn   net.Conn
 	prefix []byte
 	// readPast records a read that went to conn: the parser has had more
 	// than the prefix from then on.
 	readPast bool
+	// buf is what detection reads a prefix of up to its length into: the
+	// prefix and its reader are one object, which connections take from a
+	// pool.
+	buf [32]byte
+}
+
+var protocolPrefaceReaderPool sync.Pool
+
+func acquireProtocolPrefaceReader(c net.Conn) *protocolPrefaceReader {
+	r, _ := protocolPrefaceReaderPool.Get().(*protocolPrefaceReader)
+	if r == nil {
+		r = &protocolPrefaceReader{}
+	}
+	r.conn = c
+	return r
+}
+
+// releaseProtocolPrefaceReader gives r, which may be nil, to the next
+// connection. Nothing may read through r from then on: the bufio.Reader that
+// read it is back in its pool, where it is reset before it is read again, or
+// reads something else by now. A reader that was handed on with the
+// connection, to a hijack handler or to a handler that timed out, may still
+// be read, and r is left to the garbage collector.
+func releaseProtocolPrefaceReader(r *protocolPrefaceReader) {
+	if r == nil {
+		return
+	}
+	*r = protocolPrefaceReader{}
+	protocolPrefaceReaderPool.Put(r)
 }
 
 func (r *protocolPrefaceReader) Read(p []byte) (int, error) {
@@ -1318,10 +1350,11 @@ func drainReplayedInput(c net.Conn) {
 }
 
 // cleartextDetection is what reading a connection's first bytes found: the
-// protocol they matched, or the prefix to replay to the HTTP/1 parser.
+// protocol they matched, or the reader that replays them to the HTTP/1
+// parser, nil if none were read.
 type cleartextDetection struct {
 	protocol *registeredProtocol
-	prefix   []byte
+	replay   *protocolPrefaceReader
 	// deadline is the read deadline left armed on the connection.
 	deadline time.Time
 	// active reports whether the first byte was reported: idle time cleared
@@ -1345,8 +1378,7 @@ func (s *Server) detectCleartextProtocol(
 	c net.Conn,
 	idleConnTime *atomic.Int64,
 	firstRequestDeadline int64,
-) (cleartextDetection, error) {
-	var result cleartextDetection
+) (result cleartextDetection, err error) {
 	if isTLSConn(c) {
 		return result, nil
 	}
@@ -1377,7 +1409,18 @@ func (s *Server) detectCleartextProtocol(
 
 	// Never read past the next candidate boundary: a mismatch must replay only
 	// the compared prefix to the HTTP/1 parser.
-	prefix := make([]byte, 0, maxPrefaceLen)
+	replay := acquireProtocolPrefaceReader(c)
+	defer func() {
+		// Only the HTTP/1 parser has a prefix replayed.
+		if result.replay == nil || result.protocol != nil || result.claimed || result.deadlineFailed {
+			result.replay = nil
+			releaseProtocolPrefaceReader(replay)
+		}
+	}()
+	prefix := replay.buf[:0]
+	if maxPrefaceLen > len(replay.buf) {
+		prefix = make([]byte, 0, maxPrefaceLen)
+	}
 	emptyReads := 0
 	for {
 		nextLen := maxPrefaceLen
@@ -1389,7 +1432,10 @@ func (s *Server) detectCleartextProtocol(
 		oldLen := len(prefix)
 		n, err := c.Read(prefix[oldLen:nextLen])
 		prefix = prefix[:oldLen+n]
-		result.prefix = prefix
+		if n > 0 {
+			replay.prefix = prefix
+			result.replay = replay
+		}
 		if n == 0 && err == nil {
 			emptyReads++
 			if emptyReads >= 100 {
