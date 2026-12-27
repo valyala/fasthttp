@@ -9137,6 +9137,34 @@ func TestTCPDialerDNSLookupError(t *testing.T) {
 	}
 }
 
+func TestTCPDialerConnectTimeout(t *testing.T) {
+	t.Parallel()
+
+	// Nothing answers on 192.0.2.1, an address reserved for documentation.
+	dialer := &TCPDialer{Resolver: &staticResolver{addrs: []net.IPAddr{{IP: net.IPv4(192, 0, 2, 1)}}}}
+
+	// The socket and the context time out at the same moment. Dial many times,
+	// as either of them can be first.
+	errs := make(chan error, 200)
+	for range cap(errs) {
+		go func() {
+			conn, err := dialer.DialTimeout("example.com:80", 50*time.Millisecond)
+			if err == nil {
+				conn.Close()
+			}
+			errs <- err
+		}()
+	}
+	for range cap(errs) {
+		err := <-errs
+		// ErrDialTimeout is not a net.Error. Other errors are fine, as the
+		// network may refuse to route the address.
+		if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+			t.Fatalf("unexpected error %v. Expecting %v", err, ErrDialTimeout)
+		}
+	}
+}
+
 func TestTCPDialerKeepAlive(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

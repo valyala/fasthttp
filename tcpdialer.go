@@ -370,7 +370,9 @@ func (d *TCPDialer) tryDial(
 	defer cancelCtx()
 	conn, err := dialer.DialContext(ctx, network, addr)
 	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
+		// Don't rely on ctx.Err() here. The socket has the same deadline as ctx
+		// and may time out first.
+		if time.Until(deadline) <= 0 {
 			return nil, wrapDialWithUpstream(ErrDialTimeout, addr)
 		}
 		return nil, wrapDialWithUpstream(err, addr)
