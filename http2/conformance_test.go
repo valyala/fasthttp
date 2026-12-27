@@ -23,7 +23,6 @@ import (
 // case, or in a port that is the default of the request's scheme, and no
 // other port.
 func TestHostMayDifferFromAuthorityInSpellingOnly(t *testing.T) {
-	protocol := testProtocolContext(t)
 	for _, tc := range []struct {
 		scheme, authority, host string
 		same                    bool
@@ -48,7 +47,7 @@ func TestHostMayDifferFromAuthorityInSpellingOnly(t *testing.T) {
 				{Name: ":authority", Value: tc.authority},
 				{Name: ":path", Value: "/"},
 				{Name: "host", Value: tc.host},
-			}, protocol, false)
+			}, false)
 			if accepted := err == nil && parsed.refusal == nil; accepted != tc.same {
 				t.Fatalf("populateRequest() accepted the request: %v (error %v), want %v", accepted, err, tc.same)
 			}
@@ -66,7 +65,6 @@ func TestHostMayDifferFromAuthorityInSpellingOnly(t *testing.T) {
 // colon and digits, any other colon being inside the brackets of an IP
 // literal.
 func TestAuthorityRules(t *testing.T) {
-	protocol := testProtocolContext(t)
 	for _, scenario := range []struct {
 		name   string
 		fields []hpack.HeaderField
@@ -84,7 +82,7 @@ func TestAuthorityRules(t *testing.T) {
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			var request fasthttp.RequestCtx
-			parsed, err := populateRequest(&request, scenario.fields, protocol, false)
+			parsed, err := populateRequest(&request, scenario.fields, false)
 			if err == nil && parsed.refusal == nil {
 				t.Fatalf("request accepted with effective host %q", request.Host())
 			}
@@ -99,8 +97,7 @@ func TestAuthorityRules(t *testing.T) {
 			req.Header.SetMethod(fasthttp.MethodConnect)
 			req.Header.SetHost(authority)
 			req.UseHostHeader = true
-			var protocolClient fasthttp.ProtocolClientContext
-			if _, _, err := protocolClient.PrepareRequest(&req); err != nil {
+			if _, _, err := requestHooks.Prepare(&req); err != nil {
 				return
 			}
 			block, err := encoder.encodeRequestHeaders(&req, wireOnlyFields{}, 1<<20, false)
@@ -431,7 +428,6 @@ func TestClientValidatesAuthorityHoweverSet(t *testing.T) {
 // wire, fails before it is sent, and the zone of an IPv6 address, which a
 // URI's host keeps unescaped, stays with the sender.
 func TestClientSendsNoAuthorityItsServerRefuses(t *testing.T) {
-	protocol := testProtocolContext(t)
 	for _, scenario := range []struct {
 		uri, override string
 		sent          string
@@ -453,8 +449,7 @@ func TestClientSendsNoAuthorityItsServerRefuses(t *testing.T) {
 			req.Header.SetHost(scenario.override)
 			req.UseHostHeader = true
 		}
-		var client fasthttp.ProtocolClientContext
-		if _, _, err := client.PrepareRequest(&req); err != nil {
+		if _, _, err := requestHooks.Prepare(&req); err != nil {
 			t.Fatalf("URI=%q Host=%q: %v", scenario.uri, scenario.override, err)
 		}
 		var encoder headerEncoder
@@ -471,9 +466,9 @@ func TestClientSendsNoAuthorityItsServerRefuses(t *testing.T) {
 			t.Fatal(err)
 		}
 		var incoming fasthttp.RequestCtx
-		parsed, err := populateRequest(&incoming, fields, protocol, false)
+		parsed, err := populateRequest(&incoming, fields, false)
 		if err == nil {
-			err = parseRequestURI(&incoming, protocol, "https")
+			err = parseRequestURI(&incoming, "https")
 		}
 		if err != nil || parsed.refusal != nil {
 			t.Errorf("URI=%q Host=%q: sent %v, which the server refuses: %v, %v", scenario.uri, scenario.override, fields, err, parsed.refusal)
@@ -496,8 +491,7 @@ func TestOversizeAuthorityIsNotRetained(t *testing.T) {
 		req.SetRequestURI("https://example.org/")
 		req.Header.SetHost(host)
 		req.UseHostHeader = true
-		var client fasthttp.ProtocolClientContext
-		if _, _, err := client.PrepareRequest(&req); err != nil {
+		if _, _, err := requestHooks.Prepare(&req); err != nil {
 			t.Fatal(err)
 		}
 		_, err := encoder.encodeRequestHeaders(&req, wireOnlyFields{}, 1024, false)
@@ -524,8 +518,7 @@ func TestHeaderListLimitCountsTheAuthoritySent(t *testing.T) {
 	encode := func(limit uint64) ([]byte, error) {
 		var req fasthttp.Request
 		req.SetRequestURI("http://[fe80::1%25" + strings.Repeat("a", 512) + "]:8080/")
-		var client fasthttp.ProtocolClientContext
-		if _, _, err := client.PrepareRequest(&req); err != nil {
+		if _, _, err := requestHooks.Prepare(&req); err != nil {
 			t.Fatal(err)
 		}
 		var encoder headerEncoder

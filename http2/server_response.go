@@ -110,7 +110,7 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 			len(response.Header.PeekTrailerKeys()) != 0 || hasContentLength {
 			return c.abortStream(stream.id, xhttp2.ErrCodeInternal, errors.New("http2: accepted stream response cannot have an HTTP body"))
 		}
-		block, err := c.encodeResponseHeaders(c.server, response, c.peerMaxHeaderListSize, c.protocolContext.ServerDate())
+		block, err := c.encodeResponseHeaders(c.server, response, c.peerMaxHeaderListSize, responseHooks.ServerDate())
 		if err != nil {
 			return c.failEncode(stream.id, err)
 		}
@@ -182,7 +182,7 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 	}
 	// Every check that can abort the stream precedes the HPACK encoder: a
 	// block it produced must reach the peer.
-	block, err := c.encodeResponseHeaders(c.server, response, c.peerMaxHeaderListSize, c.protocolContext.ServerDate())
+	block, err := c.encodeResponseHeaders(c.server, response, c.peerMaxHeaderListSize, responseHooks.ServerDate())
 	if err != nil {
 		return c.failEncode(stream.id, err)
 	}
@@ -203,7 +203,7 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 		// Before anything reads the body: a trailer its producer announces
 		// from here on doesn't take the header section's fields with it,
 		// which have gone out.
-		c.protocolContext.ResponseHeaderWritten(response)
+		responseHooks.HeaderWritten(response)
 		c.armResponseWriteTimeout(stream)
 		c.startResponsePump(stream, requestCtx)
 		return nil
@@ -242,7 +242,7 @@ func (c *serverConn) startResponsePump(stream *serverStream, requestCtx *fasthtt
 	if !stream.isPush {
 		c.reserveJobSlot(stream)
 	}
-	reader := c.protocolContext.ResponseBodyReader(&requestCtx.Response)
+	reader := responseHooks.BodyReader(&requestCtx.Response)
 	stream.work.Add(1)
 	c.workers.Add(1)
 	go c.pumpResponse(stream, requestCtx, reader)
@@ -354,11 +354,9 @@ func (c *serverConn) readBodyStream(reader io.Reader, p []byte) (n int, err erro
 // the request's slot, keeps the request charged for as long as fasthttp
 // reads the application's stream, whichever of the two took the Close.
 func (c *serverConn) closeBodyStream(requestCtx *fasthttp.RequestCtx) error {
-	closeStream := c.protocolContext.TakeResponseBodyStream(&requestCtx.Response)
-	if closeStream == nil {
-		return nil
-	}
-	return c.recoverBodyClose(closeStream)
+	return c.recoverBodyClose(func() error {
+		return responseHooks.CloseBodyStream(&requestCtx.Response)
+	})
 }
 
 // closeBodyOffLoop closes requestCtx's response body stream on a goroutine of
@@ -378,10 +376,10 @@ func (c *serverConn) closeBodyOffLoop(stream *serverStream, requestCtx *fasthttp
 	var closeStream func() error
 	if interrupt {
 		var ok bool
-		if closeStream, ok = c.protocolContext.InterruptResponseBodyStream(&requestCtx.Response); !ok {
+		if closeStream, ok = responseHooks.InterruptBodyStream(&requestCtx.Response); !ok {
 			return false
 		}
-	} else if closeStream = c.protocolContext.TakeResponseBodyStream(&requestCtx.Response); closeStream == nil {
+	} else if closeStream = responseHooks.TakeBodyStream(&requestCtx.Response); closeStream == nil {
 		return false
 	}
 	stream.bodyClosing++
@@ -440,7 +438,7 @@ func (c *serverConn) handleBodyClosed(stream *serverStream, closeErr error) erro
 // *ErrBodyStreamWritePanic HTTP/1 reports and logs it: a stream-local
 // failure never reaches the connection worker's logger.
 func (c *serverConn) bodyStreamPanicError(recovered any) error {
-	err := c.protocolContext.BodyStreamPanicError(recovered)
+	err := responseHooks.BodyStreamPanicError(recovered)
 	c.logBodyStreamPanic(err)
 	return err
 }

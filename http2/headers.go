@@ -336,14 +336,10 @@ func (h *headerEncoder) encodeResponseHeaders(
 		skipContentLength: statusCode < 200 || statusCode == fasthttp.StatusNoContent,
 		// Without the default, only a Content-Type the response has of its
 		// own goes out.
-		skipContentType:   !defaultContentType && !messageHooks.HasContentType(&response.Header),
+		skipContentType:   !defaultContentType && !responseHooks.HasContentType(&response.Header),
 		maxHeaderListSize: maxHeaderListSize,
 	})
 }
-
-// messageHooks reaches the root package's hooks that look at a message and
-// at nothing of a connection, for the encoder, which has none.
-var messageHooks fasthttp.ProtocolServerContext
 
 // writesDefaultContentType is ResponseHeader.AppendBytes' condition for the
 // default Content-Type: a body of nonzero or unknown length on a status that
@@ -389,7 +385,7 @@ func (h *headerEncoder) encodeInformationalHeaders(
 	defaultContentType := writesDefaultContentType(statusCode, header.ContentLength())
 	return h.encodeStatusHeaders(statusCodeString(statusCode), header, statusHeaderOptions{
 		skipContentLength: true,
-		skipContentType:   !defaultContentType && !messageHooks.HasContentType(header),
+		skipContentType:   !defaultContentType && !responseHooks.HasContentType(header),
 		maxHeaderListSize: maxHeaderListSize,
 	})
 }
@@ -825,22 +821,24 @@ func trailerDeclarations(values []string) []byte {
 	return s2b(strings.Join(values, ","))
 }
 
-// applyRequestTrailers records a trailer block in header, as received: the
-// header getters don't return these fields. The names are declared through
-// the parser's trailer rules first, which refuse a forbidden one.
+// applyRequestTrailers validates a trailer block and, if header isn't nil,
+// records the fields in the trailer section, where the header getters
+// skip them. The parser checks all their names at once.
 func applyRequestTrailers(
-	protocolContext *fasthttp.ProtocolServerContext,
 	header *fasthttp.RequestHeader,
 	fields []hpack.HeaderField,
 ) error {
 	if len(fields) == 0 {
 		return nil
 	}
-	if err := protocolContext.ParseTrailer(header, trailerNames(fields)); err != nil {
+	if err := requestHooks.ParseTrailer(header, trailerNames(fields)); err != nil {
 		return err
 	}
+	if header == nil {
+		return nil
+	}
 	for _, field := range fields {
-		protocolContext.AddReceivedTrailer(header, s2b(field.Name), s2b(field.Value))
+		requestHooks.AddReceivedTrailer(header, s2b(field.Name), s2b(field.Value))
 	}
 	return nil
 }
@@ -871,7 +869,6 @@ type parsedRequest struct {
 func populateRequest(
 	ctx *fasthttp.RequestCtx,
 	fields []hpack.HeaderField,
-	protocolContext *fasthttp.ProtocolServerContext,
 	enableExtendedConnect bool,
 ) (parsedRequest, error) {
 	var (
@@ -1064,7 +1061,7 @@ func populateRequest(
 	// Declared last: no header-section field is routed by a declaration. A
 	// forbidden name is an error; the valid ones are still recorded.
 	if len(trailers) != 0 {
-		result.refusal = protocolContext.ParseTrailer(&ctx.Request.Header, trailerDeclarations(trailers))
+		result.refusal = requestHooks.ParseTrailer(&ctx.Request.Header, trailerDeclarations(trailers))
 	}
 	return result, nil
 }
@@ -1077,8 +1074,8 @@ func populateRequest(
 // "example.com:port". The parse yields the transport's scheme, which scheme,
 // the request's :scheme, overrides only when it differs, as HTTP/1's
 // absolute-form does.
-func parseRequestURI(ctx *fasthttp.RequestCtx, protocolContext *fasthttp.ProtocolServerContext, scheme string) error {
-	if err := protocolContext.ParseRequestURI(&ctx.Request); err != nil {
+func parseRequestURI(ctx *fasthttp.RequestCtx, scheme string) error {
+	if err := requestHooks.ParseURI(&ctx.Request); err != nil {
 		return err
 	}
 	if scheme != "" && scheme != transportScheme(ctx.IsTLS()) {

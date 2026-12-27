@@ -549,7 +549,7 @@ func (c *clientConn) roundTrip(
 	streaming := stream.isStreaming
 	var writeDeadline time.Time
 	writeDeadline, stream.callerWriteDeadline = phaseDeadline(deadline, ctx.WriteTimeout())
-	if err := c.sendRequest(ctx, stream, writeDeadline); err != nil || stream.uploadPending {
+	if err := c.sendRequest(stream, writeDeadline); err != nil || stream.uploadPending {
 		c.finishRequestSend(stream, err)
 	}
 	readDeadline, callerReadDeadline := phaseDeadline(deadline, ctx.ReadTimeout())
@@ -565,19 +565,17 @@ func (c *clientConn) roundTrip(
 }
 
 // sendRequest settles the request as Request.Write does, keeps a copy for
-// push handling, and sends it. It runs on the caller's goroutine while ctx is
-// valid.
+// push handling, and sends it. It runs on the caller's goroutine.
 func (c *clientConn) sendRequest(
-	ctx *fasthttp.ProtocolClientContext,
 	stream *clientStream,
 	deadline time.Time,
 ) error {
-	body, defaultContentType, err := ctx.PrepareRequest(stream.req)
+	body, defaultContentType, err := requestHooks.Prepare(stream.req)
 	if err != nil {
 		return err
 	}
 	wire := wireOnlyFields{contentType: defaultContentType}
-	wire.authorization, _ = ctx.RequestAuthorization(stream.req, nil)
+	wire.authorization, _ = requestHooks.Authorization(stream.req, nil)
 	// Before the write, as HTTP/1 does: RetryIfErrUpstream names the peer
 	// for a failure that precedes the response.
 	stream.resp.ParseNetConn(c.lease.Conn())
@@ -588,8 +586,8 @@ func (c *clientConn) sendRequest(
 	if stream.hasBodyStream {
 		// Bounded to the declared length with Request.Write's rules; the
 		// stream itself is closed by finishRequestSend or its interrupter.
-		reader = ctx.RequestBodyReader(stream.req)
-		stream.bodyClosesDuringRead = ctx.RequestBodyClosesDuringRead(stream.req)
+		reader = requestHooks.BodyReader(stream.req)
+		stream.bodyClosesDuringRead = requestHooks.BodyClosesDuringRead(stream.req)
 	}
 	return c.writeRequest(stream, body, wire, reader, false, deadline)
 }
@@ -692,7 +690,7 @@ func (c *clientConn) openStream(
 	var body []byte
 	err := errOpenStreamWithBody
 	if !stream.hasBodyStream {
-		if body, _, err = ctx.PrepareRequest(stream.req); err == nil && len(body) != 0 {
+		if body, _, err = requestHooks.Prepare(stream.req); err == nil && len(body) != 0 {
 			err = errOpenStreamWithBody
 		}
 	}
@@ -701,7 +699,7 @@ func (c *clientConn) openStream(
 		return c.waitResult(stream, deadline, failureLocal)
 	}
 	wire := wireOnlyFields{tunnel: true}
-	wire.authorization, _ = ctx.RequestAuthorization(stream.req, nil)
+	wire.authorization, _ = requestHooks.Authorization(stream.req, nil)
 	if err := c.writeRequest(stream, nil, wire, nil, true, writeDeadline); err != nil {
 		c.cancelStream(stream, err, failureLocal)
 	}

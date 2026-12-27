@@ -511,9 +511,6 @@ func TestProtocolClientContextAcquireConnDialTimeoutAfterSlotWait(t *testing.T) 
 }
 
 func TestProtocolClientContextPrepareRequestMatchesWrite(t *testing.T) {
-	hc := &HostClient{Addr: "example.com:80"}
-	ctx := hc.acquireProtocolClientContext(&Request{})
-	defer releaseProtocolClientContext(ctx)
 	for _, tc := range []struct {
 		name string
 		make func() *Request
@@ -690,7 +687,7 @@ func TestProtocolClientContextPrepareRequestMatchesWrite(t *testing.T) {
 			}
 
 			got := tc.make()
-			body, defaultContentType, err := ctx.PrepareRequest(got)
+			body, defaultContentType, err := prepareProtocolRequest(got)
 			if err != nil {
 				t.Fatalf("PrepareRequest() error: %v", err)
 			}
@@ -772,9 +769,6 @@ func TestClientCleanerClosesDroppedHostClients(t *testing.T) {
 // PrepareRequest reports the wire-only default Content-Type instead of
 // storing it, as RequestHeader.AppendBytes writes it.
 func TestProtocolClientContextPrepareRequestDefaultContentType(t *testing.T) {
-	hc := &HostClient{Addr: "example.com:80"}
-	ctx := hc.acquireProtocolClientContext(&Request{})
-	defer releaseProtocolClientContext(ctx)
 	for _, tc := range []struct {
 		name string
 		make func(*Request)
@@ -798,7 +792,7 @@ func TestProtocolClientContextPrepareRequestDefaultContentType(t *testing.T) {
 		req.SetRequestURI("http://example.com/")
 		req.Header.SetMethod(MethodPost)
 		tc.make(req)
-		_, defaultContentType, err := ctx.PrepareRequest(req)
+		_, defaultContentType, err := prepareProtocolRequest(req)
 		if err != nil {
 			t.Fatalf("%s: PrepareRequest() error: %v", tc.name, err)
 		}
@@ -815,10 +809,6 @@ func TestProtocolClientContextPrepareRequestDefaultContentType(t *testing.T) {
 // The body readers apply Request.Write's and Response.Write's fixed-size
 // rules to a protocol's transfer.
 func TestProtocolContextBodyReaders(t *testing.T) {
-	hc := &HostClient{Addr: "example.com:80"}
-	clientCtx := hc.acquireProtocolClientContext(&Request{})
-	defer releaseProtocolClientContext(clientCtx)
-	serverCtx := newTestProtocolServerContext(&Server{}, nil)
 	file, err := os.CreateTemp(t.TempDir(), "body")
 	if err != nil {
 		t.Fatal(err)
@@ -833,8 +823,8 @@ func TestProtocolContextBodyReaders(t *testing.T) {
 		var resp Response
 		resp.SetBodyStream(stream(), size)
 		return map[string]io.Reader{
-			"request":  clientCtx.RequestBodyReader(&req),
-			"response": serverCtx.ResponseBodyReader(&resp),
+			"request":  protocolRequestBodyReader(&req),
+			"response": protocolResponseBodyReader(&resp),
 		}
 	}
 	text := func(s string) func() io.Reader {
@@ -884,8 +874,6 @@ func TestProtocolContextBodyReaders(t *testing.T) {
 // ParseTrailer records declarations as the HTTP/1 parsers do: header-section
 // values stay, names accumulate, a bad name is reported and the rest recorded.
 func TestProtocolContextParseTrailer(t *testing.T) {
-	serverCtx := newTestProtocolServerContext(&Server{}, nil)
-
 	var req Request
 	req.Header.Set("X-Check", "initial")
 	var resp Response
@@ -895,9 +883,9 @@ func TestProtocolContextParseTrailer(t *testing.T) {
 		keys  func() [][]byte
 		apply func([]byte) error
 	}{
-		"request": {&req.Header, req.Header.PeekTrailerKeys, func(v []byte) error { return serverCtx.ParseTrailer(&req.Header, v) }},
+		"request": {&req.Header, req.Header.PeekTrailerKeys, func(v []byte) error { return parseRequestTrailer(&req.Header, v) }},
 		"response": {&resp.Header, resp.Header.PeekTrailerKeys, func(v []byte) error {
-			return (&ProtocolClientConn{}).ParseTrailer(&resp.Header, v)
+			return parseResponseTrailer(&resp.Header, v)
 		}},
 	}
 	for name, p := range parse {
@@ -985,9 +973,8 @@ func TestProtocolDialSharesTheRequestTimeAmongAddrs(t *testing.T) {
 // HTTP/1.1. The response is written as HTTP/1.1 whichever it was.
 func TestProtocolClientConnSetResponseProtocol(t *testing.T) {
 	t.Parallel()
-	var conn ProtocolClientConn
 	var h ResponseHeader
-	conn.SetResponseProtocol(&h, []byte("HTTP/2"))
+	setResponseProtocol(&h, "HTTP/2")
 	if got := string(h.Protocol()); got != "HTTP/2" || h.IsHTTP11() {
 		t.Fatalf("Protocol() = %q with IsHTTP11() = %v, want HTTP/2 and false", got, h.IsHTTP11())
 	}
@@ -999,7 +986,7 @@ func TestProtocolClientConnSetResponseProtocol(t *testing.T) {
 	if got := string(copied.Protocol()); got != "HTTP/2" || copied.IsHTTP11() {
 		t.Fatalf("a copy has Protocol() = %q with IsHTTP11() = %v, want HTTP/2 and false", got, copied.IsHTTP11())
 	}
-	conn.SetResponseProtocol(&h, []byte("HTTP/1.1"))
+	setResponseProtocol(&h, "HTTP/1.1")
 	if got := string(h.Protocol()); got != "HTTP/1.1" || !h.IsHTTP11() {
 		t.Fatalf("Protocol() = %q with IsHTTP11() = %v, want HTTP/1.1 and true", got, h.IsHTTP11())
 	}

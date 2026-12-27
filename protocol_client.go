@@ -1,10 +1,8 @@
 package fasthttp
 
 import (
-	"bytes"
 	"crypto/tls"
 	"errors"
-	"io"
 	"net"
 	"slices"
 	"sync"
@@ -161,103 +159,6 @@ func (ctx *ProtocolClientContext) MaxConnsGrown() <-chan struct{} {
 	return hc.maxConnsGrown
 }
 
-// PrepareRequest applies to req what Request.Write settles before a request
-// goes out: the Host header and request URI derived from the URI, the
-// buffered body (a multipart form or POST arguments) and its Content-Length.
-// The Authorization derived from the URI is RequestAuthorization's. It returns the buffered body to send (nil for a body
-// stream, which is left in place) and the default Content-Type the wire must
-// carry when the header has none, as RequestHeader.AppendBytes writes it
-// without storing it (nil when none applies).
-func (ctx *ProtocolClientContext) PrepareRequest(req *Request) (body, defaultContentType []byte, err error) {
-	body, postArgs, err := req.prepareForWrite()
-	if err != nil {
-		return nil, nil, err
-	}
-	if postArgs {
-		req.postArgsUsed += len(body)
-	}
-	header := &req.Header
-	if req.bodyStream != nil {
-		if err := req.prepareBodyStreamLength(); err != nil {
-			return nil, nil, err
-		}
-	} else {
-		hasBody := len(body) != 0 || !header.ignoreBody()
-		if header.disableSpecialHeader {
-			if err := header.setRawBodyFraming(len(body), hasBody); err != nil {
-				return nil, nil, err
-			}
-		} else if hasBody || header.contentLength > 0 || len(peekArgBytes(header.h, strTransferEncoding)) > 0 {
-			header.SetContentLength(len(body))
-		}
-	}
-	if !header.noDefaultContentType && !header.disableSpecialHeader &&
-		len(header.ContentType()) == 0 && header.ContentLength() > 0 {
-		defaultContentType = strDefaultContentType
-		if postArgs {
-			// The form content type, as writePostArgs has it.
-			defaultContentType = strPostArgsContentType
-		}
-	}
-	if req.bodyStream != nil {
-		return nil, defaultContentType, nil
-	}
-	return body, defaultContentType, nil
-}
-
-// RequestAuthorization appends to dst the Authorization value Request.Write
-// makes of the credentials in req's URL, and reports whether it applies. The
-// value goes on the wire without being stored in the header. It applies when
-// the URL has credentials and the header's first Authorization field, if it
-// has one, is empty; it is then the request's only Authorization field. The
-// field counts however its name is spelled, since a protocol that writes
-// names in one case has one Authorization field to send. Call it after
-// PrepareRequest.
-func (ctx *ProtocolClientContext) RequestAuthorization(req *Request, dst []byte) ([]byte, bool) {
-	if !req.parsedURI || len(req.uri.username) == 0 {
-		return dst, false
-	}
-	for i := range req.Header.h {
-		if caseInsensitiveCompare(req.Header.h[i].key, strAuthorization) {
-			if len(req.Header.h[i].value) != 0 {
-				return dst, false
-			}
-			break
-		}
-	}
-	return req.basicAuth(dst), true
-}
-
-// RequestBodyClosesDuringRead reports whether req's body stream can be closed
-// while a Read of it is in progress, which ends that Read: a net.Conn, an
-// io.PipeReader, or the reader of NewBoundedStreamReader. A protocol that
-// stops an upload whose exchange is over, or past its deadline, closes such a
-// stream under the Read it waits in; any other is left to return by itself.
-func (ctx *ProtocolClientContext) RequestBodyClosesDuringRead(req *Request) bool {
-	return closesDuringRead(req.bodyStream)
-}
-
-// prepareBodyStreamLength applies bodyStreamLength's header changes for a
-// protocol that frames the body itself.
-func (req *Request) prepareBodyStreamLength() error {
-	_, err := req.bodyStreamLength()
-	return err
-}
-
-// RequestBodyReader returns req's body stream bounded to its declared
-// Content-Length with Request.Write's rules: a shorter stream fails, bytes
-// left over fail (a bare *os.File may have grown and stops at the length),
-// and an error returned with the last bytes follows them. Without a declared
-// length the stream itself is returned. Call it after PrepareRequest; the
-// caller still closes the body stream, the returned reader never does.
-func (ctx *ProtocolClientContext) RequestBodyReader(req *Request) io.Reader {
-	contentLength := req.Header.ContentLength()
-	if req.Header.disableSpecialHeader && req.Header.contentLength != -2 {
-		contentLength = req.Header.contentLength
-	}
-	return sizedBodyStream(req.bodyStream, contentLength)
-}
-
 // ProtocolClientConn is a physical connection leased from a HostClient.
 type ProtocolClientConn struct {
 	hostClient         *HostClient
@@ -271,37 +172,6 @@ type ProtocolClientConn struct {
 // Conn returns the physical connection.
 func (c *ProtocolClientConn) Conn() net.Conn {
 	return c.conn
-}
-
-// SetResponseProtocol records in h the protocol its response was received
-// over, as the HTTP/1 response parser records the version it reads: Protocol
-// returns the name, and IsHTTP11 reports whether it is HTTP/1.1.
-// ResponseHeader.SetProtocol sets the name alone. An HTTP/1 serialization of
-// the response is written as HTTP/1.1 all the same. Like ParseTrailer, this
-// reads no connection state.
-func (c *ProtocolClientConn) SetResponseProtocol(h *ResponseHeader, protocol []byte) {
-	h.SetProtocol(protocol)
-	h.noHTTP11 = !bytes.Equal(protocol, strHTTP11)
-}
-
-// ParseTrailer records the names of a received Trailer field as the HTTP/1
-// response parser does: names accumulate over repeated fields, values already
-// in the header section stay there, and a forbidden or invalid name returns
-// ErrBadTrailer while the valid names are still recorded. It reads no
-// connection state and may be called after the connection closed.
-func (c *ProtocolClientConn) ParseTrailer(h *ResponseHeader, trailer []byte) error {
-	var set trailerSet
-	return h.addParsedTrailers(trailer, &set)
-}
-
-// AddReceivedTrailer records a trailer field the peer sent as the HTTP/1
-// response parser does: in the trailer section, under its name as it is
-// spelled when names aren't normalized. A field that went in with
-// ResponseHeader.Add would be filed by the names announced so far, which the
-// header compares as they are spelled. ParseTrailer records the field's name,
-// and refuses a forbidden one. Like it, this reads no connection state.
-func (c *ProtocolClientConn) AddReceivedTrailer(h *ResponseHeader, key, value []byte) {
-	h.trailerH = appendArgNormalized(h.trailerH, key, value, h.disableNormalizing)
 }
 
 // NegotiatedProtocol returns the TLS ALPN result. It is empty for cleartext

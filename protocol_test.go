@@ -2900,8 +2900,7 @@ func TestRequestCtxHijackFinalNoResponseSetting(t *testing.T) {
 // BodyStreamPanicError is the error Response.Write reports for a panicking
 // body stream.
 func TestProtocolBodyStreamPanicError(t *testing.T) {
-	ctx := newTestProtocolServerContext(&Server{}, nil)
-	err := ctx.BodyStreamPanicError("boom")
+	err := protocolBodyStreamPanicError("boom")
 	if _, ok := errors.AsType[*ErrBodyStreamWritePanic](err); !ok {
 		t.Fatalf("BodyStreamPanicError() = %T", err)
 	}
@@ -2919,9 +2918,8 @@ type panicReader struct{}
 func (panicReader) Read([]byte) (int, error) { panic("boom") }
 
 func TestProtocolHeaderTooLargeError(t *testing.T) {
-	ctx := newTestProtocolServerContext(&Server{}, nil)
 	cause := errors.New("header list exceeds the limit")
-	err := ctx.HeaderTooLargeError(cause)
+	err := protocolHeaderTooLargeError(cause)
 	var small *ErrSmallBuffer
 	if !errors.As(err, &small) || err.Error() != cause.Error() {
 		t.Fatalf("HeaderTooLargeError() = %T %q", err, err)
@@ -3108,10 +3106,9 @@ func (c *panicUnderCloseConn) Close() error {
 // Read. What the compressor recovered from the stream comes back with it.
 func TestProtocolInterruptResponseBodyStream(t *testing.T) {
 	t.Parallel()
-	protocol := newTestProtocolServerContext(&Server{}, nil)
 	interruptOf := func(t *testing.T, resp *Response) <-chan error {
 		t.Helper()
-		interrupt, ok := protocol.InterruptResponseBodyStream(resp)
+		interrupt, ok := interruptResponseBodyStream(resp)
 		if !ok || resp.IsBodyStream() {
 			t.Fatalf("InterruptResponseBodyStream() = %v with the stream left in the response: %v", ok, resp.IsBodyStream())
 		}
@@ -3121,7 +3118,7 @@ func TestProtocolInterruptResponseBodyStream(t *testing.T) {
 	t.Run("left to its reader", func(t *testing.T) {
 		var resp Response
 		resp.SetBodyStream(newStalledBody(""), -1)
-		if _, ok := protocol.InterruptResponseBodyStream(&resp); ok || !resp.IsBodyStream() {
+		if _, ok := interruptResponseBodyStream(&resp); ok || !resp.IsBodyStream() {
 			t.Fatalf("InterruptResponseBodyStream() = %v for a stream that doesn't say it allows a Close under a Read", ok)
 		}
 	})
@@ -3218,15 +3215,14 @@ func TestProtocolInterruptResponseBodyStream(t *testing.T) {
 // waits for it, and doesn't close that stream under its Read.
 func TestProtocolTakeResponseBodyStream(t *testing.T) {
 	t.Parallel()
-	protocol := newTestProtocolServerContext(&Server{}, nil)
-	if closeStream := protocol.TakeResponseBodyStream(&Response{}); closeStream != nil {
+	if closeStream := takeResponseBodyStream(&Response{}); closeStream != nil {
 		t.Fatal("a response without a body stream has one to close")
 	}
 	t.Run("stream of the application", func(t *testing.T) {
 		body := newStalledBody("")
 		var resp Response
 		resp.SetBodyStream(body, -1)
-		closeStream := protocol.TakeResponseBodyStream(&resp)
+		closeStream := takeResponseBodyStream(&resp)
 		if closeStream == nil || resp.IsBodyStream() {
 			t.Fatal("the stream wasn't taken from the response")
 		}
@@ -3242,12 +3238,12 @@ func TestProtocolTakeResponseBodyStream(t *testing.T) {
 		body := newStalledBody("")
 		resp := gzippedResponse(body)
 		startCompressor(t, resp, body)
-		waitsForCompressor(t, closing(protocol.TakeResponseBodyStream(resp)), body)
+		waitsForCompressor(t, closing(takeResponseBodyStream(resp)), body)
 	})
 	t.Run("compressed, unread", func(t *testing.T) {
 		body := newStalledBody("")
 		resp := gzippedResponse(body)
-		if err := awaitClose(t, closing(protocol.TakeResponseBodyStream(resp))); err != nil || body.closes.Load() != 1 {
+		if err := awaitClose(t, closing(takeResponseBodyStream(resp))); err != nil || body.closes.Load() != 1 {
 			t.Fatalf("close returned %v after %d Closes, want one", err, body.closes.Load())
 		}
 	})
@@ -3284,7 +3280,7 @@ func TestProtocolTakeResponseBodyStream(t *testing.T) {
 			if _, err := started.Response.BodyStream().Read(make([]byte, 1)); err != nil {
 				t.Fatal(err)
 			}
-			returned := closing(protocol.TakeResponseBodyStream(&started.Response))
+			returned := closing(takeResponseBodyStream(&started.Response))
 			select {
 			case <-failed:
 			case <-time.After(testTimeout(time.Second)):
@@ -3303,7 +3299,7 @@ func TestProtocolTakeResponseBodyStream(t *testing.T) {
 
 			failed, finish = make(chan struct{}), make(chan struct{})
 			unread := setWriter(failed, finish)
-			if err := awaitClose(t, closing(protocol.TakeResponseBodyStream(&unread.Response))); err != nil {
+			if err := awaitClose(t, closing(takeResponseBodyStream(&unread.Response))); err != nil {
 				t.Fatal(err)
 			}
 			select {
@@ -3852,18 +3848,17 @@ func TestProtocolReleaseAfterBodyWriterRunsCompletionCallback(t *testing.T) {
 // the two are the same value.
 func TestProtocolHasContentType(t *testing.T) {
 	t.Parallel()
-	var protocol ProtocolServerContext
 	var h ResponseHeader
-	if protocol.HasContentType(&h) {
+	if hasResponseContentType(&h) {
 		t.Fatalf("a header with the default Content-Type %q has one of its own", h.ContentType())
 	}
 	h.SetContentTypeBytes(h.ContentType())
-	if !protocol.HasContentType(&h) {
+	if !hasResponseContentType(&h) {
 		t.Fatal("a Content-Type that was set, to the default's value, isn't the header's own")
 	}
 	h.Reset()
 	h.SetNoDefaultContentType(true)
-	if protocol.HasContentType(&h) || len(h.ContentType()) != 0 {
+	if hasResponseContentType(&h) || len(h.ContentType()) != 0 {
 		t.Fatal("a header without a default has a Content-Type")
 	}
 }
@@ -3871,7 +3866,6 @@ func TestProtocolHasContentType(t *testing.T) {
 // RequestBodyClosesDuringRead says the same of a request's body stream.
 func TestProtocolRequestBodyClosesDuringRead(t *testing.T) {
 	t.Parallel()
-	var protocol ProtocolClientContext
 	pipeReader, pipeWriter := io.Pipe()
 	defer pipeWriter.Close()
 	conn, peer := net.Pipe()
@@ -3891,7 +3885,7 @@ func TestProtocolRequestBodyClosesDuringRead(t *testing.T) {
 	} {
 		var req Request
 		req.SetBodyStream(scenario.bodyStream, -1)
-		if got := protocol.RequestBodyClosesDuringRead(&req); got != scenario.want {
+		if got := protocolRequestBodyClosesDuringRead(&req); got != scenario.want {
 			t.Errorf("RequestBodyClosesDuringRead() = %v for a %T, want %v", got, scenario.bodyStream, scenario.want)
 		}
 	}
@@ -4083,8 +4077,7 @@ func TestServerRelaysTrailersOfMultiplexedResponseByClientVersion(t *testing.T) 
 			t.Parallel()
 			s := &Server{Handler: func(ctx *RequestCtx) {
 				// As a response an HTTP/2 client filled in arrives.
-				var upstream ProtocolClientConn
-				upstream.SetResponseProtocol(&ctx.Response.Header, []byte("HTTP/2"))
+				setResponseProtocol(&ctx.Response.Header, "HTTP/2")
 				_ = ctx.Response.Header.AddTrailer("X-Sum")
 				ctx.Response.Header.Set("X-Sum", "abc")
 				if streamed {

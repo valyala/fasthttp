@@ -401,23 +401,19 @@ func (c *clientConn) processResponseHeaders(frame *decodedClientHeaders) error {
 		if stream.responseBody == nil {
 			// Do reports the rejection, so a partial trailer set on resp is
 			// covered by its errors-leave-resp-undefined contract.
-			if err := populateResponseTrailers(c.lease, stream.resp, frame.fields); err != nil {
+			if err := populateResponseTrailers(stream.resp, frame.fields); err != nil {
 				return reject(err)
 			}
 		} else {
 			// A streaming body applies trailers only when its reader drains,
 			// too late to reject the frame.
-			var validationResponse fasthttp.Response
-			if err := populateResponseTrailers(c.lease, &validationResponse, frame.fields); err != nil {
+			if err := populateResponseTrailers(nil, frame.fields); err != nil {
 				return reject(err)
 			}
 			trailers := append([]hpack.HeaderField(nil), frame.fields...)
 			response := stream.resp
-			// The commit may outlive the connection; ParseTrailer reads no
-			// connection state.
-			lease := c.lease
 			stream.responseBody.setEOFCommit(func() error {
-				return populateResponseTrailers(lease, response, trailers)
+				return populateResponseTrailers(response, trailers)
 			})
 		}
 		c.endResponseLocked(stream, nil)
@@ -440,7 +436,6 @@ func (c *clientConn) processResponseHeaders(frame *decodedClientHeaders) error {
 		return nil
 	}
 	contentLength, err := populateResponse(
-		c.lease,
 		stream.resp,
 		frame.fields,
 		status,

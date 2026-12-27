@@ -2230,3 +2230,20 @@ func TestBodylessResponseEndsUploadForItsBodyWriter(t *testing.T) {
 		t.Fatalf("got %q reset %v, want 204", got, reset)
 	}
 }
+
+// The pump already runs off the event loop. Closing its response body
+// there needn't allocate a function to pass to another goroutine.
+func TestResponsePumpCloseAllocations(t *testing.T) {
+	var c serverConn
+	var ctx fasthttp.RequestCtx
+	var reader bytes.Reader
+	closeBody := func() {
+		ctx.Response.SetBodyStream(&reader, 0)
+		if err := c.closeBodyStream(&ctx); err != nil || ctx.Response.IsBodyStream() {
+			t.Fatalf("closing the response returned %v, stream still attached: %v", err, ctx.Response.IsBodyStream())
+		}
+	}
+	if n := testing.AllocsPerRun(100, closeBody); n != 0 {
+		t.Fatalf("closing the response on its pump took %v allocations, want none", n)
+	}
+}

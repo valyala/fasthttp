@@ -290,70 +290,6 @@ func (ctx *ProtocolServerContext) Done() <-chan struct{} {
 	return ctx.done
 }
 
-// HeaderTooLargeError returns the error HTTP/1 reports for a request header
-// the server won't read in full, wrapping cause, so a protocol's oversized
-// request reaches Server.ErrorHandler as the same *ErrSmallBuffer (default
-// response 431).
-func (ctx *ProtocolServerContext) HeaderTooLargeError(cause error) error {
-	return &ErrSmallBuffer{error: cause}
-}
-
-// BodyStreamPanicError returns the error HTTP/1 reports for a response body
-// stream whose Read or Close panicked, so a protocol's recovered panic reaches
-// logs as the same *ErrBodyStreamWritePanic.
-func (ctx *ProtocolServerContext) BodyStreamPanicError(recovered any) error {
-	return newBodyStreamWritePanic(recovered)
-}
-
-// ParseTrailer records the names of a received Trailer field as the HTTP/1
-// request parser does: names accumulate over repeated fields, values already
-// in the header section stay there, and a forbidden or invalid name returns
-// ErrBadTrailer while the valid names are still recorded.
-func (ctx *ProtocolServerContext) ParseTrailer(h *RequestHeader, trailer []byte) error {
-	var set trailerSet
-	return h.addParsedTrailers(trailer, &set)
-}
-
-// AddReceivedTrailer records a trailer field the peer sent as the HTTP/1
-// request parser does: in the trailer section, where the header getters skip
-// it and PeekTrailer and PeekAllTrailer return it. A field that went in with
-// RequestHeader.Add would read as one the application set, and so stand in
-// for a header the request doesn't have. ParseTrailer records the field's
-// name, and refuses a forbidden one.
-func (ctx *ProtocolServerContext) AddReceivedTrailer(h *RequestHeader, key, value []byte) {
-	h.trailerH = appendArgNormalized(h.trailerH, key, value, h.disableNormalizing)
-	h.trailerH[len(h.trailerH)-1].receivedTrailer = true
-}
-
-// ResponseBodyReader returns resp's body stream bounded to its declared
-// Content-Length with Response.Write's rules: a shorter stream fails, bytes
-// left over fail (a bare *os.File may have grown and stops at the length),
-// and an error returned with the last bytes follows them. Without a declared
-// length the stream itself is returned. The caller still closes the body
-// stream; the returned reader never does.
-func (ctx *ProtocolServerContext) ResponseBodyReader(resp *Response) io.Reader {
-	return sizedBodyStream(resp.bodyStream, resp.Header.ContentLength())
-}
-
-// HasContentType reports whether h has a Content-Type of its own, where
-// ResponseHeader.ContentType returns the default in the place of one that is
-// missing. A protocol that leaves the default out of a response without a
-// body asks here, and reads nothing else of the header for it: a body
-// writer that already runs may be setting a trailer.
-func (ctx *ProtocolServerContext) HasContentType(h *ResponseHeader) bool {
-	return len(h.contentType) != 0
-}
-
-// ResponseHeaderWritten tells resp that its header block is out and its
-// streamed body follows, as Response.Write has it while it writes one. A
-// trailer that the body's producer announces from then on follows the body
-// with the values it is given; the fields of that name which the header
-// section has went out with the block, and stay there. The protocol calls
-// it before it starts to read the body.
-func (ctx *ProtocolServerContext) ResponseHeaderWritten(resp *Response) {
-	resp.Header.written = true
-}
-
 // StartUserValueCleanup lets user values unblock a response body the
 // protocol has stopped reading. Call it after the handler has returned,
 // before waiting for a pump, writer or Close of a discarded body. Never
@@ -370,52 +306,6 @@ func (ctx *ProtocolServerContext) StartUserValueCleanup(requestCtx *RequestCtx) 
 		requestCtx.ResetUserValues()
 		close(done)
 	}()
-}
-
-// TakeResponseBodyStream takes resp's body stream from it and returns the
-// function that closes the stream, nil when resp has no stream. It is for a
-// stream no Read of the caller's is in progress on, read to its end or not at
-// all. The close is the caller's from then on: resp won't close the stream
-// when it is reset, whether the function has run or not, failed or panicked.
-//
-// Run the function off the connection loop. It waits for any compressor
-// and any body writer already using the response. When dropping a body,
-// call StartUserValueCleanup first so either can depend on a user value.
-func (ctx *ProtocolServerContext) TakeResponseBodyStream(resp *Response) func() error {
-	bodyStream := resp.bodyStream
-	if bodyStream == nil {
-		return nil
-	}
-	resp.bodyStream = nil
-	return func() error { return discardBodyStream(bodyStream) }
-}
-
-// InterruptResponseBodyStream takes resp's stream if it permits Close
-// during Read. Otherwise it returns false and leaves the stream for the
-// reader to close. StartUserValueCleanup must be able to run independently
-// of both the reader and the returned function. Call the latter off the
-// connection loop, without holding any lock the reader needs.
-//
-// For a compressed body, interrupt closes the output pipe and interrupts
-// the original Read where possible. It waits for the compressor to finish
-// using the source, including any WriteTo and CloseWithError, and reports
-// recovered panics as *ErrBodyStreamWritePanic. No Close can guarantee
-// that arbitrary application code will return.
-func (ctx *ProtocolServerContext) InterruptResponseBodyStream(resp *Response) (interrupt func() error, ok bool) {
-	switch bodyStream := resp.bodyStream.(type) {
-	case *compressedBodyStream:
-		resp.bodyStream = nil
-		return bodyStream.interrupt, true
-	case *boundedCompressedBodyStream:
-		resp.bodyStream = nil
-		return bodyStream.interrupt, true
-	}
-	if !closesDuringRead(resp.bodyStream) {
-		return nil, false
-	}
-	bodyStream := resp.bodyStream
-	resp.bodyStream = nil
-	return func() error { return closeBodyStreamReader(bodyStream, nil) }, true
 }
 
 // closesDuringRead reports whether bodyStream's Close may be called while a
@@ -452,14 +342,6 @@ func (ctx *ProtocolServerContext) PreParseMultipartForm(requestCtx *RequestCtx) 
 	return requestCtx.Request.preParseReceivedMultipartForm()
 }
 
-// ServerDate returns the Server's cached RFC 1123 Date header value. The
-// returned bytes are read-only and remain valid until the next cache refresh.
-func (ctx *ProtocolServerContext) ServerDate() []byte {
-	serverDateOnce.Do(updateServerDate)
-	line := *serverDateLine.Load()
-	return line[len(strDate)+len(": ") : len(line)-len(strCRLF)]
-}
-
 // CleartextPrefaceConsumed reports whether Server selected this protocol by
 // consuming its registered cleartext preface. When true, ServeConn must start
 // reading immediately after the preface. ALPN and ServeProtocolConn dispatches
@@ -473,15 +355,6 @@ func (ctx *ProtocolServerContext) CleartextPrefaceConsumed() bool {
 // once all response and stream work is complete.
 func (ctx *ProtocolServerContext) AcquireRequestCtx(c net.Conn, stream ProtocolStream) *RequestCtx {
 	return ctx.acquireStreamRequestCtx(c, stream, ctx.requestCount.Add(1))
-}
-
-// ParseRequestURI parses req's URI from its header, as the server does
-// before it calls an HTTP/1 request's handler, and returns the error that
-// request is answered with through Server.ErrorHandler instead: a host or a
-// request target that isn't one. Otherwise the URI is parsed on its first
-// use, where the error has nowhere to go.
-func (ctx *ProtocolServerContext) ParseRequestURI(req *Request) error {
-	return req.parseURI()
 }
 
 // StartHandler sets the time RequestCtx.Time reports to now. Call it right

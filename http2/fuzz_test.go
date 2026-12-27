@@ -109,7 +109,7 @@ func FuzzHPACKRequestHeaders(f *testing.F) {
 		}
 	}
 	f.Add(encoded.Bytes())
-	protocolContext := testProtocolContext(f)
+
 	f.Fuzz(func(_ *testing.T, block []byte) {
 		codec := newHeaderCodec(defaultHeaderTableSize, 64<<10)
 		fieldStorage := acquireIncomingHeaderFields()
@@ -120,7 +120,7 @@ func FuzzHPACKRequestHeaders(f *testing.F) {
 			return
 		}
 		ctx := &fasthttp.RequestCtx{}
-		_, _ = populateRequest(ctx, fields, protocolContext, true)
+		_, _ = populateRequest(ctx, fields, true)
 	})
 }
 

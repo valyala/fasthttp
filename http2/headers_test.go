@@ -169,7 +169,7 @@ func TestRequestTrailersKeepRepeatedFields(t *testing.T) {
 		{Name: "x-checksum", Value: "one"},
 		{Name: "x-checksum", Value: "two"},
 	}
-	if err := applyRequestTrailers(testProtocolContext(t), &header, fields); err != nil {
+	if err := applyRequestTrailers(&header, fields); err != nil {
 		t.Fatalf("applyRequestTrailers() error: %v", err)
 	}
 	values := header.PeekAllTrailer("X-Checksum")
@@ -194,7 +194,7 @@ func TestResponseTrailersKeepRepeatedFields(t *testing.T) {
 		{Name: "x-checksum", Value: "one"},
 		{Name: "x-checksum", Value: "two"},
 	}
-	if err := populateResponseTrailers(&fasthttp.ProtocolClientConn{}, &resp, fields); err != nil {
+	if err := populateResponseTrailers(&resp, fields); err != nil {
 		t.Fatalf("populateResponseTrailers() error: %v", err)
 	}
 	values := resp.Header.PeekAll("X-Checksum")
@@ -211,13 +211,13 @@ func TestResponseTrailersKeepRepeatedFields(t *testing.T) {
 
 func TestResponseHeadersRejectTE(t *testing.T) {
 	var response fasthttp.Response
-	if _, err := populateResponse(&fasthttp.ProtocolClientConn{}, &response, []hpack.HeaderField{
+	if _, err := populateResponse(&response, []hpack.HeaderField{
 		{Name: ":status", Value: "200"},
 		{Name: "te", Value: "trailers"},
 	}, fasthttp.StatusOK, false); err == nil {
 		t.Fatal("response TE header was accepted")
 	}
-	if err := populateResponseTrailers(&fasthttp.ProtocolClientConn{}, &response, []hpack.HeaderField{
+	if err := populateResponseTrailers(&response, []hpack.HeaderField{
 		{Name: "te", Value: "trailers"},
 	}); err == nil {
 		t.Fatal("response trailer TE field was accepted")
@@ -293,7 +293,7 @@ func TestPopulateRequestCombinesPriorityLines(t *testing.T) {
 				fields = append(fields, hpack.HeaderField{Name: "priority", Value: line})
 			}
 			ctx := &fasthttp.RequestCtx{}
-			parsed, err := populateRequest(ctx, fields, testProtocolContext(t), false)
+			parsed, err := populateRequest(ctx, fields, false)
 			if err != nil {
 				t.Fatalf("populateRequest() error: %v", err)
 			}
@@ -318,7 +318,7 @@ func TestPopulateRequestRoutesSpecialHeaders(t *testing.T) {
 		{Name: "x-custom", Value: "kept"},
 	}
 	ctx := &fasthttp.RequestCtx{}
-	parsed, err := populateRequest(ctx, fields, testProtocolContext(t), false)
+	parsed, err := populateRequest(ctx, fields, false)
 	if err != nil {
 		t.Fatalf("populateRequest() error: %v", err)
 	}
@@ -360,7 +360,6 @@ func TestOutboundStatusHeadersCountMandatoryFields(t *testing.T) {
 }
 
 func TestPopulateRequestRejectsPresentEmptyPseudoHeaders(t *testing.T) {
-	protocolContext := testProtocolContext(t)
 	connect := []hpack.HeaderField{{Name: ":method", Value: "CONNECT"}, {Name: ":authority", Value: "example.com:443"}}
 	get := []hpack.HeaderField{
 		{Name: ":method", Value: "GET"},
@@ -386,12 +385,12 @@ func TestPopulateRequestRejectsPresentEmptyPseudoHeaders(t *testing.T) {
 		{"empty :protocol on CONNECT", append(slices.Clone(extended), hpack.HeaderField{Name: ":protocol"}), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := populateRequest(&fasthttp.RequestCtx{}, tc.fields, protocolContext, tc.extended); !errors.Is(err, errInvalidRequestHeaders) {
+			if _, err := populateRequest(&fasthttp.RequestCtx{}, tc.fields, tc.extended); !errors.Is(err, errInvalidRequestHeaders) {
 				t.Fatalf("populateRequest() error = %v, want %v", err, errInvalidRequestHeaders)
 			}
 		})
 	}
-	if _, err := populateRequest(&fasthttp.RequestCtx{}, connect, protocolContext, false); err != nil {
+	if _, err := populateRequest(&fasthttp.RequestCtx{}, connect, false); err != nil {
 		t.Fatalf("populateRequest(CONNECT) error: %v", err)
 	}
 }
@@ -784,7 +783,7 @@ func TestExtendedConnectProtocolMustBeAToken(t *testing.T) {
 	} {
 		t.Run("populate/"+tc.protocol, func(t *testing.T) {
 			ctx := &fasthttp.RequestCtx{}
-			_, err := populateRequest(ctx, fields(tc.protocol), testProtocolContext(t), true)
+			_, err := populateRequest(ctx, fields(tc.protocol), true)
 			if tc.valid != (err == nil) || err != nil && !errors.Is(err, errInvalidRequestHeaders) {
 				t.Fatalf("populateRequest(:protocol %q) error = %v, want valid=%v", tc.protocol, err, tc.valid)
 			}
@@ -819,7 +818,6 @@ func TestExtendedConnectProtocolMustBeAToken(t *testing.T) {
 // stays where it is, and a forbidden name is the request's refusal, reported
 // apart from a malformed block, while valid names are still recorded.
 func TestPopulateRequestTrailerDeclarations(t *testing.T) {
-	protocolContext := testProtocolContext(t)
 	get := []hpack.HeaderField{
 		{Name: ":method", Value: "GET"},
 		{Name: ":scheme", Value: "http"},
@@ -833,7 +831,7 @@ func TestPopulateRequestTrailerDeclarations(t *testing.T) {
 			hpack.HeaderField{Name: "trailer", Value: "x-check"},
 			hpack.HeaderField{Name: "trailer", Value: "x-more, x-last"},
 		)
-		parsed, err := populateRequest(ctx, fields, protocolContext, false)
+		parsed, err := populateRequest(ctx, fields, false)
 		if err != nil || parsed.refusal != nil {
 			t.Fatalf("populateRequest() = %+v, %v", parsed, err)
 		}
@@ -850,7 +848,7 @@ func TestPopulateRequestTrailerDeclarations(t *testing.T) {
 			hpack.HeaderField{Name: "trailer", Value: "content-length"},
 			hpack.HeaderField{Name: "trailer", Value: "x-a"},
 		)
-		parsed, err := populateRequest(ctx, fields, protocolContext, false)
+		parsed, err := populateRequest(ctx, fields, false)
 		if err != nil || !errors.Is(parsed.refusal, fasthttp.ErrBadTrailer) {
 			t.Fatalf("populateRequest() = %+v, %v; want ErrBadTrailer refusal", parsed, err)
 		}
@@ -866,7 +864,7 @@ func TestPopulateRequestTrailerDeclarations(t *testing.T) {
 			hpack.HeaderField{Name: "trailer", Value: "content-length"},
 			hpack.HeaderField{Name: "connection", Value: "close"},
 		)
-		if _, err := populateRequest(&fasthttp.RequestCtx{}, fields, protocolContext, false); !errors.Is(err, errInvalidRequestHeaders) {
+		if _, err := populateRequest(&fasthttp.RequestCtx{}, fields, false); !errors.Is(err, errInvalidRequestHeaders) {
 			t.Fatalf("populateRequest() error = %v, want %v", err, errInvalidRequestHeaders)
 		}
 	})
@@ -875,7 +873,6 @@ func TestPopulateRequestTrailerDeclarations(t *testing.T) {
 // A second content-type field with another value is malformed, as HTTP/1's
 // parser rejects it; an identical one is dropped.
 func TestPopulateRequestRejectsConflictingContentType(t *testing.T) {
-	protocolContext := testProtocolContext(t)
 	for _, tc := range []struct {
 		values    []string
 		malformed bool
@@ -894,7 +891,7 @@ func TestPopulateRequestRejectsConflictingContentType(t *testing.T) {
 			fields = append(fields, hpack.HeaderField{Name: "content-type", Value: value})
 		}
 		var ctx fasthttp.RequestCtx
-		_, err := populateRequest(&ctx, fields, protocolContext, false)
+		_, err := populateRequest(&ctx, fields, false)
 		if malformed := errors.Is(err, errInvalidRequestHeaders); malformed != tc.malformed || (err != nil && !malformed) {
 			t.Fatalf("content-type %q: error = %v, want malformed %v", tc.values, err, tc.malformed)
 		}
@@ -908,7 +905,6 @@ func TestPopulateRequestRejectsConflictingContentType(t *testing.T) {
 
 // A second content-length field is malformed whatever its value.
 func TestPopulateRequestRejectsDuplicateContentLength(t *testing.T) {
-	protocolContext := testProtocolContext(t)
 	for _, values := range [][]string{{"4", "4"}, {"0", "0"}, {"4", "5"}} {
 		fields := []hpack.HeaderField{
 			{Name: ":method", Value: "POST"},
@@ -919,7 +915,7 @@ func TestPopulateRequestRejectsDuplicateContentLength(t *testing.T) {
 		for _, value := range values {
 			fields = append(fields, hpack.HeaderField{Name: "content-length", Value: value})
 		}
-		if _, err := populateRequest(&fasthttp.RequestCtx{}, fields, protocolContext, false); !errors.Is(err, errInvalidRequestHeaders) {
+		if _, err := populateRequest(&fasthttp.RequestCtx{}, fields, false); !errors.Is(err, errInvalidRequestHeaders) {
 			t.Fatalf("content-length %v: error = %v, want %v", values, err, errInvalidRequestHeaders)
 		}
 	}
@@ -930,8 +926,6 @@ func TestPopulateRequestRejectsDuplicateContentLength(t *testing.T) {
 // header list of the default size fits 1400 of them: recorded one by one,
 // each made the parser index all of the names before it again.
 func TestTrailerNamesAreRecordedInLinearWork(t *testing.T) {
-	protocolContext := testProtocolContext(t)
-	lease := &fasthttp.ProtocolClientConn{}
 	// allocated returns the bytes one run of fn allocates. TotalAlloc is the
 	// process's, so the test isn't parallel.
 	allocated := func(fn func()) uint64 {
@@ -961,22 +955,22 @@ func TestTrailerNamesAreRecordedInLinearWork(t *testing.T) {
 			parsed, err := populateRequest(ctx, declarations(n,
 				hpack.HeaderField{Name: ":method", Value: "POST"}, hpack.HeaderField{Name: ":scheme", Value: "https"},
 				hpack.HeaderField{Name: ":authority", Value: "example.com"}, hpack.HeaderField{Name: ":path", Value: "/"},
-			), protocolContext, false)
+			), false)
 			return len(ctx.Request.Header.PeekTrailerKeys()), errors.Join(err, parsed.refusal)
 		},
 		"request trailer block": func(n int) (int, error) {
 			var header fasthttp.RequestHeader
-			err := applyRequestTrailers(protocolContext, &header, block(n))
+			err := applyRequestTrailers(&header, block(n))
 			return len(header.PeekTrailerKeys()), err
 		},
 		"response Trailer fields": func(n int) (int, error) {
 			var resp fasthttp.Response
-			_, err := populateResponse(lease, &resp, declarations(n, hpack.HeaderField{Name: ":status", Value: "200"}), fasthttp.StatusOK, false)
+			_, err := populateResponse(&resp, declarations(n, hpack.HeaderField{Name: ":status", Value: "200"}), fasthttp.StatusOK, false)
 			return len(resp.Header.PeekTrailerKeys()), err
 		},
 		"response trailer block": func(n int) (int, error) {
 			var resp fasthttp.Response
-			err := populateResponseTrailers(lease, &resp, block(n))
+			err := populateResponseTrailers(&resp, block(n))
 			return len(resp.Header.PeekTrailerKeys()), err
 		},
 	} {
@@ -1001,7 +995,6 @@ func TestTrailerNamesAreRecordedInLinearWork(t *testing.T) {
 // size fits 1400 of them: joined one by one, each copied all of the list before
 // it.
 func TestRepeatedPriorityFieldsAreJoinedInLinearWork(t *testing.T) {
-	protocol := testProtocolContext(t)
 	allocated := func(count int) uint64 {
 		fields := make([]hpack.HeaderField, 0, 4+count)
 		fields = append(fields,
@@ -1016,7 +1009,7 @@ func TestRepeatedPriorityFieldsAreJoinedInLinearWork(t *testing.T) {
 		var before, after runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&before)
-		parsed, err := populateRequest(&fasthttp.RequestCtx{}, fields, protocol, false)
+		parsed, err := populateRequest(&fasthttp.RequestCtx{}, fields, false)
 		runtime.ReadMemStats(&after)
 		if err != nil || parsed.refusal != nil || len(parsed.priority) != 4*count-1 {
 			t.Fatalf("combined length=%d refusal=%v err=%v", len(parsed.priority), parsed.refusal, err)

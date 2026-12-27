@@ -80,7 +80,7 @@ func (c *serverConn) processHeaders(event *incomingFrame) error {
 	if event.truncated {
 		return c.refuseOversizedRequest(stream, event)
 	}
-	parsed, err := populateRequest(requestCtx, event.fields, c.protocolContext, c.config.enableExtendedConnect)
+	parsed, err := populateRequest(requestCtx, event.fields, c.config.enableExtendedConnect)
 	if err != nil {
 		c.protocolContext.ReleaseRequestCtx(requestCtx, nil)
 		stream.request = nil
@@ -95,7 +95,7 @@ func (c *serverConn) processHeaders(event *incomingFrame) error {
 	}
 	// After HeaderReceived, as for HTTP/1; a Trailer declaration's error,
 	// which HTTP/1's header parser stops at, comes first.
-	if err := parseRequestURI(requestCtx, c.protocolContext, parsed.scheme); err != nil && parsed.refusal == nil {
+	if err := parseRequestURI(requestCtx, parsed.scheme); err != nil && parsed.refusal == nil {
 		parsed.refusal = err
 	}
 	isTunnel := stream.isTunnelRequest()
@@ -206,7 +206,7 @@ func (c *serverConn) refuseOversizedRequest(stream *serverStream, event *incomin
 	c.streams[event.streamID] = stream
 	c.openStreams++
 	c.lastProcessedID = event.streamID
-	c.refuseRequest(stream, c.protocolContext.HeaderTooLargeError(errRequestHeaderTooLarge))
+	c.refuseRequest(stream, requestHooks.HeaderTooLargeError(errRequestHeaderTooLarge))
 	if event.endStream {
 		return c.finishRequestBody(stream)
 	}
@@ -454,8 +454,7 @@ func (c *serverConn) processTrailers(stream *serverStream, event *incomingFrame)
 	}
 	if stream.requestBodyDiscarded {
 		// Validated and dropped: a job may own the request.
-		var discarded fasthttp.RequestHeader
-		if err := applyRequestTrailers(c.protocolContext, &discarded, event.fields); err != nil {
+		if err := applyRequestTrailers(nil, event.fields); err != nil {
 			return c.resetStream(stream.id, xhttp2.ErrCodeProtocol, err)
 		}
 		return c.finishRequestBody(stream)
@@ -464,7 +463,7 @@ func (c *serverConn) processTrailers(stream *serverStream, event *incomingFrame)
 		// The request is buffered and no job has it yet. A partial trailer
 		// set on error is unobservable: the stream resets and the RequestCtx
 		// is recycled first.
-		if err := applyRequestTrailers(c.protocolContext, &stream.request.Request.Header, event.fields); err != nil {
+		if err := applyRequestTrailers(&stream.request.Request.Header, event.fields); err != nil {
 			return c.resetStream(stream.id, xhttp2.ErrCodeProtocol, err)
 		}
 		return c.finishRequestBody(stream)
@@ -473,14 +472,13 @@ func (c *serverConn) processTrailers(stream *serverStream, event *incomingFrame)
 	// to reject the frame. They are the trailers of the request the body
 	// belongs to, which stream.request no longer is once its handler timed
 	// out.
-	var validationHeader fasthttp.RequestHeader
-	if err := applyRequestTrailers(c.protocolContext, &validationHeader, event.fields); err != nil {
+	if err := applyRequestTrailers(nil, event.fields); err != nil {
 		return c.resetStream(stream.id, xhttp2.ErrCodeProtocol, err)
 	}
 	fields := slices.Clone(event.fields)
 	requestHeader := stream.body.header
 	stream.body.setEOFCommit(func() error {
-		return applyRequestTrailers(c.protocolContext, requestHeader, fields)
+		return applyRequestTrailers(requestHeader, fields)
 	})
 	return c.finishRequestBody(stream)
 }

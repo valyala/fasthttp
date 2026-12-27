@@ -12,10 +12,8 @@ import (
 var errInvalidResponseHeaders = errors.New("http2: invalid response headers")
 
 // populateResponse fills resp from a final response header block whose
-// leading :status responseStatus validated as statusCode; lease records the
-// Trailer declarations.
+// leading :status responseStatus validated as statusCode.
 func populateResponse(
-	lease *fasthttp.ProtocolClientConn,
 	resp *fasthttp.Response,
 	fields []hpack.HeaderField,
 	statusCode int,
@@ -57,7 +55,7 @@ func populateResponse(
 		resp.Header.Add(name, field.Value)
 	}
 	if len(trailers) != 0 {
-		if err := lease.ParseTrailer(&resp.Header, trailerDeclarations(trailers)); err != nil {
+		if err := responseHooks.ParseTrailer(&resp.Header, trailerDeclarations(trailers)); err != nil {
 			return -1, fmt.Errorf("%w: %w", errInvalidResponseHeaders, err)
 		}
 	}
@@ -69,7 +67,7 @@ func populateResponse(
 	// HTTP/2 has no reason phrase; the standard text stands in for the one
 	// an HTTP/1 response carries.
 	resp.Header.SetStatusMessage(statusMessageBytes(statusCode))
-	lease.SetResponseProtocol(&resp.Header, []byte(protocolName))
+	responseHooks.SetProtocol(&resp.Header, protocolName)
 	return contentLength, nil
 }
 
@@ -122,7 +120,7 @@ func statusCodeFromDigits(status string) int {
 	return int(status[0]-'0')*100 + int(status[1]-'0')*10 + int(status[2]-'0')
 }
 
-func populateResponseTrailers(lease *fasthttp.ProtocolClientConn, resp *fasthttp.Response, fields []hpack.HeaderField) error {
+func populateResponseTrailers(resp *fasthttp.Response, fields []hpack.HeaderField) error {
 	if err := validateResponseTrailerFields(fields); err != nil {
 		return err
 	}
@@ -131,11 +129,14 @@ func populateResponseTrailers(lease *fasthttp.ProtocolClientConn, resp *fasthttp
 	}
 	// As for a request's trailers: the names declared together, the fields
 	// filed in the trailer section as the HTTP/1 parser files them.
-	if err := lease.ParseTrailer(&resp.Header, trailerNames(fields)); err != nil {
+	if resp == nil {
+		return responseHooks.ParseTrailer(nil, trailerNames(fields))
+	}
+	if err := responseHooks.ParseTrailer(&resp.Header, trailerNames(fields)); err != nil {
 		return err
 	}
 	for _, field := range fields {
-		lease.AddReceivedTrailer(&resp.Header, s2b(field.Name), s2b(field.Value))
+		responseHooks.AddReceivedTrailer(&resp.Header, s2b(field.Name), s2b(field.Value))
 	}
 	return nil
 }

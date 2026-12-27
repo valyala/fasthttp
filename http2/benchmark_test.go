@@ -752,14 +752,14 @@ func BenchmarkApplyDistinctRequestTrailers(b *testing.B) {
 	for i := range fields {
 		fields[i] = hpack.HeaderField{Name: fmt.Sprintf("t%05x", i)}
 	}
-	protocolContext := testProtocolContext(b)
+
 	b.ReportAllocs()
 	for b.Loop() {
-		var validation, request fasthttp.RequestHeader
-		if err := applyRequestTrailers(protocolContext, &validation, fields); err != nil {
+		var request fasthttp.RequestHeader
+		if err := applyRequestTrailers(nil, fields); err != nil {
 			b.Fatal(err)
 		}
-		if err := applyRequestTrailers(protocolContext, &request, fields); err != nil {
+		if err := applyRequestTrailers(&request, fields); err != nil {
 			b.Fatal(err)
 		}
 	}
