@@ -351,10 +351,11 @@ func (c *HostClient) OpenStream(req *Request, resp *Response) (StreamConn, error
 	if resp == nil {
 		return nil, errors.New("fasthttp: OpenStream response cannot be nil")
 	}
-	customStreamBody, err := c.prepareRequestResponse(req, resp)
-	if err != nil {
-		return nil, err
-	}
+	_, stream, err := c.roundTrip(req, resp, true)
+	return stream, err
+}
+
+func (c *HostClient) openProtocolStream(req *Request, resp *Response, customStreamBody bool) (StreamConn, error) {
 	// As after a round trip, resp is left with the caller's setting.
 	defer func() { resp.StreamBody = customStreamBody }()
 
@@ -383,11 +384,5 @@ func (c *Client) OpenStream(req *Request, resp *Response) (StreamConn, error) {
 	if len(req.URI().Host()) == 0 {
 		return nil, ErrorInvalidURI
 	}
-	hc, err := c.hostClientForRequest(req)
-	if err != nil {
-		return nil, err
-	}
-
-	defer atomic.AddInt32(&hc.pendingClientRequests, -1)
-	return hc.OpenStream(req, resp)
+	return c.do(req, resp, true)
 }

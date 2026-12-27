@@ -555,18 +555,12 @@ func (c *Client) DoRedirects(req *Request, resp *Response, maxRedirectsCount int
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 func (c *Client) Do(req *Request, resp *Response) error {
-	hc, err := c.hostClientForRequest(req)
-	if err != nil {
-		return err
-	}
-
-	defer atomic.AddInt32(&hc.pendingClientRequests, -1)
-	return hc.Do(req, resp)
+	_, err := c.do(req, resp, false)
+	return err
 }
 
-// hostClientForRequest returns the HostClient for req's URI, with its
-// pendingClientRequests incremented as hostClient does.
-func (c *Client) hostClientForRequest(req *Request) (*HostClient, error) {
+// do selects and holds the HostClient for Do and OpenStream alike.
+func (c *Client) do(req *Request, resp *Response, openStream bool) (StreamConn, error) {
 	if err := req.parseURI(); err != nil {
 		return nil, err
 	}
@@ -585,7 +579,16 @@ func (c *Client) hostClientForRequest(req *Request) (*HostClient, error) {
 		return nil, fmt.Errorf("unsupported protocol %q. http and https are supported", uri.Scheme())
 	}
 
-	return c.hostClient(host, isTLS)
+	hc, err := c.hostClient(host, isTLS)
+	if err != nil {
+		return nil, err
+	}
+
+	defer atomic.AddInt32(&hc.pendingClientRequests, -1)
+	if openStream {
+		return hc.OpenStream(req, resp)
+	}
+	return nil, hc.Do(req, resp)
 }
 
 // hostClient returns the HostClient for host and increments its
@@ -1953,26 +1956,13 @@ func (c *HostClient) do(req *Request, resp *Response) (bool, error) {
 }
 
 func (c *HostClient) doNonNilReqResp(req *Request, resp *Response) (bool, error) {
-	customStreamBody, err := c.prepareRequestResponse(req, resp)
-	if err != nil {
-		return false, err
-	}
-
-	var retry bool
-	if c.protocolTransport != nil {
-		retry, err = c.roundTripProtocol(req, resp)
-	} else {
-		retry, err = c.transport().RoundTrip(c, req, resp)
-	}
-	// Restore the caller's setting so this client's StreamResponseBody doesn't
-	// bypass the next client's MaxResponseBodySize when resp is reused.
-	resp.StreamBody = customStreamBody
+	retry, _, err := c.roundTrip(req, resp, false)
 	return retry, err
 }
 
-// prepareRequestResponse readies req and resp for a round trip, and returns
-// the StreamBody the caller had set on resp.
-func (c *HostClient) prepareRequestResponse(req *Request, resp *Response) (customStreamBody bool, err error) {
+// roundTrip prepares an exchange for Do or OpenStream. Only Do gets a
+// retry decision, and only OpenStream gets a stream.
+func (c *HostClient) roundTrip(req *Request, resp *Response, openStream bool) (bool, StreamConn, error) {
 	if req == nil {
 		// for debugging purposes
 		panic("BUG: req cannot be nil")
@@ -1989,10 +1979,10 @@ func (c *HostClient) prepareRequestResponse(req *Request, resp *Response) (custo
 	req.Header.secureErrorLogMessage = c.SecureErrorLogMessage
 
 	if err := req.parseURI(); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if c.IsTLS != req.uri.isHTTPS() {
-		return false, ErrHostClientRedirectToDifferentScheme
+		return false, nil, ErrHostClientRedirectToDifferentScheme
 	}
 
 	// The time only changes once a second, and storing it unchanged would
@@ -2006,7 +1996,7 @@ func (c *HostClient) prepareRequestResponse(req *Request, resp *Response) (custo
 
 	// Preserve response options that may have been set explicitly.
 	customSkipBody := resp.SkipBody
-	customStreamBody = resp.StreamBody
+	customStreamBody := resp.StreamBody
 	customStreamBodyIf := resp.StreamBodyIf
 	customNoDefaultContentType := resp.Header.noDefaultContentType
 	resp.Reset()
@@ -2028,7 +2018,21 @@ func (c *HostClient) prepareRequestResponse(req *Request, resp *Response) (custo
 		}
 	}
 
-	return customStreamBody, nil
+	if openStream {
+		stream, err := c.openProtocolStream(req, resp, customStreamBody)
+		return false, stream, err
+	}
+	var retry bool
+	var err error
+	if c.protocolTransport != nil {
+		retry, err = c.roundTripProtocol(req, resp)
+	} else {
+		retry, err = c.transport().RoundTrip(c, req, resp)
+	}
+	// Restore the caller's setting so this client's StreamResponseBody doesn't
+	// bypass the next client's MaxResponseBodySize when resp is reused.
+	resp.StreamBody = customStreamBody
+	return retry, nil, err
 }
 
 func (c *HostClient) transport() RoundTripper {
