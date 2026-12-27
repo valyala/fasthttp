@@ -164,8 +164,8 @@ func (c *serverConn) handleHandlerDone(stream *serverStream, requestCtx *fasthtt
 	// it does over HTTP/1: the response goes out, then the drain starts. The
 	// field itself never reaches the wire.
 	closeAfterResponse := c.server.DisableKeepalive || requestCtx.Response.ConnectionClose()
-	if !stream.hasAbandonedRequest && stream.hijackRejected {
-		if stream.hijackNoResponse {
+	if !stream.hasAbandonedRequest && c.protocolContext.HijackRejected(requestCtx) {
+		if requestCtx.HijackNoResponse() {
 			// The handler gave the exchange up without answering, as the
 			// adaptor's abort does; HTTP/1 closes the connection on it.
 			if err := c.abortStream(stream.id, xhttp2.ErrCodeInternal, errHijackWithoutResponse); err != nil {

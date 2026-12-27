@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp/fasthttputil"
+	"github.com/valyala/fasthttp/internal/protocol"
 )
 
 var (
@@ -87,42 +88,7 @@ type registeredProtocol struct {
 	handler          ProtocolHandler
 }
 
-// InformationalResponseWriter is implemented by protocols that can write an
-// informational response without completing the request.
-type InformationalResponseWriter interface {
-	WriteInformational(statusCode int, header *ResponseHeader) error
-}
-
-// Pusher is implemented by protocols that support server push.
-type Pusher interface {
-	Push(target string, opts *PushOptions) error
-}
-
-// StreamAccepter is implemented by protocols that support accepting a
-// bidirectional stream associated with a request.
-type StreamAccepter interface {
-	AcceptStream(handler StreamHandler) error
-}
-
-// HijackRejectionNotifier is implemented by protocol streams that want to be
-// told a handler attempted connection hijacking, which multiplexed protocols
-// cannot support. RequestCtx.Hijack notifies through it because that legacy
-// API cannot return an error; TryHijack returns ErrHijackNotSupported directly.
-// noResponse is the HijackSetNoResponse setting: the handler meant to take
-// the connection without answering.
-type HijackRejectionNotifier interface {
-	HijackRejected(noResponse bool)
-}
-
-// ProtocolStream is the protocol stream behind a RequestCtx. Its context
-// reports the stream's own lifetime to the protocol; RequestCtx's context
-// methods stay server-scoped, as for HTTP/1.
-//
-// Implementations may additionally implement InformationalResponseWriter,
-// Pusher, StreamAccepter, and HijackRejectionNotifier.
-type ProtocolStream interface {
-	context.Context
-}
+type protocolStream = protocol.Stream
 
 // PushOptions configures a server push request. Method defaults to GET. Header
 // is copied before Push returns.
@@ -159,20 +125,7 @@ func (ctx *RequestCtx) protocolEarlyHints() error {
 	if len(links) == 0 {
 		return nil
 	}
-	writer, ok := ctx.protocolStream.(InformationalResponseWriter)
-	if !ok {
-		return ErrProtocolNotSupported
-	}
-	// HTTP/1 writes only the links; the final response header would leak
-	// unrelated fields, Set-Cookie included, into the 103.
-	var hints ResponseHeader
-	hints.SetNoDefaultContentType(true)
-	for _, link := range links {
-		if len(link) != 0 {
-			hints.AddBytesV(HeaderLink, link)
-		}
-	}
-	return writer.WriteInformational(StatusEarlyHints, &hints)
+	return ctx.protocolStream.EarlyHints(links)
 }
 
 // Push starts a server push of target associated with ctx's request. It
@@ -180,11 +133,10 @@ func (ctx *RequestCtx) protocolEarlyHints() error {
 // push, as HTTP/1, and ErrPushDisabled, ErrPushLimit or ErrPushNotAllowed
 // when the push can't start.
 func (ctx *RequestCtx) Push(target string, opts *PushOptions) error {
-	pusher, ok := ctx.protocolStream.(Pusher)
-	if !ok {
+	if ctx.protocolStream == nil {
 		return ErrProtocolNotSupported
 	}
-	return pusher.Push(target, opts)
+	return ctx.protocolStream.Push(target, opts)
 }
 
 // AcceptStream accepts a bidirectional request stream. The request handler
@@ -196,11 +148,10 @@ func (ctx *RequestCtx) AcceptStream(handler StreamHandler) error {
 	if handler == nil {
 		return errors.New("fasthttp: stream handler is nil")
 	}
-	accepter, ok := ctx.protocolStream.(StreamAccepter)
-	if !ok {
+	if ctx.protocolStream == nil {
 		return ErrProtocolNotSupported
 	}
-	return accepter.AcceptStream(handler)
+	return ctx.protocolStream.AcceptStream(handler)
 }
 
 // ProtocolServerContext connects a ProtocolHandler to one Server. A context is
@@ -280,6 +231,13 @@ func (s *Server) ServeProtocolConn(c net.Conn, handler ProtocolHandler) error {
 	return closeErr
 }
 
+// HijackRejected reports a call to Hijack on a shared connection. Check it
+// after the handler returns, when HijackNoResponse has its final value.
+// TryHijack reports the error to its caller and leaves the response alone.
+func (*ProtocolServerContext) HijackRejected(ctx *RequestCtx) bool {
+	return ctx.hijackRejected
+}
+
 // Server returns the Server that dispatched this protocol connection.
 func (ctx *ProtocolServerContext) Server() *Server {
 	return ctx.server
@@ -353,7 +311,7 @@ func (ctx *ProtocolServerContext) CleartextPrefaceConsumed() bool {
 // AcquireRequestCtx obtains a RequestCtx owned by the Server and binds it to a
 // protocol stream. The caller must pair every call with ReleaseRequestCtx
 // once all response and stream work is complete.
-func (ctx *ProtocolServerContext) AcquireRequestCtx(c net.Conn, stream ProtocolStream) *RequestCtx {
+func (ctx *ProtocolServerContext) AcquireRequestCtx(c net.Conn, stream protocolStream) *RequestCtx {
 	return ctx.acquireStreamRequestCtx(c, stream, ctx.requestCount.Add(1))
 }
 
@@ -374,11 +332,11 @@ func (ctx *ProtocolServerContext) StartHandler(requestCtx *RequestCtx) {
 // replaced on stream, as the Server does for a timed-out handler: the same
 // connection and request number, counted as the same request. replaced stays
 // with whoever still uses it; it is released on its own.
-func (ctx *ProtocolServerContext) AcquireReplacementRequestCtx(stream ProtocolStream, replaced *RequestCtx) *RequestCtx {
+func (ctx *ProtocolServerContext) AcquireReplacementRequestCtx(stream protocolStream, replaced *RequestCtx) *RequestCtx {
 	return ctx.acquireStreamRequestCtx(replaced.c, stream, replaced.connRequestNum)
 }
 
-func (ctx *ProtocolServerContext) acquireStreamRequestCtx(c net.Conn, stream ProtocolStream, connRequestNum uint64) *RequestCtx {
+func (ctx *ProtocolServerContext) acquireStreamRequestCtx(c net.Conn, stream protocolStream, connRequestNum uint64) *RequestCtx {
 	requestCtx := ctx.server.acquireCtx(c)
 	ctx.applyRequestDefaults(requestCtx)
 	requestCtx.connTime = ctx.connTime
@@ -449,7 +407,7 @@ const (
 // reported as RequestCtxReleasing has been released, on the goroutine that
 // did it, which may be before ReleaseRequestCtx returns. A caller that
 // bounds what runs for its streams counts the request until then.
-func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, released func(ProtocolStream)) RequestCtxRelease {
+func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, released func(protocolStream)) RequestCtxRelease {
 	ctx.detachRequestCtx(requestCtx)
 	defer ctx.releaseActive()
 	switch {
@@ -482,7 +440,7 @@ func (ctx *ProtocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, rele
 // recycleAndReport releases the resources a producer can be waiting for
 // before waiting for it. Reset (including the completion callback) and the
 // release notification must still follow the last use of the response.
-func (ctx *ProtocolServerContext) recycleAndReport(requestCtx *RequestCtx, stream ProtocolStream, released func(ProtocolStream)) {
+func (ctx *ProtocolServerContext) recycleAndReport(requestCtx *RequestCtx, stream protocolStream, released func(protocolStream)) {
 	requestCtx.releaseProtocolResources()
 	ctx.recycleRequestCtx(requestCtx)
 	if released != nil {

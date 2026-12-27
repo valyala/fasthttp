@@ -83,36 +83,27 @@ func (c *emptyReadConn) Read([]byte) (int, error) {
 type testProtocolStream struct {
 	context.Context //nolint:containedctx
 
-	mu                  sync.Mutex
-	informationalStatus int
-	pushTarget          string
-	accepted            bool
-	hijackRejected      bool
-	hijackNoResponse    bool
+	mu         sync.Mutex
+	link       string
+	pushTarget string
+	accepted   bool
 }
 
-func (s *testProtocolStream) HijackRejected(noResponse bool) {
+func (s *testProtocolStream) EarlyHints(links [][]byte) error {
 	s.mu.Lock()
-	s.hijackRejected = true
-	s.hijackNoResponse = noResponse
-	s.mu.Unlock()
-}
-
-func (s *testProtocolStream) WriteInformational(statusCode int, _ *ResponseHeader) error {
-	s.mu.Lock()
-	s.informationalStatus = statusCode
+	s.link = string(links[0])
 	s.mu.Unlock()
 	return nil
 }
 
-func (s *testProtocolStream) Push(target string, _ *PushOptions) error {
+func (s *testProtocolStream) Push(target string, _ any) error {
 	s.mu.Lock()
 	s.pushTarget = target
 	s.mu.Unlock()
 	return nil
 }
 
-func (s *testProtocolStream) AcceptStream(_ StreamHandler) error {
+func (s *testProtocolStream) AcceptStream(_ any) error {
 	s.mu.Lock()
 	s.accepted = true
 	s.mu.Unlock()
@@ -740,12 +731,12 @@ func TestRequestCtxProtocolOperations(t *testing.T) {
 	}
 
 	stream.mu.Lock()
-	status := stream.informationalStatus
+	link := stream.link
 	target := stream.pushTarget
 	accepted := stream.accepted
 	stream.mu.Unlock()
-	if status != StatusEarlyHints || target != "/style.css" || !accepted {
-		t.Fatalf("protocol operations = (%d, %q, %v)", status, target, accepted)
+	if link != "</style.css>; rel=preload" || target != "/style.css" || !accepted {
+		t.Fatalf("protocol operations = (%q, %q, %v)", link, target, accepted)
 	}
 
 	// The stream's cancellation stays with the protocol; RequestCtx's context
@@ -773,8 +764,8 @@ func TestRequestCtxTryHijackRejectsProtocolStream(t *testing.T) {
 	}
 
 	requestCtx.Hijack(handler)
-	if !stream.hijackRejected {
-		t.Fatal("Hijack() didn't notify the protocol stream")
+	if !requestCtx.hijackRejected {
+		t.Fatal("Hijack() did not record the rejection")
 	}
 }
 
@@ -2472,14 +2463,14 @@ func TestProtocolReleaseReportsLateRetention(t *testing.T) {
 	if requestCtx.LastTimeoutErrorResponse() == nil {
 		t.Fatal("the handler didn't time out")
 	}
-	reported := make(chan ProtocolStream, 2)
-	if got := ctx.ReleaseRequestCtx(requestCtx, func(stream ProtocolStream) { reported <- stream }); got != RequestCtxReleasing {
+	reported := make(chan protocolStream, 2)
+	if got := ctx.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }); got != RequestCtxReleasing {
 		t.Fatalf("ReleaseRequestCtx() = %d under a handler that still runs, want RequestCtxReleasing", got)
 	}
 	close(proceed)
 	select {
 	case got := <-reported:
-		if got != ProtocolStream(stream) {
+		if got != protocolStream(stream) {
 			t.Fatal("the release was reported for another stream")
 		}
 	case <-time.After(testTimeout(time.Second)):
@@ -2497,7 +2488,7 @@ func TestProtocolReleaseReportsLateRetention(t *testing.T) {
 	// One kept from the start has no end to report.
 	kept := ctx.AcquireRequestCtx(serverConn, stream)
 	kept.TimeoutError("timeout")
-	if got := ctx.ReleaseRequestCtx(kept, func(ProtocolStream) { reported <- nil }); got != RequestCtxRetained {
+	if got := ctx.ReleaseRequestCtx(kept, func(protocolStream) { reported <- nil }); got != RequestCtxRetained {
 		t.Fatalf("ReleaseRequestCtx() = %d for a context kept with TimeoutError, want RequestCtxRetained", got)
 	}
 	select {
@@ -2556,8 +2547,8 @@ func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 			return errors.New("the replaced writer started during the handler")
 		case <-time.After(wait):
 		}
-		reported := make(chan ProtocolStream, 1)
-		if ctx.ReleaseRequestCtx(requestCtx, func(stream ProtocolStream) { reported <- stream }) != RequestCtxReleasing {
+		reported := make(chan protocolStream, 1)
+		if ctx.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }) != RequestCtxReleasing {
 			return errors.New("a context its writer may still use wasn't reported as being released")
 		}
 		select {
@@ -2581,7 +2572,7 @@ func TestProtocolStreamBodyWriterRunsAfterTheHandler(t *testing.T) {
 		close(finish)
 		select {
 		case released := <-reported:
-			if released != ProtocolStream(stream) {
+			if released != protocolStream(stream) {
 				return errors.New("the release was reported for another stream")
 			}
 		case <-time.After(testTimeout(time.Second)):
@@ -2842,58 +2833,33 @@ func TestServeConnReportsHTTP1CloseErrors(t *testing.T) {
 	}
 }
 
-// Hijack tells the protocol stream whether the handler meant to answer.
-func TestRequestCtxHijackReportsNoResponse(t *testing.T) {
-	for _, noResponse := range []bool{false, true} {
-		stream := &testProtocolStream{Context: context.Background()}
-		var ctx RequestCtx
-		ctx.protocolStream = stream
-		ctx.HijackSetNoResponse(noResponse)
-		ctx.Hijack(func(net.Conn) {})
-		stream.mu.Lock()
-		rejected, got := stream.hijackRejected, stream.hijackNoResponse
-		stream.mu.Unlock()
-		if !rejected || got != noResponse {
-			t.Fatalf("HijackSetNoResponse(%v): rejected=%v noResponse=%v", noResponse, rejected, got)
-		}
-	}
-}
-
-// The stream gets the final HijackSetNoResponse setting whatever the call order.
+// The protocol sees the final HijackSetNoResponse setting whatever the
+// order of the calls. TryHijack alone doesn't ask it for an error response.
 func TestRequestCtxHijackFinalNoResponseSetting(t *testing.T) {
-	flags := func(stream *testProtocolStream) (bool, bool) {
-		stream.mu.Lock()
-		defer stream.mu.Unlock()
-		return stream.hijackRejected, stream.hijackNoResponse
-	}
-	stream := &testProtocolStream{Context: context.Background()}
-	var ctx RequestCtx
-	ctx.protocolStream = stream
-	ctx.Hijack(func(net.Conn) {})
-	ctx.HijackSetNoResponse(true)
-	if rejected, noResponse := flags(stream); !rejected || !noResponse {
-		t.Fatalf("Hijack then HijackSetNoResponse(true): rejected=%v noResponse=%v", rejected, noResponse)
-	}
-	ctx.HijackSetNoResponse(false)
-	if _, noResponse := flags(stream); noResponse {
-		t.Fatal("HijackSetNoResponse(false) after the rejection did not reach the stream")
-	}
-	ctx.reset()
-	ctx.protocolStream = stream
-	ctx.HijackSetNoResponse(true)
-	if _, noResponse := flags(stream); noResponse {
-		t.Fatal("HijackSetNoResponse without a hijack notified the stream")
-	}
-
-	stream = &testProtocolStream{Context: context.Background()}
-	ctx.reset()
-	ctx.protocolStream = stream
-	if err := ctx.TryHijack(func(net.Conn) {}); !errors.Is(err, ErrHijackNotSupported) {
-		t.Fatalf("TryHijack() error = %v", err)
-	}
-	ctx.HijackSetNoResponse(true)
-	if rejected, _ := flags(stream); rejected {
-		t.Fatal("TryHijack notified the stream")
+	owner := &ProtocolServerContext{}
+	for _, before := range []bool{false, true} {
+		ctx := &RequestCtx{protocolStream: &testProtocolStream{}}
+		ctx.HijackSetNoResponse(before)
+		ctx.Hijack(func(net.Conn) {})
+		if !owner.HijackRejected(ctx) || ctx.HijackNoResponse() != before {
+			t.Fatalf("Hijack after HijackSetNoResponse(%v): rejected=%v noResponse=%v", before, owner.HijackRejected(ctx), ctx.HijackNoResponse())
+		}
+		ctx.HijackSetNoResponse(!before)
+		if !owner.HijackRejected(ctx) || ctx.HijackNoResponse() == before {
+			t.Fatal("the protocol didn't see the final no-response setting")
+		}
+		ctx.reset()
+		ctx.protocolStream = &testProtocolStream{}
+		ctx.HijackSetNoResponse(true)
+		if owner.HijackRejected(ctx) {
+			t.Fatal("the rejection survived reset")
+		}
+		if err := ctx.TryHijack(func(net.Conn) {}); !errors.Is(err, ErrHijackNotSupported) {
+			t.Fatalf("TryHijack() error = %v", err)
+		}
+		if owner.HijackRejected(ctx) {
+			t.Fatal("TryHijack recorded a rejection")
+		}
 	}
 }
 
@@ -2954,9 +2920,9 @@ func TestProtocolReleaseRacesLateRetention(t *testing.T) {
 	if request.LastTimeoutErrorResponse() == nil {
 		t.Fatal("expected a timeout")
 	}
-	reported := make(chan ProtocolStream, 2)
+	reported := make(chan protocolStream, 2)
 	close(proceed)
-	disposition := protocol.ReleaseRequestCtx(request, func(released ProtocolStream) { reported <- released })
+	disposition := protocol.ReleaseRequestCtx(request, func(released protocolStream) { reported <- released })
 	<-returned
 	switch disposition {
 	case RequestCtxReleasing:
@@ -3309,8 +3275,8 @@ func TestProtocolTakeResponseBodyStream(t *testing.T) {
 			}
 			// It runs when its context is released, its writes failing.
 			close(finish)
-			reported := make(chan ProtocolStream, 1)
-			protocol.ReleaseRequestCtx(unread, func(stream ProtocolStream) { reported <- stream })
+			reported := make(chan protocolStream, 1)
+			protocol.ReleaseRequestCtx(unread, func(stream protocolStream) { reported <- stream })
 			select {
 			case <-failed:
 			case <-time.After(testTimeout(time.Second)):
@@ -3348,8 +3314,8 @@ func TestProtocolReleaseRecoversResponseBodyClosePanic(t *testing.T) {
 		if requestCtx.LastTimeoutErrorResponse() == nil {
 			t.Fatal("the handler didn't time out")
 		}
-		reported := make(chan ProtocolStream, 1)
-		if got := ctx.ReleaseRequestCtx(requestCtx, func(stream ProtocolStream) { reported <- stream }); got != RequestCtxReleasing {
+		reported := make(chan protocolStream, 1)
+		if got := ctx.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }); got != RequestCtxReleasing {
 			t.Fatalf("ReleaseRequestCtx() = %d under a handler that still runs, want RequestCtxReleasing", got)
 		}
 		close(proceed)
@@ -3373,7 +3339,7 @@ func TestProtocolReleaseRecoversResponseBodyClosePanic(t *testing.T) {
 // on a context of a protocol stream, and releases the context as a protocol
 // does that is done with it while the handler still runs. It returns where
 // the release is reported.
-func timedOutProtocolRequest(t *testing.T, server *Server, inner RequestHandler) <-chan ProtocolStream {
+func timedOutProtocolRequest(t *testing.T, server *Server, inner RequestHandler) <-chan protocolStream {
 	t.Helper()
 	serverConn, clientConn := net.Pipe()
 	t.Cleanup(func() {
@@ -3386,8 +3352,8 @@ func timedOutProtocolRequest(t *testing.T, server *Server, inner RequestHandler)
 	if requestCtx.LastTimeoutErrorResponse() == nil {
 		t.Fatal("the handler didn't time out")
 	}
-	reported := make(chan ProtocolStream, 1)
-	if got := protocol.ReleaseRequestCtx(requestCtx, func(stream ProtocolStream) { reported <- stream }); got != RequestCtxReleasing {
+	reported := make(chan protocolStream, 1)
+	if got := protocol.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }); got != RequestCtxReleasing {
 		t.Fatalf("ReleaseRequestCtx() = %d under a handler that still runs, want RequestCtxReleasing", got)
 	}
 	return reported
@@ -3502,7 +3468,7 @@ func TestProtocolTimeoutCleanupDoesNotWaitForTheCompressorsClose(t *testing.T) {
 					<-gate
 				}
 				server := &Server{Concurrency: 1}
-				var reported <-chan ProtocolStream
+				var reported <-chan protocolStream
 				if protocol {
 					reported = timedOutProtocolRequest(t, server, inner)
 				} else {
@@ -3564,8 +3530,8 @@ func TestProtocolReplacementDoesNotJoinCompressorInHandler(t *testing.T) {
 	case <-time.After(testTimeout(time.Second)):
 		t.Fatal("replacing the response waited for CloseWithError")
 	}
-	reported := make(chan ProtocolStream, 1)
-	if got := protocol.ReleaseRequestCtx(ctx, func(s ProtocolStream) { reported <- s }); got != RequestCtxReleasing {
+	reported := make(chan protocolStream, 1)
+	if got := protocol.ReleaseRequestCtx(ctx, func(s protocolStream) { reported <- s }); got != RequestCtxReleasing {
 		t.Fatalf("release = %v with CloseWithError still running", got)
 	}
 	select {
@@ -3760,8 +3726,8 @@ func TestProtocolReleaseRunsApplicationCodeOffTheCaller(t *testing.T) {
 			requestCtx := protocol.AcquireRequestCtx(serverConn, stream)
 			cleanup := gatedCloser{entered: make(chan struct{}), gate: make(chan struct{})}
 			set(requestCtx, cleanup)
-			reported := make(chan ProtocolStream, 1)
-			if got := protocol.ReleaseRequestCtx(requestCtx, func(stream ProtocolStream) { reported <- stream }); got != RequestCtxReleasing {
+			reported := make(chan protocolStream, 1)
+			if got := protocol.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }); got != RequestCtxReleasing {
 				t.Fatalf("ReleaseRequestCtx() = %d, want RequestCtxReleasing", got)
 			}
 			select {
@@ -3777,7 +3743,7 @@ func TestProtocolReleaseRunsApplicationCodeOffTheCaller(t *testing.T) {
 			close(cleanup.gate)
 			select {
 			case got := <-reported:
-				if got != ProtocolStream(stream) {
+				if got != protocolStream(stream) {
 					t.Fatal("the release was reported for another stream")
 				}
 			case <-time.After(testTimeout(time.Second)):
@@ -3817,8 +3783,8 @@ func TestProtocolReleaseAfterBodyWriterRunsCompletionCallback(t *testing.T) {
 	requestCtx.Response.SetBodyRaw([]byte("ok"))
 	var callbacks atomic.Int32
 	requestCtx.Response.SetCompletionCallback(func() { callbacks.Add(1) })
-	reported := make(chan ProtocolStream, 1)
-	if got := protocol.ReleaseRequestCtx(requestCtx, func(stream ProtocolStream) { reported <- stream }); got != RequestCtxReleasing {
+	reported := make(chan protocolStream, 1)
+	if got := protocol.ReleaseRequestCtx(requestCtx, func(stream protocolStream) { reported <- stream }); got != RequestCtxReleasing {
 		t.Fatalf("ReleaseRequestCtx() = %d with a body writer to run, want RequestCtxReleasing", got)
 	}
 	select {
@@ -3832,7 +3798,7 @@ func TestProtocolReleaseAfterBodyWriterRunsCompletionCallback(t *testing.T) {
 	close(gate)
 	select {
 	case got := <-reported:
-		if got != ProtocolStream(stream) {
+		if got != protocolStream(stream) {
 			t.Fatal("the release was reported for another stream")
 		}
 	case <-time.After(testTimeout(time.Second)):
@@ -4145,7 +4111,7 @@ func TestReleaseLogsThePanicACompressorRecovered(t *testing.T) {
 	t.Parallel()
 	logger := &testLogger{}
 	ctx := &RequestCtx{s: &Server{Logger: logger}}
-	ctx.protocolStream = context.Background()
+	ctx.protocolStream = &testProtocolStream{}
 	var closes atomic.Int32
 	ctx.SetContentType("text/plain")
 	ctx.SetBodyStream(panicBodyCloser{strings.NewReader("late"), &closes}, -1)

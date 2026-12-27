@@ -650,12 +650,7 @@ type serverStream struct {
 	jobReturned   time.Time
 	writeDeadline time.Time
 	// bodyFramed records that DATA arrived: the request had body framing.
-	bodyFramed bool
-	// hijackRejected is written by the handler goroutine and read by the
-	// event loop only for a handler that wasn't abandoned, which the
-	// handler-done command orders.
-	hijackRejected       bool
-	hijackNoResponse     bool
+	bodyFramed           bool
 	flushQueued          bool
 	writeTimeoutGen      uint32
 	worker               *streamWorker
@@ -801,14 +796,6 @@ func (s *serverStream) stopTimer(timer *streamTimer) {
 	}
 }
 
-// HijackRejected records a handler's hijack attempt so the response can explain
-// that multiplexed protocols don't support it; noResponse records that the
-// handler meant not to answer.
-func (s *serverStream) HijackRejected(noResponse bool) {
-	s.hijackRejected = true
-	s.hijackNoResponse = noResponse
-}
-
 // closePumpReader closes the response body stream from the pump, once, unless
 // the connection took the reader over when it canceled the pump. It returns
 // the Close error, a recovered panic's included; a Close that already ran,
@@ -937,22 +924,27 @@ func (s *serverStream) closedError() error {
 	return ErrStreamClosed
 }
 
-func (s *serverStream) WriteInformational(statusCode int, header *fasthttp.ResponseHeader) error {
-	if statusCode < 100 || statusCode >= 200 {
-		return errors.New("http2: informational status must be between 100 and 199")
+// EarlyHints sends only the Link fields the handler has set, as over HTTP/1.
+// The command may still be queued when the handler gets its stream's error.
+func (s *serverStream) EarlyHints(links [][]byte) error {
+	hints := &fasthttp.ResponseHeader{}
+	hints.SetNoDefaultContentType(true)
+	for _, link := range links {
+		if len(link) != 0 {
+			hints.AddBytesV(fasthttp.HeaderLink, link)
+		}
 	}
-	copyHeader := &fasthttp.ResponseHeader{}
-	header.CopyTo(copyHeader)
 	return s.runCommand(&serverCommand{
 		kind:       serverCommandInformational,
 		streamID:   s.id,
-		statusCode: statusCode,
-		header:     copyHeader,
+		statusCode: fasthttp.StatusEarlyHints,
+		header:     hints,
 		result:     make(chan error, 1),
 	})
 }
 
-func (s *serverStream) Push(target string, opts *fasthttp.PushOptions) error {
+func (s *serverStream) Push(target string, options any) error {
+	opts := options.(*fasthttp.PushOptions) //nolint:forcetypeassert // RequestCtx.Push passes its typed argument
 	var copiedOpts *fasthttp.PushOptions
 	if opts != nil {
 		copiedOpts = &fasthttp.PushOptions{Method: opts.Method}
@@ -994,10 +986,7 @@ func (s *serverStream) isTunnelRequest() bool {
 	return s.request.Request.Header.IsConnect()
 }
 
-func (s *serverStream) AcceptStream(handler fasthttp.StreamHandler) error {
-	if handler == nil {
-		return errors.New("http2: stream handler is nil")
-	}
+func (s *serverStream) AcceptStream(handler any) error {
 	s.acceptMu.Lock()
 	defer s.acceptMu.Unlock()
 	// A handler TimeoutHandler gave up on may still call this after its
@@ -1011,7 +1000,7 @@ func (s *serverStream) AcceptStream(handler fasthttp.StreamHandler) error {
 	if s.streamHandler != nil {
 		return errors.New("http2: stream is already accepted")
 	}
-	s.streamHandler = handler
+	s.streamHandler = handler.(fasthttp.StreamHandler) //nolint:forcetypeassert // checked by RequestCtx.AcceptStream
 	return nil
 }
 
@@ -1692,12 +1681,8 @@ func (c *clientStreamConn) closeWriteUnderGate(gen *streamCut) error {
 }
 
 var (
-	_ fasthttp.ReadCloserWithError         = (*responseBody)(nil)
-	_ fasthttp.ProtocolStream              = (*serverStream)(nil)
-	_ fasthttp.InformationalResponseWriter = (*serverStream)(nil)
-	_ fasthttp.Pusher                      = (*serverStream)(nil)
-	_ fasthttp.StreamAccepter              = (*serverStream)(nil)
-	_ fasthttp.HijackRejectionNotifier     = (*serverStream)(nil)
-	_ fasthttp.StreamConn                  = (*streamConn)(nil)
-	_ fasthttp.StreamConn                  = (*clientStreamConn)(nil)
+	_ fasthttp.ReadCloserWithError = (*responseBody)(nil)
+	_ protocolStream               = (*serverStream)(nil)
+	_ fasthttp.StreamConn          = (*streamConn)(nil)
+	_ fasthttp.StreamConn          = (*clientStreamConn)(nil)
 )

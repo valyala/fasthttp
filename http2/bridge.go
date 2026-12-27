@@ -6,8 +6,9 @@ import (
 )
 
 type (
-	requestTable  = protocol.RequestHooks[fasthttp.Request, fasthttp.RequestHeader]
-	responseTable = protocol.ResponseHooks[fasthttp.Response, fasthttp.ResponseHeader]
+	protocolStream = protocol.Stream
+	requestTable   = protocol.RequestHooks[fasthttp.Request, fasthttp.RequestHeader]
+	responseTable  = protocol.ResponseHooks[fasthttp.Response, fasthttp.ResponseHeader]
 )
 
 // fasthttp binds these tables before this package is initialized.

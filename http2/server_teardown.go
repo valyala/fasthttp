@@ -328,7 +328,7 @@ func (c *serverConn) refundBufferedBytes(amount int64) {
 // use when stream was done with it has been released. It runs on the
 // goroutine that released it; the stream wasn't pooled, with a context that
 // refers to it.
-func (c *serverConn) reportContextReleased(stream fasthttp.ProtocolStream) {
+func (c *serverConn) reportContextReleased(stream protocolStream) {
 	// The stream this package bound the context to.
 	command := serverCommand{kind: serverCommandContextReleased, stream: stream.(*serverStream)} //nolint:forcetypeassert
 	select {

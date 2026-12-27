@@ -228,7 +228,7 @@ type serverConn struct {
 	jobQueueHead int
 	// contextReleased is reportContextReleased, held as a value so that
 	// handing it out for a stream allocates nothing.
-	contextReleased func(fasthttp.ProtocolStream)
+	contextReleased func(protocolStream)
 	flushQueue      []uint32
 	flushBuckets    [maxUrgency + 1][]uint32
 	// incrementalCursor is, per urgency, the stream whose incremental

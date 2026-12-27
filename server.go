@@ -818,10 +818,10 @@ type RequestCtx struct {
 	handlerDeadlineSet      atomic.Bool
 	handlerReadDeadlineSet  bool
 	handlerWriteDeadlineSet atomic.Bool
-	protocolStream          ProtocolStream
+	protocolStream          protocolStream
 	// protocolReleased is what ReleaseRequestCtx was given for a context
 	// that is released later.
-	protocolReleased func(ProtocolStream)
+	protocolReleased func(protocolStream)
 	protocolOwner    *ProtocolServerContext
 	// protocolConn is what Conn returns for a protocol stream's request, for
 	// as long as the context is the request's: also once the protocol has
@@ -1009,10 +1009,7 @@ type HijackHandler func(c net.Conn)
 //   - HTTP/2.0 ( https://en.wikipedia.org/wiki/HTTP/2 )
 func (ctx *RequestCtx) Hijack(handler HijackHandler) {
 	if ctx.TryHijack(handler) != nil {
-		if rejecter, ok := ctx.protocolStream.(HijackRejectionNotifier); ok {
-			ctx.hijackRejected = true
-			rejecter.HijackRejected(ctx.hijackNoResponse)
-		}
+		ctx.hijackRejected = true
 	}
 }
 
@@ -1099,12 +1096,6 @@ func (ctx *RequestCtx) buffered() []byte {
 // HijackHandler supplied in the Hijack function.
 func (ctx *RequestCtx) HijackSetNoResponse(noResponse bool) {
 	ctx.hijackNoResponse = noResponse
-	// The stream holds the final setting when the handler returns.
-	if ctx.hijackRejected {
-		if rejecter, ok := ctx.protocolStream.(HijackRejectionNotifier); ok {
-			rejecter.HijackRejected(noResponse)
-		}
-	}
 }
 
 // HijackNoResponse returns the value set by HijackSetNoResponse.
