@@ -708,12 +708,10 @@ type protocolTLSNames struct {
 // config had of it.
 func (t protocolTLSTable) nextProtos(config *tls.Config) []string {
 	existing := config.NextProtos
-	var alpn, fallback []string
+	var alpn, fallback, excluded []string
 	for _, names := range t {
 		if names.minVersion != 0 && config.MaxVersion != 0 && config.MaxVersion < names.minVersion {
-			existing = slices.DeleteFunc(slices.Clone(existing), func(name string) bool {
-				return slices.Contains(names.alpn, name)
-			})
+			excluded = append(excluded, names.alpn...)
 			continue
 		}
 		alpn = append(alpn, names.alpn...)
@@ -722,6 +720,12 @@ func (t protocolTLSTable) nextProtos(config *tls.Config) []string {
 				fallback = append(fallback, name)
 			}
 		}
+	}
+	if len(excluded) != 0 {
+		// Neither as config had them nor as another protocol's fallback.
+		isExcluded := func(name string) bool { return slices.Contains(excluded, name) }
+		existing = slices.DeleteFunc(slices.Clone(existing), isExcluded)
+		fallback = slices.DeleteFunc(fallback, isExcluded)
 	}
 	if len(alpn) == 0 {
 		// No protocol is added, and no fallback for one.

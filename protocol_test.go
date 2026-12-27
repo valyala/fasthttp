@@ -300,7 +300,8 @@ func TestServerRegisterProtocolIsNotOfferedBelowItsTLSVersion(t *testing.T) {
 }
 
 // Each protocol has its own TLS version. A config that can't negotiate the
-// version of one still offers the other, with that one's fallback alone.
+// version of one still offers the other, with that one's fallback alone, and
+// not the first as a fallback of the second.
 func TestServerRegisterProtocolsOfDifferentTLSVersions(t *testing.T) {
 	unbounded := &tls.Config{}
 	server := &Server{TLSConfig: &tls.Config{
@@ -308,7 +309,7 @@ func TestServerRegisterProtocolsOfDifferentTLSVersions(t *testing.T) {
 		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return unbounded, nil },
 	}}
 	for _, registration := range []protocolRegistration{
-		{ALPN: []string{"h2"}, FallbackALPN: []string{"http/1.1"}, MinTLSVersion: tls.VersionTLS12, Serve: serveTestProtocol},
+		{ALPN: []string{"h2"}, FallbackALPN: []string{"http/1.1", "next"}, MinTLSVersion: tls.VersionTLS12, Serve: serveTestProtocol},
 		{ALPN: []string{"next"}, FallbackALPN: []string{"old"}, MinTLSVersion: tls.VersionTLS13, Serve: serveTestProtocol},
 	} {
 		if err := server.registerProtocol(&registration); err != nil {
