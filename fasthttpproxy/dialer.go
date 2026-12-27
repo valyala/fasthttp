@@ -388,11 +388,9 @@ func addrAndAuth(pu *url.URL, authCache *sync.Map) (proxyAddr, auth string) {
 	}
 	if pu.User != nil {
 		// Send the decoded credentials; User.String() would percent-encode them.
-		credentials := pu.User.Username()
-		if password, ok := pu.User.Password(); ok {
-			credentials += ":" + password
-		}
-		info.auth = base64.StdEncoding.EncodeToString([]byte(credentials))
+		// The colon is required even without a password (RFC 7617, section 2).
+		password, _ := pu.User.Password()
+		info.auth = base64.StdEncoding.EncodeToString([]byte(pu.User.Username() + ":" + password))
 	}
 	if authCache != nil {
 		authCache.Store(pu, info)
