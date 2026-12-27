@@ -963,6 +963,10 @@ type HijackHandler func(c net.Conn)
 
 // Hijack registers the given handler for connection hijacking.
 //
+// A multiplexed connection cannot be hijacked. On HTTP/2 the server
+// answers with 501, or resets the stream if HijackSetNoResponse(true)
+// was set. Use TryHijack to handle the refusal yourself.
+//
 // The handler is called after returning from RequestHandler
 // and sending http response. The current connection is passed
 // to the handler. The connection is automatically closed after
@@ -1090,7 +1094,7 @@ func (ctx *RequestCtx) HijackNoResponse() bool {
 	return ctx.hijackNoResponse
 }
 
-// Hijacked returns true after Hijack is called.
+// Hijacked reports whether a hijack handler is registered.
 func (ctx *RequestCtx) Hijacked() bool {
 	return ctx.hijackHandler != nil
 }

@@ -105,7 +105,9 @@ func ConfigureHostClient(hc *fasthttp.HostClient, config ClientConfig) error {
 }
 
 // ConfigureClient arranges for every HostClient lazily created by c to use a
-// shared HTTP/2 transport. A ConfigureClient hook already set on c runs first.
+// shared HTTP/2 transport. Call it before the first request. Existing
+// HostClients keep their transports. A ConfigureClient hook already set
+// on c runs first.
 func ConfigureClient(c *fasthttp.Client, config ClientConfig) error { //nolint:gocritic // config by value is the public contract
 	if c == nil {
 		return errors.New("http2: client is nil")

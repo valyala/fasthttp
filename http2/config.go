@@ -53,8 +53,12 @@ const flushCoalesceTimeout = 100 * time.Microsecond
 type ClientMode uint8
 
 const (
-	// PreferHTTP2 advertises h2 and http/1.1 over TLS and reuses a connection
-	// that selects HTTP/1.1 as the HostClient fallback connection.
+	// PreferHTTP2 offers h2 and http/1.1 over TLS, with the TLS versions
+	// of HostClient.TLSConfig: a server that has only HTTP/1.1 on an older
+	// version is still reached, and a connection that negotiates h2 below
+	// TLS 1.2 fails. The built-in HTTP/1 transport reuses the negotiated
+	// connection. A custom RoundTripper handles fallback with its own
+	// connection.
 	PreferHTTP2 ClientMode = iota
 	// RequireHTTP2 fails when TLS ALPN doesn't select h2.
 	RequireHTTP2
@@ -134,6 +138,7 @@ type ClientConfig struct {
 	// frame arrived since the request was sent. The connection takes no
 	// new requests until the server acknowledges the probe. The client
 	// then waits for HEADERS or DATA before sending another timeout probe.
+	// WriteByteTimeout separately bounds the wait to start writing the probe.
 	//
 	// Zero means 15 seconds for an idle check and HostClient.ReadTimeout
 	// bounded to 1 through 15 seconds for a timeout probe.
@@ -502,13 +507,15 @@ type serverHandler struct {
 // handshake as well. The Server fields cfg falls back to are read now: set
 // them before the call.
 //
-// s.TLSConfig is replaced with a copy that offers h2. The config that was
-// set, which another server may have too, isn't changed, and a TLS listener
-// the application makes itself offers h2 if it is made from s.TLSConfig
-// after the call. The copy keeps the other settings, the minimum TLS
-// version among them: a client that the config allows on TLS 1.0 or 1.1 is
-// served over HTTP/1.1 as before, and a connection that negotiates h2 below
-// TLS 1.2 is refused with INADEQUATE_SECURITY.
+// ConfigureServer replaces s.TLSConfig with a copy, starting with an
+// empty config when nil. If you make your own TLS listener, make it
+// afterwards from s.TLSConfig. An existing listener keeps its own config.
+//
+// The server offers h2 ahead of http/1.1 unless MaxVersion rules out
+// TLS 1.2 and later. The same rule applies to a config returned by
+// GetConfigForClient. The caller's configs and MinVersion are unchanged.
+// HTTP/1 clients can still use older versions if allowed. A connection
+// that negotiates h2 below TLS 1.2 is refused with INADEQUATE_SECURITY.
 func ConfigureServer(s *fasthttp.Server, cfg ServerConfig) error {
 	if s == nil {
 		return errors.New("http2: server is nil")

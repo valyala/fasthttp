@@ -232,11 +232,12 @@ type Client struct {
 
 	// RetryIf controls whether a retry should be attempted after an error.
 	//
-	// By default, a request can be retried if it is idempotent or the
-	// transport knows it wasn't processed. A body stream is never replayed.
+	// By default the client retries eligible failures of GET, HEAD, PUT
+	// and QUERY. HTTP/2 also allows a retry of any method when the peer
+	// could not have processed the request. A body stream is never replayed.
 	//
 	// Deprecated: Use RetryIfErr instead.
-	// This field is only effective when the `RetryIfErr` field is not set.
+	// This field is only effective when both RetryIfErrUpstream and RetryIfErr are nil.
 	RetryIf RetryIfFunc
 
 	// When the client encounters an error during a request, the behavior—whether to retry
@@ -766,7 +767,7 @@ const DefaultMaxConnsPerHost = 512
 // connection is closed.
 const DefaultMaxIdleConnDuration = 10 * time.Second
 
-// DefaultMaxIdemponentCallAttempts is the default idempotent calls attempts count.
+// DefaultMaxIdemponentCallAttempts is the default attempt limit for a retryable request.
 const DefaultMaxIdemponentCallAttempts = 5
 
 // DialFunc must establish connection to addr.
@@ -875,11 +876,12 @@ type HostClient struct {
 	TLSConfig *tls.Config
 
 	// RetryIf controls whether a retry should be attempted after an error.
-	// By default, a request can be retried if it is idempotent or the
-	// transport knows it wasn't processed. A body stream is never replayed.
+	// By default the client retries eligible failures of GET, HEAD, PUT
+	// and QUERY. HTTP/2 also allows a retry of any method when the peer
+	// could not have processed the request. A body stream is never replayed.
 	//
 	// Deprecated: Use RetryIfErr instead.
-	// This field is only effective when the `RetryIfErr` field is not set.
+	// This field is only effective when both RetryIfErrUpstream and RetryIfErr are nil.
 	RetryIf RetryIfFunc
 
 	// When the client encounters an error during a request, the behavior—whether to retry
@@ -938,7 +940,8 @@ type HostClient struct {
 	// A value of 0 or a negative value represents using DefaultMaxIdemponentCallAttempts.
 	// For example, a value of 1 means the request will be executed only once,
 	// while 2 means the request will be executed at most twice.
-	// The RetryIfErr and RetryIf fields can invalidate remaining attempts.
+	// The first non-nil callback among RetryIfErrUpstream, RetryIfErr and RetryIf
+	// can stop retries before this limit is reached.
 	MaxIdemponentCallAttempts int
 
 	// Per-connection buffer size for responses' reading.

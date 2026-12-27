@@ -61,13 +61,15 @@ if err := http2.ConfigureHostClient(client, http2.ClientConfig{}); err != nil {
 }
 ```
 
-A configured server serves HTTP/2 next to HTTP/1 on whatever listener it is
-given: on a TLS listener, as above, the connections that negotiate `h2` by
-ALPN; on a cleartext listener (`ListenAndServe`) the connections that open
-with the HTTP/2 preface (prior knowledge), and the `h2c` Upgrade with
-`ServerConfig.EnableUpgrade`. One listener is either TLS or cleartext: a TLS
-listener takes no cleartext HTTP/2. TLS clients prefer HTTP/2 and fall back to
-HTTP/1.1 on the same connection; cleartext HTTP/2 needs `PriorKnowledge`.
+On TLS connections the server selects HTTP/2 through ALPN. If you create
+your own TLS listener, call `ConfigureServer` first and use the resulting
+`server.TLSConfig`. On a cleartext listener the server recognizes the HTTP/2
+preface (prior knowledge) and, with `ServerConfig.EnableUpgrade`, the `h2c`
+Upgrade request. Either listener also serves HTTP/1.
+
+TLS clients prefer HTTP/2 by default. The built-in HTTP/1 transport can
+reuse the negotiated connection for HTTP/1.1. Cleartext HTTP/2 requires
+`PriorKnowledge`.
 [`http2/DESIGN.md`](http2/DESIGN.md) has the details.
 
 ## HTTP server performance comparison with [net/http](https://pkg.go.dev/net/http)
@@ -688,8 +690,9 @@ This is an **unsafe** way, the result string and `[]byte` buffer share the same 
   HTTP/2 is available in the opt-in
   [`http2`](https://pkg.go.dev/github.com/valyala/fasthttp/http2) package. WebSockets are provided by the
   [websocket](https://pkg.go.dev/github.com/valyala/fasthttp/websocket) package in this repository.
-  Third parties also may use [RequestCtx.Hijack](https://pkg.go.dev/github.com/valyala/fasthttp#RequestCtx.Hijack)
-  for implementing these goodies.
+  [RequestCtx.Hijack](https://pkg.go.dev/github.com/valyala/fasthttp#RequestCtx.Hijack)
+  is available on HTTP/1 connections. For an HTTP/2 tunnel, see
+  [RequestCtx.AcceptStream](https://pkg.go.dev/github.com/valyala/fasthttp#RequestCtx.AcceptStream).
 
 - _Does fasthttp support the PROXY protocol?_
 

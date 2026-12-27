@@ -82,21 +82,22 @@ A request that times out resets its own stream. A producer parked on a full
 write queue is bounded by `WriteByteTimeout` instead of its request deadline:
 abandoning a partly queued frame would fail the connection.
 
-If nothing has arrived on the connection since the request's HEADERS went
-out, the connection may be dead without having said so, whichever clock ran
-out, `HostClient.ReadTimeout` or the request's own deadline. The client then
-probes it: a PING goes out behind the reset, and the connection takes no new
-request until that PING is acknowledged. Its streams go on. Other requests
-use another connection, dial one if a slot is free, or wait at `MaxConns`.
-Without an acknowledgment within `PingTimeout` (`ReadTimeout` bounded to 1
-through 15 seconds when that isn't set) the connection is closed, as HTTP/1
-closes one on a read timeout. Two rules keep the probe to that case, as
-x/net's client has them. A connection that delivered a frame after the
-request was sent is alive, and a stream that is late on it isn't probed.
-And after an acknowledged probe the next one waits for a HEADERS or DATA
-frame: a gRPC server closes a connection that sends it a third PING without
-one in between. A peer that acknowledges a PING and then says nothing more
-is left to the periodic check, `ReadIdleTimeout`, which is off by default.
+When `HostClient.ReadTimeout` or the caller's deadline expires after the
+request's HEADERS have been committed, the client checks whether it has
+read a frame on the connection since then. Any frame counts, including
+a control frame or another stream's response. If the connection has been
+silent, the client can queue a PING behind the reset. Existing streams
+continue. New requests use another connection, dial if a slot is free,
+or wait at `MaxConns` until the probe ends or their own wait expires.
+
+`WriteByteTimeout` bounds the wait to start writing the probe. From then
+on the peer has `PingTimeout` to acknowledge that PING or the client closes
+the connection. The default is `HostClient.ReadTimeout` bounded to 1 through
+15 seconds. After a matching ACK the client sends no further timeout probes
+until it receives HEADERS or DATA. Some gRPC servers limit how often a
+client can send PINGs between response frames. If the peer goes silent in
+that interval, the periodic check can still detect it. `ReadIdleTimeout`
+is off by default.
 
 A GOAWAY that arrives while a request's header block is being encoded finds
 that block owed to the peer, for the HPACK state it changed. A stream the
@@ -106,19 +107,22 @@ reported as a request the connection didn't take.
 
 ### Retries
 
-`HostClient.Do` retries a failed HTTP/2 request with the loop it has for
-HTTP/1: its budget of attempts, `RetryIfErrUpstream`, `RetryIfErr` and
-`RetryIf` in that order where they are set, and never a request with a body
-stream. A stream's failure is one of three kinds for it. One that began with
-the caller, a cancellation or the request's own deadline, isn't retried. One
-that may have reached the application, a reset, a lost connection or a
-response that was late, is retried if the policy allows it: by default, for
-an idempotent method. And a request that the peer didn't process (RFC 9113,
-Section 8.7) is retried by default whatever its method: one refused with
-REFUSED_STREAM before any response, an informational one included, one above
-the last stream ID of a GOAWAY, or one the connection refused before its
-HEADERS went out. A POST therefore survives a graceful restart of its
-server. A retry is admitted to the pool like any other request.
+`HostClient.Do` uses the HTTP/1 attempt budget and the first non-nil
+callback among `RetryIfErrUpstream`, `RetryIfErr` and `RetryIf`. The client
+never replays a body stream. A local cancellation or the caller's own
+deadline ends the call.
+
+For failures the transport offers to the policy, the default allows GET,
+HEAD, PUT and QUERY. It also allows any method when the request is known
+to be unprocessed (RFC 9113, Section 8.7). This covers REFUSED_STREAM, a
+GOAWAY excluding the stream and a local refusal before HEADERS are
+committed. Even an informational response rules out this exception.
+
+A buffered POST can therefore be retried across a graceful restart.
+It needs another attempt, time remaining and ordinary pool admission.
+For example, with `MaxConns=1` a lower-numbered stream can hold the only
+connection open while it drains. Without a capacity wait the retry can
+then fail with `ErrNoFreeConns`.
 
 `Do` sends the whole request before it hands the response to its caller, as
 it does over HTTP/1. A response can arrive while the upload goes on, and its
@@ -168,10 +172,10 @@ The package uses fasthttp through its public API and through
 - `RequestHooks` and `ResponseHooks`: the parser's and the writer's rules for
   a message, none of which needs a connection.
 
-The tables are generic over fasthttp's types, which an internal package
-can't import. fasthttp sets them when it is initialized, as it sets
-`internal/hijack` and `internal/trailer`, and this package takes them once,
-in `bridge.go`.
+The tables are generic over fasthttp's types because importing fasthttp
+from this package would create an import cycle. fasthttp sets them at
+initialization, as it sets `internal/hijack` and `internal/trailer`. The
+`http2` package takes the tables once, in `bridge.go`.
 
 None of that is public API. What the root package exports for HTTP/2 is what
 an application calls: `RequestCtx.Push`, `RequestCtx.AcceptStream`,
@@ -179,12 +183,11 @@ an application calls: `RequestCtx.Push`, `RequestCtx.AcceptStream`,
 `RequestHeader.ConnectProtocol` and `SetConnectProtocol`, with their types
 and errors.
 
-A `Server` without a registered protocol and a `HostClient` without a
-transport pay nothing for it. The server's protocol state is behind one
-pointer that the first registration allocates; a `Server`, a `Request`, a
-`Response` and a `RequestCtx` are allocated in the size classes they have
-without this package; and the HTTP/1 serve loop reads the registrations once
-per connection, under the lock it already holds.
+A `Server` allocates its protocol state on the first registration or
+direct protocol serve. The HTTP/1 serve loop reads the registrations once
+per connection under the lock it already holds. On the measured Go build,
+`Server`, `Request`, `Response` and `RequestCtx` keep their HTTP/1 heap
+allocation classes.
 
 A message that this package fills in keeps `HTTP/2` as its protocol, for the
 handler to read, and is marked as received from a multiplexed protocol.
@@ -194,16 +197,21 @@ application sets with `SetProtocol` is written as it is set.
 
 ## Negotiation
 
-- TLS: ALPN. `PreferHTTP2` offers `h2` and `http/1.1`; if the peer picks
-  HTTP/1.1 the connection is handed to the HTTP/1 client without redialing.
-  `RequireHTTP2` returns `ErrHTTP2Required` instead.
-- TLS server: `ConfigureServer` gives the server a copy of its TLS config
-  that offers `h2` ahead of `http/1.1`. The config that was set isn't
-  changed, so another server that has it doesn't offer a protocol it can't
-  serve, and the copy keeps its minimum version: a client the config allows
-  on TLS 1.0 or 1.1 is served over HTTP/1.1 as before. A connection that
-  negotiates `h2` below TLS 1.2 is refused with `INADEQUATE_SECURITY`, and
-  a config that can't negotiate TLS 1.2 doesn't offer `h2`.
+- TLS client. `PreferHTTP2` offers `h2` and `http/1.1` with the TLS versions
+  of `HostClient.TLSConfig`, so a server that has only HTTP/1.1 on an older
+  version is still reached; a config whose `MaxVersion` rules out TLS 1.2
+  doesn't offer `h2`, and a connection that negotiates `h2` below TLS 1.2
+  fails. If the peer chooses HTTP/1.1 or negotiates no protocol, the
+  built-in HTTP/1 transport reuses the socket. For a custom transport the
+  client closes it and calls the transport instead. `RequireHTTP2` rejects
+  this fallback with `ErrHTTP2Required`.
+- TLS server. `ConfigureServer` replaces `Server.TLSConfig` with a copy
+  that offers `h2` ahead of `http/1.1` unless `MaxVersion` rules out
+  TLS 1.2 and later. The same rule applies to configs returned by
+  `GetConfigForClient`. Create your own TLS listener from `Server.TLSConfig`
+  after configuration. The caller's configs and the minimum TLS version for
+  HTTP/1 are unchanged. Negotiating `h2` below TLS 1.2 fails with
+  `INADEQUATE_SECURITY`.
 - Cleartext server: prior knowledge (preface detection on the same listener
   as HTTP/1). The `Upgrade: h2c` handshake is off unless
   `ServerConfig.EnableUpgrade` is set: RFC 9113 dropped it, and behind a
@@ -264,9 +272,11 @@ the header itself stays off the wire. `MaxRequestsPerConn` stays HTTP/1-only.
 A request has no connection of its own. `RequestCtx.Conn` returns one that
 reports the connection's addresses and refuses the rest with
 `ErrProtocolNotSupported`: a read, a write, a `Close` or a deadline would be
-every request's on the connection. `RequestCtx.Hijack` is answered with a
-501 for the same reason; `TryHijack` returns `ErrHijackNotSupported` and
-leaves the response to the handler.
+every request's on the connection. Use `RequestCtx.TLSConnectionState`
+for TLS details. `RequestCtx.Hijack` results in a 501 response or, with
+`HijackSetNoResponse(true)`, a stream reset with `INTERNAL_ERROR`.
+`TryHijack` returns `ErrHijackNotSupported` and leaves the response to
+the handler.
 
 Push and extended CONNECT exist but are off by default. Push is same-origin
 GET/HEAD, promised only on client-initiated streams and limited to 16
@@ -284,8 +294,9 @@ body stream as the tunnel's read side, no body cap or timer, and
 `AcceptStream` allowed without the extended-CONNECT setting, which stays
 required for requests carrying `:protocol`.
 
-A response body stream is read through the sized reader HTTP/1's
-fixed-length writer uses (a bare `*os.File` stops at the declared length).
+A response body stream with a declared length is read under the same
+rules as HTTP/1's fixed-length writer. A bare `*os.File` stops at the
+declared length.
 Only the bare `io.EOF` followed by a clean Close completes the response: a
 Close error, a read error wrapping `io.EOF`, or a recovered panic in Read or
 Close resets the stream with `INTERNAL_ERROR` before END_STREAM, the panic
@@ -357,12 +368,12 @@ See `examples/grpcserver`.
 
 Bounded: concurrent streams, event/command queues, frame size, HPACK tables,
 header list size, cached header strings, push depth (fixed at one level),
-pending priority updates, closed-stream tombstones. A connection caches the
-strings of its header fields, for a message not to allocate what the ones
-before it had: names and values of up to 64 bytes in two maps (128 names,
-256 values), and eight longer values of up to 4 KiB, where one that is found
-again stays and the ones that never are, a nonce or a signed URL, take each
-other's places. That is 64 KiB at most.
+pending priority updates, closed-stream tombstones. The encoder caches
+up to 128 names and 256 values of at most 64 bytes each in two maps.
+Eight slots hold longer values up to 4 KiB. A hit lets a slot survive
+one pass of the replacement hand. The cache holds at most 64 KiB of
+string contents, including lowercase names, plus the data structures
+that hold them.
 
 More than `MaxRapidResetsPerSecond` (1000 by default, off with a negative
 value) of the peer's RST_STREAM frames that cancel an exchange and of the
@@ -382,8 +393,8 @@ another request in and the bound be exceeded when it came back. The bytes of
 a buffered body are charged the same way, and a push has a bound of its own
 for work that outlasts its stream. Refusals for capacity don't count as rapid
 resets, and neither do the peer's resets of a stream that is closed in both
-directions or that the server has reset already, which cancel nothing: a
-client that resets every stream once it has the response isn't cut off.
+directions or that the server has reset already. A reset after the
+response still counts if it ends an open upload.
 
 One consequence is intended: a handler that has returned keeps its slot
 while its response waits for the peer's flow-control credit. With one stream
@@ -454,8 +465,8 @@ after a burst of uploads: 129 MiB after 240 concurrent 512 KiB POSTs, 1 MiB
 now, with the pool emptied by the collections that follow. The shared pool
 costs the 1 MiB POST benchmark about 12 KB/op and 3% (15 KB/op against 3 KB/op
 with the cache); requests without a body, and with a body of 4 KiB, are
-unchanged. x/net buffers bodies in fixed 16 KiB pools instead, which is why it
-allocates on every request.
+unchanged. The x/net HTTP/2 data buffer pools chunks in five size
+classes from 1 through 16 KiB.
 
 The HPACK decoder is `golang.org/x/net`'s. It takes a second table size
 update at the start of a block for one that follows a field, unless its table
@@ -534,16 +545,17 @@ connection can refund the job slot, buffered request bytes and push work.
 ### Ending a response body
 
 One caller owns each stream's `Close`. At EOF the pump takes it with
-`TakeResponseBodyStream`. On a reset, the owner and pump decide under
+`responseHooks.TakeBodyStream`. On a reset, the owner and pump decide under
 `pumpMu` which of them will close it. The owner can interrupt a `net.Conn`,
 an `io.PipeReader`, the reader of `NewBoundedStreamReader` or fasthttp's
 compressed output. The pump closes any other stream after its read returns.
 The lock protects the handoff only. Application code runs off the owner.
 
 A compressor can still be reading the original stream after the output
-pipe stops. `InterruptResponseBodyStream` ends the output, closes the source
-under a read only if its type permits it, and waits for the compressor to
-finish using the source. Otherwise the compressor closes the source itself.
+pipe stops. `responseHooks.InterruptBodyStream` ends the output, closes the
+source under a read only if its type permits it, and waits for the
+compressor to finish using the source. Otherwise the compressor closes the
+source itself.
 The same rule applies when a pump stops early, for example on a length
 overrun. A failed compression reports the error to the pump before closing
 the original stream, so the owner can reset the stream even if that close
@@ -642,9 +654,9 @@ alone: the ALPN result decides whether the host speaks HTTP/2. Once the pool
 has connections and all are at their stream limit, it dials another, and a
 second one beside it when more requests wait than the connection being
 dialed can take before its SETTINGS arrive (100 streams, or
-`MaxConcurrentStreams` if that is less). Two dials at once is the most, so a
-burst on a peer with ordinary limits gets one more connection, not one per
-request. A dial takes its slot under `HostClient.MaxConns` before it starts.
+`MaxConcurrentStreams` if that is less). At most two HTTP/2 dials are in
+flight per pool. A burst can open more connections as those dials finish.
+A dial takes its slot under `HostClient.MaxConns` before it starts.
 Its failure goes to the requests that waited for it, which fail together
 instead of dialing one after the other. A timeout that is the dialing
 request's own deadline ends that request alone, and a request that arrives
@@ -652,11 +664,11 @@ afterwards dials again.
 
 The pool is unregistered once nothing uses it: after its last connection
 retires, after a failed dial, or when the last queued request leaves. A pool
-that recorded the ALPN fallback to HTTP/1 stays while the `HostClient` lives,
-so later requests skip the HTTP/2 attempt; `HostClient.CloseIdleConnections`
-removes it, which `fasthttp.Client` calls for a `HostClient` its cleaner
-drops. A `CloseIdleConnections` that finds a connection still retiring
-completes once the retirement does.
+that recorded ALPN fallback to HTTP/1 remembers it for future dials.
+Existing HTTP/2 connections are still tried first. The pool is removed
+when empty after `HostClient.CloseIdleConnections`, which the client
+calls when it drops the host. A `CloseIdleConnections` that finds a
+connection still retiring completes once the retirement does.
 
 ## HTTP/3
 
