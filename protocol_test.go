@@ -486,6 +486,57 @@ func TestProtocolRequestCtxCacheAccountsForHeaderArenas(t *testing.T) {
 	}
 }
 
+// A request of a multiplexed protocol shares its connection with the other
+// requests on it. What RequestCtx.Conn returns for it has the connection's
+// addresses, and its state if it is a TLS connection, and doesn't let one
+// request read, write, close or time the connection for all of them.
+func TestProtocolRequestCtxConnIsNotTheSharedConnection(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	for _, isTLS := range []bool{false, true} {
+		conn := serverConn
+		if isTLS {
+			conn = tls.Server(serverConn, &tls.Config{MinVersion: tls.VersionTLS12})
+		}
+		protocolContext := newTestProtocolServerContext(&Server{}, conn)
+		protocolContext.isTLS = isTLS
+		requestCtx := protocolContext.AcquireRequestCtx(conn, &testProtocolStream{Context: context.Background()})
+		got := requestCtx.Conn()
+		if got == conn || got.RemoteAddr() != conn.RemoteAddr() || got.LocalAddr() != conn.LocalAddr() {
+			t.Fatalf("TLS=%v: Conn() is %T with the addresses %v and %v, want another than the connection with its addresses", isTLS, got, got.RemoteAddr(), got.LocalAddr())
+		}
+		_, readErr := got.Read(make([]byte, 1))
+		_, writeErr := got.Write([]byte("x"))
+		for name, err := range map[string]error{
+			"Read": readErr, "Write": writeErr, "Close": got.Close(), "SetDeadline": got.SetDeadline(time.Now()),
+			"SetReadDeadline": got.SetReadDeadline(time.Now()), "SetWriteDeadline": got.SetWriteDeadline(time.Now()),
+		} {
+			if !errors.Is(err, ErrProtocolNotSupported) {
+				t.Errorf("TLS=%v: %s of Conn() returned %v, want ErrProtocolNotSupported", isTLS, name, err)
+			}
+		}
+		if _, ok := got.(interface{ ConnectionState() tls.ConnectionState }); ok != isTLS {
+			t.Errorf("TLS=%v: Conn() has a ConnectionState: %v", isTLS, ok)
+		}
+		if requestCtx.IsTLS() != isTLS {
+			t.Errorf("TLS=%v: IsTLS() = %v", isTLS, requestCtx.IsTLS())
+		}
+		if allocs := testing.AllocsPerRun(100, func() { _ = requestCtx.Conn() }); allocs != 0 {
+			t.Errorf("TLS=%v: Conn() allocates %v times", isTLS, allocs)
+		}
+		protocolContext.ReleaseRequestCtx(requestCtx, nil)
+		if requestCtx.Conn() != nil && requestCtx.protocolOwner != nil {
+			t.Errorf("TLS=%v: the context kept its protocol's connection after its release", isTLS)
+		}
+	}
+	// The connection is as the requests left it.
+	go func() { _, _ = clientConn.Write([]byte("x")) }()
+	if _, err := serverConn.Read(make([]byte, 1)); err != nil {
+		t.Fatalf("reading the connection after Close of a request's Conn(): %v", err)
+	}
+}
+
 func TestRequestCtxInit2ClearsProtocolState(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()

@@ -5317,6 +5317,32 @@ func TestServerOwnResetsDontCountAsRapidResets(t *testing.T) {
 	}
 }
 
+// A request's handler has the connection's addresses from RequestCtx.Conn,
+// and can't close the connection or set its deadlines, which would end the
+// other requests on it: the next stream of the connection is answered.
+func TestRequestConnIsNotTheConnectionOfAllStreams(t *testing.T) {
+	testServer := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		conn := ctx.Conn()
+		closeErr, deadlineErr := conn.Close(), conn.SetDeadline(time.Now().Add(-time.Hour))
+		if !errors.Is(closeErr, fasthttp.ErrProtocolNotSupported) || !errors.Is(deadlineErr, fasthttp.ErrProtocolNotSupported) {
+			t.Errorf("Close and SetDeadline of a request's Conn() returned %v and %v, want ErrProtocolNotSupported", closeErr, deadlineErr)
+		}
+		if conn.RemoteAddr().String() != ctx.RemoteAddr().String() {
+			t.Errorf("Conn().RemoteAddr() = %v, want the connection's %v", conn.RemoteAddr(), ctx.RemoteAddr())
+		}
+	}}, ServerConfig{})
+	peer := dialRawPeer(t, testServer.listener.Addr().String())
+	for _, id := range []uint32{1, 3} {
+		peer.writeHeaders(id, true,
+			[2]string{":method", "GET"}, [2]string{":scheme", "http"},
+			[2]string{":authority", "example.com"}, [2]string{":path", "/"},
+		)
+		if status, reset := streamOutcome(peer, id); status != "200" || reset != nil {
+			t.Fatalf("stream %d: status %q, reset %v; want the response on the connection the request before it closed", id, status, reset)
+		}
+	}
+}
+
 // A reset of the peer's counts toward the rapid reset limit when it cancels
 // an exchange. One for a stream that is over, or whose response is complete
 // while its handler still runs, is what a client sends for a request it is

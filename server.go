@@ -1254,7 +1254,15 @@ func (ctx *RequestCtx) TLSConnectionState() *tls.ConnectionState {
 // WARNING: Only use this method if you know what you are doing!
 //
 // Reading from or writing to the returned connection will end badly!
+//
+// A request that a multiplexed protocol serves shares its connection with
+// the other requests on it. Conn returns a net.Conn with the connection's
+// addresses for it, and with its ConnectionState if it is a TLS connection;
+// its other methods return ErrProtocolNotSupported.
 func (ctx *RequestCtx) Conn() net.Conn {
+	if owner := ctx.protocolOwner; owner != nil {
+		return owner.sharedConn()
+	}
 	return ctx.c
 }
 

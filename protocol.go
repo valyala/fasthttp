@@ -241,6 +241,50 @@ const (
 	defaultMaxProtocolRequestCtxCacheBytes = 128 << 20
 )
 
+// sharedConn returns what RequestCtx.Conn has for a request of ctx's
+// connection. Neither kind is allocated: both are ctx under another type.
+func (ctx *ProtocolServerContext) sharedConn() net.Conn {
+	conn := (*protocolSharedConn)(ctx)
+	if ctx.isTLS {
+		return protocolSharedTLSConn{conn}
+	}
+	return conn
+}
+
+// protocolSharedConn is a connection as one of the requests it carries sees
+// it. A request may ask where the connection comes from. Reading, writing,
+// closing or timing it would do that to every request on it, and isn't one
+// request's to do.
+type protocolSharedConn ProtocolServerContext
+
+func (c *protocolSharedConn) LocalAddr() net.Addr  { return c.conn.LocalAddr() }
+func (c *protocolSharedConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
+
+func (*protocolSharedConn) Read([]byte) (int, error)         { return 0, ErrProtocolNotSupported }
+func (*protocolSharedConn) Write([]byte) (int, error)        { return 0, ErrProtocolNotSupported }
+func (*protocolSharedConn) Close() error                     { return ErrProtocolNotSupported }
+func (*protocolSharedConn) SetDeadline(time.Time) error      { return ErrProtocolNotSupported }
+func (*protocolSharedConn) SetReadDeadline(time.Time) error  { return ErrProtocolNotSupported }
+func (*protocolSharedConn) SetWriteDeadline(time.Time) error { return ErrProtocolNotSupported }
+
+// protocolSharedTLSConn is protocolSharedConn for a TLS connection, whose
+// state a request may ask for as well.
+type protocolSharedTLSConn struct {
+	*protocolSharedConn
+}
+
+func (c protocolSharedTLSConn) ConnectionState() tls.ConnectionState {
+	conn := c.conn
+	// perIPConn wraps the net.Conn in the Conn field.
+	if pic, ok := conn.(*perIPConn); ok {
+		conn = pic.Conn
+	}
+	if tc, ok := conn.(tlsConn); ok {
+		return tc.ConnectionState()
+	}
+	return tls.ConnectionState{}
+}
+
 // ServeProtocolConn serves c directly with handler while applying Server's
 // connection limits, lifecycle accounting, and ConnState callbacks. It is
 // intended for protocol packages that expose a dedicated prior-knowledge
