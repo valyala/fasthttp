@@ -3285,13 +3285,14 @@ func (resp *Response) write(conn net.Conn, w *bufio.Writer) error {
 	}
 	if sendBody && len(resp.Header.trailer) > 0 && resp.Header.IsHTTP11() {
 		resp.Header.SetContentLength(-1)
+		dateTrailer := resp.Header.allowsDateTrailer()
 		if err := resp.Header.Write(w); err != nil {
 			return err
 		}
 		if err := writeBufferedBodyChunked(w, body); err != nil {
 			return err
 		}
-		return resp.Header.writeTrailer(w)
+		return resp.Header.writeTrailer(w, dateTrailer)
 	}
 	header := resp.Header.serialize(w)
 	// A response the buffer cannot hold at all costs a partial copy and a
@@ -3437,6 +3438,8 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 		}
 	} else {
 		resp.Header.SetContentLength(-1)
+		// Decided with the header section: the stream may set a Date later.
+		dateTrailer := resp.Header.allowsDateTrailer()
 		if err = resp.Header.Write(w); err == nil {
 			if resp.ImmediateHeaderFlush {
 				err = w.Flush()
@@ -3444,7 +3447,7 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 			// Trailers frame the body, so a response without one has none.
 			if err == nil && sendBody {
 				if err = writeBodyChunked(w, resp.bodyStream); err == nil {
-					err = resp.Header.writeTrailer(w)
+					err = resp.Header.writeTrailer(w, dateTrailer)
 				}
 			}
 		}
