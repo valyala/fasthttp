@@ -220,7 +220,7 @@ func (c *HostClient) protocolIdleConnsCount() int {
 // HTTP/1 on an old one: the transport refuses a connection that negotiated
 // less than its protocol needs. One that can't negotiate that version is
 // dialed as it is, without nextProtos. A transport without a fallback has
-// its version as the floor instead.
+// its version as the floor instead, whatever the configuration allows.
 func (c *HostClient) dialHostHardWithALPN(
 	dialTimeout time.Duration,
 	nextProtos []string,
@@ -229,11 +229,12 @@ func (c *HostClient) dialHostHardWithALPN(
 	conn, err := c.dialEachAddr(dialTimeout, func(
 		addr string, tlsConfig *tls.Config, dialTimeout time.Duration, deadline time.Time,
 	) (net.Conn, error) {
-		if p := c.protocolTransport; c.IsTLS &&
-			(p == nil || tlsConfig.MaxVersion == 0 || tlsConfig.MaxVersion >= p.MinTLSVersion) {
+		p := c.protocolTransport
+		noFallback := p != nil && p.NoFallback
+		if c.IsTLS && (noFallback || p == nil || tlsConfig.MaxVersion == 0 || tlsConfig.MaxVersion >= p.MinTLSVersion) {
 			tlsConfig = tlsConfig.Clone()
 			tlsConfig.NextProtos = mergeNextProtos(nextProtos, tlsConfig.NextProtos)
-			if p != nil && p.NoFallback && tlsConfig.MinVersion < p.MinTLSVersion {
+			if noFallback && tlsConfig.MinVersion < p.MinTLSVersion {
 				tlsConfig.MinVersion = p.MinTLSVersion
 			}
 		}

@@ -201,14 +201,18 @@ application sets with `SetProtocol` is written as it is set.
   of `HostClient.TLSConfig`, so a server that has only HTTP/1.1 on an older
   version is still reached; a config whose `MaxVersion` rules out TLS 1.2
   doesn't offer `h2`, and a connection that negotiates `h2` below TLS 1.2
-  fails. If the peer chooses HTTP/1.1 or negotiates no protocol, the
-  built-in HTTP/1 transport reuses the socket. For a custom transport the
+  fails. If the peer chooses HTTP/1.1 or negotiates no protocol, the socket
+  goes to the idle connections of the built-in HTTP/1 transport, where the
+  request takes one as any HTTP/1 request does. For a custom transport the
   client closes it and calls the transport instead. The connections the
   `HostClient` dials for HTTP/1 afterwards don't offer `h2`, also when the
   config's own `NextProtos` lists it: the HTTP/1 transport would write to a
-  connection on which a server chose it. `RequireHTTP2` rejects the fallback
-  with `ErrHTTP2Required`, and dials with TLS 1.2 as the minimum version, so
-  that an address without it fails the handshake and the next one is tried.
+  connection on which a server chose it. That holds for the `HostClient`'s
+  own TLS: a custom `Dial` that returns a TLS connection of its own offers
+  what it offers. `RequireHTTP2` rejects the fallback with
+  `ErrHTTP2Required`, and dials with TLS 1.2 as the minimum version whatever
+  the config allows, so that an address without it fails the handshake and
+  the next one is tried.
 - TLS server. `ConfigureServer` replaces `Server.TLSConfig` with a copy
   that offers `h2` ahead of `http/1.1` unless `MaxVersion` rules out
   TLS 1.2 and later. The same rule applies to configs returned by
@@ -467,12 +471,13 @@ for whichever connection takes it next, and without them under
 128 MiB of them until it closed, which is what an idle connection then held
 after a burst of uploads: 129 MiB after 240 concurrent 512 KiB POSTs, 1 MiB
 now, with the pool emptied by the collections that follow. The shared pool
-costs the benchmarks whose requests make megabytes of garbage, since a
-collection empties it: the 1 MiB POST allocates 7 to 15 KB/op where the
-cache had it at 3 KB/op, and the 1 MiB GET about six objects more per
-request (24 against 18). Their times stay within the benchmarks' noise, and
-requests without a body, and with a body of 4 KiB, are unchanged. The x/net
-HTTP/2 data buffer pools chunks in five size classes from 1 through 16 KiB.
+costs the benchmarks whose requests make megabytes of garbage, since
+frequent collections leave it little to reuse: the 1 MiB POST allocates 7
+to 15 KB/op where the cache had it at 3 KB/op, and the 1 MiB GET about six
+objects more per request (24 against 18). Their times stay within the
+benchmarks' noise, and requests without a body, and with a body of 4 KiB,
+are unchanged. The x/net HTTP/2 data buffer pools chunks in five size
+classes from 1 through 16 KiB.
 
 The HPACK decoder is `golang.org/x/net`'s. It takes a second table size
 update at the start of a block for one that follows a field, unless its table

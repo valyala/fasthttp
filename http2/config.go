@@ -56,14 +56,16 @@ const (
 	// PreferHTTP2 offers h2 and http/1.1 over TLS, with the TLS versions
 	// of HostClient.TLSConfig: a server that has only HTTP/1.1 on an older
 	// version is still reached, and a connection that negotiates h2 below
-	// TLS 1.2 fails. The built-in HTTP/1 transport reuses the negotiated
-	// connection. A custom RoundTripper handles fallback with its own
+	// TLS 1.2 fails. A connection that negotiated HTTP/1.1 goes to the
+	// idle connections of the built-in HTTP/1 transport, where the request
+	// takes one. A custom RoundTripper handles fallback with its own
 	// connection. An h2 in the config's own NextProtos is left out of the
 	// connections the HostClient dials for HTTP/1.
 	PreferHTTP2 ClientMode = iota
 	// RequireHTTP2 fails when TLS ALPN doesn't select h2. It dials with
-	// TLS 1.2 as the minimum version, so that an address without it fails
-	// the handshake and the HostClient's next address is tried.
+	// TLS 1.2 as the minimum version, whatever HostClient.TLSConfig
+	// allows, so that an address without it fails the handshake and the
+	// HostClient's next address is tried.
 	RequireHTTP2
 	// PriorKnowledge sends the HTTP/2 connection preface immediately on a
 	// cleartext connection. It must only be used for known HTTP/2 origins.

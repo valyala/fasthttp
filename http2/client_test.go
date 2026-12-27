@@ -1691,6 +1691,26 @@ func TestRequireHTTP2TriesTheNextAddressAfterAnOldTLSVersion(t *testing.T) {
 	if got := getOverTLS(t, hc, false); got != "HTTP/2" {
 		t.Fatalf("the request arrived over %q, want HTTP/2 from the second address", got)
 	}
+
+	// A config that rules TLS 1.2 out has nothing to dial with.
+	var hellos atomic.Int32
+	hc = &fasthttp.HostClient{
+		Addr:  serveTLSEcho(t, false, &tls.Config{MinVersion: tls.VersionTLS10}, func(*tls.ClientHelloInfo) { hellos.Add(1) }),
+		IsTLS: true,
+		TLSConfig: &tls.Config{
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS10,
+			MaxVersion:         tls.VersionTLS11,
+		},
+	}
+	if err := ConfigureHostClient(hc, ClientConfig{Mode: RequireHTTP2}); err != nil {
+		t.Fatalf("ConfigureHostClient() error: %v", err)
+	}
+	var req fasthttp.Request
+	req.SetRequestURI("https://localhost/")
+	if err := hc.Do(&req, nil); err == nil || hellos.Load() != 0 {
+		t.Fatalf("Do() = %v after %d handshakes, want an error without one below TLS 1.2", err, hellos.Load())
+	}
 }
 
 func TestClientTLSHTTP1FallbackReusesNegotiatedConnection(t *testing.T) {

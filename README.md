@@ -67,9 +67,9 @@ your own TLS listener, call `ConfigureServer` first and use the resulting
 preface (prior knowledge) and, with `ServerConfig.EnableUpgrade`, the `h2c`
 Upgrade request. Either listener also serves HTTP/1.
 
-TLS clients prefer HTTP/2 by default. The built-in HTTP/1 transport can
-reuse the negotiated connection for HTTP/1.1. Cleartext HTTP/2 requires
-`PriorKnowledge`.
+TLS clients prefer HTTP/2 by default. A connection on which the server
+chose HTTP/1.1 goes to the built-in HTTP/1 transport's idle connections.
+Cleartext HTTP/2 requires `PriorKnowledge`.
 [`http2/DESIGN.md`](http2/DESIGN.md) has the details.
 
 ## HTTP server performance comparison with [net/http](https://pkg.go.dev/net/http)
