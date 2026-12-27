@@ -1926,7 +1926,7 @@ func TestPoolRemovedWhenLastWaiterLeaves(t *testing.T) {
 			pool := value.(*clientPool) //nolint:forcetypeassert
 			pool.mu.Lock()
 			defer pool.mu.Unlock()
-			return pool.dialing
+			return pool.dialing != nil
 		})
 		pool := clientPoolFor(t, transport, hc)
 		second := doAsync(hc, fasthttp.MethodGet, "/", nil, nil)
@@ -4644,7 +4644,7 @@ func TestMaxConnWaitTimeoutSurvivesPoolReplacement(t *testing.T) {
 
 	// Put the rescan between the unregistration and the next dial's
 	// completion. The old connection remains ours to finish below.
-	next := &clientPool{hc: hc, transport: tr, config: pool.config, dialing: true}
+	next := &clientPool{hc: hc, transport: tr, config: pool.config, dialing: &dialCall{}}
 	pool.mu.Lock()
 	pool.capacityChanged()
 	pool.closed = true
@@ -4659,7 +4659,7 @@ func TestMaxConnWaitTimeoutSurvivesPoolReplacement(t *testing.T) {
 	case <-time.After(2 * budget):
 		t.Error("the waiter lost its deadline in the replacement pool")
 		next.mu.Lock()
-		next.dialing = false
+		next.dialing = nil
 		next.mu.Unlock()
 		next.capacityChanged()
 		_ = waitResultOf(t, waiting)

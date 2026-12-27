@@ -23,7 +23,7 @@ type clientPool struct {
 
 	mu      sync.Mutex
 	conns   []*clientConn
-	dialing bool
+	dialing *dialCall
 	// retiring counts connections closing outside mu; their HostClient slots
 	// free once they finish.
 	retiring int
@@ -40,6 +40,27 @@ type clientPool struct {
 	queue     []*poolWaiter
 	queueHead int
 	waiters   atomic.Int32 // len(queue) - queueHead
+}
+
+// A dialCall belongs to the requests waiting on one dial. The dialer
+// publishes its error under pool.mu before waking those requests. They can
+// still see it after another dial has started or the pool has been removed.
+type dialCall struct {
+	err error
+}
+
+// A timeout at the initiating request's deadline only ends that request.
+// The dialer's own timeout, like any other dial failure, reaches the waiters.
+func (d *dialCall) finish(err error, deadline time.Time) {
+	if err == nil || errors.Is(err, fasthttp.ErrNoFreeConns) {
+		return
+	}
+	if !deadline.IsZero() && !time.Now().Before(deadline) &&
+		(isTimeout(err) || errors.Is(err, fasthttp.ErrTimeout) ||
+			errors.Is(err, fasthttp.ErrDialTimeout) || errors.Is(err, fasthttp.ErrTLSHandshakeTimeout)) {
+		return
+	}
+	d.err = err
 }
 
 type poolWaiter struct {
@@ -283,7 +304,7 @@ func (t *Transport) removePoolIfEmpty(hc *fasthttp.HostClient, pool *clientPool,
 	if explicit {
 		pool.closeRequested = true
 	}
-	empty := len(pool.conns) == 0 && !pool.dialing && pool.retiring == 0 && pool.waiters.Load() == 0 &&
+	empty := len(pool.conns) == 0 && pool.dialing == nil && pool.retiring == 0 && pool.waiters.Load() == 0 &&
 		(!pool.h1Only || pool.closeRequested)
 	if empty {
 		pool.closed = true
@@ -306,6 +327,7 @@ func (t *Transport) acquireStream(
 		return nil, nil, err
 	}
 	var waiter *poolWaiter
+	var waitingOn *dialCall
 	queued := false
 	defer func() {
 		if queued {
@@ -324,7 +346,12 @@ func (t *Transport) acquireStream(
 			p.mu.Unlock()
 			break
 		}
+		if waitingOn != nil && waitingOn.err != nil {
+			p.mu.Unlock()
+			return nil, nil, waitingOn.err
+		}
 		if p.closed {
+			waitingOn = nil
 			p.mu.Unlock()
 			// The last connection can retire and unregister the pool
 			// before a woken request gets here. Keep its wait budget
@@ -378,7 +405,7 @@ func (t *Transport) acquireStream(
 			continue
 		}
 
-		atLimit := !p.dialing && p.hc.ConnsCount() >= clientHooks.MaxConns(hc)
+		atLimit := p.dialing == nil && p.hc.ConnsCount() >= clientHooks.MaxConns(hc)
 		if waiter.expired() {
 			// A connection lock or the limit check took the rest of
 			// the wait. Don't start a dial now.
@@ -392,8 +419,9 @@ func (t *Transport) acquireStream(
 		}
 		// A retiring connection frees its slot, like a dial in progress.
 		waitForSlot := atLimit && p.retiring == 0
-		if !p.dialing && !atLimit {
-			p.dialing = true
+		if p.dialing == nil && !atLimit {
+			call := &dialCall{}
+			p.dialing = call
 			p.mu.Unlock()
 			if queued {
 				p.stopWaiting(waiter)
@@ -401,7 +429,8 @@ func (t *Transport) acquireStream(
 			}
 			conn, fallback, err := p.dial(deadline)
 			p.mu.Lock()
-			p.dialing = false
+			call.finish(err, deadline)
+			p.dialing = nil
 			if fallback != nil {
 				p.h1Only = true
 			}
@@ -444,6 +473,7 @@ func (t *Transport) acquireStream(
 			// the queue. A later dial or retirement has what is left.
 			waiter.limit(now.Add(p.hc.MaxConnWaitTimeout), fasthttp.ErrNoFreeConns)
 		}
+		waitingOn = p.dialing
 		if !queued {
 			// Queued before the state is checked again, so a change in
 			// between can't be missed.
