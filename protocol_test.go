@@ -299,6 +299,31 @@ func TestServerRegisterProtocolIsNotOfferedBelowItsTLSVersion(t *testing.T) {
 	}
 }
 
+// Each protocol has its own TLS version. A config that can't negotiate the
+// version of one still offers the other, with that one's fallback alone.
+func TestServerRegisterProtocolsOfDifferentTLSVersions(t *testing.T) {
+	unbounded := &tls.Config{}
+	server := &Server{TLSConfig: &tls.Config{
+		MaxVersion:         tls.VersionTLS12,
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return unbounded, nil },
+	}}
+	for _, registration := range []protocolRegistration{
+		{ALPN: []string{"h2"}, FallbackALPN: []string{"http/1.1"}, MinTLSVersion: tls.VersionTLS12, Serve: serveTestProtocol},
+		{ALPN: []string{"next"}, FallbackALPN: []string{"old"}, MinTLSVersion: tls.VersionTLS13, Serve: serveTestProtocol},
+	} {
+		if err := server.registerProtocol(&registration); err != nil {
+			t.Fatalf("registerProtocol() error: %v", err)
+		}
+	}
+	if got := server.TLSConfig.NextProtos; !slices.Equal(got, []string{"h2", "http/1.1"}) {
+		t.Fatalf("a config that negotiates TLS 1.2 at most offers %v, want [h2 http/1.1]", got)
+	}
+	returned, err := server.TLSConfig.GetConfigForClient(&tls.ClientHelloInfo{})
+	if err != nil || !slices.Equal(returned.NextProtos, []string{"h2", "next", "http/1.1", "old"}) {
+		t.Fatalf("a config without a maximum offers %v (%v), want [h2 next http/1.1 old]", returned.NextProtos, err)
+	}
+}
+
 func TestServerTLSMutationPreservesCallerConfig(t *testing.T) {
 	original := &tls.Config{NextProtos: []string{"custom"}, MinVersion: tls.VersionTLS12}
 	server := &Server{TLSConfig: original}
