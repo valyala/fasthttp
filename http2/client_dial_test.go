@@ -26,8 +26,8 @@ func TestClientSharesDialFailure(t *testing.T) {
 				<-gate
 				return nil, failure
 			}}
-			tr := NewTransport(ClientConfig{Mode: PriorKnowledge})
-			if err := tr.ConfigureHostClient(hc); err != nil {
+			tr := &transport{config: ClientConfig{Mode: PriorKnowledge}}
+			if err := tr.configureHostClient(hc); err != nil {
 				t.Fatal(err)
 			}
 			defer hc.CloseIdleConnections()
@@ -82,8 +82,8 @@ func TestClientDialWaiterDeadlines(t *testing.T) {
 				<-gate
 				return nil, shared
 			}}
-			tr := NewTransport(ClientConfig{Mode: PriorKnowledge})
-			if err := tr.ConfigureHostClient(hc); err != nil {
+			tr := &transport{config: ClientConfig{Mode: PriorKnowledge}}
+			if err := tr.configureHostClient(hc); err != nil {
 				t.Fatal(err)
 			}
 			defer hc.CloseIdleConnections()

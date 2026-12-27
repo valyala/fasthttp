@@ -136,22 +136,19 @@ func TestClientRequestResponse(t *testing.T) {
 }
 
 func TestTransportConfigureHostClient(t *testing.T) {
-	tr := NewTransport(ClientConfig{Mode: PriorKnowledge})
-	if err := tr.ConfigureHostClient(nil); err == nil {
+	tr := &transport{config: ClientConfig{Mode: PriorKnowledge}}
+	if err := tr.configureHostClient(nil); err == nil {
 		t.Fatal("accepted a nil host client")
-	}
-	if err := (*Transport)(nil).ConfigureHostClient(&fasthttp.HostClient{}); err == nil {
-		t.Fatal("installed a nil transport")
 	}
 	host := newTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetBody(ctx.Request.Header.Protocol()) }}, ServerConfig{})
 	clients := [2]*fasthttp.HostClient{}
 	for i := range clients {
 		hc := &fasthttp.HostClient{Addr: host.listener.Addr().String()}
 		clients[i] = hc
-		if err := tr.ConfigureHostClient(hc); err != nil {
+		if err := tr.configureHostClient(hc); err != nil {
 			t.Fatal(err)
 		}
-		if err := tr.ConfigureHostClient(hc); err == nil {
+		if err := tr.configureHostClient(hc); err == nil {
 			t.Fatal("installed the transport twice")
 		}
 		t.Cleanup(hc.CloseIdleConnections)
@@ -177,8 +174,8 @@ func TestTransportSkipsUnusedPool(t *testing.T) {
 			ctx.SetBody(ctx.Request.Header.Protocol())
 		}}, ServerConfig{})
 		hc := &fasthttp.HostClient{Addr: server.listener.Addr().String()}
-		transport := NewTransport(ClientConfig{})
-		if err := transport.ConfigureHostClient(hc); err != nil {
+		transport := &transport{}
+		if err := transport.configureHostClient(hc); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(hc.CloseIdleConnections)
@@ -204,8 +201,8 @@ func TestTransportSkipsUnusedPool(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hc := &fasthttp.HostClient{Addr: "example.com:80"}
-			transport := NewTransport(tc.config)
-			if err := transport.ConfigureHostClient(hc); err != nil {
+			transport := &transport{config: tc.config}
+			if err := transport.configureHostClient(hc); err != nil {
 				t.Fatal(err)
 			}
 			var req fasthttp.Request
@@ -223,51 +220,57 @@ func TestTransportSkipsUnusedPool(t *testing.T) {
 	}
 }
 
-func TestTransportValidatesBeforeSkippingPool(t *testing.T) {
+func TestConfigureHostClientValidatesBeforeInstalling(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		config         ClientConfig
+		tls            bool
 		readBufferSize int
 	}{
-		{"transport", ClientConfig{WriteByteTimeout: -1}, 0},
-		{"mode", ClientConfig{Mode: RequireHTTP2}, 0},
-		{"host", ClientConfig{}, maxConfiguredHeaderListSize + 1},
+		{"transport", ClientConfig{WriteByteTimeout: -1}, false, 0},
+		{"require over cleartext", ClientConfig{Mode: RequireHTTP2}, false, 0},
+		{"prior knowledge over TLS", ClientConfig{Mode: PriorKnowledge}, true, 0},
+		{"host", ClientConfig{}, false, maxConfiguredHeaderListSize + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			hc := &fasthttp.HostClient{
-				Addr:           "example.com:80",
-				ReadBufferSize: tc.readBufferSize,
-				Dial:           func(string) (net.Conn, error) { return nil, errors.New("unexpected dial") },
-			}
-			want := ConfigureHostClient(hc, tc.config)
-			if want == nil {
+			hc := &fasthttp.HostClient{IsTLS: tc.tls, ReadBufferSize: tc.readBufferSize}
+			if err := ConfigureHostClient(hc, tc.config); err == nil {
 				t.Fatal("ConfigureHostClient accepted invalid settings")
 			}
-			if err := NewTransport(tc.config).register(hc); err != nil {
-				t.Fatal(err)
-			}
-			var req fasthttp.Request
-			var resp fasthttp.Response
-			req.SetRequestURI("http://example.com/")
-			if err := hc.Do(&req, &resp); err == nil || err.Error() != want.Error() {
-				t.Fatalf("Do() error = %v, want %v", err, want)
-			}
-			if _, err := hc.OpenStream(&req, &resp); err == nil || err.Error() != want.Error() {
-				t.Fatalf("OpenStream() error = %v, want %v", err, want)
+			hc.ReadBufferSize = 0
+			if err := ConfigureHostClient(hc, ClientConfig{}); err != nil {
+				t.Fatalf("failed configuration left a transport installed: %v", err)
 			}
 		})
 	}
 }
 
+func TestConfigureClientValidatesBeforeInstalling(t *testing.T) {
+	var c fasthttp.Client
+	if err := ConfigureClient(&c, ClientConfig{PingTimeout: -1}); err == nil || c.ConfigureClient != nil {
+		t.Fatal("invalid configuration must leave the client unchanged")
+	}
+	c.ConfigureClient = func(hc *fasthttp.HostClient) error {
+		hc.ReadBufferSize = maxConfiguredHeaderListSize + 1
+		return nil
+	}
+	if err := ConfigureClient(&c, ClientConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ConfigureClient(&fasthttp.HostClient{}); err == nil {
+		t.Fatal("didn't validate the HostClient after the previous hook ran")
+	}
+}
+
 func TestTransportCloseIdleConnectionsRemovesEmptyPool(t *testing.T) {
-	transport := NewTransport(ClientConfig{})
+	transport := &transport{}
 	hostClient := &fasthttp.HostClient{}
 	oldPool, err := transport.poolFor(hostClient)
 	if err != nil {
 		t.Fatalf("poolFor() error: %v", err)
 	}
 
-	transport.CloseIdleConnections(hostClient)
+	transport.closeIdleConnections(hostClient)
 	_, retained := transport.pools.Load(hostClient)
 	if retained {
 		t.Fatal("CloseIdleConnections retained an empty HostClient pool")
@@ -1672,38 +1675,6 @@ func TestClientRequireHTTP2RejectsHTTP1ALPN(t *testing.T) {
 	}
 }
 
-// A Transport registered directly rejects a mode its HostClient's scheme
-// can't serve, as ConfigureHostClient does, before a request dials.
-func TestClientRegisteredTransportRejectsUnservableMode(t *testing.T) {
-	errDial := errors.New("dialed")
-	for _, tc := range []struct {
-		name  string
-		mode  ClientMode
-		isTLS bool
-		uri   string
-	}{
-		{"RequireHTTP2 over cleartext", RequireHTTP2, false, "http://example.com/"},
-		{"PriorKnowledge over TLS", PriorKnowledge, true, "https://example.com/"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			hc := &fasthttp.HostClient{
-				Addr:  "example.com:80",
-				IsTLS: tc.isTLS,
-				Dial:  func(string) (net.Conn, error) { return nil, errDial },
-			}
-			if err := NewTransport(ClientConfig{Mode: tc.mode}).register(hc); err != nil {
-				t.Fatalf("register() error: %v", err)
-			}
-			var req fasthttp.Request
-			var resp fasthttp.Response
-			req.SetRequestURI(tc.uri)
-			if err := hc.Do(&req, &resp); err == nil || errors.Is(err, errDial) {
-				t.Fatalf("Do() error = %v, want the mode rejected before dialing", err)
-			}
-		})
-	}
-}
-
 type testPushHandler struct {
 	t            *testing.T
 	acceptedPath chan string
@@ -1748,7 +1719,7 @@ func TestReserveStreamHonorsConfiguredConcurrencyCap(t *testing.T) {
 func TestPoolRemoveWakesMaxConnsWaiters(t *testing.T) {
 	pool := &clientPool{
 		hc:        &fasthttp.HostClient{},
-		transport: &Transport{},
+		transport: &transport{},
 	}
 	waiter := &poolWaiter{ready: make(chan struct{}, 1)}
 	pool.startWaiting(waiter)
@@ -1766,7 +1737,7 @@ func TestPoolRemoveWakesMaxConnsWaiters(t *testing.T) {
 // A freed stream wakes one waiter, in arrival order, and a wakeup a waiter
 // leaves without taking passes to the next; bulk capacity wakes them all.
 func TestPoolWaiterWakeups(t *testing.T) {
-	pool := &clientPool{hc: &fasthttp.HostClient{}, transport: &Transport{}}
+	pool := &clientPool{hc: &fasthttp.HostClient{}, transport: &transport{}}
 	waiters := make([]*poolWaiter, 3)
 	for i := range waiters {
 		waiters[i] = &poolWaiter{ready: make(chan struct{}, 1)}
@@ -1886,8 +1857,8 @@ func closedPort(t *testing.T) string {
 // next request registers a fresh one.
 func TestPoolRemovedAfterFailedDial(t *testing.T) {
 	hc := &fasthttp.HostClient{Addr: closedPort(t)}
-	transport := NewTransport(ClientConfig{Mode: PriorKnowledge})
-	if err := transport.ConfigureHostClient(hc); err != nil {
+	transport := &transport{config: ClientConfig{Mode: PriorKnowledge}}
+	if err := transport.configureHostClient(hc); err != nil {
 		t.Fatal(err)
 	}
 	for range 3 {
@@ -1912,8 +1883,8 @@ func TestPoolRemovedWhenLastWaiterLeaves(t *testing.T) {
 			<-release
 			return nil, errDial
 		}
-		transport := NewTransport(ClientConfig{Mode: PriorKnowledge})
-		if err := transport.ConfigureHostClient(hc); err != nil {
+		transport := &transport{config: ClientConfig{Mode: PriorKnowledge}}
+		if err := transport.configureHostClient(hc); err != nil {
 			t.Fatal(err)
 		}
 		first := doAsync(hc, fasthttp.MethodGet, "/", nil, nil)
@@ -1941,7 +1912,7 @@ func TestPoolRemovedWhenLastWaiterLeaves(t *testing.T) {
 		}
 	})
 	t.Run("stopWaiting", func(t *testing.T) {
-		transport := NewTransport(ClientConfig{Mode: PriorKnowledge})
+		transport := &transport{config: ClientConfig{Mode: PriorKnowledge}}
 		hc := &fasthttp.HostClient{Addr: "127.0.0.1:1"}
 		pool, err := transport.poolFor(hc)
 		if err != nil {
@@ -1965,7 +1936,7 @@ func TestPoolRemovedWhenLastWaiterLeaves(t *testing.T) {
 		if _, ok := transport.pools.Load(hc); !ok {
 			t.Fatal("a waiter leaving removed the HTTP/1 fallback pool")
 		}
-		transport.CloseIdleConnections(hc)
+		transport.closeIdleConnections(hc)
 		if _, ok := transport.pools.Load(hc); ok {
 			t.Fatal("CloseIdleConnections retained the HTTP/1 fallback pool")
 		}
@@ -1978,7 +1949,7 @@ func TestPoolRemovedWhenLastWaiterLeaves(t *testing.T) {
 // recorded the HTTP/1 fallback; without it the retirement keeps that pool.
 func TestPoolExplicitCloseCompletesAfterRetirement(t *testing.T) {
 	for _, explicit := range []bool{false, true} {
-		transport := NewTransport(ClientConfig{})
+		transport := &transport{}
 		hc := &fasthttp.HostClient{}
 		pool, err := transport.poolFor(hc)
 		if err != nil {
@@ -1989,7 +1960,7 @@ func TestPoolExplicitCloseCompletesAfterRetirement(t *testing.T) {
 		pool.retiring = 1
 		pool.mu.Unlock()
 		if explicit {
-			transport.CloseIdleConnections(hc)
+			transport.closeIdleConnections(hc)
 			if n := transport.poolCount(); n != 1 {
 				t.Fatalf("pools removed while a connection retires = %d, want 1 retained", n)
 			}
@@ -2016,8 +1987,8 @@ func TestPoolKeepsHTTP1FallbackUntilCloseIdleConnections(t *testing.T) {
 			return net.DialTimeout("tcp", addr, timeout)
 		},
 	}
-	transport := NewTransport(ClientConfig{})
-	if err := transport.ConfigureHostClient(hc); err != nil {
+	transport := &transport{}
+	if err := transport.configureHostClient(hc); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(hc.CloseIdleConnections)
@@ -2095,12 +2066,12 @@ func TestPoolAtMaxConnsLeavesRequestToHTTP1Fallback(t *testing.T) {
 // pools, the HTTP/1 fallback one included; a later request registers one again.
 func TestClientCleanerReleasesTransportPools(t *testing.T) {
 	addr := newHTTP1OnlyTLSServer(t)
-	transport := NewTransport(ClientConfig{})
+	transport := &transport{}
 	c := &fasthttp.Client{
 		TLSConfig:           &tls.Config{InsecureSkipVerify: true},
 		MaxIdleConnDuration: 100 * time.Millisecond,
 	}
-	c.ConfigureClient = func(hc *fasthttp.HostClient) error { return transport.ConfigureHostClient(hc) }
+	c.ConfigureClient = func(hc *fasthttp.HostClient) error { return transport.configureHostClient(hc) }
 	t.Cleanup(c.CloseIdleConnections)
 	do := func() {
 		req := fasthttp.AcquireRequest()
@@ -2210,8 +2181,8 @@ func TestClientRedialsAtStreamIDExhaustion(t *testing.T) {
 			return fasthttp.DialTimeout(addr, time.Second)
 		},
 	}
-	transport := NewTransport(ClientConfig{Mode: PriorKnowledge})
-	if err := transport.ConfigureHostClient(hc); err != nil {
+	transport := &transport{config: ClientConfig{Mode: PriorKnowledge}}
+	if err := transport.configureHostClient(hc); err != nil {
 		t.Fatalf("register() error: %v", err)
 	}
 	t.Cleanup(hc.CloseIdleConnections)
@@ -3358,12 +3329,12 @@ func countResets(frames []peerFrame, streamID uint32) int {
 	return resets
 }
 
-func newPeerClient(t testing.TB, ln net.Listener, config *ClientConfig) (*fasthttp.HostClient, *Transport) {
+func newPeerClient(t testing.TB, ln net.Listener, config *ClientConfig) (*fasthttp.HostClient, *transport) {
 	t.Helper()
 	config.Mode = PriorKnowledge
 	hc := &fasthttp.HostClient{Addr: ln.Addr().String()}
-	transport := NewTransport(*config)
-	if err := transport.ConfigureHostClient(hc); err != nil {
+	transport := &transport{config: *config}
+	if err := transport.configureHostClient(hc); err != nil {
 		t.Fatalf("configuring the client: %v", err)
 	}
 	t.Cleanup(hc.CloseIdleConnections)
@@ -3371,7 +3342,7 @@ func newPeerClient(t testing.TB, ln net.Listener, config *ClientConfig) (*fastht
 }
 
 // poolCount reports the pools transport holds.
-func (t *Transport) poolCount() int {
+func (t *transport) poolCount() int {
 	n := 0
 	t.pools.Range(func(any, any) bool {
 		n++
@@ -3380,7 +3351,7 @@ func (t *Transport) poolCount() int {
 	return n
 }
 
-func poolConns(transport *Transport, hc *fasthttp.HostClient) []*clientConn {
+func poolConns(transport *transport, hc *fasthttp.HostClient) []*clientConn {
 	value, ok := transport.pools.Load(hc)
 	if !ok {
 		return nil
@@ -4221,7 +4192,7 @@ func TestClientDoesNotReplayStartedBodyStream(t *testing.T) {
 	}
 }
 
-func clientPoolFor(t testing.TB, transport *Transport, hc *fasthttp.HostClient) *clientPool {
+func clientPoolFor(t testing.TB, transport *transport, hc *fasthttp.HostClient) *clientPool {
 	t.Helper()
 	value, ok := transport.pools.Load(hc)
 	if !ok {
@@ -4275,7 +4246,7 @@ func TestFirstSettingsWithoutStreamLimitEndTheAssumedOne(t *testing.T) {
 // added or withdrawn in between. Waking its first doesn't move the others,
 // and the array doesn't grow with the number of waiters that passed through.
 func TestPoolWaitersQueueStaysFIFOAndBounded(t *testing.T) {
-	pool := &clientPool{transport: &Transport{}}
+	pool := &clientPool{transport: &transport{}}
 	var waiting []*poolWaiter
 	enqueue := func() {
 		waiter := &poolWaiter{ready: make(chan struct{}, 1)}
@@ -4337,8 +4308,8 @@ func TestMaxConnsWaitersWakeWhenSetMaxConnsRaisesTheLimit(t *testing.T) {
 			return client, nil
 		},
 	}
-	transport := NewTransport(ClientConfig{Mode: PriorKnowledge, MaxConcurrentStreams: 1})
-	if err := transport.ConfigureHostClient(hc); err != nil {
+	transport := &transport{config: ClientConfig{Mode: PriorKnowledge, MaxConcurrentStreams: 1}}
+	if err := transport.configureHostClient(hc); err != nil {
 		t.Fatal(err)
 	}
 	defer hc.CloseIdleConnections()
@@ -4396,8 +4367,8 @@ func TestMaxConnWaitTimeoutOutlastsARaisedLimit(t *testing.T) {
 			return nil, errDial
 		},
 	}
-	transport := NewTransport(ClientConfig{Mode: PriorKnowledge, MaxConcurrentStreams: 1})
-	if err := transport.ConfigureHostClient(hc); err != nil {
+	transport := &transport{config: ClientConfig{Mode: PriorKnowledge, MaxConcurrentStreams: 1}}
+	if err := transport.configureHostClient(hc); err != nil {
 		t.Fatal(err)
 	}
 	defer hc.CloseIdleConnections()
@@ -4600,8 +4571,8 @@ func TestMaxConnWaitTimeoutStartsAtTheFullPool(t *testing.T) {
 			return nil, extraDial
 		},
 	}
-	tr := NewTransport(ClientConfig{Mode: PriorKnowledge, MaxConcurrentStreams: 1})
-	if err := tr.ConfigureHostClient(hc); err != nil {
+	tr := &transport{config: ClientConfig{Mode: PriorKnowledge, MaxConcurrentStreams: 1}}
+	if err := tr.configureHostClient(hc); err != nil {
 		t.Fatal(err)
 	}
 	defer hc.CloseIdleConnections()
@@ -9521,7 +9492,7 @@ func parkUpload(t *testing.T, hc *fasthttp.HostClient, c *clientConn) <-chan err
 
 // warmParkingPeer serves one request so that the connection exists and the
 // peer's window is wide enough for a long upload.
-func warmParkingPeer(t *testing.T, ln net.Listener, hc *fasthttp.HostClient, transport *Transport) (*parkingPeer, *clientConn) {
+func warmParkingPeer(t *testing.T, ln net.Listener, hc *fasthttp.HostClient, transport *transport) (*parkingPeer, *clientConn) {
 	t.Helper()
 	const window = 64 << 20
 	hc.Dial = func(addr string) (net.Conn, error) {

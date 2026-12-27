@@ -13,7 +13,7 @@ import (
 )
 
 type clientPool struct {
-	transport *Transport
+	transport *transport
 	hc        *fasthttp.HostClient
 	config    clientConfig
 
@@ -84,11 +84,10 @@ func (w *poolWaiter) expired() bool {
 	return w != nil && w.expiry != nil && !time.Now().Before(w.deadline)
 }
 
-// Transport is a native fasthttp HTTP/2 client transport. A Transport may be
-// shared by multiple HostClient values.
-type Transport struct {
-	config      ClientConfig
-	configError error
+// A Client shares its transport across hosts. Each HostClient owns
+// its connection pool and its HTTP/1 fallback.
+type transport struct {
+	config ClientConfig
 
 	// mu serializes pool creation and removal; lookups go through the
 	// lock-free fast path of pools.
@@ -96,22 +95,14 @@ type Transport struct {
 	pools sync.Map // map[*fasthttp.HostClient]*clientPool
 }
 
-// NewTransport returns a transport that ConfigureHostClient can install on
-// several HostClients. Each keeps its own HTTP/1 fallback and connection pool.
-func NewTransport(config ClientConfig) *Transport { //nolint:gocritic // config by value is the public contract
-	_, err := normalizeClientConfig(nil, &config)
-	return &Transport{
-		config:      config,
-		configError: err,
-	}
-}
-
 // ConfigureHostClient enables HTTP/2 on hc while preserving the built-in
-// HTTP/1 transport as its fallback.
+// HTTP/1 transport as its fallback. Call hc.CloseIdleConnections when
+// discarding hc to release its pool.
 //
 //nolint:gocritic // config by value is the public contract
 func ConfigureHostClient(hc *fasthttp.HostClient, config ClientConfig) error {
-	return NewTransport(config).ConfigureHostClient(hc)
+	t := &transport{config: config}
+	return t.configureHostClient(hc)
 }
 
 // ConfigureClient arranges for every HostClient lazily created by c to use a
@@ -120,10 +111,10 @@ func ConfigureClient(c *fasthttp.Client, config ClientConfig) error { //nolint:g
 	if c == nil {
 		return errors.New("http2: client is nil")
 	}
-	transport := NewTransport(config)
-	if transport.configError != nil {
-		return transport.configError
+	if _, err := normalizeClientConfig(nil, &config); err != nil {
+		return err
 	}
+	t := &transport{config: config}
 	previous := c.ConfigureClient
 	c.ConfigureClient = func(hc *fasthttp.HostClient) error {
 		if previous != nil {
@@ -131,7 +122,7 @@ func ConfigureClient(c *fasthttp.Client, config ClientConfig) error { //nolint:g
 				return err
 			}
 		}
-		return transport.ConfigureHostClient(hc)
+		return t.configureHostClient(hc)
 	}
 	return nil
 }
@@ -147,51 +138,33 @@ func validateClientMode(hc *fasthttp.HostClient, mode ClientMode) error {
 	return nil
 }
 
-// ConfigureHostClient installs t on hc before its first use. When discarding
-// hc, call hc.CloseIdleConnections to release its pool.
-func (t *Transport) ConfigureHostClient(hc *fasthttp.HostClient) error {
+func (t *transport) configureHostClient(hc *fasthttp.HostClient) error {
 	if hc == nil {
 		return errors.New("http2: host client is nil")
 	}
-	if t == nil {
-		return errors.New("http2: transport is nil")
-	}
-	if _, err := t.configFor(hc); err != nil {
+	if _, err := normalizeClientConfig(hc, &t.config); err != nil {
 		return err
 	}
-	return t.register(hc)
-}
-
-func (t *Transport) register(hc *fasthttp.HostClient) error {
+	if err := validateClientMode(hc, t.config.Mode); err != nil {
+		return err
+	}
 	return clientHooks.Register(hc, &clientTransport{
 		RoundTrip:            t.roundTrip,
 		OpenStream:           t.openStream,
-		IdleConnsCount:       t.IdleConnsCount,
-		CloseIdleConnections: t.CloseIdleConnections,
+		IdleConnsCount:       t.idleConnsCount,
+		CloseIdleConnections: t.closeIdleConnections,
 		MinTLSVersion:        tls.VersionTLS12,
 	})
 }
 
-// A Transport registered directly must make the same checks as
-// ConfigureHostClient, even for a call that won't need a pool.
-func (t *Transport) configFor(hc *fasthttp.HostClient) (clientConfig, error) {
-	if t.configError != nil {
-		return clientConfig{}, t.configError
-	}
-	if err := validateClientMode(hc, t.config.Mode); err != nil {
-		return clientConfig{}, err
-	}
-	return normalizeClientConfig(hc, &t.config)
-}
-
 // loadPool returns the pool registered for hc, or nil.
-func (t *Transport) loadPool(hc *fasthttp.HostClient) *clientPool {
+func (t *transport) loadPool(hc *fasthttp.HostClient) *clientPool {
 	value, _ := t.pools.Load(hc)
 	pool, _ := value.(*clientPool)
 	return pool
 }
 
-func (t *Transport) poolFor(hc *fasthttp.HostClient) (*clientPool, error) {
+func (t *transport) poolFor(hc *fasthttp.HostClient) (*clientPool, error) {
 	if pool := t.loadPool(hc); pool != nil {
 		return pool, nil
 	}
@@ -200,7 +173,7 @@ func (t *Transport) poolFor(hc *fasthttp.HostClient) (*clientPool, error) {
 	if pool := t.loadPool(hc); pool != nil {
 		return pool, nil
 	}
-	config, err := t.configFor(hc)
+	config, err := normalizeClientConfig(hc, &t.config)
 	if err != nil {
 		return nil, err
 	}
@@ -213,16 +186,13 @@ func (t *Transport) poolFor(hc *fasthttp.HostClient) (*clientPool, error) {
 	return pool, nil
 }
 
-func (t *Transport) roundTrip(
+func (t *transport) roundTrip(
 	attempt clientAttempt,
 	hc *fasthttp.HostClient,
 	req *fasthttp.Request,
 	resp *fasthttp.Response,
 ) (protocol.Retry, error) {
 	if !hc.IsTLS && t.config.Mode != PriorKnowledge {
-		if _, err := t.configFor(hc); err != nil {
-			return protocol.NoRetry, err
-		}
 		return protocol.HTTP1(clientHooks.RoundTripHTTP1(hc, req, resp, attempt.Deadline))
 	}
 	stream, fallback, err := t.acquireStream(attempt.Deadline, hc, req, resp, false)
@@ -238,16 +208,13 @@ func (t *Transport) roundTrip(
 	return stream.conn.roundTrip(attempt, stream)
 }
 
-func (t *Transport) openStream(
+func (t *transport) openStream(
 	attempt clientAttempt,
 	hc *fasthttp.HostClient,
 	req *fasthttp.Request,
 	resp *fasthttp.Response,
 ) (fasthttp.StreamConn, error) {
 	if !t.config.EnableExtendedConnect || !hc.IsTLS && t.config.Mode != PriorKnowledge {
-		if _, err := t.configFor(hc); err != nil {
-			return nil, err
-		}
 		return nil, fasthttp.ErrProtocolNotSupported
 	}
 	stream, fallback, err := t.acquireStream(attempt.Deadline, hc, req, resp, true)
@@ -265,9 +232,9 @@ func (t *Transport) openStream(
 	return result.streamConn, result.err
 }
 
-// IdleConnsCount reports the open HTTP/2 connections owned for hc with no
+// idleConnsCount reports the open HTTP/2 connections owned for hc with no
 // stream in flight; HostClient.IdleConnsCount adds it to its HTTP/1 count.
-func (t *Transport) IdleConnsCount(hc *fasthttp.HostClient) int {
+func (t *transport) idleConnsCount(hc *fasthttp.HostClient) int {
 	pool := t.loadPool(hc)
 	if pool == nil {
 		return 0
@@ -283,8 +250,8 @@ func (t *Transport) IdleConnsCount(hc *fasthttp.HostClient) int {
 	return idle
 }
 
-// CloseIdleConnections closes idle HTTP/2 connections owned for hc.
-func (t *Transport) CloseIdleConnections(hc *fasthttp.HostClient) {
+// closeIdleConnections closes idle HTTP/2 connections owned for hc.
+func (t *transport) closeIdleConnections(hc *fasthttp.HostClient) {
 	if pool := t.loadPool(hc); pool != nil {
 		pool.closeIdle()
 		t.removePoolIfEmpty(hc, pool, true)
@@ -296,7 +263,7 @@ func (t *Transport) CloseIdleConnections(hc *fasthttp.HostClient) {
 // for as long as the HostClient lives; an explicit one (CloseIdleConnections)
 // removes it, at once or, while the pool is still in use, through the cleanup
 // that empties it. Lock order: t.mu, then pool.mu.
-func (t *Transport) removePoolIfEmpty(hc *fasthttp.HostClient, pool *clientPool, explicit bool) {
+func (t *transport) removePoolIfEmpty(hc *fasthttp.HostClient, pool *clientPool, explicit bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.loadPool(hc) != pool {
@@ -317,7 +284,7 @@ func (t *Transport) removePoolIfEmpty(hc *fasthttp.HostClient, pool *clientPool,
 	}
 }
 
-func (t *Transport) acquireStream(
+func (t *transport) acquireStream(
 	deadline time.Time,
 	hc *fasthttp.HostClient,
 	req *fasthttp.Request,
