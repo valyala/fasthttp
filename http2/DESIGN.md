@@ -78,15 +78,47 @@ the connection write slot. Results:
 - RST_STREAM goes through the same slot, so it cannot arrive before its own
   HEADERS.
 
-Request timeouts reset only their own stream. A producer parked on a full
+A request that times out resets its own stream. A producer parked on a full
 write queue is bounded by `WriteByteTimeout` instead of its request deadline:
 abandoning a partly queued frame would fail the connection.
+
+If nothing has arrived on the connection since the request's HEADERS went
+out, the connection may be dead without having said so, whichever clock ran
+out, `HostClient.ReadTimeout` or the request's own deadline. The client then
+probes it: a PING goes out behind the reset, and the connection takes no new
+request until that PING is acknowledged. Its streams go on. Other requests
+use another connection, dial one if a slot is free, or wait at `MaxConns`.
+Without an acknowledgment within `PingTimeout` (`ReadTimeout` bounded to 1
+through 15 seconds when that isn't set) the connection is closed, as HTTP/1
+closes one on a read timeout. Two rules keep the probe to that case, as
+x/net's client has them. A connection that delivered a frame after the
+request was sent is alive, and a stream that is late on it isn't probed.
+And after an acknowledged probe the next one waits for a HEADERS or DATA
+frame: a gRPC server closes a connection that sends it a third PING without
+one in between. A peer that acknowledges a PING and then says nothing more
+is left to the periodic check, `ReadIdleTimeout`, which is off by default.
 
 A GOAWAY that arrives while a request's header block is being encoded finds
 that block owed to the peer, for the HPACK state it changed. A stream the
 GOAWAY still covers, as the first GOAWAY of a graceful shutdown covers every
 stream, is committed like any other. One past it is sent and reset, and
 reported as a request the connection didn't take.
+
+### Retries
+
+`HostClient.Do` retries a failed HTTP/2 request with the loop it has for
+HTTP/1: its budget of attempts, `RetryIfErrUpstream`, `RetryIfErr` and
+`RetryIf` in that order where they are set, and never a request with a body
+stream. A stream's failure is one of three kinds for it. One that began with
+the caller, a cancellation or the request's own deadline, isn't retried. One
+that may have reached the application, a reset, a lost connection or a
+response that was late, is retried if the policy allows it: by default, for
+an idempotent method. And a request that the peer didn't process (RFC 9113,
+Section 8.7) is retried by default whatever its method: one refused with
+REFUSED_STREAM before any response, an informational one included, one above
+the last stream ID of a GOAWAY, or one the connection refused before its
+HEADERS went out. A POST therefore survives a graceful restart of its
+server. A retry is admitted to the pool like any other request.
 
 `Do` sends the whole request before it hands the response to its caller, as
 it does over HTTP/1. A response can arrive while the upload goes on, and its
@@ -605,14 +637,26 @@ GOAWAY, drain. If the shutdown context expires first, connections are closed
 and remaining streams canceled. A peer's GOAWAY is recorded (new pushes are
 refused); the connection then lives until `IdleTimeout` closes it.
 
-A client `Transport` keeps one pool per `HostClient`. The pool is
-unregistered once nothing uses it: after its last connection retires, after a
-failed dial, or when the last queued request leaves. A pool that recorded the
-ALPN fallback to HTTP/1 stays while the `HostClient` lives, so later requests
-skip the HTTP/2 attempt; `HostClient.CloseIdleConnections` removes it, which
-`fasthttp.Client` calls for a `HostClient` its cleaner drops. A
-`CloseIdleConnections` that finds a connection still retiring completes once
-the retirement does.
+The client keeps one pool per `HostClient`. Its first connection is dialed
+alone: the ALPN result decides whether the host speaks HTTP/2. Once the pool
+has connections and all are at their stream limit, it dials another, and a
+second one beside it when more requests wait than the connection being
+dialed can take before its SETTINGS arrive (100 streams, or
+`MaxConcurrentStreams` if that is less). Two dials at once is the most, so a
+burst on a peer with ordinary limits gets one more connection, not one per
+request. A dial takes its slot under `HostClient.MaxConns` before it starts.
+Its failure goes to the requests that waited for it, which fail together
+instead of dialing one after the other. A timeout that is the dialing
+request's own deadline ends that request alone, and a request that arrives
+afterwards dials again.
+
+The pool is unregistered once nothing uses it: after its last connection
+retires, after a failed dial, or when the last queued request leaves. A pool
+that recorded the ALPN fallback to HTTP/1 stays while the `HostClient` lives,
+so later requests skip the HTTP/2 attempt; `HostClient.CloseIdleConnections`
+removes it, which `fasthttp.Client` calls for a `HostClient` its cleaner
+drops. A `CloseIdleConnections` that finds a connection still retiring
+completes once the retirement does.
 
 ## HTTP/3
 
