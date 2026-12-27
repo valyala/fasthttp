@@ -36,10 +36,30 @@ type Lease[Request, Response any] interface {
 	RoundTripHTTP1(*Request, *Response) (bool, error)
 }
 
+// Retry says what a failed attempt permits. The HostClient owns the
+// attempt budget, the request deadline and the caller's retry policy.
+type Retry uint8
+
+const (
+	NoRetry Retry = iota
+	RetryByPolicy
+	// RetryUnprocessed lets the default policy replay even a POST. The
+	// transport must know that the peer couldn't have processed it.
+	RetryUnprocessed
+)
+
+// HTTP1 keeps the retry decision of an HTTP/1 RoundTripper.
+func HTTP1(retry bool, err error) (Retry, error) {
+	if retry {
+		return RetryByPolicy, err
+	}
+	return NoRetry, err
+}
+
 // Transport is installed before the HostClient is first used. Its callbacks
 // run without the HostClient's connection lock.
 type Transport[Host, Request, Response, StreamConn any] struct {
-	RoundTrip            func(Attempt, *Host, *Request, *Response) (bool, error)
+	RoundTrip            func(Attempt, *Host, *Request, *Response) (Retry, error)
 	OpenStream           func(Attempt, *Host, *Request, *Response) (StreamConn, error)
 	IdleConnsCount       func(*Host) int
 	CloseIdleConnections func(*Host)

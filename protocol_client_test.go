@@ -14,7 +14,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/valyala/fasthttp/internal/protocol"
 )
 
 type testProtocolTransport struct {
@@ -37,9 +40,9 @@ func (t *testProtocolTransport) roundTrip(
 	_ *HostClient,
 	_ *Request,
 	_ *Response,
-) (bool, error) {
+) (protocol.Retry, error) {
 	t.protocolRoundTripCalled.Store(true)
-	return false, nil
+	return protocol.NoRetry, nil
 }
 
 func (t *testProtocolTransport) CloseIdleConnections(_ *HostClient) {
@@ -89,12 +92,12 @@ func (t *respondingProtocolTransport) roundTrip(
 	_ *HostClient,
 	req *Request,
 	resp *Response,
-) (bool, error) {
+) (protocol.Retry, error) {
 	resp.Header.SetContentLength(7)
 	if !req.Header.IsHead() && !req.Header.IsConnect() {
 		resp.SetBodyString("abcdefg")
 	}
-	return false, nil
+	return protocol.NoRetry, nil
 }
 
 func (t *respondingProtocolTransport) openStream(
@@ -115,9 +118,9 @@ type streamBodyTransport struct {
 	during []bool
 }
 
-func (t *streamBodyTransport) roundTrip(_ protocolAttempt, _ *HostClient, _ *Request, resp *Response) (bool, error) {
+func (t *streamBodyTransport) roundTrip(_ protocolAttempt, _ *HostClient, _ *Request, resp *Response) (protocol.Retry, error) {
 	t.during = append(t.during, resp.StreamBody)
-	return false, nil
+	return protocol.NoRetry, nil
 }
 
 func (t *streamBodyTransport) openStream(_ protocolAttempt, _ *HostClient, _ *Request, resp *Response) (StreamConn, error) {
@@ -994,5 +997,79 @@ func TestProtocolClientConnSetResponseProtocol(t *testing.T) {
 	setResponseProtocol(&h, "HTTP/1.1")
 	if got := string(h.Protocol()); got != "HTTP/1.1" || !h.IsHTTP11() {
 		t.Fatalf("Protocol() = %q with IsHTTP11() = %v, want HTTP/1.1 and true", got, h.IsHTTP11())
+	}
+}
+
+// A transport can have closed the body by the time it returns a refusal.
+// Only the original request tells Do whether that body could be replayed.
+func TestProtocolRetryKeepsOriginalBodyAndTime(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		stream, reset, expire bool
+	}{
+		{name: "body stream", stream: true},
+		{name: "original deadline"},
+		{name: "deadline expired in callback", expire: true},
+		{name: "reset deadline", reset: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const budget = time.Second
+				hc := &HostClient{Addr: "example.com:80", MaxIdemponentCallAttempts: 2}
+				var req Request
+				req.SetRequestURI("http://example.com/")
+				req.Header.SetMethod(MethodPost)
+				req.SetTimeout(budget)
+				if tc.stream {
+					req.SetBodyStream(strings.NewReader("body"), 4)
+				}
+				refused := errors.New("refused")
+				attempts, callbacks := 0, 0
+				var first time.Time
+				err := hc.registerProtocolTransport(&protocolTransport{RoundTrip: func(a protocolAttempt, _ *HostClient, r *Request, _ *Response) (protocol.Retry, error) {
+					attempts++
+					if attempts == 1 {
+						first = a.Deadline
+						_ = r.CloseBodyStream()
+						return protocol.RetryUnprocessed, refused
+					}
+					if later := a.Deadline.After(first); later != tc.reset {
+						t.Errorf("deadline moved by %v, reset requested %v", a.Deadline.Sub(first), tc.reset)
+					}
+					return protocol.NoRetry, nil
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				hc.RetryIfErr = func(_ *Request, n int, err error) (bool, bool) {
+					callbacks++
+					if n != 1 || err != refused {
+						t.Errorf("retry %d, error %v", n, err)
+					}
+					if tc.expire {
+						time.Sleep(budget)
+					} else {
+						time.Sleep(25 * time.Millisecond)
+					}
+					return tc.reset, true
+				}
+				err = hc.Do(&req, nil)
+				switch {
+				case tc.stream:
+					if err != refused || attempts != 1 || callbacks != 0 {
+						t.Fatalf("stream: %v after %d attempts, %d callbacks", err, attempts, callbacks)
+					}
+				case tc.expire:
+					if err != ErrTimeout || attempts != 1 || callbacks != 1 {
+						t.Fatalf("expired: %v after %d attempts, %d callbacks", err, attempts, callbacks)
+					}
+				case err != nil || attempts != 2 || callbacks != 1:
+					t.Fatalf("buffered: %v after %d attempts, %d callbacks", err, attempts, callbacks)
+				}
+				if req.timeout != budget {
+					t.Errorf("restored timeout %v", req.timeout)
+				}
+			})
+		})
 	}
 }

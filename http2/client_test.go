@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/internal/protocol"
 	xhttp2 "golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
@@ -3860,6 +3861,9 @@ func TestClientCommitAfterCancelWritesHeadersThenReset(t *testing.T) {
 				t.Fatalf("commitRequestHeaders() error = %v, want %v", err, tc.want)
 			}
 			frames := finish()
+			if result := <-stream.result; (result.retry == protocol.RetryUnprocessed) != (tc.want == ErrConnectionDraining) {
+				t.Fatalf("retry class %d for %v", result.retry, tc.want)
+			}
 			conn.mu.Lock()
 			registered, nextID := len(conn.streams), conn.nextStreamID
 			conn.mu.Unlock()
@@ -4116,9 +4120,10 @@ func TestClientRefusedRequestFollowsRetryPolicy(t *testing.T) {
 	retryRefused := func(_ *fasthttp.Request, _ int, err error) (bool, bool) {
 		return false, errors.Is(err, ErrRefusedStream) || errors.Is(err, ErrConnectionDraining)
 	}
-	t.Run("POST not retried by default", func(t *testing.T) {
+	t.Run("RetryIf vetoes replay of a POST", func(t *testing.T) {
 		ln := listenPeer(t)
 		hc, _ := newPeerClient(t, ln, &ClientConfig{})
+		hc.RetryIf = func(*fasthttp.Request) bool { return false } //nolint:staticcheck // the deprecated callback still decides
 		done := doAsync(hc, fasthttp.MethodPost, "/", []byte("payload"), nil)
 		peer := acceptPeer(t, ln)
 		refuse(peer, peer.nextHeaders().streamID)
@@ -4127,7 +4132,7 @@ func TestClientRefusedRequestFollowsRetryPolicy(t *testing.T) {
 		}
 		for _, frame := range peer.sync() {
 			if frame.typ == xhttp2.FrameHeaders {
-				t.Fatal("refused POST was retried by default")
+				t.Fatal("refused POST was retried against RetryIf")
 			}
 		}
 	})
@@ -4734,6 +4739,9 @@ func TestClientRefusesReservedStreamPastLoweredStreamLimit(t *testing.T) {
 	peer.sync() // the client applied the limit
 	if err := conn.writeRequestHeaders(stream, true, req, wireOnlyFields{}, time.Time{}); !errors.Is(err, ErrRefusedStream) {
 		t.Fatalf("writeRequestHeaders() error = %v, want %v", err, ErrRefusedStream)
+	}
+	if got := <-stream.result; got.retry != protocol.RetryUnprocessed {
+		t.Fatalf("retry class %d for an unsent request", got.retry)
 	}
 }
 

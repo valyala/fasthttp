@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/internal/protocol"
 )
 
 type clientPool struct {
@@ -194,22 +195,22 @@ func (t *Transport) roundTrip(
 	hc *fasthttp.HostClient,
 	req *fasthttp.Request,
 	resp *fasthttp.Response,
-) (bool, error) {
+) (protocol.Retry, error) {
 	if !hc.IsTLS && t.config.Mode != PriorKnowledge {
 		if _, err := t.configFor(hc); err != nil {
-			return false, err
+			return protocol.NoRetry, err
 		}
-		return clientHooks.RoundTripHTTP1(hc, req, resp, attempt.Deadline)
+		return protocol.HTTP1(clientHooks.RoundTripHTTP1(hc, req, resp, attempt.Deadline))
 	}
 	stream, fallback, err := t.acquireStream(attempt.Deadline, hc, req, resp, false)
 	if err != nil {
-		return false, err
+		return protocol.NoRetry, err
 	}
 	if fallback != nil {
-		return fallback.RoundTripHTTP1(req, resp)
+		return protocol.HTTP1(fallback.RoundTripHTTP1(req, resp))
 	}
 	if stream == nil {
-		return clientHooks.RoundTripHTTP1(hc, req, resp, attempt.Deadline)
+		return protocol.HTTP1(clientHooks.RoundTripHTTP1(hc, req, resp, attempt.Deadline))
 	}
 	return stream.conn.roundTrip(attempt, stream)
 }

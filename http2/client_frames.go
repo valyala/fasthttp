@@ -168,10 +168,14 @@ func (c *clientConn) processFrame(frame xhttp2.Frame) error {
 		}
 		// StreamError unwraps REFUSED_STREAM to ErrRefusedStream: the peer
 		// didn't process the request (RFC 9113, Section 8.7).
+		kind := failurePeer
+		if frame.ErrCode == xhttp2.ErrCodeRefusedStream {
+			kind = failureUnprocessed
+		}
 		c.failStreamLocked(stream, &StreamError{
 			StreamID: frame.StreamID,
 			ErrCode:  uint32(frame.ErrCode),
-		}, failurePeer)
+		}, kind)
 		c.mu.Unlock()
 		return nil
 	case *xhttp2.WindowUpdateFrame:
@@ -888,7 +892,7 @@ func (c *clientConn) endResponseLocked(stream *clientStream, responseErr error) 
 	case responseErr != nil:
 		stream.err = responseErr
 		if stream.pushState == pushNone {
-			c.sendResultLocked(stream, clientResult{retry: stream.retryable(failurePeer, responseErr), err: responseErr})
+			c.sendResultLocked(stream, clientResult{retry: stream.retryClass(failurePeer, responseErr), err: responseErr})
 		}
 	case stream.pushState != pushNone:
 		stream.pushState = pushComplete
@@ -1009,7 +1013,7 @@ func (c *clientConn) processGoAway(frame *xhttp2.GoAwayFrame) error {
 	for _, stream := range c.streams {
 		// LastStreamID covers client-initiated streams only, not pushes.
 		if stream.pushState == pushNone && stream.id > frame.LastStreamID && !stream.responseHeader {
-			c.failStreamLocked(stream, goAwayErr, failureConnection)
+			c.failStreamLocked(stream, goAwayErr, failureUnprocessed)
 		}
 	}
 	c.signalLocked()

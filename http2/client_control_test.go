@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/internal/protocol"
 	xhttp2 "golang.org/x/net/http2"
 )
 
@@ -223,6 +224,9 @@ func TestGoAwayBehindControlsRefusesTheRequest(t *testing.T) {
 	open()
 	err := waitResultOf(t, done)
 	frames := finish()
+	if result := <-s.result; result.retry != protocol.RetryUnprocessed {
+		t.Errorf("retry class %d for HEADERS refused by GOAWAY", result.retry)
+	}
 	if !errors.Is(err, ErrConnectionDraining) || len(frames) != 0 {
 		t.Fatalf("after GOAWAY before HPACK, err=%v, HEADERS/reset frames=%d, nextID=%d", err, len(frames), c.nextStreamID)
 	}

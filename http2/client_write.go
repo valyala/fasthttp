@@ -216,7 +216,7 @@ func (c *clientConn) commitRequestHeaders(stream *clientStream, endStream bool, 
 		// peer may process, with its END_STREAM before any reset, as during
 		// a graceful shutdown that names every stream first: it is committed
 		// like any other, and how it ends is what the peer says of it.
-		c.failStreamLocked(stream, ErrConnectionDraining, failureConnection)
+		c.failStreamLocked(stream, ErrConnectionDraining, failureUnprocessed)
 	}
 	streamID := c.nextStreamID
 	c.nextStreamID += 2
@@ -274,14 +274,14 @@ func (c *clientConn) refuseHeadersLocked(stream *clientStream, deadline time.Tim
 		if !c.goAway {
 			c.expired = true
 		}
-		c.failStreamLocked(stream, ErrConnectionDraining, failureConnection)
+		c.failStreamLocked(stream, ErrConnectionDraining, failureUnprocessed)
 		return ErrConnectionDraining
 	}
 	// A limit the peer lowered since the reservation still holds (RFC 9113,
 	// Section 5.1.2): the stream is refused here instead of by the peer.
 	limit := min(c.config.maxConcurrentStreams, c.peerMaxConcurrentStreams)
 	if c.activeStreams-c.activePushStreams > limit && c.openRequestStreamsLocked() >= limit {
-		c.failStreamLocked(stream, ErrRefusedStream, failurePeer)
+		c.failStreamLocked(stream, ErrRefusedStream, failureUnprocessed)
 		return ErrRefusedStream
 	}
 	return nil

@@ -178,7 +178,7 @@ func (c *HostClient) protocolAttempt(req *Request) protocolAttempt {
 // roundTripProtocol records which method the response answers, as the
 // HTTP/1 parser does. The transport can hand the request back as soon as
 // the response starts streaming.
-func (c *HostClient) roundTripProtocol(req *Request, resp *Response) (bool, error) {
+func (c *HostClient) roundTripProtocol(req *Request, resp *Response) (protocol.Retry, error) {
 	isHead, isConnect := req.Header.IsHead(), req.Header.IsConnect()
 	retry, err := c.protocolTransport.RoundTrip(c.protocolAttempt(req), c, req, resp)
 	resp.headResponse, resp.connectResponse = isHead, isConnect

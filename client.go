@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/valyala/fasthttp/internal/protocol"
 )
 
 // Do performs the given http request and fills the given http response.
@@ -230,7 +232,8 @@ type Client struct {
 
 	// RetryIf controls whether a retry should be attempted after an error.
 	//
-	// By default will use isIdempotent function.
+	// By default, a request can be retried if it is idempotent or the
+	// transport knows it wasn't processed. A body stream is never replayed.
 	//
 	// Deprecated: Use RetryIfErr instead.
 	// This field is only effective when the `RetryIfErr` field is not set.
@@ -273,7 +276,7 @@ type Client struct {
 	// By default connection duration is unlimited.
 	MaxConnDuration time.Duration
 
-	// Maximum number of attempts for idempotent calls.
+	// Maximum number of attempts for a retryable request.
 	//
 	// DefaultMaxIdemponentCallAttempts is used if not set.
 	MaxIdemponentCallAttempts int
@@ -872,7 +875,8 @@ type HostClient struct {
 	TLSConfig *tls.Config
 
 	// RetryIf controls whether a retry should be attempted after an error.
-	// By default, it uses the isIdempotent function.
+	// By default, a request can be retried if it is idempotent or the
+	// transport knows it wasn't processed. A body stream is never replayed.
 	//
 	// Deprecated: Use RetryIfErr instead.
 	// This field is only effective when the `RetryIfErr` field is not set.
@@ -929,7 +933,7 @@ type HostClient struct {
 	// after DefaultMaxIdleConnDuration.
 	MaxIdleConnDuration time.Duration
 
-	// Maximum number of attempts for idempotent calls.
+	// Maximum number of attempts for a retryable request.
 	//
 	// A value of 0 or a negative value represents using DefaultMaxIdemponentCallAttempts.
 	// For example, a value of 1 means the request will be executed only once,
@@ -1845,7 +1849,7 @@ func (c *HostClient) DoRedirects(req *Request, resp *Response, maxRedirectsCount
 func (c *HostClient) Do(req *Request, resp *Response) error {
 	var (
 		err          error
-		retry        bool
+		class        protocol.Retry
 		resetTimeout bool
 	)
 	maxAttempts := c.MaxIdemponentCallAttempts
@@ -1864,9 +1868,6 @@ func (c *HostClient) Do(req *Request, resp *Response) error {
 		deadline = time.Now().Add(timeout)
 	}
 	retryFunc := c.RetryIf
-	if retryFunc == nil {
-		retryFunc = isIdempotent
-	}
 
 	atomic.AddInt32(&c.pendingRequests, 1)
 	for {
@@ -1880,8 +1881,8 @@ func (c *HostClient) Do(req *Request, resp *Response) error {
 			}
 		}
 
-		retry, err = c.do(req, resp)
-		if err == nil || !retry {
+		class, err = c.do(req, resp)
+		if err == nil || class == protocol.NoRetry {
 			break
 		}
 
@@ -1894,6 +1895,7 @@ func (c *HostClient) Do(req *Request, resp *Response) error {
 		if attempts >= maxAttempts {
 			break
 		}
+		var retry bool
 		switch {
 		case c.RetryIfErrUpstream != nil:
 			upstream := ""
@@ -1903,8 +1905,10 @@ func (c *HostClient) Do(req *Request, resp *Response) error {
 			resetTimeout, retry = c.RetryIfErrUpstream(req, attempts, err, upstream)
 		case c.RetryIfErr != nil:
 			resetTimeout, retry = c.RetryIfErr(req, attempts, err)
-		default:
+		case retryFunc != nil:
 			retry = retryFunc(req)
+		default:
+			retry = class == protocol.RetryUnprocessed || isIdempotent(req)
 		}
 		if !retry {
 			break
@@ -1937,7 +1941,7 @@ func isIdempotent(req *Request) bool {
 	return req.Header.IsGet() || req.Header.IsHead() || req.Header.IsPut() || req.Header.IsQuery()
 }
 
-func (c *HostClient) do(req *Request, resp *Response) (bool, error) {
+func (c *HostClient) do(req *Request, resp *Response) (protocol.Retry, error) {
 	if resp == nil {
 		resp = AcquireResponse()
 		defer ReleaseResponse(resp)
@@ -1947,7 +1951,7 @@ func (c *HostClient) do(req *Request, resp *Response) (bool, error) {
 			return retry, err
 		}
 		if err = closeOrDrainResponseBody(resp, responseBodyDrainSize(c.MaxResponseBodySize)); err != nil {
-			return true, err
+			return protocol.RetryByPolicy, err
 		}
 		return retry, nil
 	}
@@ -1955,14 +1959,14 @@ func (c *HostClient) do(req *Request, resp *Response) (bool, error) {
 	return c.doNonNilReqResp(req, resp)
 }
 
-func (c *HostClient) doNonNilReqResp(req *Request, resp *Response) (bool, error) {
+func (c *HostClient) doNonNilReqResp(req *Request, resp *Response) (protocol.Retry, error) {
 	retry, _, err := c.roundTrip(req, resp, false)
 	return retry, err
 }
 
 // roundTrip prepares an exchange for Do or OpenStream. Only Do gets a
 // retry decision, and only OpenStream gets a stream.
-func (c *HostClient) roundTrip(req *Request, resp *Response, openStream bool) (bool, StreamConn, error) {
+func (c *HostClient) roundTrip(req *Request, resp *Response, openStream bool) (protocol.Retry, StreamConn, error) {
 	if req == nil {
 		// for debugging purposes
 		panic("BUG: req cannot be nil")
@@ -1979,10 +1983,10 @@ func (c *HostClient) roundTrip(req *Request, resp *Response, openStream bool) (b
 	req.Header.secureErrorLogMessage = c.SecureErrorLogMessage
 
 	if err := req.parseURI(); err != nil {
-		return false, nil, err
+		return protocol.NoRetry, nil, err
 	}
 	if c.IsTLS != req.uri.isHTTPS() {
-		return false, nil, ErrHostClientRedirectToDifferentScheme
+		return protocol.NoRetry, nil, ErrHostClientRedirectToDifferentScheme
 	}
 
 	// The time only changes once a second, and storing it unchanged would
@@ -2020,14 +2024,14 @@ func (c *HostClient) roundTrip(req *Request, resp *Response, openStream bool) (b
 
 	if openStream {
 		stream, err := c.openProtocolStream(req, resp, customStreamBody)
-		return false, stream, err
+		return protocol.NoRetry, stream, err
 	}
-	var retry bool
+	var retry protocol.Retry
 	var err error
 	if c.protocolTransport != nil {
 		retry, err = c.roundTripProtocol(req, resp)
 	} else {
-		retry, err = c.transport().RoundTrip(c, req, resp)
+		retry, err = protocol.HTTP1(c.transport().RoundTrip(c, req, resp))
 	}
 	// Restore the caller's setting so this client's StreamResponseBody doesn't
 	// bypass the next client's MaxResponseBodySize when resp is reused.

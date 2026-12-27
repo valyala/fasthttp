@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/internal/protocol"
 	xhttp2 "golang.org/x/net/http2"
 )
 
@@ -20,12 +21,11 @@ var (
 	// negotiation doesn't select h2.
 	ErrHTTP2Required = errors.New("http2: server didn't negotiate h2")
 	// ErrRefusedStream matches a StreamError carrying REFUSED_STREAM. The
-	// server didn't process the request, so HostClient.RetryIfErr may retry
-	// it whatever its method.
+	// default policy retries a buffered request refused before a response.
 	ErrRefusedStream = errors.New("http2: stream refused")
 	// ErrConnectionDraining matches a request a draining connection didn't
 	// process: one that received GOAWAY or ran out of stream IDs.
-	// HostClient.RetryIfErr may retry it likewise.
+	// A buffered request can be retried on a new connection.
 	ErrConnectionDraining = errors.New("http2: connection is draining")
 )
 
@@ -155,13 +155,13 @@ func releaseClientStream(stream *clientStream) {
 
 type clientResult struct {
 	streamConn fasthttp.StreamConn
-	retry      bool
+	retry      protocol.Retry
 	err        error
 }
 
 // failureKind is where a stream failure originated. Every kind but a local
 // one is one HostClient's policy may retry, as it may retry every HTTP/1
-// write and read error; retryable applies the exclusions.
+// write and read error; retryClass applies the exclusions.
 type failureKind uint8
 
 const (
@@ -178,6 +178,9 @@ const (
 	failurePeer
 	// failureConnection is a failed, draining or closed connection.
 	failureConnection
+	// failureUnprocessed is a refusal before committing the request or
+	// the peer's assurance that it didn't process it (RFC 9113, Section 8.7).
+	failureUnprocessed
 )
 
 // clientPushState follows an accepted promise until its response is
@@ -252,12 +255,16 @@ type clientStream struct {
 	poolable              bool
 }
 
-// retryable reports whether HostClient's policy may replay the request after
-// a failure of kind with cause: not a body stream whose HEADERS were
-// committed, and not ErrBodyTooLarge, which would recur.
-func (s *clientStream) retryable(kind failureKind, cause error) bool {
-	return kind != failureLocal && (!s.hasBodyStream || !s.requestStarted) &&
-		!errors.Is(cause, fasthttp.ErrBodyTooLarge)
+// retryClass keeps a stream's first failure under the caller's policy.
+// A response, even an informational one, contradicts a later refusal.
+func (s *clientStream) retryClass(kind failureKind, cause error) protocol.Retry {
+	if kind == failureLocal || s.hasBodyStream || s.isOpenStream || errors.Is(cause, fasthttp.ErrBodyTooLarge) {
+		return protocol.NoRetry
+	}
+	if kind == failureUnprocessed && !s.responseHeader && s.informationalResponses == 0 {
+		return protocol.RetryUnprocessed
+	}
+	return protocol.RetryByPolicy
 }
 
 type clientConn struct {
@@ -542,7 +549,7 @@ func (c *clientConn) responseBodyLimit(streaming bool) int {
 func (c *clientConn) roundTrip(
 	attempt clientAttempt,
 	stream *clientStream,
-) (bool, error) {
+) (protocol.Retry, error) {
 	deadline := attempt.Deadline
 	// Read before the stream is registered: processResponseHeaders clears it
 	// for a bodyless status.
@@ -843,7 +850,7 @@ func (c *clientConn) failStreamLocked(stream *clientStream, cause error, kind fa
 	stream.bodyDone = true
 	c.interruptRequestBodyLocked(stream)
 	if stream.pushState == pushNone {
-		c.sendResultLocked(stream, clientResult{retry: stream.retryable(kind, cause), err: cause})
+		c.sendResultLocked(stream, clientResult{retry: stream.retryClass(kind, cause), err: cause})
 	}
 	c.maybeFinalizeStreamLocked(stream)
 }
