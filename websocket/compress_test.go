@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -765,5 +767,114 @@ func TestDeflateResponseSyntax(t *testing.T) {
 			}
 			_ = c.CloseNow()
 		}
+	}
+}
+
+// Control frames between the fragments of a compressed message reach the
+// callback with the context of the call that reads them: Read, Reader, or a
+// later Read discarding the message.
+func TestDeflateControlCallbacks(t *testing.T) {
+	type ctxKey struct{}
+	var calls []string
+	c, peer := newRawServer(t, connConfig{deflate: newDeflateConfig(true, true, 0, 0), onPing: func(ctx context.Context, p []byte) {
+		name, _ := ctx.Value(ctxKey{}).(string)
+		calls = append(calls, string(p)+" in "+name)
+	}})
+	callCtx := func(name string) context.Context { return context.WithValue(t.Context(), ctxKey{}, name) }
+	def := newTestDeflater()
+	fragmented := func(op byte, msg []byte, ping string) []byte {
+		z := def.message(t, msg)
+		return bytes.Join([][]byte{frame(op|rsv1, false, z[:len(z)/2]), frame(opPing, true, []byte(ping)), frame(opContinuation, true, z[len(z)/2:])}, nil)
+	}
+	expectPong := func(want string) {
+		t.Helper()
+		if h, p := peer.recv(); h != 0x80|opPong || string(p) != want {
+			t.Fatalf("got frame %#x %q, want pong %q", h, p, want)
+		}
+	}
+	text := []byte(strings.Repeat("compressed ", 500))
+	peer.send(fragmented(opText, text, "read"))
+	if _, p, err := c.Read(callCtx("Read")); err != nil || !bytes.Equal(p, text) {
+		t.Fatalf("read: %d bytes, %v", len(p), err)
+	}
+	expectPong("read")
+	peer.send(fragmented(opBinary, text, "reader"))
+	_, r, err := c.Reader(callCtx("Reader"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(r); err != nil || !bytes.Equal(got, text) {
+		t.Fatalf("stream: %d bytes, %v", len(got), err)
+	}
+	expectPong("reader")
+	// Incompressible data keeps the ping past what the inflater reads ahead for the first byte.
+	incompressible := make([]byte, 256<<10)
+	noise(incompressible)
+	peer.send(fragmented(opBinary, incompressible, "discarded"), frame(opText|rsv1, true, def.message(t, []byte("next"))))
+	if _, r, err = c.Reader(callCtx("abandoned Reader")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, p, err := c.Read(callCtx("next Read")); err != nil || string(p) != "next" {
+		t.Fatalf("read after abandoned reader: %q %v", p, err)
+	}
+	expectPong("discarded")
+	want := []string{"read in Read", "reader in Reader", "discarded in next Read"}
+	if !slices.Equal(calls, want) {
+		t.Fatalf("callbacks: %q, want %q", calls, want)
+	}
+}
+
+// A callback cancelling the read between two fragments ends that read with
+// context.Canceled, without the bytes inflated so far, and closes the connection.
+func TestDeflateCallbackCancelsRead(t *testing.T) {
+	for name, read := range map[string]func(context.Context, *Conn) (int, error){
+		"Read": func(ctx context.Context, c *Conn) (int, error) {
+			_, p, err := c.Read(ctx)
+			return len(p), err
+		},
+		"Reader": func(ctx context.Context, c *Conn) (int, error) {
+			_, r, err := c.Reader(ctx)
+			if err != nil {
+				return 0, err
+			}
+			return r.Read(make([]byte, 64<<10))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c, peer := newRawServer(t, connConfig{deflate: newDeflateConfig(true, true, 0, 0), onPong: func(context.Context, []byte) { cancel() }})
+			// Incompressible data has the first fragment inflate to bytes of its own.
+			msg := make([]byte, 4<<10)
+			noise(msg)
+			z := newTestDeflater().message(t, msg)
+			peer.send(frame(opBinary|rsv1, false, z[:len(z)/2]), frame(opPong, true, nil), frame(opContinuation, true, z[len(z)/2:]))
+			if n, err := read(ctx, c); n != 0 || !errors.Is(err, context.Canceled) {
+				t.Fatalf("read: %d bytes, %v", n, err)
+			}
+			if cause := context.Cause(c.Context()); !errors.Is(cause, context.Canceled) {
+				t.Fatalf("closed with %v, want %v", cause, context.Canceled)
+			}
+		})
+	}
+}
+
+// A compressed message whose source fails ends the read that meets the failure.
+func TestDeflateReaderSourceError(t *testing.T) {
+	msg := make([]byte, 4<<10)
+	noise(msg)
+	z := newTestDeflater().message(t, msg)
+	first := frame(opBinary|rsv1, false, z[:len(z)/2]) // The transport ends before the second fragment.
+	c := newConn(&fuzzConn{}, bytes.NewReader(first), false, "", connConfig{deflate: newDeflateConfig(true, true, 0, 0)})
+	t.Cleanup(func() { _ = c.CloseNow() })
+	_, r, err := c.Reader(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := r.Read(make([]byte, 16)); n != 0 || err == nil {
+		t.Fatalf("read: %d bytes, %v", n, err)
 	}
 }

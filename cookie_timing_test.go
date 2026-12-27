@@ -34,6 +34,24 @@ func BenchmarkCookieParseFull(b *testing.B) {
 	}
 }
 
+func BenchmarkCookieParseExpires(b *testing.B) {
+	for _, bc := range []struct{ name, expires string }{
+		{"RFC1123", "Thu, 31 Dec 2037 23:55:55 GMT"},
+		{"TwoDigitYear", "Thu, 31-Dec-37 23:55:55 GMT"},
+		{"Invalid", "never"},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			var c Cookie
+			s := []byte("foo=bar; expires=" + bc.expires + "; path=/")
+			for b.Loop() {
+				if err := c.ParseBytes(s); err != nil {
+					b.Fatalf("unexpected error when parsing cookies: %v", err)
+				}
+			}
+		})
+	}
+}
+
 // browserRequestCookies is a Cookie header as a browser sends it to a site
 // running analytics and consent tools: about 1 KB in sixteen cookies, with
 // the session and CSRF cookies a server reads among them.

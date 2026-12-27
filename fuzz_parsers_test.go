@@ -348,6 +348,7 @@ func FuzzParseByteRange(f *testing.F) {
 	for _, s := range []string{"bytes=0-0", "bytes=1-", "bytes=-2", "bytes=-0", "bytes=0-999999999999999999999", "bytes=2-1", "bytes=0-1,3-4"} {
 		f.Add(s, uint64(10))
 	}
+	f.Add("ByTeS=2-4", uint64(10))
 	f.Add("bytes=-1", uint64(0))
 	f.Fuzz(func(t *testing.T, data string, size uint64) {
 		if len(data) > 1024 {
@@ -366,10 +367,11 @@ func FuzzParseByteRange(f *testing.F) {
 }
 
 func fuzzByteRangeOracle(s string, length int) (int, int, bool) {
-	if !strings.HasPrefix(s, "bytes=") {
+	unit, value, found := strings.Cut(s, "=")
+	if !found || len(unit) != len("bytes") || !strings.EqualFold(unit, "bytes") {
 		return 0, 0, false
 	}
-	a, b, found := strings.Cut(strings.TrimPrefix(s, "bytes="), "-")
+	a, b, found := strings.Cut(value, "-")
 	if !found {
 		return 0, 0, false
 	}

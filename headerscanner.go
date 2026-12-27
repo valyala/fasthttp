@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/bits"
 )
 
 type headerScanner struct {
@@ -86,6 +87,25 @@ func (s *headerScanner) next() bool {
 	i := r
 	seenSpace := false
 	innerSpace := false
+	// Eight bytes at a time while the key is letters, digits and '-', as
+	// nearly every key is: a word whose lanes before its first colon all
+	// hold those ends the key at that colon, where the loop below then stops
+	// at once. A word with any other byte, a space included, is left to that
+	// loop from its start.
+	for i <= len(b)-8 {
+		w := loadWord(b[i : i+8])
+		key := headerKeyLanes(w)
+		if colon := matchByteMask(w, ':'); colon != 0 {
+			if first := colon & -colon; (first-1)&highBits&^key == 0 {
+				i += bits.TrailingZeros64(first) >> 3
+			}
+			break
+		}
+		if key != highBits {
+			break
+		}
+		i += 8
+	}
 	for {
 		if i >= len(b) {
 			s.err = ErrNeedMore
@@ -397,30 +417,33 @@ func trimTrailingSpace(s []byte) []byte {
 
 // scanValueLine returns the index of the LF ending a header value line and
 // reports whether every byte before it is a valid header value byte. Eight
-// bytes at a time: any lane below 0x20 or equal to 0x7f drops that word to
-// the byte-wise branch, which is where CR, LF and TAB are handled.
+// bytes at a time: the only bytes needing a look are control characters,
+// which controlLanes flags exactly, so the scan goes straight to each of
+// them, the CR of the line end most of all, instead of through the word
+// byte by byte. TAB is the one control character a value may carry.
 func scanValueLine(b []byte) (lf int, valid bool) {
 	valid = true
+	n := len(b)
 	i := 0
-	for ; i+8 <= len(b); i += 8 {
-		if !anyByteIsCTL(loadWord(b[i:])) {
-			continue
-		}
-		for j := i; j < i+8; j++ {
-			switch c := b[j]; {
-			case c == '\n':
+	for ; i <= n-8; i += 8 {
+		for m := controlLanes(loadWord(b[i : i+8])); m != 0; m &= m - 1 {
+			j := i + bits.TrailingZeros64(m)>>3
+			switch b[j] {
+			case '\n':
 				return j, valid
-			case c == '\r':
-				if j+1 < len(b) && b[j+1] == '\n' {
+			case '\r':
+				if j+1 < n && b[j+1] == '\n' {
 					return j + 1, valid
 				}
 				valid = false
-			case validHeaderValueByteTable[c] == 0:
+			case '\t':
+				// A valid value byte, though a control character.
+			default:
 				valid = false
 			}
 		}
 	}
-	for ; i < len(b); i++ {
+	for ; i < n; i++ {
 		switch c := b[i]; {
 		case c == '\n':
 			return i, valid

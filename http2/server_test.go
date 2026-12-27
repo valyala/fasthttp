@@ -6157,7 +6157,8 @@ func postMultipart(t testing.TB, client *stdhttp.Client, url, contentType string
 
 // A multipart form of known length is parsed before the handler under
 // HTTP/1's condition: a malformed one is answered through the error path
-// with the request reset, the handler never runs, and the connection goes on;
+// with the request's header and without its body, the handler never runs,
+// and the connection goes on;
 // DisablePreParseMultipartForm hands the raw body to the handler.
 func TestMultipartFormIsPreParsedLikeHTTP1(t *testing.T) {
 	const malformedType = "multipart/form-data; boundary=abc"
@@ -6174,14 +6175,13 @@ func TestMultipartFormIsPreParsedLikeHTTP1(t *testing.T) {
 			t.Run(fmt.Sprintf("StreamRequestBody=%v", streaming), func(t *testing.T) {
 				var handlerCalls atomic.Int32
 				errs := make(chan error, 4)
-				resets := make(chan bool, 4)
+				kept := make(chan bool, 4)
 				server := &fasthttp.Server{
 					StreamRequestBody: streaming,
 					Handler:           func(*fasthttp.RequestCtx) { handlerCalls.Add(1) },
 					ErrorHandler: func(ctx *fasthttp.RequestCtx, err error) {
 						errs <- err
-						resets <- ctx.Request.Header.ContentLength() == 0 && len(ctx.Request.Header.ContentType()) == 0 &&
-							len(ctx.Request.Body()) == 0
+						kept <- string(ctx.Request.Header.ContentType()) == malformedType && len(ctx.Request.Body()) == 0
 						ctx.Error("bad form", fasthttp.StatusBadRequest)
 					},
 				}
@@ -6194,8 +6194,8 @@ func TestMultipartFormIsPreParsedLikeHTTP1(t *testing.T) {
 					if err := <-errs; err == nil || !strings.Contains(err.Error(), "multipart") {
 						t.Fatalf("%s: ErrorHandler error = %v, want a multipart error", name, err)
 					}
-					if reset := <-resets; !reset {
-						t.Fatalf("%s: ErrorHandler saw the request, want it reset", name)
+					if !<-kept {
+						t.Fatalf("%s: ErrorHandler didn't see the request's header without its body", name)
 					}
 				}
 				if calls := handlerCalls.Load(); calls != 0 {
@@ -6208,7 +6208,7 @@ func TestMultipartFormIsPreParsedLikeHTTP1(t *testing.T) {
 		}
 	})
 	t.Run("head-malformed", func(t *testing.T) {
-		// The request is reset for the ErrorHandler; the response is still
+		// The request's body is reset for the ErrorHandler; the response is still
 		// framed for a HEAD: no DATA.
 		for _, streaming := range []bool{false, true} {
 			t.Run(fmt.Sprintf("StreamRequestBody=%v", streaming), func(t *testing.T) {

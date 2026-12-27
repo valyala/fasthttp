@@ -2,6 +2,7 @@ package fasthttp
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"slices"
@@ -770,6 +771,9 @@ func parseCookieExpires(src []byte) (time.Time, error) {
 	if t, ok := parseRFC1123DateGMT(src); ok {
 		return t, nil
 	}
+	if t, ok := parseTwoDigitYearDateGMT(src); ok {
+		return t, nil
+	}
 
 	s := b2s(src)
 
@@ -783,20 +787,63 @@ func parseCookieExpires(src []byte) (time.Time, error) {
 	return time.Parse("Mon, 02-Jan-2006 15:04:05 MST", s)
 }
 
-func caseInsensitiveCompare(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
+// parseTwoDigitYearDateGMT parses "Mon, 02-Jan-06 15:04:05 GMT", which nginx writes.
+func parseTwoDigitYearDateGMT(b []byte) (time.Time, bool) {
+	if len(b) != 27 || b[7] != '-' || b[11] != '-' {
+		return time.Time{}, false
 	}
-	for i := range a {
-		if toLowerTable[a[i]] != toLowerTable[b[i]] {
+
+	// RFC 6265, section 5.1.1: 70 to 99 mean 19xx, 00 to 69 mean 20xx.
+	century := "20"
+	if b[12] >= '7' {
+		century = "19"
+	}
+
+	var buf [29]byte
+	copy(buf[:], b[:12])
+	buf[7], buf[11] = ' ', ' '
+	copy(buf[12:], century)
+	copy(buf[14:], b[12:])
+	return parseRFC1123DateGMT(buf[:])
+}
+
+func caseInsensitiveCompare(a, b []byte) bool {
+	return len(a) == len(b) && equalFoldSameLen(a, b)
+}
+
+// equalFoldSameLen reports whether a and b, which are as long as each other,
+// are equal ignoring ASCII case, eight bytes at a time.
+func equalFoldSameLen(a, b []byte) bool {
+	n := len(a)
+	b = b[:n]
+	i := 0
+	for ; i <= n-8; i += 8 {
+		if x, y := loadWord(a[i:i+8]), loadWord(b[i:i+8]); x != y && !foldEqualWords(x, y) {
 			return false
 		}
 	}
-	return true
+	switch {
+	case i == n:
+		return true
+	case n >= 8:
+		// The last eight bytes, overlapping the word before them.
+		x, y := loadWord(a[n-8:]), loadWord(b[n-8:])
+		return x == y || foldEqualWords(x, y)
+	case n >= 4:
+		// Two 4-byte windows that overlap, side by side in one word.
+		x := uint64(binary.LittleEndian.Uint32(a)) | uint64(binary.LittleEndian.Uint32(a[n-4:]))<<32
+		y := uint64(binary.LittleEndian.Uint32(b)) | uint64(binary.LittleEndian.Uint32(b[n-4:]))<<32
+		return x == y || foldEqualWords(x, y)
+	default:
+		// One to three bytes: the first, the middle and the last cover them.
+		x := uint64(a[0]) | uint64(a[n>>1])<<8 | uint64(a[n-1])<<16
+		y := uint64(b[0]) | uint64(b[n>>1])<<8 | uint64(b[n-1])<<16
+		return x == y || foldEqualWords(x, y)
+	}
 }
 
 // caseInsensitiveHasPrefix reports whether b begins with prefix,
 // ignoring ASCII case.
 func caseInsensitiveHasPrefix(b, prefix []byte) bool {
-	return len(b) >= len(prefix) && caseInsensitiveCompare(b[:len(prefix)], prefix)
+	return len(b) >= len(prefix) && equalFoldSameLen(b[:len(prefix)], prefix)
 }

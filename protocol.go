@@ -442,7 +442,8 @@ func closesDuringRead(bodyStream io.Reader) bool {
 // The protocol calls it with the request's header in place and its body in
 // the request or on its body stream, and not for a body larger than the
 // request's limit, which HTTP/1 doesn't parse ahead either. On an error the
-// request is to be reset and answered as a failed body read is.
+// request's body is reset and its header kept, as after a body read that
+// failed, and the request is to be answered as one.
 func (ctx *ProtocolServerContext) PreParseMultipartForm(requestCtx *RequestCtx) error {
 	if ctx.server.DisablePreParseMultipartForm {
 		return nil

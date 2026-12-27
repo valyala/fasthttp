@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/valyala/fasthttp/internal/trailer"
 )
 
 const (
@@ -36,9 +39,10 @@ type header struct {
 
 	contentLength int
 
-	// terminatorSearched is how much of the buffered block a retry has
-	// already searched for the terminator without finding it.
-	terminatorSearched int
+	// localTrailers counts the names at the front of trailer that were
+	// announced here, not by the peer: only those direct setters to the
+	// trailer section.
+	localTrailers int
 
 	disableNormalizing    bool
 	secureErrorLogMessage bool
@@ -59,12 +63,17 @@ func emptyHeaderBlock(b []byte) bool {
 
 // blockTerminated reports whether b holds the CRLFCRLF ending the header
 // block, searching only what earlier retries have not seen.
-func (h *header) blockTerminated(b []byte) bool {
-	start := max(h.terminatorSearched-len(strCRLFCRLF)+1, 0)
+func blockTerminated(b []byte, searched *int) bool {
+	// With one new byte, only a newline can complete the terminator.
+	if len(b) == *searched+1 && b[len(b)-1] != '\n' {
+		*searched = len(b)
+		return false
+	}
+	start := max(*searched-len(strCRLFCRLF)+1, 0)
 	if bytes.Contains(b[start:], strCRLFCRLF) {
 		return true
 	}
-	h.terminatorSearched = len(b)
+	*searched = len(b)
 	return false
 }
 
@@ -119,7 +128,12 @@ type RequestHeader struct {
 	rawHeaders []byte
 
 	disableSpecialHeader bool
-	cookiesCollected     bool
+	// cookiesParsed tells that cookies holds the Cookie fields of h, which
+	// stay there: parsing drops quotes and cookies with an invalid value.
+	cookiesParsed bool
+	// cookiesCollected tells that h has no Cookie fields: it had none, or a
+	// cookie was changed. Only cookies is written then.
+	cookiesCollected bool
 	// userAgentSet tells an empty User-Agent value from none.
 	userAgentSet bool
 }
@@ -443,17 +457,17 @@ func (h *ResponseHeader) SetContentEncodingBytes(contentEncoding []byte) {
 	h.contentEncoding = initHeaderValueBytes(h.contentEncoding, contentEncoding)
 }
 
-// addVaryBytes adds value to the Vary header if it is not already present.
-// Set would replace every existing Vary line, so the first line in the
-// section Vary is written to (the trailer section once Vary is announced as
-// a trailer) is extended in place and any additional lines are kept.
+// addVaryBytes adds value to the Vary header if it is not already present in
+// the section Vary is written to: the trailer section once Vary is announced
+// as a trailer here. Set would replace every existing Vary line, so the first
+// line in that section is extended in place and any additional lines are kept.
 func (h *ResponseHeader) addVaryBytes(value []byte) {
-	if hasVaryValue(h.h, value) || hasVaryValue(h.trailerH, value) {
-		return
-	}
 	section := h.h
-	if h.isTrailerKey(strVary) {
+	if h.isLocalTrailerKey(strVary) {
 		section = h.trailerH
+	}
+	if hasVaryValue(section, value) {
+		return
 	}
 	for i := range section {
 		kv := &section[i]
@@ -521,7 +535,7 @@ func (h *ResponseHeader) SetServer(server string) {
 
 // SetServerBytes sets Server header value.
 func (h *ResponseHeader) SetServerBytes(server []byte) {
-	if h.isTrailerKey(strServer) {
+	if h.isLocalTrailerKey(strServer) {
 		h.trailerH = setArgBytes(h.trailerH, strServer, initHeaderValueBytes(h.bufV[:0], server), argsHasValue)
 		return
 	}
@@ -540,18 +554,23 @@ func (h *RequestHeader) ContentType() []byte {
 
 // ContentEncoding returns Content-Encoding header value.
 func (h *RequestHeader) ContentEncoding() []byte {
-	return peekArgBytes(h.h, strContentEncoding)
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strContentEncoding) {
+			return h.h[i].value
+		}
+	}
+	return nil
 }
 
 // SetContentEncoding sets Content-Encoding header value.
 func (h *RequestHeader) SetContentEncoding(contentEncoding string) {
-	h.SetBytesK(strContentEncoding, contentEncoding)
+	h.SetContentEncodingBytes(s2b(contentEncoding))
 }
 
 // SetContentEncodingBytes sets Content-Encoding header value.
 func (h *RequestHeader) SetContentEncodingBytes(contentEncoding []byte) {
 	h.bufV = initHeaderValueBytes(h.bufV, contentEncoding)
-	h.setNonSpecial(strContentEncoding, h.bufV)
+	h.h = setArgBytesCaseInsensitive(h.h, strContentEncoding, h.bufV)
 }
 
 // SetMultipartFormBoundary sets the following Content-Type:
@@ -567,6 +586,16 @@ func (h *RequestHeader) SetMultipartFormBoundary(boundary string) {
 // where ... is substituted by the given boundary, in quotes if it holds
 // a character that a token can't, such as ':' or '='.
 func (h *RequestHeader) SetMultipartFormBoundaryBytes(boundary []byte) {
+	// The boundary may be a part of bufV, when it is taken from what Header
+	// returned, so it is copied before bufV is written: on the stack when it
+	// fits, and a header whose bufV has room allocates nothing for it.
+	var buf [setterStackCopySize]byte
+	if len(boundary) <= len(buf) {
+		boundary = buf[:copy(buf[:], boundary)]
+	} else {
+		h.bufK = append(h.bufK[:0], boundary...)
+		boundary = h.bufK
+	}
 	b := h.bufV[:0]
 	b = append(b, strMultipartFormData...)
 	b = append(b, ';', ' ')
@@ -741,6 +770,25 @@ func appendTokenOrQuotedString(dst, v []byte) []byte {
 // 5. response control data (e.g., see Section 7.1 of [RFC7231]),
 // 6. determining how to process the payload (e.g., Content-Encoding, Content-Type, Content-Range, and Trailer)
 //
+// A response is written with one of the Dates that were set on its header.
+// One that was set as a trailer is written after the body only with
+// Server.NoDefaultDate and no Date in the header section, and of several
+// only the one that was set last. When its name is no longer announced, by a
+// new list or by Del(HeaderTrailer), it returns to the header section and
+// replaces the Dates there; if several return, the one that was set last is
+// kept. A header that was read with more than one Date field has them all,
+// and is written with them unless the default Date replaces them.
+//
+// With header name normalizing disabled, Date and date are different names,
+// and the order in which their values were set is not recorded. The Date that
+// is written or kept can then be an older one in two cases:
+//   - A value that was set before its name was announced moves behind the
+//     values that are trailers already: announcing date after a Date trailer
+//     was set puts the older date last.
+//   - Each change of the list replaces the header's Date with the one that
+//     returns: removing Date and date one after the other can keep a
+//     different value than removing both at once.
+//
 // Return ErrBadTrailer if contain any forbidden trailers.
 func (h *ResponseHeader) SetTrailer(trailer string) error {
 	return h.SetTrailerBytes(s2b(trailer))
@@ -768,17 +816,21 @@ func (h *RequestHeader) SetTrailer(trailer string) error {
 // 5. response control data (e.g., see Section 7.1 of [RFC7231]),
 // 6. determining how to process the payload (e.g., Content-Encoding, Content-Type, Content-Range, and Trailer)
 //
+// See SetTrailer for the Date that is kept when a Date trailer is no longer
+// announced.
+//
 // Return ErrBadTrailer if contain any forbidden trailers.
 func (h *ResponseHeader) SetTrailerBytes(trailer []byte) error {
 	// The default line keeps its place in the header section: no trailer
 	// value returns over it.
 	h.upfrontServer()
 	var key [len(HeaderDate)]byte
-	var value [dateValueScratch]byte
-	date, dateValue, returns := h.returningDate(trailer, false, key[:0], value[:0])
+	date, returns := h.returningDate(trailer, false, key[:0])
+	// The rewrite has read the list to its end before the Date is set, also a
+	// list that is one of the header's values, see setTrailerBytes.
 	err := h.setTrailerBytes(trailer, h.dedicatedServer())
 	if returns {
-		h.setDateField(date, dateValue)
+		h.setReturnedDate(date)
 	}
 	return err
 }
@@ -858,8 +910,10 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 		return h.addTrailers(trailer, true, d)
 	}
 	// Kept names move to the front of the set; the rest is dropped.
-	kept := 0
+	h.localTrailers = 0
+	count := 0
 	for list, i := trailer, -1; i+1 < len(list); {
+		count++
 		list = list[i+1:]
 		i = bytes.IndexByte(list, ',')
 		if i < 0 {
@@ -871,12 +925,23 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 		}
 		h.bufK = append(h.bufK[:0], key...)
 		normalizeHeaderKeyValidated(h.bufK, h.disableNormalizing)
-		for j := kept; j < len(h.trailer); j++ {
-			if bytes.Equal(h.trailer[j], h.bufK) {
-				h.trailer[kept], h.trailer[j] = h.trailer[j], h.trailer[kept]
-				kept++
-				break
-			}
+		h.claimTrailer(h.bufK)
+	}
+	kept := h.localTrailers
+	if kept != count && kept < len(h.trailer) && len(h.trailerH) != 0 {
+		// The list is read once more for the names to add, after the
+		// values of the dropped names are back in the header section or
+		// in d. They take the room of what is gone from there, and the
+		// list may be in it: a Cookie field is, once its cookies were
+		// read. So it is read from a copy, on the stack if it fits. A
+		// longer one is copied to bufK, see addTrailersIndexed, and only
+		// if it is in room that is taken.
+		var buf [setterStackCopySize]byte
+		if len(trailer) <= len(buf) {
+			trailer = buf[:copy(buf[:], trailer)]
+		} else if h.returnsOver(trailer, kept, d) {
+			h.bufK = append(h.bufK[:0], trailer...)
+			trailer = h.bufK
 		}
 	}
 	for _, name := range h.trailer[kept:] {
@@ -886,7 +951,72 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 		h.trailerH, h.h = moveArgs(h.trailerH, h.h, name)
 	}
 	h.trailer = h.trailer[:kept]
+	// Every list entry matched a distinct name, so there is nothing
+	// left to parse. A received name may still have values to move.
+	if kept == count {
+		h.migrateTrailers(0, d)
+		return nil
+	}
+	h.localTrailers = 0
 	return h.addTrailers(trailer, true, d)
+}
+
+// returnsOver reports whether list is written over as the values of the names
+// from kept on leave the trailer section: by one that returns to d, or to the
+// room behind the header section.
+func (h *header) returnsOver(list []byte, kept int, d dedicated) bool {
+	// Most lists are in neither, which is known without a look at what
+	// returns.
+	free := d.value != nil && !*d.set && len(*d.value) == 0
+	inD := free && sharesArray(*d.value, list)
+	room := h.h[len(h.h):min(len(h.h)+len(h.trailerH), cap(h.h))]
+	at := 0
+	for !inD && at < len(room) && !sharesArray(room[at].value, list) &&
+		(cap(room[at].key) < len(list) || !sharesArray(room[at].key, list)) {
+		at++
+	}
+	if !inD && at == len(room) {
+		return false
+	}
+	// The values return name by name, one to d if that is free, see
+	// restoreTrailer, and each other one to the next slot.
+	for _, name := range h.trailer[kept:] {
+		toD := free && bytes.Equal(name, d.key)
+		for i := range h.trailerH {
+			kv := &h.trailerH[i]
+			if kv.receivedTrailer || !bytes.Equal(kv.key, name) {
+				continue
+			}
+			if toD {
+				toD = false
+				if len(kv.value) != 0 {
+					if inD {
+						return writesOver(*d.value, kv.value, list)
+					}
+					continue
+				}
+			}
+			if !inD {
+				if at == 0 {
+					return writesOver(room[0].key, kv.key, list) || writesOver(room[0].value, kv.value, list)
+				}
+				at--
+				room = room[1:]
+			}
+		}
+	}
+	return false
+}
+
+// writesOver reports whether append(dst[:0], src...) changes bytes of list. A
+// src that dst has no room for goes to an array of its own.
+func writesOver(dst, src, list []byte) bool {
+	at := offsetInArray(dst, list)
+	if at < 0 || at >= len(src) || len(src) > cap(dst) {
+		return false
+	}
+	n := min(len(src)-at, len(list))
+	return !bytes.Equal(list[:n], src[at:at+n])
 }
 
 // dropRedirectBodyHeaders removes the framing, trailers and metadata of a
@@ -897,6 +1027,7 @@ func (h *RequestHeader) dropRedirectBodyHeaders() {
 	h.contentType = h.contentType[:0]
 	// Del(HeaderTrailer) would move local trailer values into the header section.
 	h.trailer = h.trailer[:0]
+	h.localTrailers = 0
 	h.trailerH = h.trailerH[:0]
 
 	n := 0
@@ -928,6 +1059,7 @@ func (h *header) unannounceTrailers() {
 	}
 	h.trailerH = h.trailerH[:0]
 	h.trailer = h.trailer[:0]
+	h.localTrailers = 0
 }
 
 // migrateTrailer moves a special header's value into the trailer section as
@@ -1016,7 +1148,8 @@ func (h *header) addParsedTrailers(trailer []byte, set *trailerSet) error {
 // AddTrailer add Trailer header value for chunked response
 // to indicate which headers will be sent after the body.
 //
-// Use Set to set the trailer header later.
+// Use Set to set the trailer header later. A name that only the peer announced
+// is set as a header.
 //
 // Trailers are only supported with chunked transfer.
 // Trailers allow the sender to include additional headers at the end of chunked messages.
@@ -1116,6 +1249,24 @@ func (h *RequestHeader) AddTrailerBytes(trailer []byte) error {
 	return h.addTrailers(trailer, true, h.dedicatedUserAgent())
 }
 
+func init() { //nolint:gochecknoinits // fasthttpadaptor needs the hook
+	trailer.Register = func(header any, name string, index trailer.Index) (trailer.Index, bool) {
+		key := s2b(name)
+		if !isValidTrailerKey(key) || isBadTrailer(key) {
+			return index, false
+		}
+		if h := header.(*ResponseHeader); h != nil { //nolint:forcetypeassert
+			h.bufK = append(h.bufK[:0], key...)
+			normalizeHeaderKeyValidated(h.bufK, h.disableNormalizing)
+			set := trailerSet{names: index}
+			set.add(&h.header, h.bufK)
+			h.claimTrailer(h.bufK)
+			index = set.names
+		}
+		return index, true
+	}
+}
+
 // addTrailers records the comma-separated names in trailer. With migrate,
 // values already set under a newly announced name move to the trailer
 // section, so announcing after setting still sends them as trailers, unless
@@ -1130,6 +1281,7 @@ func (h *header) addTrailers(trailer []byte, migrate bool, d dedicated) error {
 // header parse can share one across every Trailer field of a message instead
 // of building one per field.
 func (h *header) addTrailersIndexed(trailer []byte, migrate bool, d dedicated, set *trailerSet) (err error) {
+	start := h.localTrailers
 	for i := -1; i+1 < len(trailer); {
 		trailer = trailer[i+1:]
 		i = bytes.IndexByte(trailer, ',')
@@ -1142,18 +1294,52 @@ func (h *header) addTrailersIndexed(trailer []byte, migrate bool, d dedicated, s
 			err = ErrBadTrailer
 			continue
 		}
+		// The list may be in bufK itself, where setTrailerBytes copies a
+		// long one: a name is no longer than the part of the list that
+		// was read to get it, so it is written ahead of what is left.
 		h.bufK = append(h.bufK[:0], key...)
 		normalizeHeaderKeyValidated(h.bufK, h.disableNormalizing)
-		if set.add(h, h.bufK) && migrate && !h.written {
-			// The dedicated value is written before the header store's.
-			if d.value != nil && bytes.Equal(h.bufK, d.key) {
-				h.migrateTrailer(d)
-			}
-			h.h, h.trailerH = moveArgs(h.h, h.trailerH, h.bufK)
+		set.add(h, h.bufK)
+		if migrate {
+			h.claimTrailer(h.bufK)
 		}
 	}
-
+	if migrate {
+		h.migrateTrailers(start, d)
+	}
 	return err
+}
+
+func (h *header) migrateTrailers(start int, d dedicated) {
+	if h.written {
+		return
+	}
+
+	// The values move once the list is read: it may be a value that has left
+	// the trailer section, as what PeekTrailer returned is once its name is
+	// dropped, and they take the room of those.
+	for _, name := range h.trailer[start:h.localTrailers] {
+		received := len(h.trailerH)
+		// The dedicated value is written before the header store's.
+		if d.value != nil && bytes.Equal(name, d.key) {
+			h.migrateTrailer(d)
+		}
+		h.h, h.trailerH = moveArgs(h.h, h.trailerH, name)
+		moveTailBefore(h.trailerH, received, name)
+	}
+}
+
+// claimTrailer moves a name of the peer's, or one just added, to the local
+// ones, behind those that are local already.
+func (h *header) claimTrailer(key []byte) {
+	n := h.localTrailers
+	for i := n; i < len(h.trailer); i++ {
+		if bytes.Equal(h.trailer[i], key) {
+			h.trailer[n], h.trailer[i] = h.trailer[i], h.trailer[n]
+			h.localTrailers++
+			return
+		}
+	}
 }
 
 // trailerSetMin is the number of names the trailer set must already hold
@@ -1239,6 +1425,22 @@ func moveArgs(src, dst []argsKV, key []byte) ([]argsKV, []argsKV) {
 		}
 	}
 	return delAllArgs(src, b2s(key)), dst
+}
+
+// moveTailBefore moves args[n:] in front of the first value under key in
+// args[:n], if there is one, keeping the order of all others.
+func moveTailBefore(args []argsKV, n int, key []byte) {
+	if n == len(args) {
+		return
+	}
+	for i := range args[:n] {
+		if bytes.Equal(args[i].key, key) {
+			slices.Reverse(args[i:n])
+			slices.Reverse(args[n:])
+			slices.Reverse(args[i:])
+			return
+		}
+	}
 }
 
 func isValidTrailerKey(key []byte) bool {
@@ -1504,7 +1706,7 @@ func (h *RequestHeader) SetUserAgent(userAgent string) {
 
 // SetUserAgentBytes sets User-Agent header value.
 func (h *RequestHeader) SetUserAgentBytes(userAgent []byte) {
-	if !h.disableSpecialHeader && h.isTrailerKey(strUserAgent) {
+	if !h.disableSpecialHeader && h.isLocalTrailerKey(strUserAgent) {
 		h.trailerH = setArgBytes(h.trailerH, strUserAgent, initHeaderValueBytes(h.bufV[:0], userAgent), argsHasValue)
 		return
 	}
@@ -1669,9 +1871,11 @@ func (h *RequestHeader) HasAcceptEncoding(acceptEncoding string) bool {
 // See https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.3 for details.
 func (h *RequestHeader) HasAcceptEncodingBytes(acceptEncoding []byte) bool {
 	// The field may be sent on several lines, which together form one list.
+	// Check exact canonical match first for the fast path, falling back to
+	// case-insensitive comparison when header names are not normalized.
 	found := false
 	for i := range h.h {
-		if !bytes.Equal(h.h[i].key, strAcceptEncoding) {
+		if !bytes.Equal(h.h[i].key, strAcceptEncoding) && !caseInsensitiveCompare(h.h[i].key, strAcceptEncoding) {
 			continue
 		}
 		if hasAcceptEncodingValue(h.h[i].value, acceptEncoding) {
@@ -1679,7 +1883,18 @@ func (h *RequestHeader) HasAcceptEncodingBytes(acceptEncoding []byte) bool {
 		}
 		found = true
 	}
-	return !found && hasAcceptEncodingValue(h.peekHeaderTrailer(strAcceptEncoding), acceptEncoding)
+	if found {
+		return false
+	}
+	for i := range h.trailerH {
+		kv := &h.trailerH[i]
+		if !kv.receivedTrailer &&
+			(bytes.Equal(kv.key, strAcceptEncoding) || caseInsensitiveCompare(kv.key, strAcceptEncoding)) &&
+			hasAcceptEncodingValue(kv.value, acceptEncoding) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasAcceptEncodingValue reports whether the Accept-Encoding field value b
@@ -1853,6 +2068,7 @@ func (h *ResponseHeader) resetSkipNormalize() {
 	h.trailerH = h.trailerH[:0]
 	h.cookies = h.cookies[:0]
 	h.trailer = h.trailer[:0]
+	h.localTrailers = 0
 	h.mulHeader = h.mulHeader[:0]
 	h.written = false
 }
@@ -1881,11 +2097,13 @@ func (h *RequestHeader) resetSkipNormalize() {
 	h.userAgentSet = false
 	h.connectProtocol = h.connectProtocol[:0]
 	h.trailer = h.trailer[:0]
+	h.localTrailers = 0
 	h.mulHeader = h.mulHeader[:0]
 
 	h.h = h.h[:0]
 	h.trailerH = h.trailerH[:0]
 	h.cookies = h.cookies[:0]
+	h.cookiesParsed = false
 	h.cookiesCollected = false
 	h.written = false
 
@@ -1903,7 +2121,7 @@ func (h *header) copyTo(dst *header) {
 	dst.protocol = append(dst.protocol, h.protocol...)
 	dst.contentType = append(dst.contentType, h.contentType...)
 	dst.trailer = copyTrailer(dst.trailer, h.trailer)
-	dst.cookies = copyArgs(dst.cookies, h.cookies)
+	dst.localTrailers = h.localTrailers
 	dst.h = copyArgs(dst.h, h.h)
 	dst.trailerH = copyArgs(dst.trailerH, h.trailerH)
 }
@@ -1914,6 +2132,7 @@ func (h *ResponseHeader) CopyTo(dst *ResponseHeader) {
 
 	h.copyTo(&dst.header)
 
+	dst.cookies = copyArgs(dst.cookies, h.cookies)
 	dst.noDefaultDate = h.noDefaultDate
 	dst.statusCode = h.statusCode
 	dst.statusMessage = append(dst.statusMessage, h.statusMessage...)
@@ -1954,6 +2173,11 @@ func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 	dst.disableSpecialHeader = h.disableSpecialHeader
 	dst.connectProtocol = append(dst.connectProtocol, h.connectProtocol...)
 	dst.cookiesCollected = h.cookiesCollected
+	if h.cookiesCollected {
+		// Otherwise dst parses its Cookie fields on the first lookup.
+		dst.cookiesParsed = h.cookiesParsed
+		dst.cookies = copyArgs(dst.cookies, h.cookies)
+	}
 	dst.rawHeaders = append(dst.rawHeaders, h.rawHeaders...)
 }
 
@@ -1972,6 +2196,7 @@ func (h *RequestHeader) Swap(other *RequestHeader) {
 	h.connectProtocol, other.connectProtocol = other.connectProtocol, h.connectProtocol
 	h.rawHeaders, other.rawHeaders = other.rawHeaders, h.rawHeaders
 	h.disableSpecialHeader, other.disableSpecialHeader = other.disableSpecialHeader, h.disableSpecialHeader
+	h.cookiesParsed, other.cookiesParsed = other.cookiesParsed, h.cookiesParsed
 	h.cookiesCollected, other.cookiesCollected = other.cookiesCollected, h.cookiesCollected
 	h.userAgentSet, other.userAgentSet = other.userAgentSet, h.userAgentSet
 }
@@ -2109,7 +2334,7 @@ func (h *ResponseHeader) VisitAllCookie(f func(key, value []byte)) {
 // behavior and can cause panics.
 func (h *RequestHeader) Cookies() iter.Seq2[[]byte, []byte] {
 	return func(yield func([]byte, []byte) bool) {
-		h.collectCookies()
+		h.parseCookies()
 		for i := range h.cookies {
 			if !yield(h.cookies[i].key, h.cookies[i].value) {
 				break
@@ -2163,16 +2388,18 @@ func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 			return
 		}
 
-		h.collectCookies()
-
-		if len(h.cookies) > 0 {
-			h.bufV = appendRequestCookieBytes(h.bufV[:0], h.cookies)
-			if !yield(strCookie, h.bufV) {
-				return
-			}
+		var first, n int
+		h.bufV, first, n = h.appendCookies(h.bufV[:0])
+		if len(h.bufV) > 0 && !yield(strCookie, h.bufV) {
+			return
 		}
 
 		for i := range h.h {
+			// The n Cookie fields, from first on, are joined above.
+			if n > 0 && i >= first && (i == first || caseInsensitiveCompare(h.h[i].key, strCookie)) {
+				n--
+				continue
+			}
 			if !yield(h.h[i].key, h.h[i].value) {
 				return
 			}
@@ -2304,6 +2531,7 @@ func (h *RequestHeader) del(key []byte) {
 		h.userAgent = h.userAgent[:0]
 		h.userAgentSet = false
 	case HeaderCookie:
+		h.h = delAllArgsCaseInsensitive(h.h, key)
 		h.cookies = h.cookies[:0]
 	case HeaderContentLength:
 		h.contentLength = 0
@@ -2317,6 +2545,9 @@ func (h *RequestHeader) del(key []byte) {
 		h.unannounceTrailers()
 	}
 	h.h = delAllArgs(h.h, b2s(key))
+	if caseInsensitiveCompare(strCookie, key) {
+		h.cookiesParsed = false
+	}
 	h.trailerH = delAllArgs(h.trailerH, b2s(key))
 }
 
@@ -2353,17 +2584,54 @@ func (h *ResponseHeader) delTrailer() {
 	h.upfrontServer()
 	h.restoreTrailer(h.dedicatedServer())
 	var key [len(HeaderDate)]byte
-	var value [dateValueScratch]byte
-	date, dateValue, returns := h.returningDate(nil, true, key[:0], value[:0])
+	date, returns := h.returningDate(nil, true, key[:0])
 	h.unannounceTrailers()
 	if returns {
-		h.setDateField(date, dateValue)
+		h.setReturnedDate(date)
 	}
 }
 
-// dateValueScratch is room for the value of a Date that returns from the
-// trailer section: an HTTP date is 29 bytes.
-const dateValueScratch = 48
+// setReturnedDate keeps one Date field once the values of the trailer section
+// are back in the header section, see returningDate: the first field that
+// spells Date keeps its place, as setDateField has it, and is named as key
+// spells it, with the value of the last field under that name. That one is
+// the Date that returns: what comes back is put behind what the section
+// holds, in the order of the trailer section for a name. The value changes
+// fields, it isn't copied.
+func (h *ResponseHeader) setReturnedDate(key []byte) {
+	first, last := -1, -1
+	for i := range h.h {
+		if !caseInsensitiveCompare(h.h[i].key, strDate) {
+			continue
+		}
+		if first < 0 {
+			first = i
+		}
+		if bytes.Equal(h.h[i].key, key) {
+			last = i
+		}
+	}
+	if last < 0 {
+		return
+	}
+	kv := &h.h[first]
+	if first != last {
+		kv.key = append(kv.key[:0], key...)
+		kv.value, h.h[last].value = h.h[last].value, kv.value
+	}
+	kv.noValue = false
+	n := first + 1
+	for i := n; i < len(h.h); i++ {
+		if caseInsensitiveCompare(h.h[i].key, strDate) {
+			continue
+		}
+		if n != i {
+			h.h[n], h.h[i] = h.h[i], h.h[n]
+		}
+		n++
+	}
+	h.h = h.h[:n]
+}
 
 // returningDate finds the Date that returns from the trailer section to the
 // header section when trailer announcements are withdrawn: all of them, or
@@ -2375,13 +2643,14 @@ const dateValueScratch = 48
 // see setTrailerDateLast, with one exception: a value that was in the header
 // section and moves to the trailer section when its name is announced goes
 // behind the ones that are there. Whoever withdraws the announcements sets
-// the Date with setDateField once the values are back, whichever order they
+// the Date with setReturnedDate once the values are back, whichever order they
 // came back in.
 //
-// The field is appended to key and value, since the trailer section is
-// rewritten before it is set. returns is false if no Date comes back, which
-// is known without a look at the header section.
-func (h *ResponseHeader) returningDate(trailer []byte, all bool, key, value []byte) (date, dateValue []byte, returns bool) {
+// The field's name is appended to key, since the trailer section is rewritten
+// before the Date is set: its value is found where that puts it, see
+// setReturnedDate. returns is false if no Date comes back, which is known
+// without a look at the header section.
+func (h *ResponseHeader) returningDate(trailer []byte, all bool, key []byte) (date []byte, returns bool) {
 	// Nothing is looked at unless a name that spells Date is announced, and
 	// the values only if one of those goes. The list is read once, however
 	// many values the section holds.
@@ -2393,7 +2662,7 @@ func (h *ResponseHeader) returningDate(trailer []byte, all bool, key, value []by
 		}
 	}
 	if !announced {
-		return nil, nil, false
+		return nil, false
 	}
 	var kept dateSpellings
 	if !all {
@@ -2407,7 +2676,7 @@ func (h *ResponseHeader) returningDate(trailer []byte, all bool, key, value []by
 		}
 	}
 	if !goes {
-		return nil, nil, false
+		return nil, false
 	}
 	for i := len(h.trailerH) - 1; i >= 0; i-- {
 		kv := &h.trailerH[i]
@@ -2418,9 +2687,14 @@ func (h *ResponseHeader) returningDate(trailer []byte, all bool, key, value []by
 			// Still announced: the value stays where it is.
 			continue
 		}
-		return append(key, kv.key...), append(value, kv.value...), true
+		return append(key, kv.key...), true
 	}
-	return nil, nil, false
+	return nil, false
+}
+
+func (h *RequestHeader) delBytesCaseInsensitive(key []byte) {
+	h.h = delAllArgsCaseInsensitive(h.h, key)
+	h.trailerH = delAllArgsCaseInsensitive(h.trailerH, key)
 }
 
 // setSpecialHeader handles special headers and return true when a header is processed.
@@ -2429,7 +2703,7 @@ func (h *ResponseHeader) returningDate(trailer []byte, all bool, key, value []by
 func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 	// The trailer section holds plain values: an announced Server gathers
 	// every value added and Date is kept.
-	if len(key) == 0 || h.isTrailerKey(key) {
+	if len(key) == 0 || h.isLocalTrailerKey(key) {
 		return false
 	}
 
@@ -2500,7 +2774,7 @@ func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 
 // setNonSpecial directly put into map i.e. not a basic header.
 func (h *header) setNonSpecial(key, value []byte) {
-	if h.isTrailerKey(key) {
+	if h.isLocalTrailerKey(key) {
 		h.trailerH = setArgBytes(h.trailerH, key, value, argsHasValue)
 		return
 	}
@@ -2510,7 +2784,7 @@ func (h *header) setNonSpecial(key, value []byte) {
 // appendNonSpecial appends a header value; a value under an announced
 // trailer key belongs to the trailer section.
 func (h *header) appendNonSpecial(key, value []byte) {
-	if h.isTrailerKey(key) {
+	if h.isLocalTrailerKey(key) {
 		h.trailerH = appendArgBytes(h.trailerH, key, value, argsHasValue)
 		return
 	}
@@ -2526,12 +2800,29 @@ func (h *header) isTrailerKey(key []byte) bool {
 	return false
 }
 
+// isLocalTrailerKey is isTrailerKey for the names announced here.
+func (h *header) isLocalTrailerKey(key []byte) bool {
+	for _, t := range h.trailer[:h.localTrailers] {
+		if bytes.Equal(t, key) {
+			return true
+		}
+	}
+	return false
+}
+
 // setSpecialHeader handles special headers and returns true when the header
 // is processed. add selects extend-vs-replace for set-typed headers (Trailer).
 func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
 	// The trailer section holds plain values: an announced User-Agent
 	// gathers every value added.
-	if len(key) == 0 || h.disableSpecialHeader || h.isTrailerKey(key) {
+	if len(key) == 0 || h.disableSpecialHeader || h.isLocalTrailerKey(key) {
+		if caseInsensitiveCompare(strCookie, key) {
+			// The caller changes the fields.
+			h.cookiesParsed = false
+			if len(h.cookies) == 0 {
+				h.cookiesCollected = false
+			}
+		}
 		return false
 	}
 
@@ -2682,8 +2973,9 @@ func (h *ResponseHeader) Set(key, value string) {
 //
 // Use AddBytesK for setting multiple header values under the same key.
 func (h *ResponseHeader) SetBytesK(key []byte, value string) {
-	h.bufV = append(h.bufV[:0], value...)
-	h.SetBytesKV(key, h.bufV)
+	// The key is copied before the value is: it may be a part of what Header
+	// returned, which is the buffer the value goes into.
+	h.SetBytesKV(key, s2b(value))
 }
 
 // SetBytesV sets the given 'key: value' header.
@@ -2725,7 +3017,18 @@ func (h *ResponseHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked response body.
 func (h *ResponseHeader) SetCanonical(key, value []byte) {
-	h.setCanonical(sanitizeCanonicalHeaderKey(&h.bufK, key), value)
+	// The key is copied before the value is, like SetBytesK's: on the stack
+	// when it fits, so that a new header doesn't allocate bufK for it.
+	var buf [setterStackCopySize]byte
+	if len(key) <= len(buf) {
+		key = buf[:copy(buf[:], key)]
+	} else {
+		h.bufK = append(h.bufK[:0], key...)
+		key = h.bufK
+	}
+	// The copy is this call's own: it is sanitized in place.
+	normalizeHeaderKey(key, true)
+	h.setCanonical(key, value)
 }
 
 func (h *ResponseHeader) setCanonical(key, value []byte) {
@@ -2955,8 +3258,9 @@ func (h *RequestHeader) Set(key, value string) {
 //
 // Use AddBytesK for setting multiple header values under the same key.
 func (h *RequestHeader) SetBytesK(key []byte, value string) {
-	h.bufV = append(h.bufV[:0], value...)
-	h.SetBytesKV(key, h.bufV)
+	// The key is copied before the value is: it may be a part of what Header
+	// returned, which is the buffer the value goes into.
+	h.SetBytesKV(key, s2b(value))
 }
 
 // SetBytesV sets the given 'key: value' header.
@@ -2998,7 +3302,18 @@ func (h *RequestHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked request body.
 func (h *RequestHeader) SetCanonical(key, value []byte) {
-	h.setCanonical(sanitizeCanonicalHeaderKey(&h.bufK, key), value)
+	// The key is copied before the value is, like SetBytesK's: on the stack
+	// when it fits, so that a new header doesn't allocate bufK for it.
+	var buf [setterStackCopySize]byte
+	if len(key) <= len(buf) {
+		key = buf[:copy(buf[:], key)]
+	} else {
+		h.bufK = append(h.bufK[:0], key...)
+		key = h.bufK
+	}
+	// The copy is this call's own: it is sanitized in place.
+	normalizeHeaderKey(key, true)
+	h.setCanonical(key, value)
 }
 
 func (h *RequestHeader) setCanonical(key, value []byte) {
@@ -3248,6 +3563,23 @@ func (h *ResponseHeader) peekAll(key []byte) [][]byte {
 	return h.mulHeader
 }
 
+// headerLinks returns the values of the Link fields of the header section,
+// in whichever case their names are spelled when names aren't normalized.
+// PeekAll returns those of the trailer section with them: a response read
+// from the wire can have a Link in both. A value that is empty, or nothing
+// but space, is no link and isn't returned.
+//
+// The returned values are valid until the next call of a Peek method.
+func (h *ResponseHeader) headerLinks() [][]byte {
+	h.mulHeader = h.mulHeader[:0]
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strLink) && len(bytes.Trim(h.h[i].value, " \t")) > 0 {
+			h.mulHeader = append(h.mulHeader, h.h[i].value)
+		}
+	}
+	return h.mulHeader
+}
+
 // PeekKeys return all header keys.
 //
 // The returned value is valid until the request is released,
@@ -3316,13 +3648,13 @@ func (h *header) PeekTrailerKeys() [][]byte {
 
 // Cookie returns cookie for the given key.
 func (h *RequestHeader) Cookie(key string) []byte {
-	h.collectCookies()
+	h.parseCookies()
 	return peekArgStr(h.cookies, key)
 }
 
 // CookieBytes returns cookie for the given key.
 func (h *RequestHeader) CookieBytes(key []byte) []byte {
-	h.collectCookies()
+	h.parseCookies()
 	return peekArgBytes(h.cookies, key)
 }
 
@@ -3343,9 +3675,9 @@ func (h *ResponseHeader) Cookie(cookie *Cookie) bool {
 // io.EOF is returned if r is closed before reading the first header byte.
 func (h *ResponseHeader) Read(r *bufio.Reader) error {
 	n := 1
-	h.terminatorSearched = 0
+	var searched int
 	for {
-		err := h.tryRead(r, n)
+		err := h.tryRead(r, n, &searched)
 		if err == nil {
 			return nil
 		}
@@ -3357,7 +3689,7 @@ func (h *ResponseHeader) Read(r *bufio.Reader) error {
 	}
 }
 
-func (h *ResponseHeader) tryRead(r *bufio.Reader, n int) error {
+func (h *ResponseHeader) tryRead(r *bufio.Reader, n int, searched *int) error {
 	h.resetSkipNormalize()
 	b, err := r.Peek(n)
 	if len(b) == 0 {
@@ -3385,7 +3717,7 @@ func (h *ResponseHeader) tryRead(r *bufio.Reader, n int) error {
 		return fmt.Errorf("error when reading response headers: %w", err)
 	}
 	b = mustPeekBuffered(r)
-	if n > 1 && !h.blockTerminated(b) {
+	if n > 1 && !blockTerminated(b, searched) {
 		// A retry reparses the whole block, so it waits for the terminator;
 		// the status line is still checked as soon as it is complete, and an
 		// empty block is complete at its CRLF.
@@ -3423,8 +3755,9 @@ func (h *RequestHeader) ReadTrailer(r *bufio.Reader) error {
 // io.EOF is returned if r is closed before reading the first byte.
 func (h *header) ReadTrailer(r *bufio.Reader) error {
 	n := 1
+	var searched int
 	for {
-		err := h.tryReadTrailer(r, n)
+		err := h.tryReadTrailer(r, n, &searched)
 		if err == nil {
 			return nil
 		}
@@ -3435,7 +3768,7 @@ func (h *header) ReadTrailer(r *bufio.Reader) error {
 	}
 }
 
-func (h *header) tryReadTrailer(r *bufio.Reader, n int) error {
+func (h *header) tryReadTrailer(r *bufio.Reader, n int, searched *int) error {
 	b, err := r.Peek(n)
 	if len(b) == 0 {
 		// Return ErrTimeout on any timeout.
@@ -3462,13 +3795,18 @@ func (h *header) tryReadTrailer(r *bufio.Reader, n int) error {
 		return fmt.Errorf("error when reading response trailer: %w", err)
 	}
 	b = mustPeekBuffered(r)
+	// A retry reparses the whole section, so it waits for the terminator
+	// while more may still arrive. An empty section ends at its CRLF.
+	if n > 1 && err == nil && !emptyHeaderBlock(b) && !blockTerminated(b, searched) {
+		return ErrNeedMore
+	}
 	// The scanner finalizes fields as it goes, so a retry must not keep the
 	// ones an incomplete parse already appended: it reparses from the start.
 	committed, committedKeys := len(h.trailerH), len(h.trailer)
 	headersLen, errParse := h.parseTrailer(b)
 	if errParse != nil {
 		h.trailerH, h.trailer = h.trailerH[:committed], h.trailer[:committedKeys]
-		if err == io.EOF {
+		if err == io.EOF && errParse == ErrNeedMore {
 			return err
 		}
 		return headerError("response", err, errParse, b, h.secureErrorLogMessage)
@@ -3518,9 +3856,9 @@ func (h *RequestHeader) Read(r *bufio.Reader) error {
 // io.EOF is returned if r is closed before reading the first header byte.
 func (h *RequestHeader) readLoop(r *bufio.Reader, waitForMore bool) error {
 	n := 1
-	h.terminatorSearched = 0
+	var searched int
 	for {
-		err := h.tryRead(r, n)
+		err := h.tryRead(r, n, &searched)
 		if err == nil {
 			return nil
 		}
@@ -3532,7 +3870,7 @@ func (h *RequestHeader) readLoop(r *bufio.Reader, waitForMore bool) error {
 	}
 }
 
-func (h *RequestHeader) tryRead(r *bufio.Reader, n int) error {
+func (h *RequestHeader) tryRead(r *bufio.Reader, n int, searched *int) error {
 	h.resetSkipNormalize()
 	if r.Buffered() >= n {
 		headersLen, errParse := h.parse(mustPeekBuffered(r))
@@ -3579,8 +3917,8 @@ func (h *RequestHeader) tryRead(r *bufio.Reader, n int) error {
 			return headerError("request", err, errParse, b, h.secureErrorLogMessage)
 		}
 		block := b[m:]
-		if requestHeaderBlockEnd(block, h.terminatorSearched) == 0 {
-			h.terminatorSearched = len(block)
+		if requestHeaderBlockEnd(block, *searched) == 0 {
+			*searched = len(block)
 			return headerError("request", err, ErrNeedMore, b, h.secureErrorLogMessage)
 		}
 	}
@@ -3742,10 +4080,58 @@ func (h *ResponseHeader) Header() []byte {
 	return h.bufV
 }
 
-// writeTrailer writes response trailer to w.
-func (h *ResponseHeader) writeTrailer(w *bufio.Writer) error {
-	_, err := w.Write(h.TrailerHeader())
+// allowsDateTrailer reports whether a Date may be written in the trailer
+// section: not next to a Date in the header section, be that the default one,
+// which replaces a Date that was set wherever it is, or with NoDefaultDate
+// one that was set there. A response is written with one Date. It is asked
+// before the header section is written, which is when that is decided: a
+// body stream may set a Date later.
+func (h *ResponseHeader) allowsDateTrailer() bool {
+	return h.noDefaultDate && !h.hasDateField()
+}
+
+// hasDateField reports whether the header section has a Date field, under
+// whichever spelling of its name.
+func (h *ResponseHeader) hasDateField() bool {
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strDate) {
+			return true
+		}
+	}
+	return false
+}
+
+// writeTrailer writes response trailer to w: all of the trailer section but
+// its Dates, of which the last one is written if date says so, see
+// allowsDateTrailer, and none otherwise.
+func (h *ResponseHeader) writeTrailer(w *bufio.Writer, date bool) error {
+	last := -1
+	if date {
+		last = h.lastTrailerDate()
+	}
+	h.bufV = h.bufV[:0]
+	for i := range h.trailerH {
+		kv := &h.trailerH[i]
+		if i == last || !caseInsensitiveCompare(kv.key, strDate) {
+			h.bufV = appendHeaderLine(h.bufV, kv.key, kv.value)
+		}
+	}
+	h.bufV = append(h.bufV, '\r', '\n')
+	_, err := w.Write(h.bufV)
 	return err
+}
+
+// lastTrailerDate returns the index of the last Date in the trailer section,
+// under whichever spelling of its name, or -1 without one. That is the one
+// that was set last but for the cases SetTrailer documents, as it is of the
+// Dates that return to the header section, see returningDate.
+func (h *ResponseHeader) lastTrailerDate() int {
+	for i := range slices.Backward(h.trailerH) {
+		if caseInsensitiveCompare(h.trailerH[i].key, strDate) {
+			return i
+		}
+	}
+	return -1
 }
 
 // TrailerHeader returns the trailer section: one line per value received or
@@ -3857,7 +4243,10 @@ func (h *ResponseHeader) AppendBytes(dst []byte) []byte {
 	}
 
 	if len(h.trailer) > 0 {
-		dst = appendHeaderLine(dst, strTrailer, appendTrailerBytes(nil, h.trailer, strCommaSpace))
+		dst = append(dst, strTrailer...)
+		dst = append(dst, ':', ' ')
+		dst = appendTrailerBytes(dst, h.trailer, strCommaSpace)
+		dst = append(dst, '\r', '\n')
 	}
 
 	n := len(h.cookies)
@@ -3978,13 +4367,14 @@ func (h *RequestHeader) AppendBytes(dst []byte) []byte {
 	}
 
 	if len(h.trailer) > 0 {
-		dst = appendHeaderLine(dst, strTrailer, appendTrailerBytes(nil, h.trailer, strCommaSpace))
+		dst = append(dst, strTrailer...)
+		dst = append(dst, ':', ' ')
+		dst = appendTrailerBytes(dst, h.trailer, strCommaSpace)
+		dst = append(dst, '\r', '\n')
 	}
 
-	// there is no need in h.collectCookies() here, since if cookies aren't collected yet,
-	// they all are located in h.h.
-	n := len(h.cookies)
-	if n > 0 && !h.disableSpecialHeader {
+	// If cookies aren't collected, they are located in h.h, parsed or not.
+	if h.cookiesCollected && len(h.cookies) > 0 && !h.disableSpecialHeader {
 		dst = append(dst, strCookie...)
 		dst = append(dst, ':', ' ')
 		dst = appendRequestCookieBytes(dst, h.cookies)
@@ -4436,6 +4826,10 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 		case 't':
 			if caseInsensitiveCompare(s.key, strTransferEncoding) {
 				if h.noHTTP11 {
+					// The framing of such a response is faulty, so the
+					// connection must be closed after reading it.
+					// See https://www.rfc-editor.org/rfc/rfc9112#section-6.1
+					h.connectionClose = true
 					continue
 				}
 				if transferEncodingSeen {
@@ -4476,6 +4870,12 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 
 	if h.contentLength < 0 {
 		h.contentLengthBytes = h.contentLengthBytes[:0]
+	}
+	if contentLengthSeen && transferEncodingSeen {
+		// A response with both Content-Length and Transfer-Encoding might be
+		// an attempt at response splitting, so the connection isn't reused.
+		// See https://www.rfc-editor.org/rfc/rfc9112#section-6.3
+		h.connectionClose = true
 	}
 	if h.contentLength == -2 && !h.ConnectionUpgrade() && !h.mustSkipContentLength() {
 		// According to modern HTTP/1.1 specifications (RFC 7230):
@@ -4683,24 +5083,58 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 	return s.r, s.rawSaved, nil
 }
 
+// parseCookies parses the Cookie fields for a lookup.
+func (h *RequestHeader) parseCookies() {
+	if h.cookiesParsed || h.cookiesCollected {
+		return
+	}
+
+	h.cookies = h.cookies[:0]
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, strCookie) {
+			h.cookies = parseRequestCookies(h.cookies, h.h[i].value)
+		}
+	}
+	h.cookiesParsed = true
+}
+
+// collectCookies moves the Cookie fields into cookies for a change.
 func (h *RequestHeader) collectCookies() {
 	if h.cookiesCollected {
 		return
 	}
 
-	for i, n := 0, len(h.h); i < n; i++ {
-		kv := &h.h[i]
-		if caseInsensitiveCompare(kv.key, strCookie) {
-			h.cookies = parseRequestCookies(h.cookies, kv.value)
-			tmp := *kv
-			copy(h.h[i:], h.h[i+1:])
-			n--
-			i--
-			h.h[n] = tmp
-			h.h = h.h[:n]
-		}
-	}
+	h.parseCookies()
+	h.h = delAllArgsCaseInsensitive(h.h, strCookie)
 	h.cookiesCollected = true
+}
+
+// appendCookies appends all cookies to dst as the value of one Cookie header.
+// It returns the index of the first Cookie field in h.h and their number.
+func (h *RequestHeader) appendCookies(dst []byte) (value []byte, first, n int) {
+	if h.cookiesCollected {
+		return appendRequestCookieBytes(dst, h.cookies), 0, 0
+	}
+	start := len(dst)
+	for i := range h.h {
+		if !caseInsensitiveCompare(h.h[i].key, strCookie) {
+			continue
+		}
+		if n == 0 {
+			first = i
+		}
+		n++
+		if len(dst) > start {
+			dst = append(dst, ';', ' ')
+		}
+		dst = append(dst, h.h[i].value...)
+	}
+	if n == 0 {
+		// Nothing to look for next time.
+		h.cookies = h.cookies[:0]
+		h.cookiesCollected = true
+	}
+	return dst, first, n
 }
 
 func parseContentLength(b []byte) (int, error) {
@@ -4843,23 +5277,10 @@ func normalizeHeaderKey(b []byte, disableNormalizing bool) {
 	normalizeHeaderKeyValidated(b, disableNormalizing)
 }
 
-// sanitizeCanonicalHeaderKey returns key, or a sanitized copy in *buf if key
-// holds bytes that could change where peers see the header name or line end.
-func sanitizeCanonicalHeaderKey(buf *[]byte, key []byte) []byte {
-	valid := true
-	for _, c := range key {
-		if !validHeaderFieldByte(c) {
-			valid = false
-			break
-		}
-	}
-	if valid {
-		return key
-	}
-	*buf = append((*buf)[:0], key...)
-	sanitizeInvalidHeaderKey(*buf)
-	return *buf
-}
+// setterStackCopySize is the longest argument that SetCanonical,
+// SetMultipartFormBoundaryBytes and SetTrailerBytes copy on the stack, and
+// not into a buffer of the header.
+const setterStackCopySize = 64
 
 // sanitizeInvalidHeaderKey keeps delimiters in a name from changing where
 // peers see the header name or line end. Only edge whitespace is structural.
@@ -4885,21 +5306,60 @@ func normalizeHeaderKeyValidated(b []byte, disableNormalizing bool) {
 	if disableNormalizing {
 		return
 	}
+	canonicalizeHeaderKey(b, b)
+}
 
-	n := len(b)
-	if n == 0 {
-		return
-	}
-
-	upper := true
-	for i, c := range b {
-		if upper {
-			c = toUpperTable[c]
-		} else {
-			c = toLowerTable[c]
+// canonicalizeHeaderKey writes src to dst in canonical header key form: the
+// first byte and every byte after a '-' upper case, all other bytes lower
+// case. Only ASCII letters change. dst must be at least as long as src, and
+// may be src itself.
+func canonicalizeHeaderKey(dst, src []byte) {
+	n := len(src)
+	dst = dst[:n]
+	switch {
+	case n >= 8:
+		// Eight bytes at a time, and the last eight once more where n isn't
+		// a multiple of eight. That last word is loaded before any store, as
+		// loading bytes that were just stored stalls when dst is src; it
+		// canonicalizes the bytes it shares with the word before it from the
+		// same source bytes, so its store rewrites them unchanged.
+		last := loadWord(src[n-8:])
+		lastAfter := uint64(0)
+		if n == 8 || src[n-9] == '-' {
+			lastAfter = 0x80
 		}
-		upper = c == '-'
-		b[i] = c
+		after := uint64(0x80) // the start of the key upper-cases lane 0
+		for i := 0; i < n-8; i += 8 {
+			w := loadWord(src[i : i+8])
+			storeWord(dst[i:i+8], canonicalHeaderKeyWord(w, after))
+			// Lane 7's byte decides the case of the next word's lane 0.
+			if w>>56 == '-' {
+				after = 0x80
+			} else {
+				after = 0
+			}
+		}
+		storeWord(dst[n-8:], canonicalHeaderKeyWord(last, lastAfter))
+	case n >= 4:
+		// Two 4-byte windows that overlap, side by side in one word whose
+		// lanes past the key are zero and so are left alone.
+		lo := binary.LittleEndian.Uint32(src)
+		hi := binary.LittleEndian.Uint32(src[n-4:])
+		shift := uint(n-4) * 8
+		w := canonicalHeaderKeyWord(uint64(lo)|uint64(hi)<<shift, 0x80)
+		binary.LittleEndian.PutUint32(dst, uint32(w&0xffffffff))
+		binary.LittleEndian.PutUint32(dst[n-4:], uint32(w>>shift&0xffffffff))
+	default:
+		upper := true
+		for i, c := range src {
+			if upper {
+				c = toUpperTable[c]
+			} else {
+				c = toLowerTable[c]
+			}
+			upper = c == '-'
+			dst[i] = c
+		}
 	}
 }
 

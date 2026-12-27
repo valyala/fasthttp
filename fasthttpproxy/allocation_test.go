@@ -3,6 +3,7 @@
 package fasthttpproxy
 
 import (
+	"errors"
 	"net/url"
 	"sync"
 	"testing"
@@ -29,6 +30,36 @@ func TestAllocationAddrAndAuthCached(t *testing.T) {
 		})
 		if n != 0 {
 			t.Errorf("proxy %q: expected 0 allocations for a cached lookup, got %f", proxy, n)
+		}
+	}
+}
+
+func TestAllocationProxyFromEnvironment(t *testing.T) {
+	const proxy = "http://proxy.example.com:3128"
+	t.Setenv("http_proxy", proxy)
+	t.Setenv("https_proxy", proxy)
+	t.Setenv("no_proxy", "")
+	t.Setenv("NO_PROXY", "")
+
+	// The lookup of the proxy host fails, so the dials stay off the network.
+	dialAllocs := func(d *Dialer, useEnv bool, addr string) float64 {
+		d.Resolver = &countingResolver{}
+		dial, err := d.GetDialFunc(useEnv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return testing.AllocsPerRun(100, func() {
+			if _, err := dial(addr); !errors.Is(err, errDirectDial) {
+				t.Fatalf("addr %q: unexpected error: %v", addr, err)
+			}
+		})
+	}
+
+	for _, addr := range []string{"example.com:80", "192.0.2.1:80", "[2001:db8::1]:443"} {
+		// An explicit proxy is used for every address, without a check.
+		want := dialAllocs(getDialer(proxy, proxy, ""), false, addr)
+		if got := dialAllocs(&Dialer{}, true, addr); got != want {
+			t.Errorf("addr %q: got %f allocations with a proxy from the environment, want %f", addr, got, want)
 		}
 	}
 }

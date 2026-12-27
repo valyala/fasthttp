@@ -103,6 +103,52 @@ func (t *respondingProtocolTransport) OpenStreamWithContext(
 	return nil, err
 }
 
+// streamBodyTransport records the StreamBody a response has while the
+// transport has it.
+type streamBodyTransport struct {
+	testProtocolTransport
+
+	during []bool
+}
+
+func (t *streamBodyTransport) RoundTripWithContext(_ *ProtocolClientContext, _ *HostClient, _ *Request, resp *Response) (bool, error) {
+	t.during = append(t.during, resp.StreamBody)
+	return false, nil
+}
+
+func (t *streamBodyTransport) OpenStreamWithContext(_ *ProtocolClientContext, _ *HostClient, _ *Request, resp *Response) (StreamConn, error) {
+	t.during = append(t.during, resp.StreamBody)
+	return nil, nil //nolint:nilnil // the test has no use for a stream
+}
+
+// A response has the client's StreamResponseBody for a protocol transport,
+// and the caller's own StreamBody again afterwards, as after HTTP/1's round
+// trip: the client's setting doesn't follow the response to another client.
+func TestHostClientProtocolTransportLeavesTheCallersStreamBody(t *testing.T) {
+	transport := &streamBodyTransport{}
+	hc := &HostClient{Addr: "example.com:80", StreamResponseBody: true}
+	if err := hc.RegisterProtocolTransport(transport); err != nil {
+		t.Fatal(err)
+	}
+	var req Request
+	var resp Response
+	req.SetRequestURI("http://example.com/")
+	if err := hc.Do(&req, &resp); err != nil {
+		t.Fatal(err)
+	}
+	after := make([]bool, 0, 2)
+	after = append(after, resp.StreamBody)
+	req.Header.SetMethod(MethodConnect)
+	if _, err := hc.OpenStream(&req, &resp); err != nil {
+		t.Fatal(err)
+	}
+	after = append(after, resp.StreamBody)
+	if !slices.Equal(transport.during, []bool{true, true}) || !slices.Equal(after, []bool{false, false}) {
+		t.Fatalf("StreamBody was %v for the transport and %v after it, for Do and OpenStream; want the client's, then the caller's",
+			transport.during, after)
+	}
+}
+
 // A protocol response to HEAD or a 2xx response to CONNECT serializes as
 // HTTP/1's does: without a body, keeping its Content-Length. OpenStream's
 // response to CONNECT does too.
@@ -738,6 +784,8 @@ func TestProtocolClientContextPrepareRequestDefaultContentType(t *testing.T) {
 		{"sized stream", func(req *Request) { req.SetBodyStream(strings.NewReader("abc"), 3) }, "application/octet-stream"},
 		{"unsized stream", func(req *Request) { req.SetBodyStream(strings.NewReader("abc"), -1) }, ""},
 		{"empty post", func(*Request) {}, ""},
+		// The form content type, as Request.Write has it for them.
+		{"post args", func(req *Request) { req.PostArgs().Set("a", "1") }, "application/x-www-form-urlencoded"},
 		{"explicit", func(req *Request) { req.SetBodyString("abc"); req.Header.SetContentType("text/plain") }, ""},
 		{"no default", func(req *Request) { req.SetBodyString("abc"); req.Header.SetNoDefaultContentType(true) }, ""},
 		{"raw", func(req *Request) {
@@ -917,8 +965,6 @@ func TestProtocolDialSharesTheRequestTimeAmongAddrs(t *testing.T) {
 				}
 				return nil, errDial
 			}}
-			// The address list is made at its first use.
-			c.nextAddr()
 			err := dial(c, budget)
 			if len(timeouts) != 2 || timeouts[1] > budget-first || !errors.Is(err, errDial) {
 				t.Fatalf("dial attempts got %v of %v with the first taking %v, and the dial returned %v; want the second to get what the first left",

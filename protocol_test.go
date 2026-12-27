@@ -785,12 +785,13 @@ func TestMaxProtocolRequestCtxCacheBytes(t *testing.T) {
 		{"custom limit drops above it", 4 << 20, 8 << 20, false, false, nil},
 		{"trailer values count toward it", 4 << 20, 8 << 20, true, false, nil},
 		{"negative disables the cache", -1, 1024, false, false, nil},
-		// A form of 64 KiB can hold 32768 arguments, whose storage once
-		// parsed is a multiple of the limit.
-		{"parsed form arguments count toward it", 1 << 20, 64 << 10, false, false, func(requestCtx *RequestCtx) int {
+		// A form of 16 KiB can hold 8192 arguments, whose storage once
+		// parsed is a multiple of the limit, and less than what a request
+		// drops by itself when it is reset.
+		{"parsed form arguments count toward it", 256 << 10, 16 << 10, false, false, func(requestCtx *RequestCtx) int {
 			requestCtx.Request.Header.SetMethod(MethodPost)
 			requestCtx.Request.Header.SetContentType("application/x-www-form-urlencoded")
-			requestCtx.Request.SetBody(bytes.Repeat([]byte("a&"), 32<<10))
+			requestCtx.Request.SetBody(bytes.Repeat([]byte("a&"), 8<<10))
 			return requestCtx.PostArgs().Len()
 		}},
 		{"parsed query arguments count toward it", 1 << 20, 0, false, false, func(requestCtx *RequestCtx) int {
@@ -2114,6 +2115,67 @@ func TestServerDetectionErrorOnLaterRequestClosesAtOnce(t *testing.T) {
 	}
 }
 
+// A server that gives a waiting connection's read buffer back, as it does
+// with ReduceMemoryUsage, waits for the next request on the connection
+// itself. The first request isn't all there: detection has taken its start
+// off the connection, and it is read from the replayed prefix first, whether
+// the request ends within the prefix or goes on past it. The requests after
+// it are waited for on the connection.
+func TestServerDetectionReplaysPrefixAheadOfIdleWait(t *testing.T) {
+	const request = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+	for name, preface := range map[string]string{
+		"a request within the prefix":      strings.Repeat("P", 2*len(request)),
+		"a request longer than the prefix": "PP",
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := &Server{
+				ReduceMemoryUsage: true,
+				// What is left of a request without its start can be a request too.
+				Handler: func(ctx *RequestCtx) { ctx.SetBody(ctx.Method()) },
+				Logger:  &testLogger{},
+			}
+			if err := server.RegisterProtocol(ProtocolRegistration{
+				CleartextPreface: []byte(preface),
+				Handler:          protocolHandlerFunc(func(*ProtocolServerContext, net.Conn) error { return nil }),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// A connection of package net's own, which the wait reads directly.
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			serveDone := make(chan error, 1)
+			go func() { serveDone <- server.Serve(listener) }()
+			defer func() {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				_ = server.ShutdownWithContext(ctx)
+				<-serveDone
+			}()
+			client, err := net.Dial("tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+			reader := bufio.NewReader(client)
+			for i := 1; i <= 2; i++ {
+				if _, err := io.WriteString(client, request); err != nil {
+					t.Fatalf("writing request %d: %v", i, err)
+				}
+				var resp Response
+				if err := resp.Read(reader); err != nil {
+					t.Fatalf("reading response %d: %v", i, err)
+				}
+				if resp.StatusCode() != StatusOK || string(resp.Body()) != MethodGet {
+					t.Fatalf("response %d: status %d for a request with the method %q, want the GET that was sent", i, resp.StatusCode(), resp.Body())
+				}
+			}
+		})
+	}
+}
+
 // Shutdown signals and waits for protocol connections served directly, with
 // no listener; a deadline closes them.
 func TestServerShutdownWithoutListenerStopsProtocolConns(t *testing.T) {
@@ -2919,18 +2981,6 @@ func (b *stalledBody) Close() error {
 	return nil
 }
 
-// panicBodyCloser is a body stream whose Close panics, and counts.
-type panicBodyCloser struct {
-	io.Reader
-
-	closes *atomic.Int32
-}
-
-func (c panicBodyCloser) Close() error {
-	c.closes.Add(1)
-	panic("close boom")
-}
-
 // gzippedResponse returns a response whose body stream is bodyStream,
 // compressed.
 func gzippedResponse(bodyStream io.Reader) *Response {
@@ -3357,6 +3407,111 @@ func TestProtocolReleaseEndsStartedBodyWriter(t *testing.T) {
 	}
 }
 
+// A net.Conn can unblock Read and still wait for a user value in Close,
+// in the compressor's CloseWithError, or in WriteTo instead of Read.
+type heldStream struct {
+	net.Conn
+
+	entered, released chan struct{}
+}
+
+func (c *heldStream) CloseWithError(error) error {
+	close(c.entered)
+	<-c.released
+	return nil
+}
+
+type heldCloseStream heldStream
+
+func (c *heldCloseStream) Read(p []byte) (int, error) {
+	close(c.entered)
+	return c.Conn.Read(p)
+}
+
+func (c *heldCloseStream) Close() error {
+	err := c.Conn.Close()
+	<-c.released
+	return err
+}
+
+type heldWriteToStream heldStream
+
+func (c *heldWriteToStream) WriteTo(io.Writer) (int64, error) {
+	close(c.entered)
+	<-c.released
+	return 0, nil
+}
+
+// With the peer open, cleanup ends the Read that leads to CloseWithError.
+// With the peer closed first, the compressor already holds its lock across
+// application code when cleanup starts.
+func TestProtocolTimeoutCleanupDoesNotWaitForTheCompressorsClose(t *testing.T) {
+	t.Parallel()
+	for _, method := range []string{"CloseWithError", "peer closed first", "Close", "WriteTo"} {
+		for _, protocol := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/protocol=%v", method, protocol), func(t *testing.T) {
+				conn, peer := net.Pipe()
+				defer conn.Close()
+				defer peer.Close()
+				body := &heldStream{conn, make(chan struct{}), make(chan struct{})}
+				releaseValue := sync.OnceFunc(func() { close(body.released) })
+				defer releaseValue()
+				var stream io.Reader = body
+				switch method {
+				case "peer closed first":
+					_ = peer.Close()
+				case "Close":
+					stream = (*heldCloseStream)(body)
+				case "WriteTo":
+					stream = (*heldWriteToStream)(body)
+				}
+				gate := make(chan struct{})
+				finish := sync.OnceFunc(func() { close(gate) })
+				defer finish()
+				inner := func(ctx *RequestCtx) {
+					ctx.SetUserValue("resource", closerFunc(releaseValue))
+					ctx.SetContentType("text/plain")
+					ctx.SetBodyStream(stream, -1)
+					ctx.Response.gzipBody(CompressDefaultCompression)
+					_, _ = ctx.Response.BodyStream().Read(nil)
+					<-gate
+				}
+				server := &Server{Concurrency: 1}
+				var reported <-chan ProtocolStream
+				if protocol {
+					reported = timedOutProtocolRequest(t, server, inner)
+				} else {
+					server.Handler = TimeoutHandler(inner, 10*time.Millisecond, "timeout")
+					rw := &readWriter{}
+					rw.r.WriteString("GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n")
+					if err := server.ServeConn(rw); err != nil {
+						t.Fatal(err)
+					}
+					verifyResponse(t, bufio.NewReader(&rw.w), StatusRequestTimeout, string(defaultContentType), "timeout")
+				}
+				if method != "CloseWithError" {
+					streamAwait(t, body.entered, "compressor in the application stream")
+				}
+				finish()
+				// The inner handler was the last user. Its cleanup must give
+				// back the place under TimeoutHandler as well as the protocol's.
+				slots := server.getConcurrencyCh()
+				select {
+				case slots <- struct{}{}:
+					<-slots
+				case <-time.After(testTimeout(time.Second)):
+					t.Fatal("the handler's place didn't come back")
+				}
+				if protocol {
+					streamAwait(t, reported, "protocol release")
+				}
+				streamAwait(t, body.released, "user value Close")
+				streamAwait(t, body.entered, "body stream method")
+			})
+		}
+	}
+}
+
 // The handler can replace a compressed response while the compressor
 // already holds its lock across CloseWithError. That method can wait for
 // the handler to return, but it must still be accounted for afterwards.
@@ -3364,7 +3519,7 @@ func TestProtocolReplacementDoesNotJoinCompressorInHandler(t *testing.T) {
 	conn, peer := net.Pipe()
 	defer conn.Close()
 	_ = peer.Close()
-	body := &heldConn{conn, make(chan struct{}), make(chan struct{})}
+	body := &heldStream{conn, make(chan struct{}), make(chan struct{})}
 	unblock := sync.OnceFunc(func() { close(body.released) })
 	defer unblock()
 	protocol := newTestProtocolServerContext(&Server{}, conn)
@@ -3962,35 +4117,30 @@ func TestSizedBodyStreamProbesOnceARead(t *testing.T) {
 }
 
 // A panic of the application's stream that the compressor's goroutine
-// recovered is logged when a context that isn't reset gives the response up,
-// over HTTP/1 too, where the compressor isn't waited for: nobody else looks
-// at what it ended with.
+// recovered is logged when a protocol's context that isn't reset gives the
+// response up: nobody else looks at what the compressor ended with.
 func TestReleaseLogsThePanicACompressorRecovered(t *testing.T) {
 	t.Parallel()
-	for _, overProtocol := range []bool{true, false} {
-		logger := &testLogger{}
-		ctx := &RequestCtx{s: &Server{Logger: logger}}
-		if overProtocol {
-			ctx.protocolStream = context.Background()
-		}
-		var closes atomic.Int32
-		ctx.SetContentType("text/plain")
-		ctx.SetBodyStream(panicBodyCloser{strings.NewReader("late"), &closes}, -1)
-		ctx.Response.gzipBody(CompressDefaultCompression)
-		if _, err := io.Copy(io.Discard, ctx.Response.BodyStream()); err != nil {
-			t.Fatal(err)
-		}
-		compressor := asCompressedBodyStream(ctx.Response.bodyStream)
-		if compressor == nil {
-			t.Fatal("the compressor wasn't started")
-		}
-		<-compressor.done
-		ctx.releaseTimeoutResources()
-		logger.lock.Lock()
-		logged := strings.Count(logger.out, "panic while writing body stream: close boom")
-		logger.lock.Unlock()
-		if closes.Load() != 1 || logged != 1 {
-			t.Errorf("over a protocol: %v: the stream was closed %d times and its panic logged %d times, want once each", overProtocol, closes.Load(), logged)
-		}
+	logger := &testLogger{}
+	ctx := &RequestCtx{s: &Server{Logger: logger}}
+	ctx.protocolStream = context.Background()
+	var closes atomic.Int32
+	ctx.SetContentType("text/plain")
+	ctx.SetBodyStream(panicBodyCloser{strings.NewReader("late"), &closes}, -1)
+	ctx.Response.gzipBody(CompressDefaultCompression)
+	if _, err := io.Copy(io.Discard, ctx.Response.BodyStream()); err != nil {
+		t.Fatal(err)
+	}
+	compressor := asCompressedBodyStream(ctx.Response.bodyStream)
+	if compressor == nil {
+		t.Fatal("the compressor wasn't started")
+	}
+	<-compressor.done
+	ctx.releaseTimeoutResources()
+	logger.lock.Lock()
+	logged := strings.Count(logger.out, "panic while writing body stream: close boom")
+	logger.lock.Unlock()
+	if closes.Load() != 1 || logged != 1 {
+		t.Errorf("the stream was closed %d times and its panic logged %d times, want once each", closes.Load(), logged)
 	}
 }

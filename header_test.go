@@ -9,9 +9,11 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -1208,6 +1210,66 @@ func TestRequestHeaderSetTrailerGetBytes(t *testing.T) {
 	}
 }
 
+func TestHeaderTrailerLenKeepsHeader(t *testing.T) {
+	t.Parallel()
+
+	resp := &ResponseHeader{}
+	resp.Set("Foo", "bar")
+	resp.Set(HeaderTrailer, "Grpc-Status, Grpc-Message")
+	resp.Set("Grpc-Status", "0")
+
+	req := &RequestHeader{}
+	req.Set("Foo", "bar")
+	req.Set(HeaderTrailer, "Grpc-Status, Grpc-Message")
+	req.Set("Grpc-Status", "0")
+
+	for name, tc := range map[string]struct {
+		get func() []byte
+		len func() int
+	}{
+		"ResponseHeader.Header":        {resp.Header, resp.Len},
+		"ResponseHeader.TrailerHeader": {resp.TrailerHeader, resp.Len},
+		"RequestHeader.Header":         {req.Header, req.Len},
+		"RequestHeader.TrailerHeader":  {req.TrailerHeader, req.Len},
+	} {
+		got := tc.get()
+		want := string(got)
+		tc.len()
+		if string(got) != want {
+			t.Errorf("%s: Len changed the returned bytes from %q to %q", name, want, got)
+		}
+	}
+}
+
+func TestHeaderAllTrailerValueStable(t *testing.T) {
+	t.Parallel()
+
+	const want = "Grpc-Status, Grpc-Message"
+
+	resp := &ResponseHeader{}
+	resp.Set(HeaderTrailer, want)
+	for k, v := range resp.All() {
+		if string(k) == HeaderTrailer {
+			resp.Header()
+			if string(v) != want {
+				t.Errorf("ResponseHeader: Trailer value changed to %q", v)
+			}
+		}
+	}
+
+	req := &RequestHeader{}
+	req.Set(HeaderTrailer, want)
+	for k, v := range req.All() {
+		if string(k) == HeaderTrailer {
+			req.HasAcceptEncoding("gzip")
+			req.Header()
+			if string(v) != want {
+				t.Errorf("RequestHeader: Trailer value changed to %q", v)
+			}
+		}
+	}
+}
+
 func TestAppendNormalizedHeaderKeyBytes(t *testing.T) {
 	t.Parallel()
 
@@ -2047,10 +2109,10 @@ func TestRequestHeaderSwap(t *testing.T) {
 	if got := b.String(); got != wantA {
 		t.Fatalf("unexpected header %q. Expected %q", got, wantA)
 	}
-	if a.disableNormalizing || !a.disableSpecialHeader || !a.noDefaultContentType || a.cookiesCollected {
+	if a.disableNormalizing || !a.disableSpecialHeader || !a.noDefaultContentType || a.cookiesParsed {
 		t.Fatalf("settings did not move: %+v", &a)
 	}
-	if !b.disableNormalizing || b.disableSpecialHeader || b.noDefaultContentType || !b.cookiesCollected {
+	if !b.disableNormalizing || b.disableSpecialHeader || b.noDefaultContentType || !b.cookiesParsed {
 		t.Fatalf("settings did not move: %+v", &b)
 	}
 	if got := string(b.Cookie("c")); got != "1" {
@@ -2111,7 +2173,7 @@ func TestHeaderSwapAllFields(t *testing.T) {
 	testHeaderSwapAllFields(t, (*RequestHeader).Swap, func() *RequestHeader {
 		return &RequestHeader{
 			header: header{contentLength: 1}, method: []byte("a"), requestURI: []byte("b"), host: []byte("c"),
-			userAgent: []byte("d"), rawHeaders: []byte("e"), disableSpecialHeader: true, cookiesCollected: true,
+			userAgent: []byte("d"), rawHeaders: []byte("e"), disableSpecialHeader: true, cookiesParsed: true, cookiesCollected: true,
 			userAgentSet: true, connectProtocol: []byte("f"),
 		}
 	})
@@ -3155,6 +3217,281 @@ func TestRequestHeaderSetCookieSanitizesSemicolons(t *testing.T) {
 	}
 }
 
+// readCookieLines reads a request with the given Cookie header lines.
+func readCookieLines(t *testing.T, h *RequestHeader, lines ...string) {
+	t.Helper()
+	s := "GET / HTTP/1.1\r\nHost: example.com\r\n"
+	if len(lines) > 0 {
+		s += "Cookie: " + strings.Join(lines, "\r\nCookie: ") + "\r\n"
+	}
+	if err := h.Read(bufio.NewReader(strings.NewReader(s + "\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// expectCookieLines checks the Cookie header lines that are written and what
+// the getters return for them.
+func expectCookieLines(t *testing.T, h *RequestHeader, want ...string) {
+	t.Helper()
+	first, lines := "", ""
+	if len(want) > 0 {
+		first = want[0]
+		lines = "Cookie: " + strings.Join(want, "\r\nCookie: ") + "\r\n"
+	}
+	if got, want := h.String(), "GET / HTTP/1.1\r\nHost: example.com\r\n"+lines+"\r\n"; got != want {
+		t.Fatalf("unexpected header %q. Expecting %q", got, want)
+	}
+	if got := string(h.Peek(HeaderCookie)); got != first {
+		t.Fatalf("unexpected Peek %q. Expecting %q", got, first)
+	}
+	if got, want := string(bytes.Join(h.PeekAll(HeaderCookie), []byte("|"))), strings.Join(want, "|"); got != want {
+		t.Fatalf("unexpected PeekAll %q. Expecting %q", got, want)
+	}
+	// All joins the lines into one Cookie.
+	var got []string
+	for k, v := range h.All() {
+		if string(k) == HeaderCookie {
+			got = append(got, string(v))
+		}
+	}
+	if len(want) > 0 {
+		want = []string{strings.Join(want, "; ")}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("unexpected cookies in All %q. Expecting %q", got, want)
+	}
+}
+
+func TestRequestHeaderCookieLineKeptAfterRead(t *testing.T) {
+	t.Parallel()
+
+	reads := map[string]func(h *RequestHeader){
+		"Cookie":  func(h *RequestHeader) { h.Cookie("sid") },
+		"missing": func(h *RequestHeader) { h.Cookie("missing") },
+		"Cookies": func(h *RequestHeader) {
+			for range h.Cookies() {
+			}
+		},
+		"All": func(h *RequestHeader) {
+			for range h.All() {
+			}
+		},
+	}
+	tests := []struct {
+		name  string
+		lines []string
+	}{
+		{"plain", []string{"sid=1; theme=dark"}},
+		{"quoted", []string{`sid=1; user="me@example.com"`}},
+		{"double quote", []string{`sid=1; prefs={"theme":"dark"}`}},
+		{"backslash", []string{`sid=1; tags="a\054b"`}},
+		{"only invalid", []string{`prefs={"theme":"dark"}`}},
+		{"several lines", []string{`sid=1; a="2"`, "b=3"}},
+		{"none", nil},
+	}
+	for _, tt := range tests {
+		for name, read := range reads {
+			t.Run(tt.name+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				var h RequestHeader
+				readCookieLines(t, &h, tt.lines...)
+				read(&h)
+				expectCookieLines(t, &h, tt.lines...)
+				read(&h)
+				expectCookieLines(t, &h, tt.lines...)
+			})
+		}
+	}
+}
+
+func TestRequestHeaderCookieChangeAfterRead(t *testing.T) {
+	t.Parallel()
+
+	const line = `sid=1; user="me"; prefs={"a":1}`
+	tests := []struct {
+		name   string
+		want   []string
+		change func(h *RequestHeader)
+	}{
+		{"SetCookie replaces", []string{"sid=2; user=me"}, func(h *RequestHeader) { h.SetCookie("sid", "2") }},
+		{"SetCookie adds", []string{"sid=1; user=me; new=3"}, func(h *RequestHeader) { h.SetCookie("new", "3") }},
+		{"SetCookie line breaks", []string{"sid=1; user=me; x=1  X-Injected: 1  a=2"}, func(h *RequestHeader) {
+			h.SetCookie("x", "1\r\nX-Injected: 1; a=2")
+		}},
+		{"DelCookie", []string{"user=me"}, func(h *RequestHeader) { h.DelCookie("sid") }},
+		// Parsing dropped prefs, which must not be sent after its deletion.
+		{"DelCookie of an invalid one", []string{"sid=1; user=me"}, func(h *RequestHeader) { h.DelCookie("prefs") }},
+		{"DelAllCookies", nil, func(h *RequestHeader) { h.DelAllCookies() }},
+		{"Del", nil, func(h *RequestHeader) { h.Del(HeaderCookie) }},
+		{"Add", []string{"sid=1; user=me; b=2"}, func(h *RequestHeader) { h.Add(HeaderCookie, "b=2") }},
+		{"Add line breaks", []string{"sid=1; user=me; b=2  X-Injected: 1"}, func(h *RequestHeader) {
+			h.Add(HeaderCookie, "b=2\r\nX-Injected: 1")
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var h RequestHeader
+			readCookieLines(t, &h, line)
+			h.Cookie("sid")
+			tt.change(&h)
+			expectCookieLines(t, &h, tt.want...)
+
+			var fresh RequestHeader // changed without a read
+			readCookieLines(t, &fresh, line)
+			tt.change(&fresh)
+			expectCookieLines(t, &fresh, tt.want...)
+		})
+	}
+}
+
+// TestRequestHeaderCookieFieldChanges covers the changes that reach the Cookie
+// fields themselves, after a read has parsed them.
+func TestRequestHeaderCookieFieldChanges(t *testing.T) {
+	t.Parallel()
+
+	const req = "GET / HTTP/1.1\r\nHost: example.com\r\ncookie: sid=1\r\ncookie: a=2\r\n\r\n"
+	tests := []struct {
+		name, want string
+		change     func(h *RequestHeader)
+	}{
+		{"Del", "", func(h *RequestHeader) { h.Del("Cookie") }},
+		{"Del as received", "", func(h *RequestHeader) { h.Del("cookie") }},
+		{"Set as a plain field", "2", func(h *RequestHeader) {
+			h.DisableSpecialHeader()
+			h.Del("cookie")
+			h.Set("cookie", "sid=2")
+			h.EnableSpecialHeader()
+		}},
+		{"SetCookie", "2", func(h *RequestHeader) { h.SetCookie("sid", "2") }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var h RequestHeader
+			h.DisableNormalizing()
+			if err := h.Read(bufio.NewReader(strings.NewReader(req))); err != nil {
+				t.Fatal(err)
+			}
+			h.Cookie("sid")
+			tt.change(&h)
+			if got := string(h.Cookie("sid")); got != tt.want {
+				t.Fatalf("unexpected cookie %q. Expecting %q", got, tt.want)
+			}
+			if got := strings.Contains(h.String(), "sid="+tt.want); got != (tt.want != "") || strings.Contains(h.String(), "sid=1") {
+				t.Fatalf("unexpected header %q", h.String())
+			}
+		})
+	}
+}
+
+func TestRequestHeaderCookieLineReuse(t *testing.T) {
+	t.Parallel()
+
+	const line = `sid=1; user="me"`
+	var h, dst RequestHeader
+	readCookieLines(t, &dst, `old="1"`)
+	dst.Cookie("old")
+	readCookieLines(t, &h, line)
+	h.Cookie("sid")
+
+	h.CopyTo(&dst)
+	expectCookieLines(t, &dst, line)
+	h.SetCookie("sid", "2") // the copy is its own
+	expectCookieLines(t, &dst, line)
+	h.CopyTo(&dst)
+	expectCookieLines(t, &dst, "sid=2; user=me")
+
+	readCookieLines(t, &h, line)
+	h.Cookie("sid")
+	h.Reset()
+	h.SetHost("example.com")
+	expectCookieLines(t, &h)
+	readCookieLines(t, &h, `new="2"`)
+	h.Cookie("sid")
+	expectCookieLines(t, &h, `new="2"`)
+	readCookieLines(t, &h)
+	h.Cookie("sid")
+	expectCookieLines(t, &h)
+}
+
+// TestRequestHeaderCopyToAfterCookie checks that a copy gets the Cookie fields
+// alone, and parses them itself.
+func TestRequestHeaderCopyToAfterCookie(t *testing.T) {
+	t.Parallel()
+
+	const line = `sid=1; user="me"`
+	var h, dst RequestHeader
+	readCookieLines(t, &h, line)
+	h.Cookie("sid")
+	h.CopyTo(&dst)
+	if n := len(dst.cookies); n != 0 {
+		t.Fatalf("%d parsed cookies copied along with their field", n)
+	}
+	if got := string(dst.Cookie("user")); got != "me" {
+		t.Fatalf("unexpected cookie %q. Expecting %q", got, "me")
+	}
+	expectCookieLines(t, &dst, line)
+}
+
+// TestRequestHeaderCookieAfterAll adds a cookie after All found none.
+func TestRequestHeaderCookieAfterAll(t *testing.T) {
+	t.Parallel()
+
+	for name, add := range map[string]func(h *RequestHeader){
+		"SetCookie": func(h *RequestHeader) { h.SetCookie("sid", "1") },
+		"Add":       func(h *RequestHeader) { h.Add(HeaderCookie, "sid=1") },
+		"Set":       func(h *RequestHeader) { h.Set(HeaderCookie, "sid=1") },
+		"Add as a plain field": func(h *RequestHeader) {
+			h.DisableSpecialHeader()
+			h.Add(HeaderCookie, "sid=1")
+			h.EnableSpecialHeader()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var h RequestHeader
+			readCookieLines(t, &h)
+			for range h.All() {
+			}
+			add(&h)
+			if got := string(h.Cookie("sid")); got != "1" {
+				t.Fatalf("unexpected cookie %q. Expecting %q", got, "1")
+			}
+			expectCookieLines(t, &h, "sid=1")
+		})
+	}
+}
+
+func TestRequestHeaderAllWithCookies(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct{ name, fields, want string }{
+		{"none", "A: 1\r\nB: 2\r\n", "Host=h|A=1|B=2|"},
+		{"first", "Cookie: a=1\r\nA: 1\r\nB: 2\r\n", "Host=h|Cookie=a=1|A=1|B=2|"},
+		{"last", "A: 1\r\nB: 2\r\nCookie: a=1\r\n", "Host=h|Cookie=a=1|A=1|B=2|"},
+		{"several", "A: 1\r\nCookie: a=1\r\nB: 2\r\nCookie: b=2\r\nC: 3\r\n", "Host=h|Cookie=a=1; b=2|A=1|B=2|C=3|"},
+		{"empty", "A: 1\r\nCookie:\r\nB: 2\r\n", "Host=h|A=1|B=2|"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var h RequestHeader
+			if err := h.Read(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost: h\r\n" + tt.fields + "\r\n"))); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				var got strings.Builder
+				for k, v := range h.All() {
+					got.WriteString(string(k) + "=" + string(v) + "|")
+				}
+				if got.String() != tt.want {
+					t.Fatalf("unexpected headers %q. Expecting %q", got.String(), tt.want)
+				}
+			}
+		})
+	}
+}
+
 func TestResponseHeaderSetCookieSanitizesNewLines(t *testing.T) {
 	t.Parallel()
 
@@ -4187,10 +4524,18 @@ func TestResponseHeaderReadSuccess(t *testing.T) {
 
 	testResponseHeaderReadSuccess(t, h, "HTTP/1.1 300 OK\r\nContent-Type: foo/barr\r\nTransfer-Encoding: chunked\r\nContent-Length: 354\r\n\r\n",
 		300, -1, "foo/barr")
+	if !h.ConnectionClose() {
+		t.Fatal("expecting 'Connection: close' for Content-Length with Transfer-Encoding")
+	}
 
 	// HTTP/1.0 ignores Transfer-Encoding.
 	testResponseHeaderReadSuccess(t, h, "HTTP/1.0 200 OK\r\nTransfer-Encoding: deflate\r\nContent-Length: 5\r\n\r\n",
 		200, 5, string(defaultContentType))
+	testResponseHeaderReadSuccess(t, h, "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+		200, 5, string(defaultContentType))
+	if !h.ConnectionClose() {
+		t.Fatal("expecting 'Connection: close' for Transfer-Encoding in HTTP/1.0")
+	}
 
 	// no reason string in the first line
 	testResponseHeaderReadSuccess(t, h, "HTTP/1.1 456\r\nContent-Type: xxx/yyy\r\nContent-Length: 134\r\n\r\naaaxxx",
@@ -5103,6 +5448,22 @@ func TestAddVaryHeaderTrailer(t *testing.T) {
 	}
 	if s := h.String(); strings.Contains(s, "\r\nVary:") {
 		t.Fatalf("Vary leaked into the header section: %q", s)
+	}
+
+	// A received trailer doesn't take the place of the header, even if it
+	// lists the value already.
+	for _, received := range []string{"Origin", "Accept-Encoding"} {
+		h.Reset()
+		if err := h.ReadTrailer(bufio.NewReader(strings.NewReader("Vary: " + received + "\r\n\r\n"))); err != nil {
+			t.Fatal(err)
+		}
+		h.addVaryBytes([]byte("Accept-Encoding"))
+		if s := h.String(); !strings.Contains(s, "\r\nVary: Accept-Encoding\r\n") {
+			t.Fatalf("received %q: header section = %q, want Vary in it", received, s)
+		}
+		if got := string(h.TrailerHeader()); got != "Vary: "+received+"\r\n\r\n" {
+			t.Fatalf("received %q: trailer section = %q", received, got)
+		}
 	}
 }
 
@@ -6082,8 +6443,9 @@ func TestSetTrailerThroughGenericSetters(t *testing.T) {
 }
 
 // Replacing the announced set only moves what changes: kept names stay in
-// place, dropped names return to the header section, added names take their
-// values along.
+// place, dropped names return to the header section, added names, those only
+// the peer announced included, take their values along, in front of received
+// ones.
 func TestSetTrailerMovesOnlyTheDifference(t *testing.T) {
 	t.Parallel()
 
@@ -6095,32 +6457,267 @@ func TestSetTrailerMovesOnlyTheDifference(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := &resp.Header
-	if err := h.SetTrailer("X-A, X-M"); err != nil {
-		t.Fatal(err)
-	}
-	if got := string(h.TrailerHeader()); got != "X-A: late\r\nX-M: late\r\n\r\n" {
-		t.Fatalf("same set: trailer section = %q", got)
-	}
-	if hdr := string(h.Header()); !strings.Contains(hdr, "X-A: upfront\r\n") || !strings.Contains(hdr, "X-M: upfront\r\n") {
-		t.Fatalf("same set: header section = %q", hdr)
+	for range 2 {
+		if err := h.SetTrailer("X-A, X-M"); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(h.TrailerHeader()); got != "X-A: upfront\r\nX-A: late\r\nX-M: upfront\r\nX-M: late\r\n\r\n" {
+			t.Fatalf("same set: trailer section = %q", got)
+		}
+		if hdr := string(h.Header()); strings.Contains(hdr, "upfront") {
+			t.Fatalf("same set: header section = %q", hdr)
+		}
 	}
 	if err := h.SetTrailer("X-M, X-N"); err != nil {
 		t.Fatal(err)
 	}
-	if got := string(h.TrailerHeader()); got != "X-M: late\r\nX-N: n\r\n\r\n" {
+	if got := string(h.TrailerHeader()); got != "X-M: upfront\r\nX-M: late\r\nX-N: n\r\n\r\n" {
 		t.Fatalf("X-A dropped, X-N added: trailer section = %q", got)
 	}
 	hdr := string(h.Header())
-	for _, want := range []string{"X-A: upfront\r\n", "X-A: late\r\n", "X-M: upfront\r\n"} {
-		if !strings.Contains(hdr, want) {
-			t.Fatalf("X-A dropped, X-N added: header section %q lacks %q", hdr, want)
-		}
+	if want := "X-A: upfront\r\nX-A: late\r\n"; !strings.Contains(hdr, want) {
+		t.Fatalf("X-A dropped, X-N added: header section %q lacks %q", hdr, want)
 	}
 	if strings.Contains(hdr, "X-N: n") {
 		t.Fatalf("X-A dropped, X-N added: header section still carries X-N: %q", hdr)
 	}
 	if got := h.PeekAll("X-M"); len(got) != 2 || string(got[0]) != "upfront" || string(got[1]) != "late" {
-		t.Fatalf("PeekAll(X-M) = %q, want both sections, upfront first", got)
+		t.Fatalf("PeekAll(X-M) = %q, want both values, upfront first", got)
+	}
+}
+
+// The list that replaces the announced set can be one of the header's own
+// values, as what PeekTrailer returns is. It is read to its end as it was
+// passed: the value of a name it drops leaves the trailer section, and the
+// value of a name it adds takes the room that one has left, which is where
+// the list is. What Header returned before stays what it was.
+func TestSetTrailerWithListFromItsOwnValue(t *testing.T) {
+	t.Parallel()
+
+	const (
+		list = "X-Moved, X-Second"
+		// As long as the list, so that it fits where the list is.
+		moved = "X-Moved, X-Others"
+	)
+	type header interface {
+		Set(key, value string)
+		AddTrailer(trailer string) error
+		SetTrailerBytes(trailer []byte) error
+		Peek(key string) []byte
+		PeekAll(key string) [][]byte
+		PeekTrailer(key string) []byte
+		PeekAllTrailer(key string) [][]byte
+		Header() []byte
+		TrailerHeader() []byte
+	}
+	for _, tc := range []struct {
+		kind, special string
+		newHeader     func() header
+	}{
+		{"request", HeaderUserAgent, func() header { return &RequestHeader{} }},
+		{"response", HeaderServer, func() header { return &ResponseHeader{} }},
+	} {
+		for _, holder := range []string{"X-Names", tc.special} {
+			for from, borrow := range map[string]func(h header) []byte{
+				"PeekTrailer":    func(h header) []byte { return h.PeekTrailer(holder) },
+				"Peek":           func(h header) []byte { return h.Peek(holder) },
+				"PeekAll":        func(h header) []byte { return h.PeekAll(holder)[0] },
+				"PeekAllTrailer": func(h header) []byte { return h.PeekAllTrailer(holder)[0] },
+				"a copy":         func(header) []byte { return []byte(list) },
+			} {
+				t.Run(tc.kind+"/"+holder+"/"+from, func(t *testing.T) {
+					t.Parallel()
+
+					h := tc.newHeader()
+					h.Set("X-Moved", moved)
+					if err := h.AddTrailer(holder); err != nil {
+						t.Fatal(err)
+					}
+					h.Set(holder, list)
+					if got := string(h.PeekTrailer(holder)); got != list {
+						t.Fatalf("PeekTrailer(%s) = %q, want the list %q", holder, got, list)
+					}
+
+					written := h.Header()
+					before := string(written)
+					if err := h.SetTrailerBytes(borrow(h)); err != nil {
+						t.Fatal(err)
+					}
+					if string(written) != before {
+						t.Fatalf("what Header returned before is %q now, it was %q", written, before)
+					}
+					if got := string(h.Peek(HeaderTrailer)); got != list {
+						t.Fatalf("the header announces %q, want the list it was given: %q", got, list)
+					}
+					if got := string(h.TrailerHeader()); got != "X-Moved: "+moved+"\r\n\r\n" {
+						t.Fatalf("the trailer section is %q, want the value of X-Moved alone", got)
+					}
+					got := string(h.Header())
+					if !strings.Contains(got, "\r\n"+holder+": "+list+"\r\n") ||
+						!strings.Contains(got, "\r\nTrailer: "+list+"\r\n") || strings.Contains(got, "\r\nX-Moved:") {
+						t.Fatalf("the header section is %q, want %s in it with the list, the list announced and X-Moved gone",
+							got, holder)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A value that returns to the header section takes the room of a field that
+// is gone from it, which a Cookie field is once its cookies were read. A list
+// that was taken from the field before is read to its end all the same,
+// whether it is short enough for a copy on the stack or not.
+func TestSetTrailerWithListFromCollectedField(t *testing.T) {
+	t.Parallel()
+
+	for _, list := range []string{
+		"X-One",
+		"X-One" + strings.Repeat("x", 70),
+		"X-One, X-Two, X-Three, X-Four" + strings.Repeat("x", 50),
+	} {
+		raw := "GET / HTTP/1.1\r\nHost: example.com\r\nCookie: names=" + list + "\r\nX-Gone: 1\r\nTrailer: X-Old, X-Older\r\n\r\n"
+		var h RequestHeader
+		if err := h.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+			t.Fatal(err)
+		}
+		// As long as the field, so that it fits where the field is.
+		h.Set("X-Old", "names="+strings.Repeat("y", len(list)))
+		h.Set("X-Older", "names="+strings.Repeat("z", len(list)))
+		_, names, _ := bytes.Cut(h.Peek(HeaderCookie), []byte("="))
+		if got := string(h.Cookie("names")); got != list || string(names) != list {
+			t.Fatalf("the cookie is %q and the list taken from the field %q, want %q", got, names, list)
+		}
+		// The room of this one is taken first, the Cookie field's second.
+		h.Del("X-Gone")
+		if err := h.SetTrailerBytes(names); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(h.Peek(HeaderTrailer)); got != list {
+			t.Errorf("the header announces %q, want the list it was given: %q", got, list)
+		}
+	}
+}
+
+// The list can also be what a removed trailer had for a value, or the name of a
+// removed field: values that move, and their names, take the room of both.
+func TestSetTrailerWithListFromRemovedField(t *testing.T) {
+	t.Parallel()
+
+	const list = "X-A,X-B"
+	for name, set := range map[string]func(h *ResponseHeader, list []byte) error{
+		"SetTrailerBytes": (*ResponseHeader).SetTrailerBytes,
+		"AddTrailerBytes": (*ResponseHeader).AddTrailerBytes,
+	} {
+		var h ResponseHeader
+		h.Set("X-A", "zzzzzzz")
+		if err := h.AddTrailer("X-Names"); err != nil {
+			t.Fatal(err)
+		}
+		h.Set("X-Names", list)
+		names := h.PeekTrailer("X-Names")
+		h.Del("X-Names")
+		if err := set(&h, names); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(h.Peek(HeaderTrailer)); !strings.HasSuffix(got, "X-A, X-B") {
+			t.Errorf("%s: the header announces %q, want the names of %q", name, got, list)
+		}
+	}
+	for _, name := range []string{"X-Name", "X-Name" + strings.Repeat("a", 70)} {
+		var h ResponseHeader
+		h.Set(name, "1")
+		if err := h.AddTrailer("Y-Old"); err != nil {
+			t.Fatal(err)
+		}
+		h.Set("Y-Old", "1")
+		var key []byte
+		for _, k := range h.PeekKeys() {
+			if string(k) == name {
+				key = k
+			}
+		}
+		h.Del(name)
+		if err := h.SetTrailerBytes(key); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(h.Peek(HeaderTrailer)); got != name {
+			t.Errorf("the header announces %q, want the name it was given: %q", got, name)
+		}
+	}
+}
+
+// The storage that Server has of its own is written when its trailer value
+// returns to it, and the list may have been taken from there before. A long
+// list is only copied if that changes it.
+func TestSetTrailerWithListFromServer(t *testing.T) {
+	t.Parallel()
+
+	long := "X-One, X-Two" + strings.Repeat("x", 70)
+	for _, tc := range []struct {
+		name, before, list, returned string
+		changes                      bool
+	}{
+		{"short", "", "X-One", "yyyyy", true},
+		{"long", "", long, strings.Repeat("y", len(long)), true},
+		{"start of the list", "names=", long, "names=Y", true},
+		{"end of the list", "names=", long, "names=" + long[:len(long)-1] + "y", true},
+		{"as it was", "names=", long, "names=" + long, false},
+		{"other prefix", "names=", long, "other=" + long, false},
+		{"prefix only", "names=", long, "other=", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var h ResponseHeader
+			h.Set(HeaderServer, tc.before+tc.list)
+			names := h.Peek(HeaderServer)[len(tc.before):]
+			if err := h.AddTrailer(HeaderServer); err != nil {
+				t.Fatal(err)
+			}
+			h.Set(HeaderServer, tc.returned)
+			if err := h.SetTrailerBytes(names); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(h.Peek(HeaderTrailer)); got != tc.list {
+				t.Errorf("the header announces %q, want the list it was given: %q", got, tc.list)
+			}
+			if !tc.changes && cap(h.bufK) >= len(tc.before+tc.list) {
+				t.Errorf("the key buffer has room for %d bytes, want no copy of the list", cap(h.bufK))
+			}
+		})
+	}
+}
+
+// A list longer than what is copied on the stack, with a name that is
+// rejected and one that stays: the others are announced, the error is
+// returned, and what TrailerHeader returned before stays what it was. The
+// list is the value of a trailer that was received, which goes with its name
+// and doesn't return to the header section.
+func TestSetTrailerWithLongListFromReceivedTrailer(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	last := "X-A" + strings.Repeat("a", 69)
+	list := "X-Moved, Host, X-Keep, " + last
+	h.Set("X-Moved", strings.Repeat("v", len(list)))
+	if err := h.AddTrailer("X-Keep, X-Names"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.ReadTrailer(bufio.NewReader(strings.NewReader("X-Names: " + list + "\r\n\r\n"))); err != nil {
+		t.Fatal(err)
+	}
+	written := h.TrailerHeader()
+	before := string(written)
+	if err := h.SetTrailerBytes(h.PeekTrailer("X-Names")); !errors.Is(err, ErrBadTrailer) {
+		t.Fatalf("SetTrailerBytes returned %v, want %v for the Host in the list", err, ErrBadTrailer)
+	}
+	if string(written) != before {
+		t.Fatalf("what TrailerHeader returned before is %q now, it was %q", written, before)
+	}
+	if got, want := string(h.Peek(HeaderTrailer)), "X-Moved, X-Keep, "+last; got != want {
+		t.Fatalf("the header announces %q, want the names of the list but Host: %q", got, want)
+	}
+	if v := h.Peek("X-Names"); v != nil {
+		t.Fatalf("Peek(X-Names) = %q, want nothing of a trailer that was received", v)
 	}
 }
 
@@ -6364,6 +6961,10 @@ func TestUnannounceKeepsRepeatedSpecialTrailers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Only a name announced here collects the values added to it.
+	if err := req.Header.AddTrailer(HeaderUserAgent); err != nil {
+		t.Fatal(err)
+	}
 	req.Header.Add(HeaderUserAgent, "ua1")
 	req.Header.Add(HeaderUserAgent, "ua2")
 	if err := req.Header.SetTrailer("X-Other"); err != nil {
@@ -6394,7 +6995,7 @@ func TestSetTrailerMovesOnlyTheDifferenceForSpecialHeaders(t *testing.T) {
 	if err := h.SetTrailer("Server, X-M"); err != nil {
 		t.Fatal(err)
 	}
-	if got := string(h.TrailerHeader()); got != "Server: late\r\nX-M: late\r\n\r\n" || string(h.Server()) != "upfront" {
+	if got := string(h.TrailerHeader()); got != "Server: upfront\r\nServer: late\r\nX-M: upfront\r\nX-M: late\r\n\r\n" || string(h.Server()) != "upfront" {
 		t.Fatalf("same set: trailer section = %q, Server() = %q", got, h.Server())
 	}
 	if err := h.SetTrailer("X-M"); err != nil {
@@ -6404,7 +7005,10 @@ func TestSetTrailerMovesOnlyTheDifferenceForSpecialHeaders(t *testing.T) {
 	if string(h.Server()) != "upfront" || !strings.Contains(hdr, "Server: upfront\r\n") || !strings.Contains(hdr, "Server: late\r\n") {
 		t.Fatalf("Server dropped: Server() = %q, header section %q", h.Server(), hdr)
 	}
-	if got := string(h.TrailerHeader()); got != "X-M: late\r\n\r\n" {
+	if got := h.PeekAll(HeaderServer); len(got) != 2 || string(got[0]) != "upfront" || string(got[1]) != "late" {
+		t.Fatalf("Server dropped: PeekAll(Server) = %q, want both values, upfront first", got)
+	}
+	if got := string(h.TrailerHeader()); got != "X-M: upfront\r\nX-M: late\r\n\r\n" {
 		t.Fatalf("Server dropped: trailer section = %q", got)
 	}
 }
@@ -7200,6 +7804,160 @@ func TestResponseHeaderDateReturnsFromTrailerOnce(t *testing.T) {
 	}
 }
 
+// A response whose Date is announced as a trailer is written with one Date,
+// whichever of Set and AddTrailer comes first: the default one, in the header
+// section, which replaces the one that was set wherever that is, or with
+// NoDefaultDate the one that was set, after the last chunk as it is
+// announced. The rest of the response is what it is without that.
+func TestResponseDateAnnouncedAsTrailerIsWrittenOnce(t *testing.T) {
+	t.Parallel()
+
+	const date = "Thu, 01 Dec 2033 15:00:00 GMT"
+	for _, tc := range []struct {
+		name  string
+		build func(h *ResponseHeader)
+		// The Trailer header that is written, the fields of the header
+		// section and of the trailer section that are written with
+		// NoDefaultDate, and the trailer section without it.
+		announced, header, trailers, trailersWithDefault string
+	}{
+		{
+			name: "Set then AddTrailer",
+			build: func(h *ResponseHeader) {
+				h.Set(HeaderDate, date)
+				_ = h.AddTrailer(HeaderDate)
+			},
+			announced: "Date", trailers: "Date: " + date + "\r\n",
+		},
+		{
+			name: "AddTrailer then Set",
+			build: func(h *ResponseHeader) {
+				_ = h.AddTrailer(HeaderDate)
+				h.Set(HeaderDate, date)
+			},
+			announced: "Date", trailers: "Date: " + date + "\r\n",
+		},
+		{
+			// Of several the last one is the Date, as it is of several
+			// that return to the header section.
+			name: "AddTrailer then Add twice",
+			build: func(h *ResponseHeader) {
+				_ = h.AddTrailer(HeaderDate)
+				h.Add(HeaderDate, "Wed, 30 Nov 2033 15:00:00 GMT")
+				h.Add(HeaderDate, date)
+			},
+			announced: "Date", trailers: "Date: " + date + "\r\n",
+		},
+		{
+			name:      "AddTrailer and no Date set",
+			build:     func(h *ResponseHeader) { _ = h.AddTrailer(HeaderDate) },
+			announced: "Date",
+		},
+		{
+			name: "AddTrailer of two names then Set of both",
+			build: func(h *ResponseHeader) {
+				_ = h.AddTrailer("X-Sum, Date")
+				h.Set(HeaderDate, date)
+				h.Set("X-Sum", "1")
+			},
+			announced: "X-Sum, Date", trailers: "Date: " + date + "\r\nX-Sum: 1\r\n", trailersWithDefault: "X-Sum: 1\r\n",
+		},
+		{
+			// With names that aren't normalized the header section can
+			// have a Date of its own next to the one that is a trailer.
+			name: "a date in the header section and a Date trailer",
+			build: func(h *ResponseHeader) {
+				h.DisableNormalizing()
+				h.Set("date", "Wed, 30 Nov 2033 15:00:00 GMT")
+				_ = h.AddTrailer(HeaderDate)
+				h.Set(HeaderDate, date)
+			},
+			announced: "Date", header: "date: Wed, 30 Nov 2033 15:00:00 GMT\r\n",
+		},
+	} {
+		// A body that is set and one that is a stream are written with
+		// their trailers in different places.
+		for _, variant := range [][2]bool{{false, false}, {false, true}, {true, false}, {true, true}} {
+			noDefaultDate, stream := variant[0], variant[1]
+			t.Run(fmt.Sprintf("%s/noDefaultDate=%t/stream=%t", tc.name, noDefaultDate, stream), func(t *testing.T) {
+				t.Parallel()
+
+				var resp Response
+				resp.Header.noDefaultDate = noDefaultDate
+				tc.build(&resp.Header)
+				if stream {
+					resp.SetBodyStream(strings.NewReader("hello"), -1)
+				} else {
+					resp.SetBodyString("hello")
+				}
+				var buf bytes.Buffer
+				bw := bufio.NewWriter(&buf)
+				if err := resp.Write(bw); err != nil {
+					t.Fatal(err)
+				}
+				if err := bw.Flush(); err != nil {
+					t.Fatal(err)
+				}
+				got := buf.String()
+
+				defaultDate, header, trailers := "", tc.header, tc.trailers
+				if !noDefaultDate {
+					// The default Date is whatever the clock made it.
+					header, trailers = "", tc.trailersWithDefault
+					if _, rest, ok := strings.Cut(got, "\r\nDate: "); ok {
+						line, _, _ := strings.Cut(rest, "\r\n")
+						defaultDate = "Date: " + line + "\r\n"
+					}
+					if defaultDate == "" || defaultDate == "Date: "+date+"\r\n" {
+						t.Fatalf("the response is %q, want the default Date in its header section", got)
+					}
+				}
+				want := "HTTP/1.1 200 OK\r\n" + defaultDate + "Content-Type: text/plain; charset=utf-8\r\n" + header +
+					"Transfer-Encoding: chunked\r\nTrailer: " + tc.announced + "\r\n\r\n" +
+					"5\r\nhello\r\n0\r\n" + trailers + "\r\n"
+				if got != want {
+					t.Fatalf("the response is %q, want %q", got, want)
+				}
+				if n := strings.Count(strings.ToLower(got), "\r\ndate: "); n > 1 {
+					t.Fatalf("the response is written with %d Dates: %q", n, got)
+				}
+			})
+		}
+	}
+}
+
+// A body stream may set a Date as it is read, which is after the header
+// section was written. Which Date a response is written with was decided
+// there: a Date that is set too late for the header section doesn't keep the
+// one of the trailer section from being written.
+func TestResponseDateTrailerIsDecidedWithTheHeader(t *testing.T) {
+	t.Parallel()
+
+	const date = "Thu, 01 Dec 2033 15:00:00 GMT"
+	var resp Response
+	h := &resp.Header
+	h.DisableNormalizing()
+	h.noDefaultDate = true
+	if err := h.AddTrailer(HeaderDate); err != nil {
+		t.Fatal(err)
+	}
+	resp.SetBodyStream(&finishingReader{finish: func() {
+		h.Set(HeaderDate, date)
+		h.Set("date", "Wed, 30 Nov 2033 15:00:00 GMT")
+	}}, -1)
+	var buf bytes.Buffer
+	bw := bufio.NewWriter(&buf)
+	if err := resp.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if got := buf.String(); !strings.HasSuffix(got, "0\r\nDate: "+date+"\r\n\r\n") || strings.Count(strings.ToLower(got), "\r\ndate: ") != 1 {
+		t.Fatalf("the response is %q, want the Date of the trailer section and no other", got)
+	}
+}
+
 // Which Date returns doesn't depend on how its announcement is withdrawn, nor
 // on how many Date fields the header section has before and after: it is the
 // last one the trailer section holds under a name that goes, in the order
@@ -7238,6 +7996,109 @@ func TestResponseHeaderDateReturningFromTrailerIsTheLastAdded(t *testing.T) {
 			}
 		})
 	}
+	// The new list can be one of the header's own values, whose room the
+	// values that move for it take: it is read to its end as it was passed,
+	// short enough for a copy on the stack or not, and what Header returned
+	// before stays what it was.
+	for name, second := range map[string]string{"short": "Yyyy", "long": "Y" + strings.Repeat("y", 70)} {
+		t.Run("a "+name+" list borrowed from a trailer that returns", func(t *testing.T) {
+			t.Parallel()
+
+			const last = "Wed, 04 Jan 2006 15:04:05 GMT"
+			list := "X, " + second
+			// As long as the list, so that it fits where the list is, and
+			// read from there it announces Date again.
+			moved := "X, Date" + strings.Repeat(", Zz", (len(list)-len("X, Date"))/len(", Zz"))
+			moved += strings.Repeat("z", len(list)-len(moved))
+			var h ResponseHeader
+			h.DisableNormalizing()
+			h.noDefaultDate = true
+			h.Set("X", moved)
+			h.Set("DATE", "Mon, 02 Jan 2006 15:04:05 GMT")
+			if err := h.AddTrailer("date, Date, X-Names"); err != nil {
+				t.Fatal(err)
+			}
+			h.Add("date", "Tue, 03 Jan 2006 15:04:05 GMT")
+			h.Add("Date", last)
+			h.Add("X-Names", list)
+			written := h.Header()
+			before := string(written)
+			if err := h.SetTrailerBytes(h.PeekTrailer("X-Names")); err != nil {
+				t.Fatal(err)
+			}
+			if string(written) != before {
+				t.Fatalf("what Header returned before is %q now, it was %q", written, before)
+			}
+			if got := dates(&h); len(got) != 1 || got[0] != "Date: "+last {
+				t.Fatalf("the header is written with %q, want the Date that was added last alone", got)
+			}
+			if got := string(h.Peek(HeaderTrailer)); got != list {
+				t.Fatalf("the header announces %q, want the list it was given: %q", got, list)
+			}
+			if got, want := string(h.TrailerHeader()), "X: "+moved+"\r\n\r\n"; got != want {
+				t.Fatalf("the trailer section is %q, want the value of X alone: %q", got, want)
+			}
+		})
+	}
+	t.Run("a later Date stays announced alongside a bad name", func(t *testing.T) {
+		t.Parallel()
+
+		var h ResponseHeader
+		h.DisableNormalizing()
+		h.noDefaultDate = true
+		if err := h.AddTrailer("Date, date"); err != nil {
+			t.Fatal(err)
+		}
+		h.Add("Date", "first")
+		h.Add("Date", "returns")
+		h.Add("date", "stays")
+		if err := h.SetTrailer("date, Host"); !errors.Is(err, ErrBadTrailer) {
+			t.Fatalf("SetTrailer returned %v, want ErrBadTrailer", err)
+		}
+		if got := dates(&h); len(got) != 1 || got[0] != "Date: returns" {
+			t.Fatalf("Date fields = %q, want the last value under the withdrawn name", got)
+		}
+		if got := string(h.PeekTrailer("date")); got != "stays" {
+			t.Fatalf("date trailer = %q, want stays", got)
+		}
+	})
+	// The Date that returns takes the place of the one the header section
+	// has, between the fields around that, with its name and its value,
+	// however long that is and whether or not it has one at all.
+	for _, drop := range []string{"Del", "SetTrailer"} {
+		for name, last := range map[string]string{"a long": strings.Repeat("last", 64), "an empty": ""} {
+			t.Run(name+" value added last, withdrawn by "+drop, func(t *testing.T) {
+				t.Parallel()
+
+				var h ResponseHeader
+				h.DisableNormalizing()
+				h.noDefaultDate = true
+				h.Set("X-Before", "1")
+				h.Set("date", "upfront")
+				h.Set("X-After", "2")
+				if err := h.AddTrailer("Date"); err != nil {
+					t.Fatal(err)
+				}
+				h.Add("Date", "first")
+				h.Add("Date", last)
+				if drop == "Del" {
+					h.Del(HeaderTrailer)
+				} else if err := h.SetTrailer("X-Other"); err != nil {
+					t.Fatal(err)
+				}
+				want := "X-Before: 1\r\nDate: " + last + "\r\nX-After: 2\r\n"
+				if got := h.String(); !strings.Contains(got, want) || len(dates(&h)) != 1 {
+					t.Fatalf("the header is written as %q, want its one Date in %q", got, want)
+				}
+				// Reuse both removed fields. Neither can still own the live value.
+				h.Add("X-One", "a")
+				h.Add("X-Two", "b")
+				if got := h.PeekAll("Date"); len(got) != 1 || string(got[0]) != last {
+					t.Fatalf("PeekAll(Date) = %q, want the value that was added last: %q", got, last)
+				}
+			})
+		}
+	}
 	// A Date that is set again takes the place of the first one under its
 	// spelling, and is the last one set even so.
 	for _, drop := range []string{"Del", "SetTrailer", "Del with names normalized again", "SetTrailer with names normalized again"} {
@@ -7266,6 +8127,34 @@ func TestResponseHeaderDateReturningFromTrailerIsTheLastAdded(t *testing.T) {
 			}
 			if got := dates(&h); len(got) != 1 || got[0] != "Date: third" {
 				t.Fatalf("the header is written with %q, want the Date that was set last", got)
+			}
+		})
+	}
+	// The order two spellings were set in isn't recorded, see
+	// ResponseHeader.SetTrailer: each withdrawal replaces the header's Date
+	// with the one that returns, so the spelling that is withdrawn last is
+	// the one that stays, where both at once leave the Date added last.
+	for _, c := range []struct{ first, then, want string }{
+		{first: "Date", then: "date", want: "date: first"},
+		{first: "date", then: "Date", want: "Date: last"},
+	} {
+		t.Run("two spellings, withdrawn one after the other, "+c.first+" first", func(t *testing.T) {
+			t.Parallel()
+
+			var h ResponseHeader
+			h.DisableNormalizing()
+			h.noDefaultDate = true
+			if err := h.AddTrailer("Date, date"); err != nil {
+				t.Fatal(err)
+			}
+			h.Add("date", "first")
+			h.Add("Date", "last")
+			if err := h.SetTrailer(c.then); err != nil {
+				t.Fatal(err)
+			}
+			h.Del(HeaderTrailer)
+			if got := dates(&h); len(got) != 1 || got[0] != c.want {
+				t.Fatalf("the header is written with %q, want %q, the Date that was withdrawn last", got, c.want)
 			}
 		})
 	}
@@ -7307,6 +8196,275 @@ func TestResponseHeaderDateReturningFromTrailerIsTheLastAdded(t *testing.T) {
 		}
 		if got := dates(&h); len(got) != 1 || got[0] != "Date: upfront" {
 			t.Fatalf("the header is written with %q, want its own Date", got)
+		}
+	})
+}
+
+// Header and TrailerHeader return the header's own buffer. What is taken
+// from it can be passed straight to a setter: the setter reads its argument
+// before it uses that buffer for something else.
+func TestHeaderSetterWithArgumentFromHeader(t *testing.T) {
+	t.Parallel()
+
+	type setter interface {
+		Set(key, value string)
+		Header() []byte
+		Peek(key string) []byte
+		String() string
+		SetBytesK(key []byte, value string)
+		SetCanonical(key, value []byte)
+	}
+	for name, h := range map[string]func() setter{
+		"request":  func() setter { return &RequestHeader{} },
+		"response": func() setter { return &ResponseHeader{} },
+	} {
+		for _, method := range []string{"SetBytesK", "SetCanonical"} {
+			// SetCanonical copies a key on the stack or, past 64 bytes, in
+			// a buffer of the header.
+			for keyName, key := range map[string]string{
+				"short key": "X-Name",
+				"long key":  "X-Name-A" + strings.Repeat("a", 64),
+			} {
+				t.Run(name+"/"+method+"/"+keyName, func(t *testing.T) {
+					t.Parallel()
+
+					h := h()
+					h.Set(key, "first")
+					buf := h.Header()
+					at := bytes.Index(buf, []byte(key+": "))
+					if at < 0 {
+						t.Fatalf("no %s in the header %q", key, buf)
+					}
+					borrowed := buf[at : at+len(key)]
+					// As long as the buffer, so that it is written where
+					// the key is.
+					value := strings.Repeat("y", len(buf))
+					if method == "SetBytesK" {
+						h.SetBytesK(borrowed, value)
+					} else {
+						h.SetCanonical(borrowed, []byte(value))
+					}
+					if got := h.Peek(key); string(got) != value {
+						t.Fatalf("Peek(%s) = %q, want %q; the header is %q", key, got, value, h.String())
+					}
+				})
+			}
+		}
+	}
+
+	// SetMultipartFormBoundaryBytes copies a boundary on the stack or, past
+	// 64 bytes, in a buffer of the header. One that isn't a token is set
+	// in quotes. Each is taken from where the Content-Type is built.
+	for name, boundary := range map[string]string{
+		"short boundary":  "GET",
+		"quoted boundary": "b:b=b",
+		"boundary of 64":  strings.Repeat("b", 64),
+		"boundary of 65":  strings.Repeat("b", 65),
+		"long boundary":   strings.Repeat("b", 129),
+		"long, quoted":    strings.Repeat("b:", 40),
+		"a long method":   strings.Repeat("M", 200),
+	} {
+		t.Run("request/SetMultipartFormBoundaryBytes/"+name, func(t *testing.T) {
+			t.Parallel()
+
+			var h RequestHeader
+			if name == "a long method" {
+				// At the very start of the buffer.
+				h.SetMethod(boundary)
+			}
+			h.Set("X-Name", boundary)
+			buf := h.Header()
+			at := bytes.Index(buf, []byte(boundary))
+			// The Content-Type takes up the start of the buffer.
+			if at < 0 || at > len("multipart/form-data; boundary=") {
+				t.Fatalf("%s is at %d in the header %q", boundary, at, buf)
+			}
+			h.SetMultipartFormBoundaryBytes(buf[at : at+len(boundary)])
+			if got := h.MultipartFormBoundary(); string(got) != boundary {
+				t.Fatalf("MultipartFormBoundary() = %q, want %q", got, boundary)
+			}
+		})
+	}
+}
+
+func TestReadTrailerTrickledParseStaysLinear(t *testing.T) {
+	// A peer delivering the trailer section a byte at a time must not make
+	// every retry reparse the whole section. Compare the cost of two sizes
+	// rather than absolute time.
+	wire := func(target int) []byte {
+		w := make([]byte, 0, target+64)
+		for len(w) < target {
+			w = append(w, "X-Trailer-Name: some ordinary trailer value here\r\n"...)
+		}
+		return append(w, "\r\n"...)
+	}
+	read := func(b []byte, iterations int) time.Duration {
+		var h RequestHeader
+		dr := &dripTestReader{data: b}
+		br := bufio.NewReaderSize(dr, 65536)
+		start := time.Now()
+		for range iterations {
+			dr.pos = 0
+			br.Reset(dr)
+			h.Reset()
+			if err := h.ReadTrailer(br); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		}
+		return time.Since(start)
+	}
+	small, large := wire(2048), wire(16384)
+	// A busy machine can stall any one run, so compare the fastest of several,
+	// and only fail when more of them don't help. Both sizes read about as many
+	// bytes, so that they take equally long when the cost is linear.
+	iterations := 1
+	elapsedSmall, elapsedLarge := time.Hour, time.Hour
+	var ratio float64
+	for round := 1; round <= 20; round++ {
+		elapsedSmall = min(elapsedSmall, read(small, 8*iterations))
+		elapsedLarge = min(elapsedLarge, read(large, iterations))
+		if elapsedSmall < 10*time.Millisecond {
+			// Too short to register on a coarse clock.
+			iterations *= 2
+			elapsedSmall, elapsedLarge = time.Hour, time.Hour
+			round = 0
+			continue
+		}
+		// Linear would be 1x; quadratic would be around 8x.
+		ratio = float64(elapsedLarge) / float64(elapsedSmall)
+		if round >= 5 && ratio <= 3 {
+			return
+		}
+	}
+	t.Errorf("8x the trickled input cost %.1fx the time per byte, expecting roughly linear", ratio)
+}
+
+func TestReadTrailerInFragments(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		wire string
+		want string
+		ok   bool
+	}{
+		{"\r\n", "", true},
+		{"A: b\r\n\r\n", "b", true},
+		{"A: b\r\n c\r\n\r\n", "b c", true},
+		{"A: b\n\r\n\r\n", "b", true},
+		{"A: b\r\n", "", false},
+		{"Content-Length: 1\r\n\r\n", "", false},
+	} {
+		for name, r := range map[string]io.Reader{
+			"whole":    strings.NewReader(tc.wire),
+			"trickled": iotest.OneByteReader(strings.NewReader(tc.wire)),
+		} {
+			var h RequestHeader
+			br := bufio.NewReader(r)
+			err := h.ReadTrailer(br)
+			if (err == nil) != tc.ok {
+				t.Fatalf("%q %s: unexpected error %v", tc.wire, name, err)
+			}
+			if tc.ok {
+				if got := string(h.PeekTrailer("A")); got != tc.want {
+					t.Errorf("%q %s: A=%q, want %q", tc.wire, name, got, tc.want)
+				}
+			}
+		}
+	}
+}
+
+func TestReadTrailerMalformedInFragments(t *testing.T) {
+	t.Parallel()
+
+	// The parse error must not depend on how the section was split into reads.
+	for _, wire := range []string{"Bad\r\n", "A: b\r\nBad\r\n", "Bad\r\n\r\n"} {
+		read := func(r io.Reader) error {
+			var h RequestHeader
+			return h.ReadTrailer(bufio.NewReader(r))
+		}
+		whole := read(strings.NewReader(wire))
+		if !errors.Is(whole, errHeaderMissingColon) {
+			t.Fatalf("%q whole: unexpected error %v, want %v", wire, whole, errHeaderMissingColon)
+		}
+		trickled := read(iotest.OneByteReader(strings.NewReader(wire)))
+		if !errors.Is(trickled, errHeaderMissingColon) {
+			t.Fatalf("%q trickled: unexpected error %v, want %v", wire, trickled, errHeaderMissingColon)
+		}
+		if trickled.Error() != whole.Error() {
+			t.Errorf("%q: trickled error %q, whole error %q", wire, trickled, whole)
+		}
+	}
+}
+
+func TestRequestHeaderContentEncodingDisableNormalizing(t *testing.T) {
+	t.Parallel()
+
+	t.Run("wire_non_canonical", func(t *testing.T) {
+		t.Parallel()
+
+		for _, headerName := range []string{"content-encoding", "CONTENT-ENCODING", "Content-encoding"} {
+			t.Run(headerName, func(t *testing.T) {
+				var h RequestHeader
+				h.DisableNormalizing()
+				wire := "POST / HTTP/1.1\r\nHost: example.com\r\n" + headerName + ": gzip\r\n\r\n"
+				if err := h.Read(bufio.NewReader(strings.NewReader(wire))); err != nil {
+					t.Fatal(err)
+				}
+				if got := string(h.ContentEncoding()); got != "gzip" {
+					t.Fatalf("ContentEncoding() = %q, want %q", got, "gzip")
+				}
+				if got := string(h.Peek(headerName)); got != "gzip" {
+					t.Fatalf("Peek(%q) = %q, want %q", headerName, got, "gzip")
+				}
+				if got := h.Peek(HeaderContentEncoding); got != nil {
+					t.Fatalf("Peek(%q) = %q, want nil when normalizing is disabled", HeaderContentEncoding, got)
+				}
+			})
+		}
+	})
+
+	t.Run("set_replaces_non_canonical", func(t *testing.T) {
+		t.Parallel()
+
+		var h RequestHeader
+		h.DisableNormalizing()
+		wire := "POST / HTTP/1.1\r\nHost: example.com\r\ncontent-encoding: gzip\r\nCONTENT-ENCODING: deflate\r\n\r\n"
+		if err := h.Read(bufio.NewReader(strings.NewReader(wire))); err != nil {
+			t.Fatal(err)
+		}
+
+		h.SetContentEncoding("br")
+		if got := string(h.ContentEncoding()); got != "br" {
+			t.Fatalf("ContentEncoding() = %q, want %q", got, "br")
+		}
+		if got := h.Peek("content-encoding"); got != nil {
+			t.Fatalf("Peek(content-encoding) = %q, want nil", got)
+		}
+		if got := h.Peek("CONTENT-ENCODING"); got != nil {
+			t.Fatalf("Peek(CONTENT-ENCODING) = %q, want nil", got)
+		}
+		if n := strings.Count(strings.ToLower(h.String()), "content-encoding:"); n != 1 {
+			t.Fatalf("serialized header has %d Content-Encoding lines, want 1:\n%s", n, h.String())
+		}
+
+		h.SetContentEncodingBytes(h.ContentEncoding())
+		if got := string(h.ContentEncoding()); got != "br" {
+			t.Fatalf("ContentEncoding() after self-alias SetContentEncodingBytes = %q, want %q", got, "br")
+		}
+
+		// SetContentEncodingBytes must also replace a non-canonical spelling in place.
+		h.Reset()
+		h.DisableNormalizing()
+		h.Set("content-encoding", "gzip")
+		h.SetContentEncodingBytes([]byte("zstd"))
+		if got := string(h.ContentEncoding()); got != "zstd" {
+			t.Fatalf("ContentEncoding() = %q, want %q", got, "zstd")
+		}
+		if got := h.Peek("content-encoding"); got != nil {
+			t.Fatalf("Peek(content-encoding) = %q, want nil", got)
+		}
+		if n := strings.Count(strings.ToLower(h.String()), "content-encoding:"); n != 1 {
+			t.Fatalf("serialized header has %d Content-Encoding lines, want 1:\n%s", n, h.String())
 		}
 	})
 }

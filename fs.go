@@ -62,7 +62,7 @@ func ServeFileBytesUncompressed(ctx *RequestCtx, path []byte) {
 // WARNING: if path is based on user input users will be able to request
 // any file on your filesystem! Use fasthttp.FS with a sane Root instead.
 func ServeFileUncompressed(ctx *RequestCtx, path string) {
-	ctx.Request.Header.DelBytes(strAcceptEncoding)
+	ctx.Request.Header.delBytesCaseInsensitive(strAcceptEncoding)
 	ServeFile(ctx, path)
 }
 
@@ -795,14 +795,16 @@ type fsFile struct {
 	etag            []byte
 
 	bigFiles      []*bigFileReader
+	fileReader    *bigFileReader // The reader using f, which only Release closes. Protected by bigFilesLock.
 	contentLength int
-	readersCount  int
+	readersCount  int // Includes one reference while the file is cached.
 
-	bigFilesLock sync.Mutex
-	compressed   bool
+	bigFilesLock  sync.Mutex
+	cacheBigFiles bool // Protected by bigFilesLock once the file is published.
+	compressed    bool
 
 	// inCompressRoot is set for a compressed copy FS wrote to CompressRoot,
-	// which bigFileReader opens again in CompressRoot rather than in Root.
+	// which reopen opens in CompressRoot rather than in Root.
 	inCompressRoot bool
 
 	// countedInMemory is set while the file counts toward its handler's
@@ -851,6 +853,10 @@ func (ff *fsFile) isBig() bool {
 	return ff.contentLength > maxSmallFileSize && len(ff.dirIndex) == 0
 }
 
+// Keep readers for concurrent downloads without retaining a descriptor
+// for every request in the largest burst until the file expires.
+const maxIdleBigFileReaders = 16
+
 func (ff *fsFile) bigFileReader() (io.Reader, error) {
 	if ff.f == nil {
 		return nil, errors.New("bug: ff.f must be non-nil in big file reader")
@@ -863,11 +869,35 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 	if n > 0 {
 		r = ff.bigFiles[n-1]
 		ff.bigFiles = ff.bigFiles[:n-1]
+	} else if seeker, ok := ff.f.(io.Seeker); ok && ff.fileReader == nil {
+		r = &bigFileReader{
+			f:  ff.f,
+			ff: ff,
+		}
+		ff.fileReader = r
+		// The check whether a file is compressible moves the offset of a file
+		// that can't seek. Open such a file again.
+		if seekToStart(seeker) != nil {
+			r = nil
+		}
 	}
 	ff.bigFilesLock.Unlock()
 
 	if r == nil {
 		f, err := ff.reopen()
+		if _, ok := ff.f.(io.ReaderAt); ok && ff.compressed && ff.contentLength >= 0 {
+			// The compressed file may have been removed, or replaced by another
+			// handler. Read the version the cached headers describe from ff.f then.
+			// smallFileReader can't read a file with a negative size until EOF.
+			if err != nil {
+				return ff.smallFileReader(), nil //nolint:nilerr
+			}
+			fileInfo, err := f.Stat()
+			if err != nil || fileInfo.Size() != int64(ff.contentLength) || !fileInfo.ModTime().Equal(ff.lastModified) {
+				_ = f.Close()
+				return ff.smallFileReader(), nil //nolint:nilerr
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("cannot open already opened file: %w", err)
 		}
@@ -908,15 +938,25 @@ func (ff *fsFile) Release() {
 	}
 	if ff.f != nil {
 		_ = ff.f.Close()
+	}
+}
 
-		if ff.isBig() {
-			ff.bigFilesLock.Lock()
-			for _, r := range ff.bigFiles {
+// evict closes idle readers before dropping the cache's reference. Active
+// readers keep the file alive and close their own handles when done.
+func (ff *fsFile) evict() {
+	if ff.isBig() {
+		ff.bigFilesLock.Lock()
+		ff.cacheBigFiles = false
+		idle := ff.bigFiles
+		ff.bigFiles = nil
+		ff.bigFilesLock.Unlock()
+		for _, r := range idle {
+			if r != ff.fileReader {
 				_ = r.f.Close()
 			}
-			ff.bigFilesLock.Unlock()
 		}
 	}
+	ff.decReadersCount()
 }
 
 func (ff *fsFile) decReadersCount() {
@@ -961,27 +1001,37 @@ func (r *bigFileReader) WriteTo(w io.Writer) (int64, error) {
 }
 
 func (r *bigFileReader) Close() error {
-	r.r = r.f
+	ff := r.ff
+	defer ff.decReadersCount()
+
 	seeker, ok := r.f.(io.Seeker)
 	if !ok {
-		_ = r.f.Close()
-		return errors.New("must implement seek")
+		// A non-seekable file was opened just for this request.
+		// Close it directly since it can't be reused.
+		return r.f.Close()
 	}
-	n, err := seeker.Seek(0, io.SeekStart)
+	err := seekToStart(seeker)
 	if err == nil {
-		if n == 0 {
-			ff := r.ff
-			ff.bigFilesLock.Lock()
+		ff.bigFilesLock.Lock()
+		// ff.f stays open anyway, so its reader is kept even if the pool is full.
+		if ff.cacheBigFiles && (len(ff.bigFiles) < maxIdleBigFileReaders || r == ff.fileReader) {
 			ff.bigFiles = append(ff.bigFiles, r)
 			ff.bigFilesLock.Unlock()
-		} else {
-			_ = r.f.Close()
-			err = errors.New("bug: seek to start returned (non-zero, nil)")
+			return nil
 		}
-	} else {
+		ff.bigFilesLock.Unlock()
+	}
+	if r != ff.fileReader {
 		_ = r.f.Close()
 	}
-	r.ff.decReadersCount()
+	return err
+}
+
+func seekToStart(seeker io.Seeker) error {
+	n, err := seeker.Seek(0, io.SeekStart)
+	if err == nil && n != 0 {
+		err = errors.New("bug: seek to start returned (non-zero, nil)")
+	}
 	return err
 }
 
@@ -1096,8 +1146,6 @@ func (r *fsSmallFileReader) WriteTo(w io.Writer) (int64, error) {
 }
 
 type cacheManager interface {
-	Lock()
-	Unlock()
 	Close()
 	DecReadersCount(ff *fsFile)
 	GetFileFromCache(cacheKind CacheKind, path []byte) (*fsFile, bool)
@@ -1146,14 +1194,6 @@ type noopCacheManager struct {
 	cacheLock sync.Mutex
 }
 
-func (n *noopCacheManager) Lock() {
-	n.cacheLock.Lock()
-}
-
-func (n *noopCacheManager) Unlock() {
-	n.cacheLock.Unlock()
-}
-
 func (*noopCacheManager) Close() {}
 
 func (n *noopCacheManager) DecReadersCount(ff *fsFile) {
@@ -1187,69 +1227,19 @@ func (n *noopCacheManager) SetFileToCache(cacheKind CacheKind, path []byte, ff *
 }
 
 type inMemoryCacheManager struct {
+	noopCacheManager
+
 	cache         map[string]*fsFile
 	cacheBrotli   map[string]*fsFile
 	cacheGzip     map[string]*fsFile
 	cacheZstd     map[string]*fsFile
 	cacheDuration time.Duration
 	cleanStop     chan struct{}
-	cleanStopOnce sync.Once
-	pendingFiles  []*fsFile
 	closed        bool
-	cacheLock     sync.Mutex
-}
-
-func (cm *inMemoryCacheManager) Lock() {
-	cm.cacheLock.Lock()
-}
-
-func (cm *inMemoryCacheManager) Unlock() {
-	cm.cacheLock.Unlock()
 }
 
 func (cm *inMemoryCacheManager) Close() {
-	filesToRelease := cm.close()
-	for _, ff := range filesToRelease {
-		ff.Release()
-	}
-}
-
-func (cm *inMemoryCacheManager) close() []*fsFile {
-	closedNow := false
-	cm.cleanStopOnce.Do(func() {
-		close(cm.cleanStop)
-		closedNow = true
-	})
-	if !closedNow {
-		return nil
-	}
-
-	cm.cacheLock.Lock()
-	cm.closed = true
-	filesToRelease := cm.collectAllFilesToReleaseNolock(nil)
-	cm.cacheLock.Unlock()
-
-	return filesToRelease
-}
-
-func (cm *inMemoryCacheManager) DecReadersCount(ff *fsFile) {
-	release := false
-
-	cm.cacheLock.Lock()
-	ff.readersCount--
-	if ff.readersCount < 0 {
-		cm.cacheLock.Unlock()
-		panic("bug: fsFile.readersCount < 0")
-	}
-	if cm.closed && ff.readersCount == 0 {
-		release = true
-		cm.removePendingFileNolock(ff)
-	}
-	cm.cacheLock.Unlock()
-
-	if release {
-		ff.Release()
-	}
+	cm.cleanCache(true)
 }
 
 func (cm *inMemoryCacheManager) getFsCache(cacheKind CacheKind) map[string]*fsFile {
@@ -1294,7 +1284,8 @@ func (cm *inMemoryCacheManager) SetFileToCache(cacheKind CacheKind, path []byte,
 	ff1, ok := fileCache[string(path)]
 	if !ok {
 		fileCache[string(path)] = ff
-		ff.readersCount++
+		ff.cacheBigFiles = true
+		ff.readersCount += 2 // The cache and the first request.
 	} else {
 		ff1.readersCount++
 	}
@@ -1312,117 +1303,49 @@ func (cm *inMemoryCacheManager) SetFileToCache(cacheKind CacheKind, path []byte,
 }
 
 func (cm *inMemoryCacheManager) handleCleanCache(cleanStop chan struct{}) {
-	clean := func() {
-		filesToRelease := cm.cleanCache()
-		for _, ff := range filesToRelease {
-			ff.Release()
-		}
-	}
-
 	t := time.NewTicker(cm.cacheDuration / 2)
 	defer t.Stop()
 
 	for {
 		select {
 		case <-t.C:
-			clean()
+			cm.cleanCache(false)
 		case <-cm.cleanStop:
 			return
 		case _, stillOpen := <-cleanStop:
 			// Ignore values send on the channel, only stop when it is closed.
 			if !stillOpen {
-				filesToRelease := cm.close()
-				for _, ff := range filesToRelease {
-					ff.Release()
-				}
+				cm.Close()
 				return
 			}
 		}
 	}
 }
 
-func (cm *inMemoryCacheManager) cleanCache() []*fsFile {
-	var filesToRelease []*fsFile
-
+func (cm *inMemoryCacheManager) cleanCache(closeAll bool) {
+	var expired []*fsFile
 	cm.cacheLock.Lock()
 	if cm.closed {
 		cm.cacheLock.Unlock()
-		return nil
+		return
 	}
-
-	// Close files which couldn't be closed before due to non-zero
-	// readers count on the previous run.
-	var remainingFiles []*fsFile
-	for _, ff := range cm.pendingFiles {
-		if ff.readersCount > 0 {
-			remainingFiles = append(remainingFiles, ff)
-		} else {
-			filesToRelease = append(filesToRelease, ff)
+	if closeAll {
+		cm.closed = true
+		close(cm.cleanStop)
+	}
+	now := time.Now()
+	for _, cache := range []map[string]*fsFile{cm.cache, cm.cacheBrotli, cm.cacheGzip, cm.cacheZstd} {
+		for k, ff := range cache {
+			if closeAll || now.Sub(ff.t) > cm.cacheDuration {
+				delete(cache, k)
+				expired = append(expired, ff)
+			}
 		}
 	}
-	cm.pendingFiles = remainingFiles
-
-	filesToRelease = cm.cleanCacheNolock(cm.cache, filesToRelease)
-	filesToRelease = cm.cleanCacheNolock(cm.cacheBrotli, filesToRelease)
-	filesToRelease = cm.cleanCacheNolock(cm.cacheGzip, filesToRelease)
-	filesToRelease = cm.cleanCacheNolock(cm.cacheZstd, filesToRelease)
-
 	cm.cacheLock.Unlock()
 
-	return filesToRelease
-}
-
-func (cm *inMemoryCacheManager) cleanCacheNolock(cache map[string]*fsFile, filesToRelease []*fsFile) []*fsFile {
-	t := time.Now()
-	for k, ff := range cache {
-		if t.Sub(ff.t) > cm.cacheDuration {
-			filesToRelease = cm.addFileToReleaseNolock(filesToRelease, ff)
-			delete(cache, k)
-		}
-	}
-	return filesToRelease
-}
-
-func (cm *inMemoryCacheManager) collectAllFilesToReleaseNolock(filesToRelease []*fsFile) []*fsFile {
-	filesToRelease = cm.collectCacheFilesToReleaseNolock(cm.cache, filesToRelease)
-	filesToRelease = cm.collectCacheFilesToReleaseNolock(cm.cacheBrotli, filesToRelease)
-	filesToRelease = cm.collectCacheFilesToReleaseNolock(cm.cacheGzip, filesToRelease)
-	filesToRelease = cm.collectCacheFilesToReleaseNolock(cm.cacheZstd, filesToRelease)
-
-	pendingFiles := cm.pendingFiles
-	cm.pendingFiles = nil
-	for _, ff := range pendingFiles {
-		filesToRelease = cm.addFileToReleaseNolock(filesToRelease, ff)
-	}
-	return filesToRelease
-}
-
-func (cm *inMemoryCacheManager) collectCacheFilesToReleaseNolock(cache map[string]*fsFile, filesToRelease []*fsFile) []*fsFile {
-	for k, ff := range cache {
-		filesToRelease = cm.addFileToReleaseNolock(filesToRelease, ff)
-		delete(cache, k)
-	}
-	return filesToRelease
-}
-
-func (cm *inMemoryCacheManager) addFileToReleaseNolock(filesToRelease []*fsFile, ff *fsFile) []*fsFile {
-	if ff.readersCount > 0 {
-		// There are pending readers on the file handle, so we cannot close it.
-		// Put it into pendingFiles so it will be closed later.
-		cm.pendingFiles = append(cm.pendingFiles, ff)
-		return filesToRelease
-	}
-	return append(filesToRelease, ff)
-}
-
-func (cm *inMemoryCacheManager) removePendingFileNolock(ff *fsFile) {
-	for i, pendingFile := range cm.pendingFiles {
-		if pendingFile == ff {
-			copy(cm.pendingFiles[i:], cm.pendingFiles[i+1:])
-			cm.pendingFiles[len(cm.pendingFiles)-1] = nil
-			cm.pendingFiles = cm.pendingFiles[:len(cm.pendingFiles)-1]
-			return
-		}
+	for _, ff := range expired {
+		ff.evict()
 	}
 }
 
@@ -1480,6 +1403,11 @@ func (h *fsHandler) pathToFilePath(path []byte, hasTrailingSlash bool) string {
 		b.B = append(b.B, path...)
 	}
 
+	// normalizeRoot takes the separator off "/" and `C:\`. Without it, "" and
+	// "C:" name the working directory.
+	if len(filepath.VolumeName(b2s(b.B))) == len(b.B) {
+		b.B = append(b.B, filepath.Separator)
+	}
 	return filepath.FromSlash(string(b.B))
 }
 
@@ -1564,7 +1492,7 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	if ctx.IsGet() || ctx.IsHead() {
 		// Range handling is only defined for GET, and HEAD gets the same
 		// headers as GET. See https://www.rfc-editor.org/rfc/rfc9110#section-14.2
-		byteRange = ctx.Request.Header.peek(strRange)
+		byteRange = fsHeader(&ctx.Request.Header, strRange)
 	}
 	if len(byteRange) == 0 && h.compress {
 		switch {
@@ -1690,11 +1618,19 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		ff = h.cacheManager.SetFileToCache(fileCacheKind, cacheKey, ff)
 	}
 
+	if !fsFileUnchanged(ctx, ff) {
+		ff.decReadersCount()
+		h.resetResponse(ctx)
+		ctx.SetStatusCode(StatusPreconditionFailed)
+		return
+	}
+
 	var notModified bool
-	if ifNoneMatch := ctx.Request.Header.peekAll(strIfNoneMatch); h.generateETag && len(ifNoneMatch) > 0 {
+	ifNoneMatch, ifModifiedSince := fsConditions(&ctx.Request.Header, strIfNoneMatch, strIfModifiedSince)
+	if h.generateETag && len(ifNoneMatch) > 0 {
 		// If-Modified-Since is ignored when If-None-Match is present.
 		// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3
-		if fsETagMatch(ifNoneMatch, ff.etag) {
+		if fsETagMatch(ifNoneMatch, ff.etag, false) {
 			// Only GET and HEAD get 304, other methods get 412.
 			// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.2
 			if !ctx.IsGet() && !ctx.IsHead() {
@@ -1705,10 +1641,11 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 			}
 			notModified = true
 		}
-	} else if (ctx.IsGet() || ctx.IsHead()) && fsModTimeKnown(ff.lastModified) {
+	} else if len(ifModifiedSince) > 0 && (ctx.IsGet() || ctx.IsHead()) && fsModTimeKnown(ff.lastModified) {
 		// If-Modified-Since only applies to GET and HEAD.
 		// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3
-		notModified = !ctx.IfModifiedSince(ff.lastModified)
+		t, err := ParseHTTPDate(ifModifiedSince)
+		notModified = err == nil && !ff.lastModified.Truncate(time.Second).After(t)
 	}
 	if notModified {
 		ctx.NotModified()
@@ -1752,7 +1689,7 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	contentLength := ff.contentLength
 	if h.acceptByteRange {
 		hdr.setNonSpecial(strAcceptRanges, strBytes)
-		if isSingleByteRange(byteRange) && fsIfRangeMatch(ctx.Request.Header.peek(strIfRange), ff.lastModified) {
+		if isSingleByteRange(byteRange) && fsIfRangeMatch(ctx, ff) {
 			startPos, endPos, err := ParseByteRange(byteRange, contentLength)
 			if err != nil {
 				_ = r.(io.Closer).Close() //nolint:forcetypeassert
@@ -1838,6 +1775,7 @@ func (h *fsHandler) resetResponse(ctx *RequestCtx) {
 	resp.laddr = nil
 	resp.ImmediateHeaderFlush = false
 	resp.StreamBody = false
+	resp.StreamBodyIf = nil
 	hdr := &resp.Header
 	hdr.statusMessage = hdr.statusMessage[:0]
 	hdr.protocol = hdr.protocol[:0]
@@ -1848,11 +1786,13 @@ func (h *fsHandler) resetResponse(ctx *RequestCtx) {
 	hdr.contentLengthBytes = hdr.contentLengthBytes[:0]
 	hdr.h = dropBodyFields(hdr.h)
 	hdr.trailerH = dropBodyFields(hdr.trailerH)
-	n := 0
+	n, local := 0, hdr.localTrailers
 	for i := range hdr.trailer {
 		if !describesBody(hdr.trailer[i]) {
 			hdr.trailer[n], hdr.trailer[i] = hdr.trailer[i], hdr.trailer[n]
 			n++
+		} else if i < local {
+			hdr.localTrailers--
 		}
 	}
 	hdr.trailer = hdr.trailer[:n]
@@ -1916,16 +1856,94 @@ func redirectToDir(ctx *RequestCtx, uriSchemeHost, uriPath, uriQuery []byte) {
 	bytebufferpool.Put(b)
 }
 
+// fsHeader returns the first matching request field in any spelling,
+// skipping received trailers as RequestHeader.Peek does.
+func fsHeader(h *RequestHeader, key []byte) []byte {
+	for _, fields := range [2][]argsKV{h.h, h.trailerH} {
+		for i := range fields {
+			kv := &fields[i]
+			if !kv.receivedTrailer && caseInsensitiveCompare(kv.key, key) {
+				return kv.value
+			}
+		}
+	}
+	return nil
+}
+
+// fsConditions collects all entity tag fields and the first corresponding
+// date field in one pass, regardless of header normalization.
+func fsConditions(h *RequestHeader, tagKey, dateKey []byte) ([][]byte, []byte) {
+	h.mulHeader = h.mulHeader[:0]
+	var date *argsKV
+	for _, fields := range [2][]argsKV{h.h, h.trailerH} {
+		for i := range fields {
+			kv := &fields[i]
+			if kv.receivedTrailer {
+				continue
+			}
+			if caseInsensitiveCompare(kv.key, tagKey) && (len(kv.value) > 0 || string(tagKey) != HeaderIfMatch) {
+				h.mulHeader = append(h.mulHeader, kv.value)
+			} else if date == nil && caseInsensitiveCompare(kv.key, dateKey) {
+				date = kv
+			}
+		}
+	}
+	if date != nil {
+		return h.mulHeader, date.value
+	}
+	return h.mulHeader, nil
+}
+
+// fsFileUnchanged reports whether ff meets the If-Match and If-Unmodified-Since
+// conditions of the request, which apply to every method. If-Match uses the
+// strong comparison with the ETag of the 200 response: the generated one, which
+// is weak and only matches "*", or else the one already set on the response.
+// An empty If-Match is ignored, as in net/http.
+// See https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2
+func fsFileUnchanged(ctx *RequestCtx, ff *fsFile) bool {
+	ifMatch, ifUnmodifiedSince := fsConditions(&ctx.Request.Header, strIfMatch, strIfUnmodifiedSince)
+	if len(ifMatch) > 0 {
+		// If-Unmodified-Since is ignored when If-Match is present.
+		return fsETagMatch(ifMatch, fsResponseETag(&ctx.Response.Header, ff), true)
+	}
+	if len(ifUnmodifiedSince) == 0 || !fsModTimeKnown(ff.lastModified) {
+		return true
+	}
+	t, err := ParseHTTPDate(ifUnmodifiedSince)
+	return err != nil || !ff.lastModified.Truncate(time.Second).After(t)
+}
+
+// fsResponseETag returns the ETag a 200 response would send.
+// The generated tag takes precedence over the application's ETag in any spelling.
+func fsResponseETag(h *ResponseHeader, ff *fsFile) []byte {
+	if len(ff.etag) > 0 {
+		return ff.etag
+	}
+	for _, fields := range [2][]argsKV{h.h, h.trailerH} {
+		for i := range fields {
+			if caseInsensitiveCompare(fields[i].key, strETag) {
+				return fields[i].value
+			}
+		}
+	}
+	return nil
+}
+
 // fsIfRangeMatch reports whether the Range header may be served given
-// the If-Range header value. If-Range uses the strong comparison and FS
-// only generates weak entity tags, so only a date equal to Last-Modified
-// matches. See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.5
-func fsIfRangeMatch(ifRange []byte, lastModified time.Time) bool {
+// the If-Range header value. Only a single strong entity tag or a date
+// equal to Last-Modified can match.
+// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.5
+func fsIfRangeMatch(ctx *RequestCtx, ff *fsFile) bool {
+	ifRange := fsHeader(&ctx.Request.Header, strIfRange)
 	if len(ifRange) == 0 {
 		return true
 	}
+	if ifRange[0] == '"' {
+		tag, rest, ok := nextETag(ifRange)
+		return ok && len(rest) == 0 && bytes.Equal(tag, fsResponseETag(&ctx.Response.Header, ff))
+	}
 	t, err := ParseHTTPDate(ifRange)
-	return err == nil && fsModTimeKnown(lastModified) && t.Equal(lastModified.Truncate(time.Second))
+	return err == nil && fsModTimeKnown(ff.lastModified) && t.Equal(ff.lastModified.Truncate(time.Second))
 }
 
 // fsModTimeKnown reports whether t is a modification time to tell clients
@@ -1955,18 +1973,20 @@ func appendFSETag(dst []byte, lastModified time.Time, size int) []byte {
 	return append(dst, '"')
 }
 
-// fsETagMatch reports whether the given If-None-Match header values match
-// etag using the weak comparison. Multiple header lines are treated the same
-// as a single comma-separated list. The combined field value must be either
-// a lone "*" or a comma-separated list of entity tags. Any malformed value
-// counts as no match.
+// fsETagMatch reports whether the given If-Match or If-None-Match header values
+// match etag using the strong or the weak comparison. Multiple header lines are
+// treated the same as a single comma-separated list. The combined field value
+// must be either a lone "*" or a comma-separated list of entity tags. Any
+// malformed value counts as no match.
 //
-// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.2
-func fsETagMatch(ifNoneMatch [][]byte, etag []byte) bool {
-	etag = trimWeakETagPrefix(etag)
+// See https://www.rfc-editor.org/rfc/rfc9110#section-8.8.3.2
+func fsETagMatch(values [][]byte, etag []byte, strong bool) bool {
+	if !strong {
+		etag = trimWeakETagPrefix(etag)
+	}
 	matched, star := false, false
 	elements := 0
-	for _, v := range ifNoneMatch {
+	for _, v := range values {
 		for {
 			// Empty list elements are allowed.
 			// See https://www.rfc-editor.org/rfc/rfc9110#section-5.6.1.2
@@ -1983,7 +2003,9 @@ func fsETagMatch(ifNoneMatch [][]byte, etag []byte) bool {
 				if !ok {
 					return false
 				}
-				if len(etag) > 0 && bytes.Equal(tag, etag) {
+				// The tag has no weak prefix, so a weak etag never matches it
+				// in the strong comparison.
+				if len(etag) > 0 && bytes.Equal(tag, etag) && (!strong || v[0] != 'W') {
 					matched = true
 				}
 				v = rest
@@ -2048,15 +2070,15 @@ type byteRangeUpdater interface {
 // to ignore Range and requires it for a range unit it does not understand.
 func isSingleByteRange(byteRange []byte) bool {
 	return len(byteRange) > len(strBytes) && byteRange[len(strBytes)] == '=' &&
-		bytes.HasPrefix(byteRange, strBytes) && bytes.IndexByte(byteRange, ',') < 0
+		caseInsensitiveHasPrefix(byteRange, strBytes) && bytes.IndexByte(byteRange, ',') < 0
 }
 
 // ParseByteRange parses 'Range: bytes=...' header value.
 //
-// It follows https://www.w3.org/Protocols/rfc2616/rfc2616-sec14.html#sec14.35 .
+// Range units are case-insensitive (RFC 9110, section 14.1).
 func ParseByteRange(byteRange []byte, contentLength int) (startPos, endPos int, err error) {
 	b := byteRange
-	if !bytes.HasPrefix(b, strBytes) {
+	if !caseInsensitiveHasPrefix(b, strBytes) {
 		return 0, 0, fmt.Errorf("unsupported range units: %q: expecting %q", byteRange, strBytes)
 	}
 
@@ -2113,10 +2135,15 @@ func ParseByteRange(byteRange []byte, contentLength int) (startPos, endPos int, 
 }
 
 func (h *fsHandler) openIndexFile(ctx *RequestCtx, dirPath string, mustCompress bool, fileEncoding string) (*fsFile, error) {
+	indexDir := dirPath
+	if _, ok := h.filesystem.(*osFS); ok {
+		// A root directory, such as "/" or `C:\`, ends in a separator.
+		indexDir = strings.TrimSuffix(dirPath, string(filepath.Separator))
+	}
 	for _, indexName := range h.indexNames {
 		indexFilePath := indexName
 		if dirPath != "" {
-			indexFilePath = dirPath + "/" + indexName
+			indexFilePath = indexDir + "/" + indexName
 		}
 
 		ff, err := h.openFSFile(indexFilePath, mustCompress, fileEncoding)
@@ -2309,14 +2336,32 @@ func (h *fsHandler) compressAndOpenFSFile(filePath, fileEncoding string) (*fsFil
 // in cache, the root of the compressed files, and opens it.
 func (h *fsHandler) compressFileNolock(
 	cache osRoot, f fs.File, fileInfo fs.FileInfo, filePath, compressedFilePath, fileEncoding string,
-) (*fsFile, error) {
+) (_ *fsFile, resultErr error) {
 	// Attempt to open compressed file created by another concurrent
 	// goroutine.
 	// It is safe opening such a file, since the file creation
 	// is guarded by file mutex - see getFileLock call.
 	if cached, err := cache.open(compressedFilePath); err == nil {
-		_ = f.Close()
-		return h.newCompressedFSFile(cached, compressedFilePath, fileEncoding)
+		cachedInfo, err := cached.Stat()
+		if err != nil {
+			_ = cached.Close()
+			_ = f.Close()
+			return nil, fmt.Errorf("cannot obtain info for compressed file %q: %w", compressedFilePath, err)
+		}
+		if !isCompressedFileStale(fileInfo.ModTime(), cachedInfo.ModTime()) {
+			_ = f.Close()
+			return h.newCompressedFSFile(cached, cachedInfo, compressedFilePath, fileEncoding)
+		}
+		// The compressed file became stale. Close it, since Windows may refuse
+		// to replace an open file, and re-create it.
+		_ = cached.Close()
+		// If that fails, for example on a read-only filesystem or because the
+		// file is still open elsewhere on Windows, serve the original instead.
+		defer func() {
+			if resultErr != nil {
+				resultErr = errNoCreatePermission
+			}
+		}()
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		_ = f.Close()
 		return nil, fmt.Errorf("cannot open compressed file %q: %w", compressedFilePath, err)
@@ -2392,7 +2437,12 @@ func (h *fsHandler) compressFileNolock(
 	if err != nil {
 		return nil, fmt.Errorf("cannot open compressed file %q: %w", compressedFilePath, err)
 	}
-	return h.newCompressedFSFile(cached, compressedFilePath, fileEncoding)
+	cachedInfo, err := cached.Stat()
+	if err != nil {
+		_ = cached.Close()
+		return nil, fmt.Errorf("cannot obtain info for compressed file %q: %w", compressedFilePath, err)
+	}
+	return h.newCompressedFSFile(cached, cachedInfo, compressedFilePath, fileEncoding)
 }
 
 // newCompressedFSFileCache use memory cache compressed files.
@@ -2467,12 +2517,7 @@ func (h *fsHandler) newCompressedFSFileCache(f fs.File, fileInfo fs.FileInfo, fi
 }
 
 // newCompressedFSFile uses the compressed copy FS opened from its disk cache.
-func (h *fsHandler) newCompressedFSFile(f fs.File, filePath, fileEncoding string) (*fsFile, error) {
-	fileInfo, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("cannot obtain info for compressed file %q: %w", filePath, err)
-	}
+func (h *fsHandler) newCompressedFSFile(f fs.File, fileInfo fs.FileInfo, filePath, fileEncoding string) (*fsFile, error) {
 	ff, err := h.newFSFile(f, fileInfo, true, filePath, fileEncoding)
 	if err != nil {
 		return nil, err
@@ -2482,6 +2527,8 @@ func (h *fsHandler) newCompressedFSFile(f fs.File, filePath, fileEncoding string
 }
 
 func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding string) (*fsFile, error) {
+	// The empty path is the root directory, which has no compressed copy.
+	mustCompress = mustCompress && filePath != ""
 	filePathOriginal := filePath
 	if mustCompress {
 		filePath += h.compressedFileSuffixes[fileEncoding]
@@ -2527,10 +2574,7 @@ func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding 
 			return nil, errDirIndexRequired
 		}
 
-		// Only re-create the compressed file if there was more than a second between the mod times.
-		// On macOS the gzip seems to truncate the nanoseconds in the mod time causing the original file
-		// to look newer than the gzipped file.
-		if fileInfoOriginal.ModTime().Sub(fileInfo.ModTime()) >= time.Second {
+		if isCompressedFileStale(fileInfoOriginal.ModTime(), fileInfo.ModTime()) {
 			// The compressed file became stale. Re-create it.
 			_ = f.Close()
 			// Only remove it from the OS filesystem. A custom FS.FS is
@@ -2544,6 +2588,15 @@ func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding 
 	}
 
 	return h.newFSFile(f, fileInfo, mustCompress, filePath, fileEncoding)
+}
+
+// isCompressedFileStale reports whether a compressed file is older than its original.
+//
+// Only re-create the compressed file if there was more than a second between the mod times.
+// On macOS the gzip seems to truncate the nanoseconds in the mod time causing the original file
+// to look newer than the gzipped file.
+func isCompressedFileStale(original, compressed time.Time) bool {
+	return original.Sub(compressed) >= time.Second
 }
 
 func (h *fsHandler) newFSFile(f fs.File, fileInfo fs.FileInfo, compressed bool, filePath, fileEncoding string) (*fsFile, error) {
@@ -2560,6 +2613,7 @@ func (h *fsHandler) newFSFile(f fs.File, fileInfo fs.FileInfo, compressed bool, 
 	if contentType == "" {
 		data, err := readFileHeader(f, compressed, fileEncoding)
 		if err != nil {
+			_ = f.Close()
 			return nil, fmt.Errorf("cannot read header of the file %q: %w", fileInfo.Name(), err)
 		}
 		contentType = http.DetectContentType(data)

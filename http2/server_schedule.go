@@ -119,9 +119,8 @@ func (c *serverConn) streamedOutput(stream *serverStream) {
 func (c *serverConn) runHandler(stream *serverStream) {
 	requestCtx := stream.request
 	if err := c.preParseMultipartForm(stream); err != nil {
-		// As HTTP/1's body read: the request is reset before ErrorHandler
-		// sees it, and the handler never runs.
-		requestCtx.Request.Reset()
+		// As HTTP/1's body read: ErrorHandler sees the request's header
+		// without the body that failed, and the handler never runs.
 		c.writeErrorResponse(requestCtx, err)
 	} else {
 		c.protocolContext.StartHandler(requestCtx)

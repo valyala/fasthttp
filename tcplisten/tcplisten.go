@@ -21,6 +21,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"strconv"
 
 	"golang.org/x/sys/unix"
 )
@@ -153,13 +154,8 @@ func getSockaddr(network, addr string) (sa unix.Sockaddr, soType int, err error)
 		sa6.Port = tcpAddr.Port
 		copy(sa6.Addr[:], tcpAddr.IP.To16())
 		if tcpAddr.Zone != "" {
-			ifi, err := net.InterfaceByName(tcpAddr.Zone)
-			if err != nil {
+			if sa6.ZoneId, err = zoneID(tcpAddr.Zone); err != nil {
 				return nil, -1, err
-			}
-			sa6.ZoneId, err = safeIntToUint32(ifi.Index)
-			if err != nil {
-				return nil, -1, fmt.Errorf("unexpected convert net interface index int to uint32: %w", err)
 			}
 		}
 		return &sa6, unix.AF_INET6, nil
@@ -171,19 +167,31 @@ func getSockaddr(network, addr string) (sa unix.Sockaddr, soType int, err error)
 		}
 		copy(sa6.Addr[:], tcpAddr.IP.To16())
 		if tcpAddr.Zone != "" {
-			ifi, err := net.InterfaceByName(tcpAddr.Zone)
-			if err != nil {
+			if sa6.ZoneId, err = zoneID(tcpAddr.Zone); err != nil {
 				return nil, -1, err
-			}
-			sa6.ZoneId, err = safeIntToUint32(ifi.Index)
-			if err != nil {
-				return nil, -1, fmt.Errorf("unexpected convert net interface index int to uint32: %w", err)
 			}
 		}
 		return &sa6, unix.AF_INET6, nil
 	default:
 		return nil, -1, errors.New("only tcp, tcp4, or tcp6 is supported " + network)
 	}
+}
+
+// zoneID returns the index of the interface an IPv6 zone names. Like the
+// net package, it accepts an interface name or a decimal interface index.
+func zoneID(zone string) (uint32, error) {
+	ifi, err := net.InterfaceByName(zone)
+	if err != nil {
+		if n, perr := strconv.ParseUint(zone, 10, 32); perr == nil {
+			return uint32(n), nil // #nosec G115 -- ParseUint limits n to 32 bits.
+		}
+		return 0, err
+	}
+	id, err := safeIntToUint32(ifi.Index)
+	if err != nil {
+		return 0, fmt.Errorf("unexpected convert net interface index int to uint32: %w", err)
+	}
+	return id, nil
 }
 
 func safeIntToUint32(i int) (uint32, error) {

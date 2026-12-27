@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -59,22 +60,30 @@ func TestAllocationClient(t *testing.T) {
 	c := &Client{}
 	url := "http://test:test@" + ln.Addr().String() + "/foo?bar=baz"
 
-	n := testing.AllocsPerRun(100, func() {
-		req := AcquireRequest()
-		res := AcquireResponse()
+	// A response that StreamBodyIf keeps buffered costs what one without
+	// streaming does.
+	for _, streamBodyIf := range []bool{false, true} {
+		n := testing.AllocsPerRun(100, func() {
+			req := AcquireRequest()
+			res := AcquireResponse()
 
-		req.SetRequestURI(url)
-		req.Header.Add("Foo", "bar")
-		if err := c.Do(req, res); err != nil {
-			t.Fatal(err)
+			req.SetRequestURI(url)
+			req.Header.Add("Foo", "bar")
+			if streamBodyIf {
+				res.StreamBody = true
+				res.StreamBodyIf = func(*ResponseHeader) bool { return false }
+			}
+			if err := c.Do(req, res); err != nil {
+				t.Fatal(err)
+			}
+
+			ReleaseRequest(req)
+			ReleaseResponse(res)
+		})
+
+		if n != 0 {
+			t.Fatalf("StreamBodyIf=%t: expected 0 allocations, got %f", streamBodyIf, n)
 		}
-
-		ReleaseRequest(req)
-		ReleaseResponse(res)
-	})
-
-	if n != 0 {
-		t.Fatalf("expected 0 allocations, got %f", n)
 	}
 }
 
@@ -179,5 +188,108 @@ func TestAllocationFSTrimmedSlash(t *testing.T) {
 		if n := testing.AllocsPerRun(100, get); n != 0 {
 			t.Fatalf("%s: expected 0 allocations, got %f", uri, n)
 		}
+	}
+}
+
+// Once the header's buffers have grown, a Date that returns from the trailer
+// section to the header section allocates nothing, however long its value
+// is and whether or not another Date goes for it.
+func TestAllocationResponseHeaderDateReturnsFromTrailer(t *testing.T) {
+	list := append(bytes.Repeat([]byte(" "), 65-len("X-Checksum")), "X-Checksum"...)
+	for _, n := range []int{29, 49, 1024} {
+		value := string(bytes.Repeat([]byte("a"), n))
+		for _, dates := range []int{1, 2} {
+			var h ResponseHeader
+			set := func() {
+				h.AddTrailer(HeaderDate) //nolint:errcheck
+				if dates == 2 {
+					h.Set(HeaderDate, "Sun, 01 Jan 2006 15:04:05 GMT")
+					h.Add(HeaderDate, value)
+				} else {
+					h.Set(HeaderDate, value)
+				}
+			}
+			for name, f := range map[string]func(){
+				"Del":        func() { set(); h.Del(HeaderTrailer) },
+				"SetTrailer": func() { set(); h.SetTrailer("X-Checksum") }, //nolint:errcheck
+				// Longer than what is copied on the stack.
+				"SetTrailerBytes of a 65 byte list": func() { set(); h.SetTrailerBytes(list) }, //nolint:errcheck
+			} {
+				f()
+				if got := h.PeekAll(HeaderDate); len(got) != 1 || string(got[0]) != value {
+					t.Fatalf("%s of the Trailer header with %d Date values: the header has %q, want the %d bytes that were set last", name, dates, got, n)
+				}
+				if allocs := testing.AllocsPerRun(100, f); allocs != 0 {
+					t.Errorf("%s of the Trailer header with %d Date values, the last of %d bytes: expected 0 allocations, got %f", name, dates, n, allocs)
+				}
+			}
+		}
+	}
+}
+
+func TestAllocationHeaderTrailer(t *testing.T) {
+	var resp ResponseHeader
+	if err := resp.SetTrailer("Grpc-Status, Grpc-Message"); err != nil {
+		t.Fatal(err)
+	}
+	var req RequestHeader
+	if err := req.SetTrailer("Grpc-Status, Grpc-Message"); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 0, 1024)
+
+	for name, f := range map[string]func(){
+		"ResponseHeader.AppendBytes": func() { buf = resp.AppendBytes(buf[:0]) },
+		"RequestHeader.AppendBytes":  func() { buf = req.AppendBytes(buf[:0]) },
+	} {
+		f()
+		if n := testing.AllocsPerRun(100, f); n != 0 {
+			t.Errorf("%s: expected 0 allocations, got %f", name, n)
+		}
+	}
+}
+
+func TestAllocationAppendDecompress(t *testing.T) {
+	for _, codec := range withLimitCodecs {
+		if codec.name != "gzip" && codec.name != "deflate" {
+			continue
+		}
+		t.Run(codec.name, func(t *testing.T) {
+			src := codec.compress(nil, compressBenchBody)
+			dst := make([]byte, 0, len(compressBenchBody))
+			for _, limit := range []int{0, len(compressBenchBody)} {
+				n := testing.AllocsPerRun(100, func() {
+					got, err := codec.withLimit(dst, src, limit)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(got, compressBenchBody) {
+						t.Fatal("unexpected decompressed body")
+					}
+				})
+				if n != 0 {
+					t.Errorf("limit=%d: expected 0 allocations, got %v", limit, n)
+				}
+			}
+		})
+	}
+}
+
+func TestAllocationPathToFilePathDriveRoot(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("drive roots exist on Windows only")
+	}
+
+	h := &fsHandler{filesystem: &osFS{}, root: "C:"}
+	path := []byte("/")
+	var got string
+	n := testing.AllocsPerRun(100, func() {
+		got = h.pathToFilePath(path, true)
+	})
+	if got != `C:\` {
+		t.Fatalf("unexpected path %q", got)
+	}
+	if n != 1 {
+		t.Fatalf("expected 1 allocation, got %f", n)
 	}
 }

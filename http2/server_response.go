@@ -145,10 +145,19 @@ func (c *serverConn) sendResponse(stream *serverStream, requestCtx *fasthttp.Req
 		if stream.body != nil && !stream.remoteClosed {
 			_ = stream.body.Close()
 		}
-		c.protocolContext.StartUserValueCleanup(requestCtx)
-		stream.discarding = requestCtx
+		if !response.ImmediateHeaderFlush {
+			c.protocolContext.StartUserValueCleanup(requestCtx)
+			stream.discarding = requestCtx
+			c.closeBodyOffLoop(stream, requestCtx, false)
+			return nil
+		}
+		// A header that was asked for at once goes out ahead of the Close,
+		// as HTTP/1 flushes it: a net/http handler that fasthttpadaptor
+		// runs has called Flush and may run on, and the Close of its stream
+		// waits for it. The Close is the stream's work from here, with the
+		// user values that handler may still read, and what it returns
+		// comes too late for the response.
 		c.closeBodyOffLoop(stream, requestCtx, false)
-		return nil
 	}
 	var bufferedBody []byte
 	if !response.IsBodyStream() {

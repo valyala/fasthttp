@@ -214,6 +214,29 @@ func BenchmarkRead(b *testing.B) {
 	}
 }
 
+// BenchmarkReadPing reads a message after a ping, without and with the ping
+// and pong callbacks set.
+func BenchmarkReadPing(b *testing.B) {
+	frames := appendFrame(nil, opPing, true, true, []byte("ping"))
+	frames = appendFrame(frames, opText, true, true, []byte("m"))
+	nop := func(context.Context, []byte) {}
+	for _, bc := range []struct {
+		name string
+		cfg  connConfig
+	}{{"nil", connConfig{}}, {"callbacks", connConfig{onPing: nop, onPong: nop}}} {
+		b.Run(bc.name, func(b *testing.B) {
+			c := newConn(&fuzzConn{}, &repeatReader{b: frames}, false, "", bc.cfg)
+			ctx := context.Background()
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, err := c.Read(ctx); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkMask(b *testing.B) {
 	for _, n := range []int{64, 4 << 10, 64 << 10} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {

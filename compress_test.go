@@ -120,6 +120,27 @@ func testDeflateBytesSingleCase(s string) error {
 	return nil
 }
 
+func TestAppendGunzipBytesMultipleMembers(t *testing.T) {
+	t.Parallel()
+
+	first := AppendGzipBytes(nil, compressBenchBody)
+	src := AppendGzipBytes(first, []byte("second"))
+	want := append([]byte("prefix"), compressBenchBody...)
+	want = append(want, "second"...)
+
+	// A truncated trailer must report an error after returning the decoded
+	// bytes. The next decode can reuse the same reader and writer.
+	dst := append(make([]byte, 0, 16), "prefix"...)
+	got, err := AppendGunzipBytes(dst, src[:len(src)-1])
+	if !errors.Is(err, io.ErrUnexpectedEOF) || !bytes.Equal(got, want) {
+		t.Fatalf("truncated trailer: got %d bytes, err %v", len(got), err)
+	}
+	got, err = AppendGunzipBytes(got[:len("prefix")], src)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("complete stream: got %d bytes, err %v", len(got), err)
+	}
+}
+
 func TestGzipCompressSerial(t *testing.T) {
 	t.Parallel()
 

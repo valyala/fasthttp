@@ -26,8 +26,9 @@ type requestStream struct {
 	totalBytesRead int
 	chunkLeft      int
 	chunkOverhead  int
-	strictEOF      bool
 	eof            bool
+	// The server still drains this stream even if a handler passes it to another request.
+	serverOwned bool
 	// releaseOnClose is set on a response stream, which is released when the
 	// response body is closed. A request stream is instead released by the
 	// server loop once it has drained what the handler left unread, so a
@@ -43,6 +44,9 @@ type requestStream struct {
 
 func (rs *requestStream) Read(p []byte) (int, error) {
 	n, err := rs.read(p)
+	if err == io.EOF && rs.truncated() {
+		err = io.ErrUnexpectedEOF
+	}
 	if err != nil && err != io.EOF {
 		rs.failed = true
 	}
@@ -128,9 +132,6 @@ func (rs *requestStream) read(p []byte) (int, error) {
 	}
 	n, err = rs.reader.Read(p)
 	rs.totalBytesRead += n
-	if err == io.EOF && rs.strictEOF && contentLength >= 0 && rs.totalBytesRead < contentLength {
-		err = io.ErrUnexpectedEOF
-	}
 	if err != nil {
 		if err == io.EOF {
 			rs.eof = true
@@ -193,7 +194,6 @@ func acquireRequestStream(b *bytebufferpool.ByteBuffer, r *bufio.Reader, h bodyS
 
 func acquireResponseStream(b *bytebufferpool.ByteBuffer, r *bufio.Reader, h bodyStreamHeader) *requestStream {
 	rs := acquireRequestStream(b, r, h)
-	rs.strictEOF = true
 	rs.releaseOnClose = true
 	return rs
 }
@@ -212,7 +212,7 @@ func releaseRequestStream(rs *requestStream) {
 	rs.header = nil
 	rs.contentLength = 0
 	rs.eof = false
-	rs.strictEOF = false
+	rs.serverOwned = false
 	rs.releaseOnClose = false
 	requestStreamPool.Put(rs)
 }

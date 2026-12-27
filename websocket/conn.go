@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math/bits"
 	"net"
@@ -36,10 +37,11 @@ const (
 )
 
 var (
-	errBadMessageType = errors.New("websocket: invalid message type")
-	errBadCloseCode   = errors.New("websocket: invalid close code or reason")
-	errWriterClosed   = errors.New("websocket: writer is closed")
-	errReaderStale    = errors.New("websocket: reader invalidated by a later Read or Reader")
+	errBadMessageType   = errors.New("websocket: invalid message type")
+	errBadCloseCode     = errors.New("websocket: invalid close code or reason")
+	errWriterClosed     = errors.New("websocket: writer is closed")
+	errReaderStale      = errors.New("websocket: reader invalidated by a later Read or Reader")
+	errCallbackPanicked = fmt.Errorf("websocket: a ping or pong callback panicked or exited: %w", net.ErrClosed)
 
 	aLongTimeAgo = time.Unix(1, 0)
 )
@@ -87,6 +89,8 @@ func putBuf(b *buffer) {
 }
 
 type connConfig struct {
+	onPing         func(ctx context.Context, payload []byte)
+	onPong         func(ctx context.Context, payload []byte)
 	maxMessageSize int
 	readTimeout    time.Duration
 	writeTimeout   time.Duration
@@ -320,13 +324,13 @@ func (c *Conn) CloseNow() error {
 }
 
 // Close performs the closing handshake: it sends a Close frame carrying code
-// and reason, waits for the peer's Close frame and closes the connection.
-// The wait ends at the ctx deadline; without one it lasts at most ReadTimeout,
-// or five seconds when that is zero too. Close returns an error only for an
-// invalid code or reason, or when the Close frame could not be sent and the
-// connection is still usable. Otherwise it returns nil once the connection is
-// closed, whether or not the peer answered; context.Cause(c.Context()) tells
-// why.
+// and reason, waits for the peer's Close frame and closes the connection. The
+// wait ends at the ctx deadline; without one it lasts at most ReadTimeout, or
+// five seconds when that is zero too, and a ping or pong callback running then
+// is waited for. Close returns an error only for an invalid code or reason, or
+// when the Close frame could not be sent and the connection is still usable.
+// Otherwise it returns nil once the connection is closed, whether or not the
+// peer answered; context.Cause(c.Context()) tells why.
 func (c *Conn) Close(ctx context.Context, code StatusCode, reason string) error {
 	if !validCloseCode(code) || len(reason) > maxControlPayload-2 || !utf8.ValidString(reason) {
 		return errBadCloseCode
@@ -368,18 +372,19 @@ func (c *Conn) CloseRead(ctx context.Context) {
 }
 
 // readUntilClose handles control frames until the connection ends, discarding
-// or refusing data messages, and closes the connection with the result.
+// or refusing data messages, and closes the connection with the result while
+// it holds the read lock, so that a waiting Close handles no frame before that.
 func (c *Conn) readUntilClose(ctx context.Context, discard bool) {
 	err := c.acquire(ctx, c.readMu, time.Time{})
 	if err == nil {
+		defer c.readMu.release()
 		err = c.startRead(ctx, time.Time{})
+		defer c.rdWatch.end()
 		for err == nil {
 			if _, err = c.beginMessage(ctx); err == nil && !discard {
 				err = c.fail(ctx, StatusPolicyViolation, "unexpected data message")
 			}
 		}
-		c.rdWatch.end()
-		c.readMu.release()
 	}
 	_ = c.fatal(ctx, err)
 }

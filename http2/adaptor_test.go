@@ -49,125 +49,150 @@ func TestAdaptorHijackOverHTTP2(t *testing.T) {
 }
 
 // An adapted handler keeps running after Flush, and its stream can be over
-// before it returns: a response without a body ends with its header block,
-// and a reset ends any. The RequestCtx then serves the connection's next
-// request while the first handler still reads its own: the body, and the
-// values of its context, of which one that is a part of the request reads as
-// it did at the Flush. What the request no longer owns isn't returned: the
-// RequestCtx itself is nil under RequestCtxKey.
+// before it returns: a reset ends it. The RequestCtx then serves the
+// connection's next request while the first handler still reads its own:
+// the body, and the values of its context, of which one that is a part of
+// the request reads as it did at the Flush. What the request no longer owns
+// isn't returned: the RequestCtx itself is nil under RequestCtxKey.
 func TestAdaptedRequestOutlivesItsStream(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		status int
-		reset  bool
-	}{
-		{name: "a response without a body", status: stdhttp.StatusNoContent},
-		{name: "a reset stream", status: stdhttp.StatusOK, reset: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			flushed := make(chan struct{})
-			streamOver := make(chan struct{})
-			writeFailed := make(chan struct{})
-			secondRunning := make(chan struct{})
-			firstDone := make(chan struct{})
-			type seen struct {
-				body, borrowed string
-				value          any
-				requestCtx     any
-			}
-			first := make(chan seen, 1)
-			adapted := fasthttpadaptor.NewFastHTTPHandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
-				if r.URL.Path != "/first" {
-					close(secondRunning)
-					<-firstDone
-					return
-				}
-				defer close(firstDone)
-				w.WriteHeader(tc.status)
-				w.(stdhttp.Flusher).Flush() //nolint:forcetypeassert
-				close(flushed)
-				if tc.reset {
-					// The pump sees the reset once a Read of it returns, and
-					// closes the body then: the write that follows fails.
-					<-streamOver
-					for range 5000 {
-						if _, err := w.Write([]byte("more")); err != nil {
-							close(writeFailed)
-							break
-						}
-						time.Sleep(time.Millisecond)
-					}
-				}
-				<-secondRunning
-				ctx := r.Context()
-				body, _ := io.ReadAll(r.Body)
-				borrowed, _ := ctx.Value("body").([]byte)
-				first <- seen{
-					body: string(body), borrowed: string(borrowed),
-					value: ctx.Value("path"), requestCtx: ctx.Value(fasthttpadaptor.RequestCtxKey),
-				}
-			})
-			testServer, conns := newOwnedTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
-				ctx.SetUserValue("path", string(ctx.Path()))
-				// A part of the request, whose storage is the RequestCtx's.
-				ctx.SetUserValue("body", ctx.PostBody())
-				adapted(ctx)
-			}}, ServerConfig{})
-			peer := dialRawPeer(t, testServer.listener.Addr().String())
-			conn := <-conns
-			post := func(id uint32, path, body string) {
-				peer.writeHeaders(id, false,
-					[2]string{":method", "POST"}, [2]string{":scheme", "http"},
-					[2]string{":authority", "example.com"}, [2]string{":path", path},
-				)
-				if err := peer.framer.WriteData(id, true, []byte(body)); err != nil {
-					t.Fatal(err)
-				}
-			}
-			post(1, "/first", "one")
-			select {
-			case <-flushed:
-			case <-time.After(5 * time.Second):
-				t.Fatal("Flush didn't return")
-			}
-			if tc.reset {
-				if err := peer.framer.WriteRSTStream(1, xhttp2.ErrCodeCancel); err != nil {
-					t.Fatal(err)
-				}
-				close(streamOver)
-				// The pump has closed the body once the handler's write
-				// fails.
-				select {
-				case <-writeFailed:
-				case <-time.After(5 * time.Second):
-					t.Fatal("the handler's writes to the reset stream didn't fail")
-				}
-			} else if status, reset := streamOutcome(peer, 1); status != "204" || reset != nil {
-				t.Fatalf("first stream: status %q, reset %v", status, reset)
-			}
-			// The connection is done with the request, and its RequestCtx is
-			// released, once nothing runs for it any more.
-			waitUntil(t, "the first request's release", func() bool { return runningJobsOf(t, conn) == 0 })
-			select {
-			case <-firstDone:
-				t.Fatal("the first handler returned early")
-			default:
-			}
-			post(3, "/second", "two")
-			select {
-			case got := <-first:
-				if got.body != "one" || got.borrowed != "one" || got.value != "/first" || got.requestCtx != nil {
-					t.Fatalf("with the next request being served, the first handler read the body %q, the context values %q and %v, and RequestCtxKey %v; want its own: \"one\", \"one\", \"/first\", and no RequestCtx",
-						got.body, got.borrowed, got.value, got.requestCtx)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("the first handler didn't read its request")
-			}
-			if status, reset := streamOutcome(peer, 3); status != "200" || reset != nil {
-				t.Fatalf("second stream: status %q, reset %v", status, reset)
-			}
-		})
+	flushed := make(chan struct{})
+	streamOver := make(chan struct{})
+	writeFailed := make(chan struct{})
+	secondRunning := make(chan struct{})
+	firstDone := make(chan struct{})
+	type seen struct {
+		body, borrowed string
+		value          any
+		requestCtx     any
 	}
+	first := make(chan seen, 1)
+	adapted := fasthttpadaptor.NewFastHTTPHandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		if r.URL.Path != "/first" {
+			close(secondRunning)
+			<-firstDone
+			return
+		}
+		defer close(firstDone)
+		w.WriteHeader(stdhttp.StatusOK)
+		w.(stdhttp.Flusher).Flush() //nolint:forcetypeassert
+		close(flushed)
+		// The pump sees the reset once a Read of it returns, and closes
+		// the body then: the write that follows fails.
+		<-streamOver
+		for range 5000 {
+			if _, err := w.Write([]byte("more")); err != nil {
+				close(writeFailed)
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		<-secondRunning
+		ctx := r.Context()
+		body, _ := io.ReadAll(r.Body)
+		borrowed, _ := ctx.Value("body").([]byte)
+		first <- seen{
+			body: string(body), borrowed: string(borrowed),
+			value: ctx.Value("path"), requestCtx: ctx.Value(fasthttpadaptor.RequestCtxKey),
+		}
+	})
+	testServer, conns := newOwnedTestServer(t, &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetUserValue("path", string(ctx.Path()))
+		// A part of the request, whose storage is the RequestCtx's.
+		ctx.SetUserValue("body", ctx.PostBody())
+		adapted(ctx)
+	}}, ServerConfig{})
+	peer := dialRawPeer(t, testServer.listener.Addr().String())
+	conn := <-conns
+	post := func(id uint32, path, body string) {
+		peer.writeHeaders(id, false,
+			[2]string{":method", "POST"}, [2]string{":scheme", "http"},
+			[2]string{":authority", "example.com"}, [2]string{":path", path},
+		)
+		if err := peer.framer.WriteData(id, true, []byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	post(1, "/first", "one")
+	select {
+	case <-flushed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Flush didn't return")
+	}
+	if err := peer.framer.WriteRSTStream(1, xhttp2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	close(streamOver)
+	// The pump has closed the body once the handler's write fails.
+	select {
+	case <-writeFailed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler's writes to the reset stream didn't fail")
+	}
+	// The connection is done with the request, and its RequestCtx is
+	// released, once nothing runs for it any more.
+	waitUntil(t, "the first request's release", func() bool { return runningJobsOf(t, conn) == 0 })
+	select {
+	case <-firstDone:
+		t.Fatal("the first handler returned early")
+	default:
+	}
+	post(3, "/second", "two")
+	select {
+	case got := <-first:
+		if got.body != "one" || got.borrowed != "one" || got.value != "/first" || got.requestCtx != nil {
+			t.Fatalf("with the next request being served, the first handler read the body %q, the context values %q and %v, and RequestCtxKey %v; want its own: \"one\", \"one\", \"/first\", and no RequestCtx",
+				got.body, got.borrowed, got.value, got.requestCtx)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first handler didn't read its request")
+	}
+	if status, reset := streamOutcome(peer, 3); status != "200" || reset != nil {
+		t.Fatalf("second stream: status %q, reset %v", status, reset)
+	}
+}
+
+// A response without a body ends with its header block, which goes out when
+// an adapted handler calls Flush, as it does over HTTP/1. The server then
+// cancels the handler's context and waits for the handler, as it does there:
+// the request keeps its place on the connection until the handler returns.
+func TestAdaptedBodilessResponseIsFlushedAheadOfItsHandler(t *testing.T) {
+	flushed, sent := make(chan struct{}), make(chan struct{})
+	cancelled := make(chan bool, 1)
+	adapted := fasthttpadaptor.NewFastHTTPHandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		w.WriteHeader(stdhttp.StatusNoContent)
+		w.(stdhttp.Flusher).Flush() //nolint:forcetypeassert
+		close(flushed)
+		<-sent
+		select {
+		case <-r.Context().Done():
+			cancelled <- true
+		case <-time.After(5 * time.Second):
+			cancelled <- false
+		}
+	})
+	testServer, conns := newOwnedTestServer(t, &fasthttp.Server{Handler: adapted}, ServerConfig{})
+	peer := dialRawPeer(t, testServer.listener.Addr().String())
+	conn := <-conns
+	peer.writeHeaders(1, true,
+		[2]string{":method", "GET"}, [2]string{":scheme", "http"},
+		[2]string{":authority", "example.com"}, [2]string{":path", "/"},
+	)
+	select {
+	case <-flushed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Flush didn't return")
+	}
+	if status, reset := streamOutcome(peer, 1); status != "204" || reset != nil {
+		t.Fatalf("with the handler still running: status %q, reset %v; want the 204 it flushed", status, reset)
+	}
+	if runningJobsOf(t, conn) == 0 {
+		t.Fatal("the request gave up its place with its handler still running")
+	}
+	close(sent)
+	if !<-cancelled {
+		t.Fatal("the handler's context wasn't cancelled once the response was sent")
+	}
+	waitUntil(t, "the request's release", func() bool { return runningJobsOf(t, conn) == 0 })
 }
 
 // A net/http handler's TrailerPrefix fields become trailers when the handler

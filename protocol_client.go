@@ -169,9 +169,12 @@ func (ctx *ProtocolClientContext) MaxConnsGrown() <-chan struct{} {
 // carry when the header has none, as RequestHeader.AppendBytes writes it
 // without storing it (nil when none applies).
 func (ctx *ProtocolClientContext) PrepareRequest(req *Request) (body, defaultContentType []byte, err error) {
-	body, err = req.prepareForWrite()
+	body, postArgs, err := req.prepareForWrite()
 	if err != nil {
 		return nil, nil, err
+	}
+	if postArgs {
+		req.postArgsUsed += len(body)
 	}
 	header := &req.Header
 	if req.bodyStream != nil {
@@ -191,6 +194,10 @@ func (ctx *ProtocolClientContext) PrepareRequest(req *Request) (body, defaultCon
 	if !header.noDefaultContentType && !header.disableSpecialHeader &&
 		len(header.ContentType()) == 0 && header.ContentLength() > 0 {
 		defaultContentType = strDefaultContentType
+		if postArgs {
+			// The form content type, as writePostArgs has it.
+			defaultContentType = strPostArgsContentType
+		}
 	}
 	if req.bodyStream != nil {
 		return nil, defaultContentType, nil
@@ -547,9 +554,12 @@ func (c *HostClient) OpenStream(req *Request, resp *Response) (StreamConn, error
 	if resp == nil {
 		return nil, errors.New("fasthttp: OpenStream response cannot be nil")
 	}
-	if err := c.prepareRequestResponse(req, resp); err != nil {
+	customStreamBody, err := c.prepareRequestResponse(req, resp)
+	if err != nil {
 		return nil, err
 	}
+	// As after a round trip, resp is left with the caller's setting.
+	defer func() { resp.StreamBody = customStreamBody }()
 
 	transport, ok := c.protocolTransport.(StreamRoundTripper)
 	if !ok {
