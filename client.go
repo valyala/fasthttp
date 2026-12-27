@@ -2623,11 +2623,10 @@ func dialAddr(
 	addr string, dial DialFunc, dialWithTimeout DialFuncWithTimeout, dialDualStack, isTLS bool,
 	tlsConfig *tls.Config, dialTimeout, writeTimeout time.Duration,
 ) (net.Conn, error) {
-	handshakeTimeout := writeTimeout
-	if dialTimeout > 0 && dialTimeout < handshakeTimeout {
-		handshakeTimeout = dialTimeout
+	var requestDeadline time.Time
+	if dialTimeout > 0 {
+		requestDeadline = time.Now().Add(dialTimeout)
 	}
-	deadline := time.Now().Add(handshakeTimeout)
 	conn, err := callDialFunc(addr, dial, dialWithTimeout, dialDualStack, isTLS, dialTimeout)
 	if err != nil {
 		return nil, err
@@ -2644,7 +2643,8 @@ func dialAddr(
 		if writeTimeout == 0 {
 			return tls.Client(conn, tlsConfig), nil
 		}
-		return tlsClientHandshake(conn, tlsConfig, deadline)
+		// The dial may have taken longer than writeTimeout, so start it only now.
+		return tlsClientHandshake(conn, tlsConfig, clientDeadline(requestDeadline, writeTimeout))
 	}
 	return conn, nil
 }

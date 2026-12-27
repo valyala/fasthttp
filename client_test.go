@@ -8151,6 +8151,29 @@ func TestClientTLSHandshakeDeadline(t *testing.T) {
 	}
 }
 
+func TestClientTLSHandshakeAfterSlowDial(t *testing.T) {
+	t.Parallel()
+
+	s := startEchoServerTLS(t, "tcp", "127.0.0.1:0")
+	defer s.Stop()
+
+	writeTimeout := testTimeout(200 * time.Millisecond)
+	c := &HostClient{
+		Addr:         s.Addr(),
+		IsTLS:        true,
+		TLSConfig:    &tls.Config{InsecureSkipVerify: true},
+		WriteTimeout: writeTimeout,
+		Dial: func(addr string) (net.Conn, error) {
+			time.Sleep(writeTimeout)
+			return net.Dial("tcp", addr)
+		},
+	}
+	defer c.CloseIdleConnections()
+	if _, _, err := c.Get(nil, "https://"+s.Addr()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestClientQueuedTLSHandshakeDeadline(t *testing.T) {
 	t.Parallel()
 
@@ -9120,7 +9143,7 @@ func TestTCPDialerUnresponsiveAddress(t *testing.T) {
 	// The addresses take turns being the first one, so one of these dials
 	// starts with the address that doesn't answer.
 	for range 2 {
-		conn, err := dialer.Dial("example.com:" + port)
+		conn, err := dialer.DialTimeout("example.com:"+port, 4*time.Second)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
