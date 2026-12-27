@@ -17,7 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
+	"weak"
 )
 
 type protocolHandlerFunc func(*ProtocolServerContext, net.Conn) error
@@ -427,67 +427,6 @@ func TestProtocolReleaseAbandonsTimedOutRequestCtx(t *testing.T) {
 	}
 }
 
-func TestProtocolRequestCtxCacheRetainsBodyCapacity(t *testing.T) {
-	serverConn, clientConn := net.Pipe()
-	defer serverConn.Close()
-	defer clientConn.Close()
-
-	server := &Server{}
-	protocolContext := &ProtocolServerContext{
-		server:       server,
-		conn:         serverConn,
-		idleConnTime: new(atomic.Int64),
-	}
-	stream := &testProtocolStream{Context: context.Background()}
-	first := protocolContext.AcquireRequestCtx(serverConn, stream)
-	first.Request.SetBody(make([]byte, 1<<20))
-	ctxCap := cap(first.Request.Body())
-	protocolContext.ReleaseRequestCtx(first, nil)
-	if protocolContext.requestBytes != ctxCap {
-		t.Fatalf("cached request bytes = %d, want %d", protocolContext.requestBytes, ctxCap)
-	}
-
-	second := protocolContext.AcquireRequestCtx(serverConn, stream)
-	if second != first {
-		t.Fatal("connection-local protocol cache did not reuse RequestCtx")
-	}
-	if got := cap(second.Request.Body()); got != ctxCap {
-		t.Fatalf("reused request body capacity = %d, want %d", got, ctxCap)
-	}
-	if protocolContext.requestBytes != 0 {
-		t.Fatalf("cached request bytes after acquire = %d, want 0", protocolContext.requestBytes)
-	}
-	protocolContext.ReleaseRequestCtx(second, nil)
-	protocolContext.releaseCachedRequestCtxs()
-	if protocolContext.requestBytes != 0 || len(protocolContext.requestCache) != 0 {
-		t.Fatal("connection-local request cache was not drained")
-	}
-	if got := cap(first.Request.Body()); got != 0 {
-		t.Fatalf("drained cache kept %d bytes of body in the server-wide pool", got)
-	}
-}
-
-func TestProtocolRequestCtxCacheAccountsForHeaderArenas(t *testing.T) {
-	serverConn, clientConn := net.Pipe()
-	defer serverConn.Close()
-	defer clientConn.Close()
-
-	server := &Server{MaxProtocolRequestCtxCacheBytes: 1024}
-	protocolContext := &ProtocolServerContext{
-		server:       server,
-		conn:         serverConn,
-		idleConnTime: new(atomic.Int64),
-	}
-	stream := &testProtocolStream{Context: context.Background()}
-	requestCtx := protocolContext.AcquireRequestCtx(serverConn, stream)
-	requestCtx.Request.Header.Set("X-Large", string(make([]byte, 4<<10)))
-	protocolContext.ReleaseRequestCtx(requestCtx, nil)
-	if len(protocolContext.requestCache) != 0 || protocolContext.requestBytes != 0 {
-		t.Fatalf("oversize header arena was cached: contexts=%d bytes=%d",
-			len(protocolContext.requestCache), protocolContext.requestBytes)
-	}
-}
-
 // A request of a multiplexed protocol shares its connection with the other
 // requests on it. What RequestCtx.Conn returns for it has the connection's
 // addresses, and its state if it is a TLS connection, and doesn't let one
@@ -537,6 +476,45 @@ func TestProtocolRequestCtxConnIsNotTheSharedConnection(t *testing.T) {
 	if _, err := serverConn.Read(make([]byte, 1)); err != nil {
 		t.Fatalf("reading the connection after Close of a request's Conn(): %v", err)
 	}
+}
+
+// A connection of a multiplexed protocol keeps no RequestCtx of its own. One
+// that it releases is the server pool's, as an HTTP/1 connection's is: it
+// goes with the collections that follow, body buffers and all, however long
+// the connection stays open.
+func TestProtocolConnectionKeepsNoReleasedRequestCtx(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	protocolContext := newTestProtocolServerContext(&Server{}, serverConn)
+	// As many requests as the connection has at a time, each with a body.
+	contexts := make([]*RequestCtx, 64)
+	for i := range contexts {
+		contexts[i] = protocolContext.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
+		contexts[i].Request.SetBody(make([]byte, 64<<10))
+	}
+	released := make([]weak.Pointer[RequestCtx], len(contexts))
+	for i, requestCtx := range contexts {
+		released[i] = weak.Make(requestCtx)
+		if got := protocolContext.ReleaseRequestCtx(requestCtx, nil); got != RequestCtxPooled {
+			t.Fatalf("release = %v, want RequestCtxPooled", got)
+		}
+		contexts[i] = nil
+	}
+	// A pool is emptied by the second collection after its last use.
+	for range 3 {
+		runtime.GC()
+	}
+	kept := 0
+	for _, requestCtx := range released {
+		if requestCtx.Value() != nil {
+			kept++
+		}
+	}
+	if kept != 0 {
+		t.Fatalf("%d of the %d contexts the connection released are still held", kept, len(released))
+	}
+	runtime.KeepAlive(protocolContext)
 }
 
 func TestRequestCtxInit2ClearsProtocolState(t *testing.T) {
@@ -859,80 +837,6 @@ func allocatedSize[T any]() uint64 {
 	}
 	runtime.KeepAlive(kept)
 	return size
-}
-
-// MaxProtocolRequestCtxCacheBytes bounds what one connection keeps for reuse.
-func TestMaxProtocolRequestCtxCacheBytes(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		limit   int
-		retain  int
-		trailer bool
-		wantHit bool
-		// parse is what a handler reads from the request, if anything.
-		parse func(requestCtx *RequestCtx) int
-	}{
-		{"default keeps a 1MB body", 0, 1 << 20, false, true, nil},
-		{"custom limit keeps below it", 4 << 20, 1 << 20, false, true, nil},
-		{"custom limit drops above it", 4 << 20, 8 << 20, false, false, nil},
-		{"trailer values count toward it", 4 << 20, 8 << 20, true, false, nil},
-		{"negative disables the cache", -1, 1024, false, false, nil},
-		// A form of 16 KiB can hold 8192 arguments, whose storage once
-		// parsed is a multiple of the limit, and less than what a request
-		// drops by itself when it is reset.
-		{"parsed form arguments count toward it", 256 << 10, 16 << 10, false, false, func(requestCtx *RequestCtx) int {
-			requestCtx.Request.Header.SetMethod(MethodPost)
-			requestCtx.Request.Header.SetContentType("application/x-www-form-urlencoded")
-			requestCtx.Request.SetBody(bytes.Repeat([]byte("a&"), 8<<10))
-			return requestCtx.PostArgs().Len()
-		}},
-		{"parsed query arguments count toward it", 1 << 20, 0, false, false, func(requestCtx *RequestCtx) int {
-			requestCtx.Request.Header.SetRequestURIBytes(append([]byte("/?"), bytes.Repeat([]byte("a&"), 30<<10)...))
-			return requestCtx.QueryArgs().Len()
-		}},
-		{"a few arguments are kept", 1 << 20, 0, false, true, func(requestCtx *RequestCtx) int {
-			requestCtx.Request.Header.SetRequestURI("/?a=1&b=2&c=3")
-			return requestCtx.QueryArgs().Len()
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			server := &Server{
-				Handler:                         func(*RequestCtx) {},
-				MaxProtocolRequestCtxCacheBytes: tc.limit,
-			}
-			serverConn, clientConn := net.Pipe()
-			defer serverConn.Close()
-			defer clientConn.Close()
-			ctx := &ProtocolServerContext{
-				server:       server,
-				conn:         serverConn,
-				idleConnTime: &atomic.Int64{},
-			}
-			requestCtx := ctx.AcquireRequestCtx(serverConn, &testProtocolStream{Context: context.Background()})
-			if tc.parse != nil && tc.parse(requestCtx) == 0 {
-				t.Fatal("the request has no arguments to parse")
-			}
-			if tc.trailer {
-				// In sixteen values: any one alone is under the limit.
-				if err := requestCtx.Request.Header.AddTrailer("X-Trailer"); err != nil {
-					t.Fatal(err)
-				}
-				for range 16 {
-					requestCtx.Request.Header.AddBytesV("X-Trailer", make([]byte, tc.retain/16))
-				}
-			} else {
-				requestCtx.Request.SetBody(make([]byte, tc.retain))
-			}
-			ctx.ReleaseRequestCtx(requestCtx, nil)
-
-			ctx.requestMu.Lock()
-			cached := len(ctx.requestCache)
-			ctx.requestMu.Unlock()
-			if got := cached != 0; got != tc.wantHit {
-				t.Fatalf("cached = %v, want %v (limit %d, retained %d)", got, tc.wantHit, tc.limit, tc.retain)
-			}
-		})
-	}
 }
 
 func TestProtocolAcquireRequestCtxAppliesServerDefaults(t *testing.T) {
@@ -1556,12 +1460,6 @@ func TestProtocolLateReleaseAfterServeConnReturned(t *testing.T) {
 	mu.Unlock()
 	if got[len(got)-1] != StateClosed {
 		t.Fatalf("ConnState sequence %v, want it to end with StateClosed", got)
-	}
-	protoCtx.requestMu.Lock()
-	cached := len(protoCtx.requestCache)
-	protoCtx.requestMu.Unlock()
-	if cached != 0 {
-		t.Fatal("a late release resurrected the drained request context cache")
 	}
 }
 
@@ -2714,8 +2612,8 @@ func TestServerUpgradeTokenVersionIsCaseSensitive(t *testing.T) {
 	}
 }
 
-// A cached context keeps no stale timestamp under LazyRequestTime.
-func TestProtocolCachedRequestCtxLazyRequestTime(t *testing.T) {
+// A context that is used again keeps no stale timestamp under LazyRequestTime.
+func TestProtocolReusedRequestCtxLazyRequestTime(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	defer clientConn.Close()
 	defer serverConn.Close()
@@ -2731,7 +2629,7 @@ func TestProtocolCachedRequestCtxLazyRequestTime(t *testing.T) {
 	second := ctx.AcquireRequestCtx(serverConn, stream)
 	defer ctx.ReleaseRequestCtx(second, nil)
 	if !second.time.IsZero() {
-		t.Fatalf("a cached context kept its old time %v under LazyRequestTime", second.time)
+		t.Fatalf("a context kept its old time %v under LazyRequestTime", second.time)
 	}
 }
 
@@ -2970,29 +2868,6 @@ func TestProtocolHeaderTooLargeError(t *testing.T) {
 	defaultErrorHandler(&reqCtx, err)
 	if reqCtx.Response.StatusCode() != StatusRequestHeaderFieldsTooLarge {
 		t.Fatalf("default ErrorHandler status = %d, want 431", reqCtx.Response.StatusCode())
-	}
-}
-
-// The array of a request's user values stays with its context, emptied, and
-// counts toward MaxProtocolRequestCtxCacheBytes like the rest of what a cached
-// context keeps.
-func TestRequestCtxCacheCountsUserValueStorage(t *testing.T) {
-	const limit = 4 << 10
-	conn, peer := net.Pipe()
-	defer conn.Close()
-	defer peer.Close()
-	owner := newTestProtocolServerContext(&Server{MaxProtocolRequestCtxCacheBytes: limit}, conn)
-	defer owner.releaseCachedRequestCtxs()
-	request := owner.AcquireRequestCtx(conn, &testProtocolStream{Context: t.Context()})
-	for index := range 512 {
-		request.SetUserValue(index, index)
-	}
-	owner.ReleaseRequestCtx(request, nil)
-	for _, entry := range owner.requestCache {
-		storage := cap(entry.ctx.Request.userValues.entries) * int(unsafe.Sizeof(userDataKV{}))
-		if storage > limit {
-			t.Fatalf("cached user-value backing array alone = %d bytes; recorded = %d, limit = %d", storage, entry.retainedBytes, limit)
-		}
 	}
 }
 

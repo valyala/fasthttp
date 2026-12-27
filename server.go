@@ -253,12 +253,6 @@ type Server struct {
 	// consistent with net/http.
 	FormValueFunc FormValueFunc
 
-	// MaxProtocolRequestCtxCacheBytes caps the memory, bodies and header
-	// storage, of the request contexts a multiplexed protocol connection
-	// keeps for reuse until it closes. Zero means 128MB per connection;
-	// negative disables the cache.
-	MaxProtocolRequestCtxCacheBytes int
-
 	nextProtos map[string]ServeHandler
 	protocols  []*registeredProtocol
 

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"os"
 	"reflect"
@@ -16,7 +15,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unsafe"
 
 	"github.com/valyala/fasthttp/fasthttputil"
 )
@@ -224,22 +222,8 @@ type ProtocolServerContext struct {
 	activeReported bool
 	// finished is set once ServeConn returned: the connection's idle time
 	// and state belong to nobody then, but a late release still balances.
-	finished     bool
-	requestMu    sync.Mutex
-	requestCache []cachedRequestCtx
-	requestBytes int
-	cacheClosed  bool
+	finished bool
 }
-
-type cachedRequestCtx struct {
-	ctx           *RequestCtx
-	retainedBytes int
-}
-
-const (
-	maxProtocolRequestCtxCache             = 256
-	defaultMaxProtocolRequestCtxCacheBytes = 128 << 20
-)
 
 // sharedConn returns what RequestCtx.Conn has for a request of ctx's
 // connection. Neither kind is allocated: both are ctx under another type.
@@ -549,7 +533,7 @@ func (ctx *ProtocolServerContext) AcquireReplacementRequestCtx(stream ProtocolSt
 }
 
 func (ctx *ProtocolServerContext) acquireStreamRequestCtx(c net.Conn, stream ProtocolStream, connRequestNum uint64) *RequestCtx {
-	requestCtx := ctx.acquireRequestCtx(c)
+	requestCtx := ctx.server.acquireCtx(c)
 	ctx.applyRequestDefaults(requestCtx)
 	requestCtx.connTime = ctx.connTime
 	requestCtx.time = time.Time{}
@@ -711,24 +695,15 @@ func (ctx *ProtocolServerContext) detachRequestCtx(requestCtx *RequestCtx) {
 	requestCtx.protocolOwner = nil
 }
 
+// recycleRequestCtx gives requestCtx back to the server's pool, reset, as
+// an HTTP/1 connection does with the context it is done with: for whichever
+// connection takes it next, with the body buffers a context keeps there,
+// none with Server.ReduceMemoryUsage. A connection keeps no contexts of its
+// own, which it would hold for as long as it stays open.
 func (ctx *ProtocolServerContext) recycleRequestCtx(requestCtx *RequestCtx) {
 	requestCtx.reset()
 	requestCtx.Response.protocolCtx = nil
-	retainedBytes := requestCtxRetainedBytes(requestCtx)
-	ctx.requestMu.Lock()
-	cacheBytes := ctx.requestCtxCacheBytes()
-	if !ctx.cacheClosed && len(ctx.requestCache) < maxProtocolRequestCtxCache &&
-		retainedBytes <= cacheBytes-ctx.requestBytes {
-		ctx.requestCache = append(ctx.requestCache, cachedRequestCtx{requestCtx, retainedBytes})
-		ctx.requestBytes += retainedBytes
-		requestCtx = nil
-	}
-	ctx.requestMu.Unlock()
-	if requestCtx != nil {
-		requestCtx.Request.ReleaseBody(0)
-		requestCtx.Response.ReleaseBody(0)
-		ctx.server.ctxPool.Put(requestCtx)
-	}
+	ctx.server.ctxPool.Put(requestCtx)
 }
 
 func (ctx *ProtocolServerContext) releaseActive() {
@@ -771,141 +746,6 @@ func (ctx *ProtocolServerContext) applyRequestDefaults(requestCtx *RequestCtx) {
 		requestCtx.Request.Header.DisableNormalizing()
 		requestCtx.Response.Header.DisableNormalizing()
 	}
-}
-
-func (ctx *ProtocolServerContext) requestCtxCacheBytes() int {
-	if limit := ctx.server.MaxProtocolRequestCtxCacheBytes; limit != 0 {
-		return limit
-	}
-	return defaultMaxProtocolRequestCtxCacheBytes
-}
-
-func (ctx *ProtocolServerContext) acquireRequestCtx(c net.Conn) *RequestCtx {
-	ctx.requestMu.Lock()
-	var requestCtx *RequestCtx
-	if last := len(ctx.requestCache) - 1; last >= 0 {
-		entry := ctx.requestCache[last]
-		ctx.requestCache[last] = cachedRequestCtx{}
-		ctx.requestCache = ctx.requestCache[:last]
-		ctx.requestBytes -= entry.retainedBytes
-		requestCtx = entry.ctx
-	}
-	ctx.requestMu.Unlock()
-	if requestCtx == nil {
-		return ctx.server.acquireCtx(c)
-	}
-	requestCtx.c = c
-	if ctx.server.FormValueFunc != nil {
-		requestCtx.formValueFunc = ctx.server.FormValueFunc
-	}
-	return requestCtx
-}
-
-func (ctx *ProtocolServerContext) releaseCachedRequestCtxs() {
-	ctx.requestMu.Lock()
-	cache := ctx.requestCache
-	ctx.requestCache = nil
-	ctx.requestBytes = 0
-	ctx.cacheClosed = true
-	ctx.requestMu.Unlock()
-	for _, entry := range cache {
-		entry.ctx.Request.ReleaseBody(0)
-		entry.ctx.Response.ReleaseBody(0)
-		ctx.server.ctxPool.Put(entry.ctx)
-	}
-}
-
-func requestCtxRetainedBytes(requestCtx *RequestCtx) int {
-	retained := 0
-	if requestCtx.Request.body != nil {
-		retained = cap(requestCtx.Request.body.B)
-	}
-	if requestCtx.Response.body != nil {
-		retained += cap(requestCtx.Response.body.B)
-	}
-	retained += requestHeaderRetainedBytes(&requestCtx.Request.Header)
-	retained += responseHeaderRetainedBytes(&requestCtx.Response.Header)
-	// What a handler parsed stays with the context too: Reset truncates the
-	// arguments of a form or a query string and keeps their storage.
-	retained += argsRetainedBytes(&requestCtx.Request.postArgs)
-	retained += uriRetainedBytes(&requestCtx.Request.uri)
-	// And the array of its user values, which Reset empties and keeps.
-	retained += cap(requestCtx.Request.userValues.entries) * int(unsafe.Sizeof(userDataKV{}))
-	return retained
-}
-
-// retainedTooLarge stands for the size of storage that is too large to look
-// through, and so too large to cache. The parts of a context that can each
-// report it still add up without overflowing.
-const retainedTooLarge = math.MaxInt / 8
-
-func argsRetainedBytes(args *Args) int {
-	// As for a header's fields: a large array isn't one to keep.
-	if cap(args.args) > 256 {
-		return retainedTooLarge
-	}
-	retained := cap(args.args)*int(unsafe.Sizeof(argsKV{})) + cap(args.buf)
-	fields := args.args[:cap(args.args)]
-	for i := range fields {
-		retained += cap(fields[i].key) + cap(fields[i].value)
-	}
-	return retained
-}
-
-func uriRetainedBytes(uri *URI) int {
-	return argsRetainedBytes(&uri.queryArgs) +
-		cap(uri.pathOriginal) + cap(uri.scheme) + cap(uri.path) + cap(uri.queryString) + cap(uri.hash) +
-		cap(uri.host) + cap(uri.fullURI) + cap(uri.requestURI) + cap(uri.username) + cap(uri.password) +
-		cap(uri.hostRaw) + cap(uri.hostParsed)
-}
-
-func requestHeaderRetainedBytes(header *RequestHeader) int {
-	return headerRetainedBytes(&header.header) +
-		cap(header.method) + cap(header.requestURI) + cap(header.host) +
-		cap(header.userAgent) + cap(header.ConnectProtocol()) + cap(header.rawHeaders)
-}
-
-func responseHeaderRetainedBytes(header *ResponseHeader) int {
-	return headerRetainedBytes(&header.header) + cap(header.statusMessage) +
-		cap(header.contentEncoding) + cap(header.server)
-}
-
-func headerRetainedBytes(header *header) int {
-	// Large field arrays are expensive to rescan after Reset has truncated
-	// their lengths. They are also exactly the arenas a per-connection cache
-	// should not retain; return a saturating estimate after O(1) checks.
-	if cap(header.h) > 256 || cap(header.cookies) > 256 || cap(header.trailerH) > 256 ||
-		cap(header.mulHeader) > 256 || cap(header.trailer) > 256 {
-		return retainedTooLarge
-	}
-	retained := cap(header.h)*int(unsafe.Sizeof(argsKV{})) +
-		cap(header.cookies)*int(unsafe.Sizeof(argsKV{})) +
-		cap(header.trailerH)*int(unsafe.Sizeof(argsKV{})) +
-		cap(header.mulHeader)*int(unsafe.Sizeof([]byte{})) +
-		cap(header.trailer)*int(unsafe.Sizeof([]byte{})) +
-		cap(header.bufK) + cap(header.bufV) + cap(header.contentLengthBytes) +
-		cap(header.contentType) + cap(header.protocol)
-	fields := header.h[:cap(header.h)]
-	for i := range fields {
-		retained += cap(fields[i].key) + cap(fields[i].value)
-	}
-	cookies := header.cookies[:cap(header.cookies)]
-	for i := range cookies {
-		retained += cap(cookies[i].key) + cap(cookies[i].value)
-	}
-	trailerFields := header.trailerH[:cap(header.trailerH)]
-	for i := range trailerFields {
-		retained += cap(trailerFields[i].key) + cap(trailerFields[i].value)
-	}
-	multi := header.mulHeader[:cap(header.mulHeader)]
-	for i := range multi {
-		retained += cap(multi[i])
-	}
-	trailers := header.trailer[:cap(header.trailer)]
-	for i := range trailers {
-		retained += cap(trailers[i])
-	}
-	return retained
 }
 
 // RegisterProtocol registers a connection-oriented HTTP protocol. It must be
@@ -1210,7 +1050,6 @@ func (s *Server) serveProtocolConn(c net.Conn, protocol *registeredProtocol, sta
 		prefaceRead:    start.prefaceRead,
 		activeReported: start.active,
 	}
-	defer ctx.releaseCachedRequestCtxs()
 	defer ctx.finish()
 	return protocolServeError(protocol.handler.ServeConn(ctx, c))
 }
@@ -1303,7 +1142,6 @@ func (s *Server) serveUpgradedProtocolConn(
 	// The Upgrade request becomes the protocol's first stream and keeps its
 	// number; later streams continue the connection's numbering.
 	ctx.requestCount.Store(requestCtx.connRequestNum - 1)
-	defer ctx.releaseCachedRequestCtxs()
 	defer ctx.finish()
 	upgrader := protocol.handler.(ProtocolUpgrader) //nolint:forcetypeassert // enforced by RegisterProtocol
 	handled, err := upgrader.UpgradeConn(ctx, c, &requestCtx.Request, config)

@@ -331,11 +331,7 @@ turning connection memory pressure into routine request failure. Services with
 larger or more numerous buffered uploads can raise the budget explicitly or
 enable `StreamRequestBody`.
 
-This is a retained-body limit, not a total connection heap limit. The
-independent RequestCtx cache described below can coexist with active bodies;
-deployments with a strict per-connection memory target must size both
-`MaxBufferedRequestBodyPerConnection` and
-`Server.MaxProtocolRequestCtxCacheBytes`.
+This is a retained-body limit, not a total connection heap limit.
 
 `Server.MaxRequestBodySize` remains the independent per-request limit and
 defaults to 4 MiB. Increasing the aggregate budget does not make an 8 MiB
@@ -353,15 +349,17 @@ uploads 27% slower. So the wire-level default remains 4 MiB; the independent
 buffered-body budget is 128 MiB so normal multiplexed uploads are not rejected
 at the flow-control window.
 
-**Per-connection RequestCtx cache: 128 MiB** (max 256 entries). Released
-contexts are cached on the connection before falling back to the shared
-server pool, so a busy connection keeps its body buffers. Measured with 1 MiB
-POSTs: 86 B/op at 128 MiB, 368 KB/op at 32 MiB, 2.8 MB/op at 8 MiB. Body and
-header arena capacities both count against the limit. Downside: this memory is
-only freed when the connection closes, not by GC.
-`Server.MaxProtocolRequestCtxCacheBytes` changes the limit, negative disables
-the cache. x/net buffers bodies in fixed 16 KiB pools instead, which is why
-it allocates on every request.
+**No RequestCtx cache of a connection's own.** A released context goes back to
+the server's pool, reset as an HTTP/1 connection's is: with its body buffers,
+for whichever connection takes it next, and without them under
+`Server.ReduceMemoryUsage`. A connection used to keep up to 256 contexts and
+128 MiB of them until it closed, which is what an idle connection then held
+after a burst of uploads: 129 MiB after 240 concurrent 512 KiB POSTs, 1 MiB
+now, with the pool emptied by the collections that follow. The shared pool
+costs the 1 MiB POST benchmark about 12 KB/op and 3% (15 KB/op against 3 KB/op
+with the cache); requests without a body, and with a body of 4 KiB, are
+unchanged. x/net buffers bodies in fixed 16 KiB pools instead, which is why it
+allocates on every request.
 
 The HPACK decoder is `golang.org/x/net`'s. It takes a second table size
 update at the start of a block for one that follows a field, unless its table
