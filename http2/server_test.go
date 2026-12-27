@@ -1906,9 +1906,15 @@ func TestServerEarlyHints(t *testing.T) {
 
 func TestServerRapidResetLimit(t *testing.T) {
 	conn := &serverConn{
-		config:             serverConfig{maxRapidResetsPerSecond: 2},
+		config:             serverConfig{maxConcurrentStreams: 3, maxRapidResetsPerSecond: 2},
 		lastClientStreamID: 5,
 		streams:            make(map[uint32]*serverStream),
+	}
+	// Streams whose responses are to come: a reset cancels each.
+	for _, streamID := range []uint32{1, 3, 5} {
+		stream := newServerStream(conn, streamID)
+		stream.handlerStarted = true // keep reset streams out of the pool
+		conn.streams[streamID] = stream
 	}
 	for _, streamID := range []uint32{1, 3} {
 		if err := conn.processRST(&incomingFrame{streamID: streamID}); err != nil {
@@ -5308,6 +5314,78 @@ func TestServerOwnResetsDontCountAsRapidResets(t *testing.T) {
 	}
 	if resets[1] != 1 || resets[3] != 1 || resets[5] != 1 {
 		t.Fatalf("RST_STREAM frames per stream = %v, want one each", resets)
+	}
+}
+
+// A reset of the peer's counts toward the rapid reset limit when it cancels
+// an exchange. One for a stream that is over, or whose response is complete
+// while its handler still runs, is what a client sends for a request it is
+// done with, and doesn't count, however often it comes.
+func TestPeerResetsOfEndedStreamsDontCountAsRapidResets(t *testing.T) {
+	var wire bytes.Buffer
+	conn := &serverConn{
+		config: serverConfig{
+			maxConcurrentStreams:    10,
+			maxRapidResetsPerSecond: 1,
+			connectionWindowSize:    1 << 20,
+			streamWindowSize:        1 << 20,
+		},
+		framer:              xhttp2.NewFramer(&wire, nil),
+		streams:             make(map[uint32]*serverStream),
+		closedClientStreams: make(map[uint32]bool),
+		lastClientStreamID:  7,
+		connFlowState: connFlowState{
+			receivedSettings: true,
+			recv:             recvWindow{window: 1 << 20},
+		},
+	}
+	reset := func(id uint32) error {
+		return conn.processFrame(&incomingFrame{kind: incomingFrameRST, streamID: id, errCode: xhttp2.ErrCodeCancel})
+	}
+	conn.trackClosedClientStream(1, false)
+	ended := newServerStream(conn, 3)
+	ended.responseState, ended.remoteClosed, ended.handlerStarted = responseEnded, true, true
+	conn.streams[3] = ended
+	for range 3 {
+		for _, id := range []uint32{1, 3} {
+			if err := reset(id); err != nil {
+				t.Fatalf("reset of stream %d, which had ended: %v", id, err)
+			}
+		}
+	}
+	if conn.rapidResetCount != 0 {
+		t.Fatalf("rapid reset count = %d after resets of streams that had ended, want 0", conn.rapidResetCount)
+	}
+	// With a response to come, as the streams the limit is for.
+	for _, id := range []uint32{5, 7} {
+		stream := newServerStream(conn, id)
+		stream.handlerStarted = true
+		conn.streams[id] = stream
+	}
+	if err := reset(5); err != nil || conn.rapidResetCount != 1 {
+		t.Fatalf("reset of an open stream: %v, with a count of %d; want it counted", err, conn.rapidResetCount)
+	}
+	if err := reset(5); err != nil || conn.rapidResetCount != 1 {
+		t.Fatalf("a second reset of that stream: %v, with a count of %d; want it left out", err, conn.rapidResetCount)
+	}
+	if protocolErr, ok := errors.AsType[*serverError](reset(7)); !ok || protocolErr.code != xhttp2.ErrCodeEnhanceYourCalm {
+		t.Fatalf("reset of an open stream past the limit: %v, want ENHANCE_YOUR_CALM", protocolErr)
+	}
+}
+
+// Zero is the default of 1000 resets a second, and a negative value no limit.
+func TestMaxRapidResetsPerSecondCanBeTurnedOff(t *testing.T) {
+	for value, want := range map[int32]uint32{0: defaultMaxRapidResetsPerSecond, 5: 5, -1: 0} {
+		config, err := normalizeServerConfig(&fasthttp.Server{}, &ServerConfig{MaxRapidResetsPerSecond: value})
+		if err != nil || config.maxRapidResetsPerSecond != want {
+			t.Fatalf("MaxRapidResetsPerSecond %d: a limit of %d and %v, want %d", value, config.maxRapidResetsPerSecond, err, want)
+		}
+	}
+	conn := &serverConn{}
+	for range 5000 {
+		if err := conn.recordRapidReset(); err != nil {
+			t.Fatalf("without a limit: %v", err)
+		}
 	}
 }
 

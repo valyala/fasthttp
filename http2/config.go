@@ -320,12 +320,14 @@ type ServerConfig struct {
 	// 16384..16777215 range. Zero means 16384.
 	MaxReadFrameSize uint32
 
-	// MaxRapidResetsPerSecond caps peer RST_STREAM frames plus RST_STREAM
-	// responses induced by invalid peer input per second before the connection
-	// is closed with ENHANCE_YOUR_CALM, mitigating rapid-cancellation and
-	// reset-oracle attacks. A peer's RST_STREAM for a stream the server has
-	// reset already isn't counted again. Zero means 1000.
-	MaxRapidResetsPerSecond uint32
+	// MaxRapidResetsPerSecond caps the peer's RST_STREAM frames that cancel
+	// an exchange, plus the RST_STREAM responses induced by invalid peer
+	// input, per second before the connection is closed with
+	// ENHANCE_YOUR_CALM, mitigating rapid-cancellation and reset-oracle
+	// attacks. A peer's RST_STREAM for a stream whose response is complete,
+	// or which the server has reset already, cancels nothing and isn't
+	// counted. Zero means 1000; a negative value turns the limit off.
+	MaxRapidResetsPerSecond int32
 
 	// MaxUploadBufferPerConnection is the connection-level flow-control
 	// window advertised to the peer for request DATA. It limits the amount of
@@ -409,20 +411,19 @@ type serverConfig struct {
 
 func normalizeServerConfig(s *fasthttp.Server, cfg *ServerConfig) (serverConfig, error) {
 	result := serverConfig{
-		maxConcurrentStreams:    cfg.MaxConcurrentStreams,
-		maxHeaderListSize:       cfg.MaxHeaderListSize,
-		maxDecoderTableSize:     cfg.MaxDecoderHeaderTableSize,
-		maxEncoderTableSize:     cfg.MaxEncoderHeaderTableSize,
-		maxReadFrameSize:        cfg.MaxReadFrameSize,
-		maxRapidResetsPerSecond: cfg.MaxRapidResetsPerSecond,
-		connectionWindowSize:    cfg.MaxUploadBufferPerConnection,
-		streamWindowSize:        cfg.MaxUploadBufferPerStream,
-		maxBufferedRequestBody:  cfg.MaxBufferedRequestBodyPerConnection,
-		idleTimeout:             cfg.IdleTimeout,
-		pingTimeout:             cfg.PingTimeout,
-		writeByteTimeout:        cfg.WriteByteTimeout,
-		enablePush:              cfg.EnablePush,
-		enableExtendedConnect:   cfg.EnableExtendedConnect,
+		maxConcurrentStreams:   cfg.MaxConcurrentStreams,
+		maxHeaderListSize:      cfg.MaxHeaderListSize,
+		maxDecoderTableSize:    cfg.MaxDecoderHeaderTableSize,
+		maxEncoderTableSize:    cfg.MaxEncoderHeaderTableSize,
+		maxReadFrameSize:       cfg.MaxReadFrameSize,
+		connectionWindowSize:   cfg.MaxUploadBufferPerConnection,
+		streamWindowSize:       cfg.MaxUploadBufferPerStream,
+		maxBufferedRequestBody: cfg.MaxBufferedRequestBodyPerConnection,
+		idleTimeout:            cfg.IdleTimeout,
+		pingTimeout:            cfg.PingTimeout,
+		writeByteTimeout:       cfg.WriteByteTimeout,
+		enablePush:             cfg.EnablePush,
+		enableExtendedConnect:  cfg.EnableExtendedConnect,
 	}
 	if cfg.IdleTimeout < 0 || cfg.PingTimeout < 0 || cfg.WriteByteTimeout < 0 {
 		return serverConfig{}, errors.New("http2: timeouts must not be negative")
@@ -433,8 +434,12 @@ func normalizeServerConfig(s *fasthttp.Server, cfg *ServerConfig) (serverConfig,
 	); err != nil {
 		return serverConfig{}, err
 	}
-	if result.maxRapidResetsPerSecond == 0 {
+	// Zero is no limit for the connection.
+	switch {
+	case cfg.MaxRapidResetsPerSecond == 0:
 		result.maxRapidResetsPerSecond = defaultMaxRapidResetsPerSecond
+	case cfg.MaxRapidResetsPerSecond > 0:
+		result.maxRapidResetsPerSecond = uint32(cfg.MaxRapidResetsPerSecond) // #nosec G115
 	}
 	if result.connectionWindowSize == 0 {
 		result.connectionWindowSize = defaultConnectionWindowSize

@@ -72,16 +72,20 @@ func (c *serverConn) processRST(event *incomingFrame) error {
 		if c.streamIsIdle(event.streamID) {
 			return &serverError{code: xhttp2.ErrCodeProtocol, err: errors.New("http2: reset on idle stream")}
 		}
-		if c.closedClientStreams[event.streamID] {
-			return nil
-		}
-		return c.recordRapidReset()
-	}
-	if stream.resetSent {
+		// A stream that is over, at its end or by a reset of the server's:
+		// the peer's reset has nothing left to cancel.
 		return nil
 	}
-	if err := c.recordRapidReset(); err != nil {
-		return err
+	if stream.resetSent || stream.isReset() {
+		return nil
+	}
+	// A reset counts if it cancels an exchange. One that follows the end of
+	// the response, as clients send for a request they are done with, costs
+	// the server nothing it hasn't done already.
+	if !stream.sendClosed() {
+		if err := c.recordRapidReset(); err != nil {
+			return err
+		}
 	}
 	c.teardownStream(stream, peerResetError{code: event.errCode})
 	return nil
