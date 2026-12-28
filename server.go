@@ -399,10 +399,11 @@ type Server struct {
 	// serving mostly idle keep-alive connections. This may reduce memory
 	// usage by more than 50%.
 	//
-	// On Unix systems, a server with many open connections releases the
-	// buffers of idle plain TCP and Unix socket connections even without
-	// this option. Setting the option extends that to servers with fewer
-	// connections and to other kinds of connections, such as TLS.
+	// A server with many open connections releases the buffers of idle TLS
+	// connections even without this option, and on Unix systems those of
+	// plain TCP and Unix socket connections too. Setting the option extends
+	// that to servers with fewer connections and to other kinds of
+	// connections.
 	//
 	// Aggressive memory usage reduction is disabled by default.
 	ReduceMemoryUsage bool
@@ -2968,6 +2969,10 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		// platform doesn't support iw, so that it isn't tried again.
 		iw           *idleWaiter
 		noIdleWaiter bool
+
+		// tlsReader does the same for a TLS connection. It belongs to this
+		// one alone, so whoever gets br may keep reading through it.
+		tlsReader *tlsIdleReader
 	)
 	for {
 		connRequestNum++
@@ -3019,6 +3024,15 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				} else {
 					err = ErrNothingRead{error: err}
 				}
+			}
+		case isTLS && !s.ReduceMemoryUsage && s.open.Load() >= idleReleaseMinConns &&
+			(br == nil || br.Buffered() == 0):
+			if tlsReader == nil {
+				tlsReader = &tlsIdleReader{c: c}
+			}
+			ctx, br, bw, err = tlsReader.wait(ctx, br, bw)
+			if err != nil && err != io.EOF {
+				err = ErrNothingRead{error: err}
 			}
 		case !s.ReduceMemoryUsage || br != nil:
 			if br == nil {
@@ -3844,10 +3858,10 @@ const (
 
 // idleReleaseMinConns is the value of Server.open at which a server starts
 // releasing the buffers and the RequestCtx of a connection while it waits
-// for its next request, where the connection supports that (see idleWaiter).
-// Server.open counts the open connections and each listener that waits in
-// Accept. With ReduceMemoryUsage the server does it at any number of
-// connections.
+// for its next request, where the connection supports that (see idleWaiter
+// and tlsIdleReader). Server.open counts the open connections and each
+// listener that waits in Accept. With ReduceMemoryUsage the server does it at
+// any number of connections.
 //
 // Releasing and reacquiring them costs a few pool operations for every
 // request that has to be waited for. That pays off when there are many
@@ -4132,6 +4146,21 @@ func (s *Server) releaseCtx(ctx *RequestCtx) {
 	}
 
 	ctx.reset()
+	s.ctxPool.Put(ctx)
+}
+
+// releaseIdleCtx is releaseCtx for a context the serve loop holds between
+// two requests. Such a context has either just been acquired or had its
+// Request and Response reset after the previous request, so releaseIdleCtx
+// doesn't reset them again. That second reset is most of what releaseCtx
+// costs, and a waiting connection releases its context once per request.
+func (s *Server) releaseIdleCtx(ctx *RequestCtx) {
+	if ctx.timeoutResponse.Load() != nil {
+		// developer sanity-check
+		panic("BUG: cannot release timed out RequestCtx")
+	}
+
+	ctx.resetConn()
 	s.ctxPool.Put(ctx)
 }
 

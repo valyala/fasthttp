@@ -3,6 +3,7 @@ package fasthttp
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -15,10 +16,25 @@ import (
 	"time"
 )
 
-// The tests in this file serve real connections. Where the platform allows
-// it, a server with many connections waits on these for the next request
-// without holding buffers (see idleWaiter). The tests apply to every
-// platform: elsewhere they cover the wait the server falls back to.
+// The tests in this file serve real connections. A server with many
+// connections waits on these for the next request without holding buffers: on
+// TLS connections with a tlsIdleReader, and on others with an idleWaiter where
+// the platform allows it. The tests apply to every platform: elsewhere they
+// cover the wait the server falls back to.
+
+// eachIdleTestNetwork runs f for connections that are waited for in different
+// ways.
+func eachIdleTestNetwork(t *testing.T, f func(t *testing.T, network string)) {
+	t.Helper()
+
+	for _, network := range []string{"tcp4", "tls"} {
+		t.Run(network, func(t *testing.T) {
+			t.Parallel()
+
+			f(t, network)
+		})
+	}
+}
 
 // serveIdleTest serves s on a loopback listener of the given network until
 // the test ends and returns the listener's address. It first makes s count
@@ -44,11 +60,22 @@ func idleTestManyConns(t *testing.T, s *Server) (undo func()) {
 	return undo
 }
 
+// listenIdleTest listens on the given network, or for TLS connections over
+// TCP if that is "tls".
 func listenIdleTest(t *testing.T, network string) net.Listener {
 	t.Helper()
 
 	address := "127.0.0.1:0"
-	if network == "unix" {
+	switch network {
+	case "tls":
+		cert, err := idleTestCertificate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return idleTestTLSListener{tls.NewListener(listenIdleTest(t, "tcp4"), &tls.Config{
+			Certificates: []tls.Certificate{cert},
+		})}
+	case "unix":
 		address = idleTestSocketPath(t)
 	}
 	ln, err := net.Listen(network, address)
@@ -60,6 +87,21 @@ func listenIdleTest(t *testing.T, network string) net.Listener {
 	}
 	return ln
 }
+
+var idleTestCertificate = sync.OnceValues(func() (tls.Certificate, error) {
+	cert, key, err := GenerateTestCertificate("localhost")
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.X509KeyPair(cert, key)
+})
+
+// idleTestTLSListener has dialIdleTest make TLS connections to its address.
+type idleTestTLSListener struct{ net.Listener }
+
+func (ln idleTestTLSListener) Addr() net.Addr { return idleTestTLSAddr{ln.Listener.Addr()} }
+
+type idleTestTLSAddr struct{ net.Addr }
 
 // idleTestSocketPath returns a path for a unix socket that is removed when
 // the test ends.
@@ -105,6 +147,13 @@ func dialIdleTest(t *testing.T, addr net.Addr) net.Conn {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Close() })
+	if _, ok := addr.(idleTestTLSAddr); ok {
+		tlsConn := tls.Client(c, &tls.Config{InsecureSkipVerify: true})
+		if err := tlsConn.Handshake(); err != nil {
+			t.Fatal(err)
+		}
+		return tlsConn
+	}
 	return c
 }
 
@@ -159,7 +208,7 @@ func idleTestBody(conn, request int) []byte {
 func TestServerIdleWaitKeepAlive(t *testing.T) {
 	t.Parallel()
 
-	for _, network := range []string{"tcp4", "unix"} {
+	for _, network := range []string{"tcp4", "unix", "tls"} {
 		for _, reduceMemoryUsage := range []bool{false, true} {
 			for _, maxConnsPerIP := range []int{0, 8} {
 				// A server with few connections lets each one keep its
@@ -237,6 +286,10 @@ func testServerIdleWaitKeepAlive(t *testing.T, network string, reduceMemoryUsage
 func TestServerIdleWaitConcurrentConnections(t *testing.T) {
 	t.Parallel()
 
+	eachIdleTestNetwork(t, testServerIdleWaitConcurrentConnections)
+}
+
+func testServerIdleWaitConcurrentConnections(t *testing.T, network string) {
 	for _, reduceMemoryUsage := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ReduceMemoryUsage=%v", reduceMemoryUsage), func(t *testing.T) {
 			t.Parallel()
@@ -245,7 +298,7 @@ func TestServerIdleWaitConcurrentConnections(t *testing.T) {
 				ReduceMemoryUsage: reduceMemoryUsage,
 				Handler:           idleTestEcho,
 			}
-			addr := serveIdleTest(t, s, "tcp4")
+			addr := serveIdleTest(t, s, network)
 
 			const conns = 24
 			requests := 40
@@ -302,8 +355,12 @@ func TestServerIdleWaitConcurrentConnections(t *testing.T) {
 func TestServerIdleWaitPipelinedAndPartialRequests(t *testing.T) {
 	t.Parallel()
 
+	eachIdleTestNetwork(t, testServerIdleWaitPipelinedAndPartialRequests)
+}
+
+func testServerIdleWaitPipelinedAndPartialRequests(t *testing.T, network string) {
 	s := &Server{Handler: idleTestEcho}
-	addr := serveIdleTest(t, s, "tcp4")
+	addr := serveIdleTest(t, s, network)
 	c := dialIdleTest(t, addr)
 	br := bufio.NewReader(c)
 
@@ -349,6 +406,10 @@ func TestServerIdleWaitPipelinedAndPartialRequests(t *testing.T) {
 func TestServerIdleWaitStreamRequestBody(t *testing.T) {
 	t.Parallel()
 
+	eachIdleTestNetwork(t, testServerIdleWaitStreamRequestBody)
+}
+
+func testServerIdleWaitStreamRequestBody(t *testing.T, network string) {
 	s := &Server{
 		StreamRequestBody: true,
 		Handler: func(ctx *RequestCtx) {
@@ -362,7 +423,7 @@ func TestServerIdleWaitStreamRequestBody(t *testing.T) {
 			ctx.Response.AppendBody(body)
 		},
 	}
-	addr := serveIdleTest(t, s, "tcp4")
+	addr := serveIdleTest(t, s, network)
 	c := dialIdleTest(t, addr)
 	br := bufio.NewReader(c)
 
@@ -389,6 +450,10 @@ func TestServerIdleWaitStreamRequestBody(t *testing.T) {
 func TestServerIdleWaitTimedOutHandlerKeepsReading(t *testing.T) {
 	t.Parallel()
 
+	eachIdleTestNetwork(t, testServerIdleWaitTimedOutHandlerKeepsReading)
+}
+
+func testServerIdleWaitTimedOutHandlerKeepsReading(t *testing.T, network string) {
 	proceed := make(chan struct{})
 	letProceed := sync.OnceFunc(func() { close(proceed) })
 	t.Cleanup(letProceed)
@@ -402,7 +467,7 @@ func TestServerIdleWaitTimedOutHandlerKeepsReading(t *testing.T) {
 			read <- err
 		}, 5*idleTestPause, "timed out"),
 	}
-	addr := serveIdleTest(t, s, "tcp4")
+	addr := serveIdleTest(t, s, network)
 	c := dialIdleTest(t, addr)
 	if err := c.SetDeadline(time.Now().Add(testTimeout(10 * time.Second))); err != nil {
 		t.Fatal(err)
@@ -439,6 +504,10 @@ func TestServerIdleWaitTimedOutHandlerKeepsReading(t *testing.T) {
 func TestServerIdleWaitHijack(t *testing.T) {
 	t.Parallel()
 
+	eachIdleTestNetwork(t, testServerIdleWaitHijack)
+}
+
+func testServerIdleWaitHijack(t *testing.T, network string) {
 	for _, reduceMemoryUsage := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ReduceMemoryUsage=%v", reduceMemoryUsage), func(t *testing.T) {
 			t.Parallel()
@@ -462,7 +531,7 @@ func TestServerIdleWaitHijack(t *testing.T) {
 					})
 				},
 			}
-			addr := serveIdleTest(t, s, "tcp4")
+			addr := serveIdleTest(t, s, network)
 			c := dialIdleTest(t, addr)
 			br := bufio.NewReader(c)
 
@@ -497,6 +566,10 @@ func TestServerIdleWaitHijack(t *testing.T) {
 func TestServerIdleWaitHijackOutlivesOtherConnections(t *testing.T) {
 	t.Parallel()
 
+	eachIdleTestNetwork(t, testServerIdleWaitHijackOutlivesOtherConnections)
+}
+
+func testServerIdleWaitHijackOutlivesOtherConnections(t *testing.T, network string) {
 	proceed := make(chan struct{})
 	letProceed := sync.OnceFunc(func() { close(proceed) })
 	t.Cleanup(letProceed)
@@ -517,7 +590,7 @@ func TestServerIdleWaitHijackOutlivesOtherConnections(t *testing.T) {
 			})
 		},
 	}
-	addr := serveIdleTest(t, s, "tcp4")
+	addr := serveIdleTest(t, s, network)
 	c := dialIdleTest(t, addr)
 	if err := c.SetDeadline(time.Now().Add(testTimeout(10 * time.Second))); err != nil {
 		t.Fatal(err)
@@ -572,6 +645,10 @@ func TestServerIdleWaitHijackOutlivesOtherConnections(t *testing.T) {
 func TestServerIdleWaitIdleTimeout(t *testing.T) {
 	t.Parallel()
 
+	eachIdleTestNetwork(t, testServerIdleWaitIdleTimeout)
+}
+
+func testServerIdleWaitIdleTimeout(t *testing.T, network string) {
 	var errorHandlerCalls atomic.Int32
 	s := &Server{
 		// Long enough for a stalled runner to send the second request in time.
@@ -581,7 +658,7 @@ func TestServerIdleWaitIdleTimeout(t *testing.T) {
 			errorHandlerCalls.Add(1)
 		},
 	}
-	addr := serveIdleTest(t, s, "tcp4")
+	addr := serveIdleTest(t, s, network)
 	c := dialIdleTest(t, addr)
 	br := bufio.NewReader(c)
 
@@ -609,30 +686,37 @@ func TestServerIdleWaitIdleTimeout(t *testing.T) {
 func TestServerIdleWaitReadTimeoutBeforeFirstRequest(t *testing.T) {
 	t.Parallel()
 
-	for _, reduceMemoryUsage := range []bool{false, true} {
-		name := fmt.Sprintf("ReduceMemoryUsage=%v", reduceMemoryUsage)
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+	eachIdleTestNetwork(t, func(t *testing.T, network string) {
+		for _, reduceMemoryUsage := range []bool{false, true} {
+			name := fmt.Sprintf("ReduceMemoryUsage=%v", reduceMemoryUsage)
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
 
-			testServerIdleWaitReadTimeoutBeforeFirstRequest(t, reduceMemoryUsage)
-		})
-	}
+				testServerIdleWaitReadTimeoutBeforeFirstRequest(t, network, reduceMemoryUsage)
+			})
+		}
+	})
 }
 
-func testServerIdleWaitReadTimeoutBeforeFirstRequest(t *testing.T, reduceMemoryUsage bool) {
+func testServerIdleWaitReadTimeoutBeforeFirstRequest(t *testing.T, network string, reduceMemoryUsage bool) {
+	readTimeout := 50 * time.Millisecond
+	if network == "tls" {
+		// The handshake has to fit into it.
+		readTimeout = testTimeout(time.Second)
+	}
 	var errorHandlerCalls atomic.Int32
 	s := &Server{
 		ReduceMemoryUsage: reduceMemoryUsage,
-		ReadTimeout:       50 * time.Millisecond,
+		ReadTimeout:       readTimeout,
 		Handler:           idleTestEcho,
 		ErrorHandler: func(_ *RequestCtx, _ error) {
 			errorHandlerCalls.Add(1)
 		},
 	}
-	addr := serveIdleTest(t, s, "tcp4")
+	addr := serveIdleTest(t, s, network)
 	c := dialIdleTest(t, addr)
 
-	deadline := time.Now().Add(testTimeout(5 * time.Second))
+	deadline := time.Now().Add(readTimeout + testTimeout(5*time.Second))
 	err := c.SetReadDeadline(deadline)
 	if err != nil {
 		t.Fatal(err)
@@ -653,6 +737,10 @@ func testServerIdleWaitReadTimeoutBeforeFirstRequest(t *testing.T, reduceMemoryU
 func TestServerIdleWaitClientClosesConnection(t *testing.T) {
 	t.Parallel()
 
+	eachIdleTestNetwork(t, testServerIdleWaitClientClosesConnection)
+}
+
+func testServerIdleWaitClientClosesConnection(t *testing.T, network string) {
 	var errorHandlerCalls atomic.Int32
 	closed := make(chan struct{}, 1)
 	s := &Server{
@@ -666,7 +754,7 @@ func TestServerIdleWaitClientClosesConnection(t *testing.T) {
 			}
 		},
 	}
-	addr := serveIdleTest(t, s, "tcp4")
+	addr := serveIdleTest(t, s, network)
 	c := dialIdleTest(t, addr)
 	br := bufio.NewReader(c)
 
@@ -687,9 +775,13 @@ func TestServerIdleWaitClientClosesConnection(t *testing.T) {
 func TestServerIdleWaitShutdown(t *testing.T) {
 	t.Parallel()
 
+	eachIdleTestNetwork(t, testServerIdleWaitShutdown)
+}
+
+func testServerIdleWaitShutdown(t *testing.T, network string) {
 	s := &Server{Handler: idleTestEcho}
 	undoManyConns := idleTestManyConns(t, s)
-	addr := serveIdleTestListener(t, s, listenIdleTest(t, "tcp4"))
+	addr := serveIdleTestListener(t, s, listenIdleTest(t, network))
 	c := dialIdleTest(t, addr)
 	br := bufio.NewReader(c)
 
@@ -820,14 +912,16 @@ func idleTestHeapInUse() uint64 {
 
 // Not parallel: it measures the heap.
 func TestServerIdleConnectionsHoldNoBuffers(t *testing.T) {
-	for _, reduceMemoryUsage := range []bool{false, true} {
-		t.Run(fmt.Sprintf("ReduceMemoryUsage=%v", reduceMemoryUsage), func(t *testing.T) {
-			testServerIdleConnectionsHoldNoBuffers(t, reduceMemoryUsage)
-		})
+	for _, network := range []string{"tcp4", "tls"} {
+		for _, reduceMemoryUsage := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/ReduceMemoryUsage=%v", network, reduceMemoryUsage), func(t *testing.T) {
+				testServerIdleConnectionsHoldNoBuffers(t, network, reduceMemoryUsage)
+			})
+		}
 	}
 }
 
-func testServerIdleConnectionsHoldNoBuffers(t *testing.T, reduceMemoryUsage bool) {
+func testServerIdleConnectionsHoldNoBuffers(t *testing.T, network string, reduceMemoryUsage bool) {
 	// Open enough connections for the server to release the buffers of the
 	// idle ones, and use buffers large enough to stand out in the heap: a
 	// server that kept them would hold conns times both.
@@ -841,10 +935,10 @@ func testServerIdleConnectionsHoldNoBuffers(t *testing.T, reduceMemoryUsage bool
 		WriteBufferSize:   bufferSize,
 		Handler:           idleTestEcho,
 	}
-	if !idleTestWaitsWithoutBuffers(t) {
+	if network != "tls" && !idleTestWaitsWithoutBuffers(t) {
 		t.Skip("the server keeps the buffers of idle connections on this platform")
 	}
-	addr := serveIdleTestListener(t, s, listenIdleTest(t, "tcp4"))
+	addr := serveIdleTestListener(t, s, listenIdleTest(t, network))
 	before := idleTestHeapInUse()
 
 	cs := make([]net.Conn, conns)
