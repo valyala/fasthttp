@@ -3,6 +3,7 @@
 package fasthttpproxy
 
 import (
+	"encoding/base64"
 	"errors"
 	"net/url"
 	"sync"
@@ -31,6 +32,24 @@ func TestAllocationAddrAndAuthCached(t *testing.T) {
 		if n != 0 {
 			t.Errorf("proxy %q: expected 0 allocations for a cached lookup, got %f", proxy, n)
 		}
+	}
+}
+
+func TestAllocationAddrAndAuthUsernameOnly(t *testing.T) {
+	// With the colon, the credentials are longer than the 32-byte buffer that
+	// Go uses for small strings on the stack.
+	const username = "0123456789abcdef0123456789abcdef"
+	pu := &url.URL{Scheme: "http", User: url.User(username), Host: "proxy.example.com:3128"}
+	wantAuth := base64.StdEncoding.EncodeToString([]byte(username + ":"))
+
+	n := testing.AllocsPerRun(100, func() {
+		if addr, auth := addrAndAuth(pu, nil); addr != pu.Host || auth != wantAuth {
+			t.Fatalf("got %q %q, want %q %q", addr, auth, pu.Host, wantAuth)
+		}
+	})
+	// The proxyInfo, and the buffer and the string of the base64 encoding.
+	if n != 3 {
+		t.Errorf("expected 3 allocations for a username without a password, got %f", n)
 	}
 }
 
