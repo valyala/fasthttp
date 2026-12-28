@@ -12076,30 +12076,37 @@ func TestServerPoolLimitForBufferOfStream(t *testing.T) {
 		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
 	})
 
-	for _, reduce := range []bool{false, true} {
-		t.Run(fmt.Sprintf("ReduceMemoryUsage=%v", reduce), func(t *testing.T) {
-			var buf *bytebufferpool.ByteBuffer
-			s := &Server{
-				ReduceMemoryUsage: reduce,
-				StreamRequestBody: true,
-				Handler: func(ctx *RequestCtx) {
-					buf = ctx.Request.body
-					// The stream has the buffer then, until the server has drained it.
-					ctx.Request.ResetBody()
-				},
-			}
-			rw := &readWriter{}
-			rw.r.WriteString("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4096\r\n\r\n" + strings.Repeat("a", 4096))
-			if err := s.ServeConn(rw); err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if buf == nil {
-				t.Fatal("the handler didn't get a buffer with the start of the body")
-			}
-			if requestBodyPool.Get() == buf {
-				t.Fatalf("the pool has a buffer of %d bytes over a limit of 1024", cap(buf.B))
-			}
-		})
+	for name, replace := range map[string]func(req *Request){
+		"ResetBody": (*Request).ResetBody,
+		// The stream has the buffer then, until the server has drained it.
+		"SetBody": func(req *Request) { req.SetBodyString("body") },
+	} {
+		for _, reduce := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, ReduceMemoryUsage=%v", name, reduce), func(t *testing.T) {
+				var buf *bytebufferpool.ByteBuffer
+				s := &Server{
+					ReduceMemoryUsage: reduce,
+					StreamRequestBody: true,
+					Handler: func(ctx *RequestCtx) {
+						buf = ctx.Request.body
+						replace(&ctx.Request)
+					},
+				}
+				rw := &readWriter{}
+				rw.r.WriteString("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4096\r\n\r\n" + strings.Repeat("a", 4096))
+				if err := s.ServeConn(rw); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if buf == nil {
+					t.Fatal("the handler didn't get a buffer with the start of the body")
+				}
+				for range 10 {
+					if requestBodyPool.Get() == buf {
+						t.Fatalf("the pool has a buffer of %d bytes over a limit of 1024", cap(buf.B))
+					}
+				}
+			})
+		}
 	}
 }
 

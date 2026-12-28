@@ -5759,6 +5759,78 @@ func TestKeepBodyBufferCopyTo(t *testing.T) {
 	}
 }
 
+// Not only Reset holds the buffer of a body to the limit, but everything that
+// resets the body. A Server keeps the buffers of its requests and responses, as
+// KeepBodyBuffer does, but only KeepBodyBuffer lifts the limit.
+//
+// Not parallel: SetBodySizePoolLimit is global, and other tests would take the
+// buffers from the pools.
+func TestResetBodyRespectsBodySizePoolLimit(t *testing.T) {
+	// A pool keeps a buffer where only the P that has put it back finds it.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+	const limit = 1024
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	SetBodySizePoolLimit(limit, limit)
+	t.Cleanup(func() {
+		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
+	})
+
+	for name, reset := range map[string]func(req *Request, resp *Response){
+		"ResetBody": func(req *Request, resp *Response) {
+			req.ResetBody()
+			resp.ResetBody()
+		},
+		"SetBodyRaw": func(req *Request, resp *Response) {
+			req.SetBodyRaw([]byte("raw"))
+			resp.SetBodyRaw([]byte("raw"))
+		},
+		"SetBodyStream": func(req *Request, resp *Response) {
+			req.SetBodyStream(strings.NewReader("stream"), -1)
+			resp.SetBodyStream(strings.NewReader("stream"), -1)
+		},
+		"Read": func(req *Request, resp *Response) {
+			if err := req.Read(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))); err != nil {
+				t.Fatal(err)
+			}
+			if err := resp.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 204 No Content\r\n\r\n"))); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		for _, owner := range []string{"nobody", "Server", "KeepBodyBuffer"} {
+			for _, size := range []int{limit, limit + 1} {
+				reqReused, respReused := false, false
+				// With the race detector a pool drops some of the buffers.
+				for range 20 {
+					var req Request
+					var resp Response
+					req.keepBodyBuffer, resp.keepBodyBuffer = owner == "Server", owner == "Server"
+					req.KeepBodyBuffer, resp.KeepBodyBuffer = owner == "KeepBodyBuffer", owner == "KeepBodyBuffer"
+					req.SwapBody(make([]byte, size))
+					resp.SwapBody(make([]byte, size))
+					reqBuf, respBuf := req.body, resp.body
+					reset(&req, &resp)
+					reqReused = reqReused || req.body == reqBuf
+					respReused = respReused || resp.body == respBuf
+					for range 10 {
+						reqReused = reqReused || requestBodyPool.Get() == reqBuf
+						respReused = respReused || responseBodyPool.Get() == respBuf
+					}
+				}
+				want := size <= limit || owner == "KeepBodyBuffer"
+				if reqReused != want {
+					t.Errorf("%s of a request, kept by %s: a buffer of %d bytes stays or goes to the pool: %v. Expecting %v", name, owner, size, reqReused, want)
+				}
+				if respReused != want {
+					t.Errorf("%s of a response, kept by %s: a buffer of %d bytes stays or goes to the pool: %v. Expecting %v", name, owner, size, respReused, want)
+				}
+			}
+		}
+	}
+}
+
 // The limit holds for the buffer of the uncompressed body as well, whether Body
 // has returned it or not. Reset only sees the buffer that has replaced it.
 //

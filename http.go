@@ -1073,6 +1073,7 @@ func (resp *Response) SetBodyString(body string) {
 
 // ResetBody resets response body.
 func (resp *Response) ResetBody() {
+	resp.releaseBodyOverPoolLimit()
 	resp.bodyRaw = nil
 	resp.closeBodyStream(nil) //nolint:errcheck
 	if resp.KeepBodyBuffer || resp.keepBodyBuffer {
@@ -1343,6 +1344,7 @@ func (req *Request) ResetBody() {
 }
 
 func (req *Request) resetBody() {
+	req.releaseBodyOverPoolLimit()
 	req.bodyRaw = nil
 	req.RemoveMultipartFormFiles()
 	req.closeBodyStream() //nolint:errcheck
@@ -1932,7 +1934,6 @@ func readMultipartForm(r io.Reader, boundary string, size, maxInMemoryFileSize i
 // Reset clears request contents.
 func (req *Request) Reset() {
 	req.userValues.Reset() // it should be at the top, since some values might implement io.Closer interface
-	req.releaseBodyOverPoolLimit()
 	req.Header.Reset()
 	req.resetSkipHeader()
 	req.timeout = 0
@@ -1956,7 +1957,6 @@ func (req *Request) releaseBodyOverPoolLimit() {
 // resetFailedBody keeps the header, so that the server's ErrorHandler can tell
 // which request failed.
 func (req *Request) resetFailedBody() {
-	req.releaseBodyOverPoolLimit()
 	req.ResetBody()
 }
 
@@ -1985,11 +1985,6 @@ func (req *Request) RemoveMultipartFormFiles() {
 
 // Reset clears response contents.
 func (resp *Response) Reset() {
-	if !resp.preserveBodyBuffer && !resp.KeepBodyBuffer {
-		if bodyPoolSizeLimit := int(atomic.LoadInt64(&responseBodyPoolSizeLimit)); bodyPoolSizeLimit >= 0 {
-			resp.ReleaseBody(bodyPoolSizeLimit)
-		}
-	}
 	resp.resetSkipHeader()
 	resp.Header.Reset()
 	resp.SkipBody = false
@@ -2024,6 +2019,16 @@ func (resp *Response) Reset() {
 // Setting a callback replaces the previous one. Pass nil to remove it.
 func (resp *Response) SetCompletionCallback(callback func()) {
 	resp.completionCallback = callback
+}
+
+// releaseBodyOverPoolLimit is the same as for Request.
+func (resp *Response) releaseBodyOverPoolLimit() {
+	if resp.preserveBodyBuffer || resp.KeepBodyBuffer {
+		return
+	}
+	if bodyPoolSizeLimit := int(atomic.LoadInt64(&responseBodyPoolSizeLimit)); bodyPoolSizeLimit >= 0 {
+		resp.ReleaseBody(bodyPoolSizeLimit)
+	}
 }
 
 func (resp *Response) resetSkipHeader() {
