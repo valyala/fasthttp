@@ -261,9 +261,9 @@ func TestAllocationAppendUnquotedArgFitsDecoded(t *testing.T) {
 		{
 			name:   "prefix_and_mixed_swar_tail",
 			prefix: "p:",
-			src:    []byte("hello+world%20%3A%2F%2Fexample+com%21+abcdefghijkl"), // 50 B encoded -> 42 B decoded
-			want:   []byte("p:hello world ://example com! abcdefghijkl"),
-			cap:    44, // < len(prefix)+len(src) == 52, >= len(want) == 44
+			src:    []byte("hello+world%20%3A%2F%2Fexample+com%21+abcdefghijkl"), // 50 B encoded -> 40 B decoded
+			want:   []byte("p:hello world ://example com! abcdefghijkl"),         // 42 B including "p:" prefix
+			cap:    44,                                                           // < len(prefix)+len(src) == 52, >= len(want) == 42
 		},
 		{
 			name: "trailing_incomplete_percent",
