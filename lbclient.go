@@ -22,7 +22,7 @@ type BalancingClient interface {
 //
 // It has the following features:
 //
-//   - Balances load among available clients using 'least loaded' + 'least total'
+//   - Balances load among available clients using 'least loaded' + 'least recently used'
 //     hybrid technique.
 //   - Dynamically decreases load on unhealthy clients.
 //
@@ -175,19 +175,26 @@ func (cc *LBClient) get() *lbClient {
 		return nil
 	}
 
-	minC := cs[0]
-	minN := minC.PendingRequests()
-	minT := atomic.LoadUint64(&minC.total)
-	for _, c := range cs[1:] {
-		n := c.PendingRequests()
-		t := atomic.LoadUint64(&c.total)
-		if n < minN || (n == minN && t < minT) {
-			minC = c
-			minN = n
-			minT = t
+	for {
+		minC := cs[0]
+		minN := minC.PendingRequests()
+		minU := atomic.LoadUint64(&minC.lastUse)
+		maxU := minU
+		for _, c := range cs[1:] {
+			n := c.PendingRequests()
+			u := atomic.LoadUint64(&c.lastUse)
+			if n < minN || (n == minN && u < minU) {
+				minC = c
+				minN = n
+				minU = u
+			}
+			maxU = max(maxU, u)
+		}
+		// Look again if another goroutine has picked the same client meanwhile.
+		if atomic.CompareAndSwapUint64(&minC.lastUse, minU, maxU+1) {
+			return minC
 		}
 	}
-	return minC
 }
 
 type lbClient struct {
@@ -195,8 +202,12 @@ type lbClient struct {
 	healthCheck func(req *Request, resp *Response, err error) bool
 	penalty     uint32
 
-	// total amount of requests handled.
-	total uint64
+	// lastUse is higher for a client that was picked more recently.
+	//
+	// Don't compare the number of handled requests instead. A client that was
+	// added later or was unhealthy for a while has handled fewer, and would get
+	// all the requests until it has caught up.
+	lastUse uint64
 }
 
 func (c *lbClient) DoDeadline(req *Request, resp *Response, deadline time.Time) error {
@@ -206,8 +217,6 @@ func (c *lbClient) DoDeadline(req *Request, resp *Response, deadline time.Time) 
 		// Penalize the client returning error, so the next requests
 		// are routed to another clients.
 		time.AfterFunc(penaltyDuration, c.decPenalty)
-	} else {
-		atomic.AddUint64(&c.total, 1)
 	}
 	// A custom client may overwrite the timeout, but LBClient.Do reads it on the next call.
 	req.timeout = timeout
