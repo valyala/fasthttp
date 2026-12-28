@@ -41,6 +41,34 @@ func TestAllocationServeConn(t *testing.T) {
 	}
 }
 
+// The buffer of a compressed body that the handler may still read goes back to
+// its pool later. The server must not need new ones for that.
+func TestAllocationCompressBodyThatWasRead(t *testing.T) {
+	body := bytes.Repeat([]byte("text to compress;"), 1000)
+	allocs := func(read bool) float64 {
+		s := &Server{InlineCompression: true, Handler: CompressHandler(func(ctx *RequestCtx) {
+			ctx.SetContentType("text/plain")
+			ctx.SetBody(body)
+			if read && len(ctx.Response.Body()) != len(body) {
+				t.Error("unexpected body")
+			}
+		})}
+		rw := &readWriter{}
+		rw.r.Grow(1024)
+		rw.w.Grow(1024)
+		return testing.AllocsPerRun(200, func() {
+			rw.r.WriteString("GET / HTTP/1.1\r\nHost: google.com\r\nAccept-Encoding: gzip\r\n\r\n")
+			if err := s.ServeConn(rw); err != nil {
+				t.Fatal(err)
+			}
+			rw.w.Reset()
+		})
+	}
+	if unread, read := allocs(false), allocs(true); read > unread {
+		t.Fatalf("%v allocations if the handler has read the body, and %v if it hasn't", read, unread)
+	}
+}
+
 func TestAllocationClient(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

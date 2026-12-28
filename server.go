@@ -1232,10 +1232,12 @@ func (ctx *RequestCtx) reset() {
 	ctx.Request.KeepBodyBuffer = false
 	ctx.Response.KeepBodyBuffer = false
 	ctx.Request.bodyExposed = false
+	ctx.Response.setBodyExposed(false)
 
 	ctx.Request.Reset()
 	ctx.Request.serverStream = nil
 	ctx.Response.Reset()
+	ctx.Response.releaseReplacedBody()
 	ctx.resetConn()
 }
 
@@ -3621,11 +3623,13 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		ctx.Request.KeepBodyBuffer = false
 		ctx.Response.KeepBodyBuffer = false
 		ctx.Request.bodyExposed = false
+		ctx.Response.setBodyExposed(false)
 		// With ReduceMemoryUsage the buffers go back to their pools here.
 		ctx.Request.keepBodyBuffer = !s.ReduceMemoryUsage
 		ctx.Response.keepBodyBuffer = !s.ReduceMemoryUsage
 		ctx.Request.Reset()
 		ctx.Response.Reset()
+		ctx.Response.releaseReplacedBody()
 		ctx.remoteAddr = nil
 
 		if s.stop.Load() == 1 {
@@ -4006,6 +4010,8 @@ func (ctx *RequestCtx) NextRequest() {
 	ctx.remoteAddr = nil
 	ctx.Request.logger = ctx.logger.logger
 	ctx.Request.bodyExposed = false
+	ctx.Response.setBodyExposed(false)
+	ctx.Response.releaseReplacedBody()
 	ctx.hijackNoResponse = false
 }
 

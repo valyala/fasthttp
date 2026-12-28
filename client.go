@@ -3214,6 +3214,8 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 				}
 			} else {
 				w.respCopy.copyToSkipBody(resp)
+				// respCopy takes the buffer of resp, and it is pooled with w.
+				resp.setBodyAside()
 				swapResponseBody(resp, &w.respCopy)
 			}
 			resp.StreamBody = streamBody

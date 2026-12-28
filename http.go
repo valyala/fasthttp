@@ -242,6 +242,15 @@ type Response struct {
 	// next response read into the same Response.
 	headResponse    bool
 	connectResponse bool
+
+	// bodyExposed is the same as in Request. It is atomic because several
+	// goroutines may call Body, which sets it, of a response that the
+	// application keeps.
+	bodyExposed atomic.Bool
+
+	// replacedBody is the buffer of an earlier body that the handler may still
+	// read. See setBodyAside.
+	replacedBody *bytebufferpool.ByteBuffer
 }
 
 // SetHost sets host for the request.
@@ -601,7 +610,11 @@ func (resp *Response) Body() []byte {
 			bodyBuf.SetString(err.Error())
 		}
 	}
-	return resp.bodyBytes()
+	body := resp.bodyBytes()
+	if body != nil && resp.bodyRaw == nil {
+		resp.setBodyExposed(true)
+	}
+	return body
 }
 
 func (resp *Response) bodyBytes() []byte {
@@ -1062,18 +1075,69 @@ func (resp *Response) SetBodyString(body string) {
 func (resp *Response) ResetBody() {
 	resp.bodyRaw = nil
 	resp.closeBodyStream(nil) //nolint:errcheck
-	if resp.body != nil {
-		if resp.KeepBodyBuffer || resp.keepBodyBuffer {
+	if resp.KeepBodyBuffer || resp.keepBodyBuffer {
+		if resp.body != nil {
 			if size := len(resp.body.B); size > resp.resetBodySize {
 				resp.resetBodySize = size
 			}
 			resp.body.Reset()
-		} else {
-			restoreBodySize(resp.body, resp.resetBodySize)
-			resp.resetBodySize = 0
-			responseBodyPool.Put(resp.body)
-			resp.body = nil
 		}
+		return
+	}
+	resp.poolBody()
+	resp.releaseReplacedBody()
+}
+
+// poolBody puts the body's buffer back into its pool.
+func (resp *Response) poolBody() {
+	if resp.body != nil {
+		restoreBodySize(resp.body, resp.resetBodySize)
+		responseBodyPool.Put(resp.body)
+		resp.body = nil
+		resp.resetBodySize = 0
+		resp.setBodyExposed(false)
+	}
+}
+
+// replaceBody makes b, which the body has been compressed into, the body.
+func (resp *Response) replaceBody(b *bytebufferpool.ByteBuffer) {
+	resp.setBodyAside()
+	resp.poolBody()
+	resp.body = b
+	resp.bodyRaw = nil
+}
+
+// setBodyAside takes the body's buffer off the response if Body may have
+// returned a slice of it. It is for whatever gives the response another
+// buffer: the slice stays valid until the handler returns, or until a response
+// that no server owns is reset. releaseReplacedBody pools the buffer then.
+//
+// There is room for one, as a handler rarely has more than one body compressed.
+// An earlier one is left to the garbage collector.
+func (resp *Response) setBodyAside() {
+	if resp.body == nil || !resp.bodyExposed.Load() {
+		return
+	}
+	restoreBodySize(resp.body, resp.resetBodySize)
+	resp.replacedBody = resp.body
+	resp.body = nil
+	resp.resetBodySize = 0
+	resp.setBodyExposed(false)
+}
+
+// releaseReplacedBody pools the buffer that was set aside.
+func (resp *Response) releaseReplacedBody() {
+	if resp.replacedBody != nil {
+		responseBodyPool.Put(resp.replacedBody)
+		resp.replacedBody = nil
+	}
+}
+
+// setBodyExposed stores bodyExposed only if that changes it, as few responses
+// need the atomic store.
+func (resp *Response) setBodyExposed(exposed bool) {
+	if resp.bodyExposed.Load() != exposed {
+		resp.bodyExposed.Store(exposed)
 	}
 }
 
@@ -1102,12 +1166,17 @@ func (req *Request) SetBodyRaw(body []byte) {
 // The majority of workloads don't need this method.
 func (resp *Response) ReleaseBody(size int) {
 	resp.bodyRaw = nil
+	if b := resp.replacedBody; b != nil && cap(b.B) > size {
+		resp.replacedBody = nil
+	}
 	if resp.body == nil {
 		return
 	}
 	if cap(resp.body.B) > size {
 		resp.closeBodyStream(nil) //nolint:errcheck
 		resp.body = nil
+		resp.resetBodySize = 0
+		resp.setBodyExposed(false)
 	}
 }
 
@@ -1126,6 +1195,7 @@ func (req *Request) ReleaseBody(size int) {
 	if cap(req.body.B) > size {
 		req.closeBodyStream() //nolint:errcheck
 		req.body = nil
+		req.resetBodySize = 0
 		req.bodyExposed = false
 	}
 }
@@ -1303,6 +1373,7 @@ func (req *Request) leaveBodyToStream() {
 	if rs != nil && rs.body == nil && rs.prefetchedBytes.Size() > 0 {
 		rs.body = req.body
 		req.body = nil
+		req.resetBodySize = 0
 		req.bodyExposed = false
 	}
 }
@@ -1385,6 +1456,7 @@ func (resp *Response) copyToSkipBody(dst *Response) {
 
 func swapRequestBody(a, b *Request) {
 	a.body, b.body = b.body, a.body
+	a.resetBodySize, b.resetBodySize = b.resetBodySize, a.resetBodySize
 	a.bodyRaw, b.bodyRaw = b.bodyRaw, a.bodyRaw
 	a.bodyStream, b.bodyStream = b.bodyStream, a.bodyStream
 
@@ -1399,6 +1471,7 @@ func swapRequestBody(a, b *Request) {
 
 func swapResponseBody(a, b *Response) {
 	a.body, b.body = b.body, a.body
+	a.resetBodySize, b.resetBodySize = b.resetBodySize, a.resetBodySize
 	a.bodyRaw, b.bodyRaw = b.bodyRaw, a.bodyRaw
 	a.bodyStream, b.bodyStream = b.bodyStream, a.bodyStream
 }
@@ -1909,7 +1982,7 @@ func (req *Request) RemoveMultipartFormFiles() {
 // Reset clears response contents.
 func (resp *Response) Reset() {
 	if !resp.preserveBodyBuffer && !resp.KeepBodyBuffer {
-		if bodyPoolSizeLimit := int(atomic.LoadInt64(&responseBodyPoolSizeLimit)); bodyPoolSizeLimit >= 0 && resp.body != nil {
+		if bodyPoolSizeLimit := int(atomic.LoadInt64(&responseBodyPoolSizeLimit)); bodyPoolSizeLimit >= 0 {
 			resp.ReleaseBody(bodyPoolSizeLimit)
 		}
 	}
@@ -2855,13 +2928,7 @@ func (resp *Response) brotliBodyInline(level int, inline bool) {
 		}
 		w := responseBodyPool.Get()
 		w.B = appendBrotliBytesLevel(w.B, bodyBytes, level, inline)
-
-		// Hack: swap resp.body with w.
-		if resp.body != nil {
-			responseBodyPool.Put(resp.body)
-		}
-		resp.body = w
-		resp.bodyRaw = nil
+		resp.replaceBody(w)
 	}
 	resp.Header.SetContentEncodingBytes(strBr)
 	resp.Header.addVaryBytes(strAcceptEncoding)
@@ -2913,13 +2980,7 @@ func (resp *Response) gzipBodyInline(level int, inline bool) {
 		}
 		w := responseBodyPool.Get()
 		w.B = appendGzipBytesLevel(w.B, bodyBytes, level, inline)
-
-		// Hack: swap resp.body with w.
-		if resp.body != nil {
-			responseBodyPool.Put(resp.body)
-		}
-		resp.body = w
-		resp.bodyRaw = nil
+		resp.replaceBody(w)
 	}
 	resp.Header.SetContentEncodingBytes(strGzip)
 	resp.Header.addVaryBytes(strAcceptEncoding)
@@ -2970,13 +3031,7 @@ func (resp *Response) deflateBodyInline(level int, inline bool) {
 		}
 		w := responseBodyPool.Get()
 		w.B = appendDeflateBytesLevel(w.B, bodyBytes, level, inline)
-
-		// Hack: swap resp.body with w.
-		if resp.body != nil {
-			responseBodyPool.Put(resp.body)
-		}
-		resp.body = w
-		resp.bodyRaw = nil
+		resp.replaceBody(w)
 	}
 	resp.Header.SetContentEncodingBytes(strDeflate)
 	resp.Header.addVaryBytes(strAcceptEncoding)
@@ -3012,12 +3067,7 @@ func (resp *Response) zstdBody(level int) {
 		}
 		w := responseBodyPool.Get()
 		w.B = AppendZstdBytesLevel(w.B, bodyBytes, level)
-
-		if resp.body != nil {
-			responseBodyPool.Put(resp.body)
-		}
-		resp.body = w
-		resp.bodyRaw = nil
+		resp.replaceBody(w)
 	}
 	resp.Header.SetContentEncodingBytes(strZstd)
 	resp.Header.addVaryBytes(strAcceptEncoding)

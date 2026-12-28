@@ -5650,6 +5650,79 @@ func TestRequestKeepBodyBuffer(t *testing.T) {
 	}
 }
 
+// A slice that Body returned stays valid until a response that no server owns
+// is reset, too. Then both buffers go back.
+func TestResponseSetsBufferOfCompressedBodyAside(t *testing.T) {
+	t.Parallel()
+
+	text := strings.Repeat("text to compress;", 100)
+	compressed := func() (resp *Response, buf *bytebufferpool.ByteBuffer) {
+		resp = &Response{}
+		resp.Header.SetContentType("text/plain")
+		resp.SetBodyString(text)
+		b := resp.Body()
+		buf = resp.body
+		if err := resp.WriteGzip(bufio.NewWriter(io.Discard)); err != nil {
+			t.Fatal(err)
+		}
+		if string(b) != text {
+			t.Errorf("the slice of the body reads %.30q... after the compression", b)
+		}
+		if resp.replacedBody != buf {
+			t.Fatal("the buffer of the old body wasn't set aside")
+		}
+		return resp, buf
+	}
+
+	for name, release := range map[string]func(resp *Response){
+		"Reset":       (*Response).Reset,
+		"ResetBody":   (*Response).ResetBody,
+		"SetBodyRaw":  func(resp *Response) { resp.SetBodyRaw([]byte("raw")) },
+		"ReleaseBody": func(resp *Response) { resp.ReleaseBody(0) },
+	} {
+		resp, _ := compressed()
+		release(resp)
+		if resp.replacedBody != nil || resp.body != nil || resp.bodyExposed.Load() {
+			t.Errorf("%s: the response still has a buffer", name)
+		}
+	}
+
+	resp, buf := compressed()
+	resp.ReleaseBody(cap(buf.B))
+	if resp.replacedBody != buf {
+		t.Error("ReleaseBody released a buffer that isn't larger than the given size")
+	}
+
+	// With KeepBodyBuffer, the handler of a custom server may have called Reset
+	// and still have the slice.
+	resp, buf = compressed()
+	resp.KeepBodyBuffer = true
+	resp.Reset()
+	if resp.replacedBody != buf {
+		t.Error("with KeepBodyBuffer, Reset gave the buffer back that was set aside")
+	}
+}
+
+// An application can keep a response, a cached one say, and have several
+// goroutines read it.
+func TestResponseBodyFromSeveralGoroutines(t *testing.T) {
+	t.Parallel()
+
+	var resp Response
+	resp.SetBodyString("body")
+	var readers sync.WaitGroup
+	for range 8 {
+		readers.Go(func() {
+			for range 100 {
+				if got := string(resp.Body()); got != "body" {
+					t.Errorf("unexpected body %q. Expecting %q", got, "body")
+				}
+			}
+		})
+	}
+	readers.Wait()
+}
+
 func TestKeepBodyBufferCopyTo(t *testing.T) {
 	t.Parallel()
 

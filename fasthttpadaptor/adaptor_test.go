@@ -3974,6 +3974,89 @@ func TestHandlerReturnsResponseBuffer(t *testing.T) {
 	}
 }
 
+// A compressed body has another buffer, and the old one goes back to its pool at
+// once unless Body was called before. The adaptor doesn't count as a reader:
+// every compressed response would hold both buffers until it has been sent.
+//
+// Not parallel: it changes GOMAXPROCS, and other tests would take the buffer
+// from the pool.
+func TestHandlerBodyIsPooledOnceCompressed(t *testing.T) {
+	// A pool keeps a buffer where only the P that has put it back finds it.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+	text := bytes.Repeat([]byte("text to compress;"), 1000)
+	for _, tc := range []struct {
+		name  string
+		write func(w http.ResponseWriter, r *http.Request)
+	}{
+		{"one write", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(text) }},
+		{"several writes", func(w http.ResponseWriter, _ *http.Request) {
+			for i := range 10 {
+				_, _ = w.Write(text[i*1000 : (i+1)*1000])
+			}
+		}},
+		{"copy", func(w http.ResponseWriter, r *http.Request) { _, _ = io.Copy(struct{ io.Writer }{w}, r.Body) }},
+	} {
+		// The adaptor borrows the buffer of the response, and leaves it for one
+		// of its own if it has too little room.
+		for _, room := range []int{100, 50_000} {
+			var uncompressed []byte
+			adapted := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set(fasthttp.HeaderContentType, "text/plain")
+				tc.write(w, r)
+			})
+			h := fasthttp.CompressHandler(func(ctx *fasthttp.RequestCtx) {
+				adapted(ctx)
+				// SwapBody doesn't count as reading the body either.
+				uncompressed = ctx.Response.SwapBody(nil)
+				ctx.Response.SwapBody(uncompressed)
+			})
+
+			pooled := false
+			// With the race detector a pool drops some of the buffers.
+			for range 20 {
+				var ctx fasthttp.RequestCtx
+				ctx.Request.Header.Set(fasthttp.HeaderAcceptEncoding, "gzip")
+				ctx.Request.SetBody(text)
+				ctx.Response.SwapBody(make([]byte, 0, room))
+				h(&ctx)
+				for range 10 {
+					var resp fasthttp.Response
+					if b := resp.SwapBody(nil); cap(b) > 0 && &b[:1][0] == &uncompressed[0] {
+						pooled = true
+					}
+				}
+			}
+			if !pooled {
+				t.Errorf("%s, buffer of %d: the response still holds the uncompressed body", tc.name, room)
+			}
+		}
+	}
+}
+
+// A body that the handler doesn't replace stays as it is. SetBodyRaw is for large
+// ones, which nobody wants to copy.
+func TestHandlerDoesNotCopyRawBody(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte("raw")
+	for _, inHandler := range []bool{false, true} {
+		var ctx fasthttp.RequestCtx
+		if !inHandler {
+			ctx.Response.SetBodyRaw(raw)
+		}
+		NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write(nil)
+			if inHandler {
+				ctx.Response.SetBodyRaw(raw)
+			}
+		})(&ctx)
+		if got := ctx.Response.Body(); len(got) != len(raw) || &got[0] != &raw[0] {
+			t.Errorf("set in the handler = %v: the response has another body, %q", inHandler, got)
+		}
+	}
+}
+
 // However small the buffer of the response is, the type of a body that is
 // copied through a wrapper is sniffed from its first 512 bytes, and its whole
 // size decides whether a late trailer is sent.
