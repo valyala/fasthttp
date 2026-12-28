@@ -317,6 +317,7 @@ func BenchmarkRemoveNewLines(b *testing.B) {
 		{value: "Malicious\nValue", expectedValue: "Malicious Value"},
 		{value: "Malicious\rValue", expectedValue: "Malicious Value"},
 		{value: strings.Repeat("LongValue", 12), expectedValue: strings.Repeat("LongValue", 12)},
+		{value: strings.Repeat("a", 1000), expectedValue: strings.Repeat("a", 1000)},
 		{value: strings.Repeat("LongValue", 12) + "\r\n", expectedValue: strings.Repeat("LongValue", 12) + "  "},
 	}
 
