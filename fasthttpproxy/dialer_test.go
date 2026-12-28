@@ -612,7 +612,7 @@ func TestHTTPProxyDialPreservesBufferedTunnelBytes(t *testing.T) {
 		}
 		defer ln.Close()
 
-		payload := bytes.Repeat([]byte("0123456789abcdef"), 128) // 2048 bytes > 1024-byte bufio.Reader
+		payload := bytes.Repeat([]byte("0123456789abcdef"), 2*connectReadBufferSize/16)
 
 		errCh := make(chan error, 1)
 		go func() {
@@ -751,6 +751,90 @@ func TestHTTPProxyDialPreservesBufferedTunnelBytes(t *testing.T) {
 			}
 		}
 	})
+}
+
+// The reader of the CONNECT response is pooled, so later dials must not
+// overwrite tunnel bytes that an earlier connection hasn't read yet.
+func TestHTTPProxyDialReusedReaderKeepsTunnelBytes(t *testing.T) {
+	t.Parallel()
+
+	conns := make([]net.Conn, 20)
+	want := make([]string, len(conns))
+	for i := range conns {
+		want[i] = strings.Repeat(string(rune('a'+i)), 64)
+		pc := &connectConn{}
+		pc.response.Reset("HTTP/1.1 200 Connection Established\r\n\r\n" + want[i])
+		conn, err := httpProxyDial(DialerFunc(func(_, _ string) (net.Conn, error) {
+			return pc, nil
+		}), "tcp4", "target.example:443", "127.0.0.1:8080", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns[i] = conn
+	}
+	for i, conn := range conns {
+		got, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want[i] {
+			t.Errorf("connection %d: read %q, want %q", i, got, want[i])
+		}
+	}
+}
+
+func TestHTTPProxyDialLongResponseHeader(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		status  string
+		wantErr string
+	}{
+		{"accepted", "200 Connection Established", ""},
+		{"rejected", "407 Proxy Authentication Required", "status code: 407"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			clientConn, serverConn := net.Pipe()
+			defer serverConn.Close()
+			defer clientConn.Close()
+			if err := clientConn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+
+			go func() {
+				req := fasthttp.AcquireRequest()
+				defer fasthttp.ReleaseRequest(req)
+				if err := req.Read(bufio.NewReader(serverConn)); err != nil {
+					t.Error(err)
+					return
+				}
+				// The write fails if the client gives up on the response, which
+				// the checks below report.
+				_, _ = serverConn.Write([]byte("HTTP/1.1 " + tt.status + "\r\n" +
+					"Set-Cookie: session=" + strings.Repeat("a", 8000) + "\r\n\r\n"))
+			}()
+
+			conn, err := httpProxyDial(DialerFunc(func(_, _ string) (net.Conn, error) {
+				return clientConn, nil
+			}), "tcp4", "target.example:443", "127.0.0.1:8080", "")
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if conn != clientConn {
+					t.Fatalf("got a %T, want the dialed connection", conn)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("got error %v, want one containing %q", err, tt.wantErr)
+			}
+		})
+	}
 }
 
 func TestHTTPProxyDialRejectsTargetAddrContainingNewlines(t *testing.T) {
