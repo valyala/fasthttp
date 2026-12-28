@@ -117,6 +117,85 @@ func TestPipeWriterGathers(t *testing.T) {
 	_ = p.Close()
 }
 
+// An empty write, as from fmt.Fprintf(w, "%s", ""), must not count toward
+// gathering the writes after a Flush, nor allocate a buffer for them.
+func TestPipeWriterEmptyWriteDoesNotGather(t *testing.T) {
+	t.Parallel()
+
+	for _, afterSingle := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			r, p := newPipe()
+			p.delivering = true // nothing but a Flush empties the buffer
+			copied := make(chan struct{})
+			go func() {
+				defer close(copied)
+				_, _ = io.Copy(io.Discard, r)
+			}()
+			if _, err := p.Write([]byte("first")); err != nil {
+				t.Fatal(err)
+			}
+			_ = p.Flush()
+			if !afterSingle {
+				if _, err := p.Write([]byte("batched1")); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := p.Write([]byte("batched2")); err != nil {
+					t.Fatal(err)
+				}
+				_ = p.Flush() // several writes before this Flush
+			}
+			writes, several := p.writes, p.several
+			for _, empty := range [][]byte{nil, {}} {
+				if n, err := p.Write(empty); n != 0 || err != nil {
+					t.Errorf("Write(%v) = (%d, %v), want (0, nil)", empty, n, err)
+				}
+			}
+			if p.writes != writes || p.several != several || p.buf != nil {
+				t.Errorf("empty writes changed the stream state to writes=%d several=%v buffered=%v, want writes=%d several=%v unbuffered",
+					p.writes, p.several, p.buf != nil, writes, several)
+			}
+			if _, err := p.Write([]byte("next")); err != nil {
+				t.Fatal(err)
+			}
+			if got := p.buf != nil; got != !afterSingle {
+				t.Errorf("write after empty writes was gathered: %v, want %v", got, !afterSingle)
+			}
+			_ = p.Close()
+			<-copied
+			_ = r.Close()
+		})
+	}
+}
+
+// Like net/http, an empty write returns without writing to the pipe, so it
+// neither waits for the server to read nor reaches a closed pipe's reader.
+func TestPipeWriterEmptyWriteDoesNotTouchPipe(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r, p := newPipe()
+		written := make(chan error, 1)
+		go func() {
+			_, err := p.Write(nil)
+			written <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-written:
+			if err != nil {
+				t.Errorf("Write(nil) = %v, want nil", err)
+			}
+		default:
+			t.Error("Write(nil) waited for the server to read")
+		}
+		_ = r.Close()
+		_ = p.Close()
+		if n, err := p.Write(nil); n != 0 || !errors.Is(err, io.ErrClosedPipe) {
+			t.Errorf("Write(nil) after close = (%d, %v), want (0, io.ErrClosedPipe)", n, err)
+		}
+	})
+}
+
 // What was written before the end is read before it, and nothing after it.
 func TestPipeWriterClose(t *testing.T) {
 	t.Parallel()
