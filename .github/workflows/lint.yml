@@ -23,7 +23,7 @@ jobs:
         go-version: 1.27.x
     - run: go version
     - name: Run golangci-lint
-      uses: golangci/golangci-lint-action@v9.3.0
+      uses: golangci/golangci-lint-action@v10.0.0
       with:
         version: v2.14.0
         args: --verbose

@@ -431,3 +431,154 @@ func BenchmarkRequestHeaderReadTrailerAnnouncementFields(b *testing.B) {
 		}
 	}
 }
+
+// Replacing the announced trailers with a list that keeps a name leaves the
+// values under that name where they are, however many there are.
+func BenchmarkResponseHeaderSetTrailerKeepsValues(b *testing.B) {
+	trailer := []byte(strings.Repeat("X,", 32) + HeaderDate)
+	var h ResponseHeader
+	if err := h.SetTrailerBytes(trailer); err != nil {
+		b.Fatal(err)
+	}
+	for range 1000 {
+		h.Add(HeaderDate, "Mon, 02 Jan 2006 15:04:05 GMT")
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := h.SetTrailerBytes(trailer); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if got := len(h.PeekAll(HeaderDate)); got != 1000 {
+		b.Fatalf("the header has %d values under the name, want the 1000 it had", got)
+	}
+}
+
+// A Date that is set while its name is announced as a trailer returns to the
+// header section when the announcement is withdrawn, which allocates nothing
+// once the header's buffers have grown: not for an HTTP date, and not for a
+// value longer than a buffer that would be set aside for one.
+func BenchmarkResponseHeaderDateReturnsFromTrailer(b *testing.B) {
+	for _, withdraw := range []string{"Del", "SetTrailer"} {
+		for _, value := range []string{"Mon, 02 Jan 2006 15:04:05 GMT", strings.Repeat("a", 49), strings.Repeat("a", 1024)} {
+			for _, dates := range []int{1, 2} {
+				b.Run(fmt.Sprintf("%s/%d bytes/%d dates", withdraw, len(value), dates), func(b *testing.B) {
+					var h ResponseHeader
+					b.ReportAllocs()
+					for b.Loop() {
+						if err := h.AddTrailer(HeaderDate); err != nil {
+							b.Fatal(err)
+						}
+						// Set, for a header that keeps every value that returns
+						// to start each round with one.
+						if dates == 2 {
+							h.Set(HeaderDate, "Sun, 01 Jan 2006 15:04:05 GMT")
+							h.Add(HeaderDate, value)
+						} else {
+							h.Set(HeaderDate, value)
+						}
+						if withdraw == "Del" {
+							h.Del(HeaderTrailer)
+						} else if err := h.SetTrailer("X-Checksum"); err != nil {
+							b.Fatal(err)
+						}
+					}
+					if got := h.PeekAll(HeaderDate); len(got) == 0 || string(got[len(got)-1]) != value {
+						b.Fatalf("the header has the Date values %q, want the one added last: %q", got, value)
+					}
+				})
+			}
+		}
+	}
+}
+
+func BenchmarkRequestHeaderReadTrailerDrip(b *testing.B) {
+	// One byte per read: every retry must stay cheap until the section is in.
+	for _, size := range []int{4096, 16384} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			var wire []byte
+			for len(wire) < size {
+				wire = append(wire, "X-Trailer-Name: some ordinary trailer value here\r\n"...)
+			}
+			wire = append(wire, "\r\n"...)
+			dr := &dripTestReader{data: wire}
+			br := bufio.NewReaderSize(dr, 2*size)
+			var h RequestHeader
+			b.ReportAllocs()
+			for b.Loop() {
+				dr.pos = 0
+				br.Reset(dr)
+				h.Reset()
+				if err := h.ReadTrailer(br); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkRequestHeaderCookies reads a request into a new header each time,
+// since a reused one hides the allocations for the cookies.
+func BenchmarkRequestHeaderCookies(b *testing.B) {
+	req := []byte("GET / HTTP/1.1\r\nHost: example.com\r\nCookie: " + string(browserRequestCookies) + "\r\n\r\n")
+	for _, bc := range []struct {
+		name string
+		f    func(h *RequestHeader)
+	}{
+		{"none", func(h *RequestHeader) {}},
+		{"Cookie", func(h *RequestHeader) { h.Cookie("session_id") }},
+		{"DelCookie", func(h *RequestHeader) { h.DelCookie("session_id") }},
+		{"SetCookie", func(h *RequestHeader) { h.SetCookie("session_id", "1") }},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			r := bytes.NewReader(nil)
+			br := bufio.NewReader(r)
+			b.ReportAllocs()
+			for b.Loop() {
+				r.Reset(req)
+				br.Reset(r)
+				var h RequestHeader
+				if err := h.Read(br); err != nil {
+					b.Fatal(err)
+				}
+				bc.f(&h)
+			}
+		})
+	}
+}
+
+// BenchmarkRequestHeaderCopyToAfterCookie copies to a new header each time,
+// since a reused one hides the allocations for the cookies.
+func BenchmarkRequestHeaderCopyToAfterCookie(b *testing.B) {
+	var h RequestHeader
+	req := "GET / HTTP/1.1\r\nHost: example.com\r\nCookie: " + string(browserRequestCookies) + "\r\n\r\n"
+	if err := h.Read(bufio.NewReader(strings.NewReader(req))); err != nil {
+		b.Fatal(err)
+	}
+	h.Cookie("session_id")
+	b.ReportAllocs()
+	for b.Loop() {
+		var dst RequestHeader
+		h.CopyTo(&dst)
+	}
+}
+
+func BenchmarkRequestHeaderAll(b *testing.B) {
+	const fields = "Accept: */*\r\nAccept-Encoding: gzip\r\nAccept-Language: en\r\nCache-Control: no-cache\r\nReferer: /\r\nX-Request-Id: 1\r\n"
+	for _, bc := range []struct{ name, fields string }{
+		{"without cookies", fields},
+		{"with cookies", fields + "Cookie: a=1; b=2\r\n"},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			var h RequestHeader
+			if err := h.Read(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost: example.com\r\n" + bc.fields + "\r\n"))); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				for range h.All() {
+				}
+			}
+		})
+	}
+}

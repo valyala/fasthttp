@@ -2,6 +2,7 @@ package fasthttp
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"sync"
 
@@ -207,6 +208,8 @@ func (p *streamPipe) Read(b []byte) (int, error) {
 	return total, nil
 }
 
+var errInvalidWrite = errors.New("invalid write result")
+
 // HTTP framing and compression implement this internal batching contract.
 // WriteTo flushes ready data before waiting for more input.
 // Callers must pass only nonempty slices to writeUnflushed: an empty HTTP chunk
@@ -237,6 +240,12 @@ func (p *streamPipe) WriteTo(w io.Writer) (int64, error) {
 			n, err = bw.writeUnflushed(b)
 		} else {
 			n, err = w.Write(b)
+		}
+		if n < 0 || n > len(b) {
+			n = 0
+			if err == nil {
+				err = errInvalidWrite
+			}
 		}
 		p.consumed(n)
 		total += int64(n)

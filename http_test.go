@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+	"unsafe"
 
 	"github.com/valyala/bytebufferpool"
 )
@@ -155,6 +157,7 @@ func TestRequestCopyTo(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	req.DisableRedirectPathNormalizing = true
+	req.SetTimeout(5 * time.Second)
 	testRequestCopyTo(t, &req)
 }
 
@@ -361,6 +364,10 @@ func TestResponseCopyTo(t *testing.T) {
 func testRequestCopyTo(t *testing.T, src *Request) {
 	var dst Request
 	src.CopyTo(&dst)
+
+	if got, want := dst.GetTimeOut(), src.GetTimeOut(); got != want {
+		t.Fatalf("copied request timeout = %v, want %v", got, want)
+	}
 
 	// Compare serialized representations.
 	if src.String() != dst.String() ||
@@ -1116,6 +1123,8 @@ func TestBodyUncompressedContentEncodingCase(t *testing.T) {
 		encoded  []byte
 	}{
 		{encoding: "GZIP", encoded: AppendGzipBytes(nil, body)},
+		{encoding: "x-gzip", encoded: AppendGzipBytes(nil, body)},
+		{encoding: "X-GZIP", encoded: AppendGzipBytes(nil, body)},
 		{encoding: "Deflate", encoded: AppendDeflateBytes(nil, body)},
 		{encoding: "BR", encoded: AppendBrotliBytes(nil, body)},
 		{encoding: "Zstd", encoded: AppendZstdBytes(nil, body)},
@@ -1289,6 +1298,34 @@ func TestRequestMultipartFormWithLimitGzip(t *testing.T) {
 		}
 	})
 
+	for _, tc := range []struct {
+		name     string
+		encoding string
+		streamed bool
+	}{
+		{name: "buffered x-gzip", encoding: "x-gzip"},
+		{name: "streamed X-GZIP", encoding: "X-GZIP", streamed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req Request
+			req.Header.SetMultipartFormBoundary(boundary)
+			req.Header.SetContentEncoding(tc.encoding)
+			if tc.streamed {
+				req.SetBodyStream(bytes.NewReader(gzippedBody), len(gzippedBody))
+			} else {
+				req.SetBodyRaw(gzippedBody)
+			}
+			f, err := req.MultipartFormWithLimit(len(formBody))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			defer req.RemoveMultipartFormFiles()
+			if vv := f.Value["foo"]; len(vv) != 1 || vv[0] != strings.Repeat("a", 8*1024) {
+				t.Fatalf("unexpected values: %d", len(vv))
+			}
+		})
+	}
+
 	t.Run("streamed uppercase content-encoding", func(t *testing.T) {
 		var req Request
 		req.Header.SetMultipartFormBoundary(boundary)
@@ -1322,6 +1359,214 @@ func TestRequestMultipartFormWithLimitGzip(t *testing.T) {
 			t.Fatalf("net/http read Content-Encoding %q and %d bytes of foo", ce, n)
 		}
 	})
+}
+
+func TestBodyUncompressedNonCanonicalHeaderName(t *testing.T) {
+	t.Parallel()
+
+	body := []byte("hello compressed world")
+	testCases := []struct {
+		headerName string
+		encoding   string
+		encoded    []byte
+	}{
+		{headerName: "content-encoding", encoding: "gzip", encoded: AppendGzipBytes(nil, body)},
+		{headerName: "CONTENT-ENCODING", encoding: "x-gzip", encoded: AppendGzipBytes(nil, body)},
+		{headerName: "Content-encoding", encoding: "deflate", encoded: AppendDeflateBytes(nil, body)},
+		{headerName: "content-encoding", encoding: "br", encoded: AppendBrotliBytes(nil, body)},
+		{headerName: "CONTENT-ENCODING", encoding: "zstd", encoded: AppendZstdBytes(nil, body)},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.headerName+"/"+tc.encoding, func(t *testing.T) {
+			var req Request
+			req.Header.DisableNormalizing()
+			req.Header.Set(tc.headerName, tc.encoding)
+			req.SetBodyRaw(tc.encoded)
+
+			b, err := req.BodyUncompressed()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !bytes.Equal(b, body) {
+				t.Fatalf("BodyUncompressed() = %q, want %q", b, body)
+			}
+
+			if _, err = req.BodyUncompressedWithLimit(len(body) - 1); !errors.Is(err, ErrBodyTooLarge) {
+				t.Fatalf("BodyUncompressedWithLimit error = %v, want %v", err, ErrBodyTooLarge)
+			}
+		})
+	}
+
+	t.Run("unsupported_encoding", func(t *testing.T) {
+		var req Request
+		req.Header.DisableNormalizing()
+		req.Header.Set("content-encoding", "unknown")
+		req.SetBodyRaw(body)
+
+		if _, err := req.BodyUncompressed(); !errors.Is(err, ErrContentEncodingUnsupported) {
+			t.Fatalf("BodyUncompressed() error = %v, want %v", err, ErrContentEncodingUnsupported)
+		}
+	})
+}
+
+func TestRequestMultipartFormNonCanonicalContentEncoding(t *testing.T) {
+	t.Parallel()
+
+	var formBodyBuffer bytes.Buffer
+	mw := multipart.NewWriter(&formBodyBuffer)
+	if err := mw.WriteField("foo", "bar"); err != nil {
+		t.Fatal(err)
+	}
+	boundary := mw.Boundary()
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	formBody := formBodyBuffer.Bytes()
+	gzippedBody := AppendGzipBytes(nil, formBody)
+
+	buildWire := func(contentType, headerName, encoding string, body []byte) []byte {
+		var buf bytes.Buffer
+		fmt.Fprintf(&buf, "POST /upload HTTP/1.1\r\nHost: example.com\r\ncontent-type: %s\r\n%s: %s\r\nContent-Length: %d\r\n\r\n",
+			contentType, headerName, encoding, len(body))
+		buf.Write(body)
+		return buf.Bytes()
+	}
+
+	t.Run("read_buffered_skips_preparse_and_decodes", func(t *testing.T) {
+		t.Parallel()
+
+		wire := buildWire("multipart/form-data; boundary="+boundary, "content-encoding", "gzip", gzippedBody)
+		var req Request
+		req.Header.DisableNormalizing()
+		if err := req.Read(bufio.NewReader(bytes.NewReader(wire))); err != nil {
+			t.Fatalf("Read failed: %v", err)
+		}
+		f, err := req.MultipartFormWithLimit(len(formBody))
+		if err != nil {
+			t.Fatalf("MultipartFormWithLimit failed: %v", err)
+		}
+		defer req.RemoveMultipartFormFiles()
+		if vv := f.Value["foo"]; len(vv) != 1 || vv[0] != "bar" {
+			t.Fatalf("unexpected form values: %v", vv)
+		}
+	})
+
+	t.Run("unsupported_encoding_rejected", func(t *testing.T) {
+		t.Parallel()
+
+		wire := buildWire("multipart/form-data; boundary="+boundary, "CONTENT-ENCODING", "br", AppendBrotliBytes(nil, formBody))
+		var req Request
+		req.Header.DisableNormalizing()
+		if err := req.Read(bufio.NewReader(bytes.NewReader(wire))); err != nil {
+			t.Fatalf("Read failed: %v", err)
+		}
+		if _, err := req.MultipartForm(); err == nil || !strings.Contains(err.Error(), "unsupported content-encoding") {
+			t.Fatalf("MultipartForm error = %v, want unsupported content-encoding", err)
+		}
+	})
+
+	t.Run("streamed_non_writable_boundary_stays_streamed_and_strips_header", func(t *testing.T) {
+		t.Parallel()
+
+		rawForm := "--a;b\r\nContent-Disposition: form-data; name=\"foo\"\r\n\r\nbar\r\n--a;b--\r\n"
+		gzippedRaw := AppendGzipBytes(nil, []byte(rawForm))
+		wire := buildWire(`multipart/form-data; boundary="a;b"`, "content-encoding", "gzip", gzippedRaw)
+
+		var req Request
+		req.Header.DisableNormalizing()
+		br := bufio.NewReader(bytes.NewReader(wire))
+		if err := req.Header.Read(br); err != nil {
+			t.Fatalf("Header.Read failed: %v", err)
+		}
+		if err := req.ContinueReadBodyStream(br, 1024*1024); err != nil {
+			t.Fatalf("ContinueReadBodyStream failed: %v", err)
+		}
+		if !req.IsBodyStream() {
+			t.Fatal("expected gzipped multipart request to remain a body stream")
+		}
+		f, err := req.MultipartForm()
+		if err != nil {
+			t.Fatalf("MultipartForm failed: %v", err)
+		}
+		defer req.RemoveMultipartFormFiles()
+		if vv := f.Value["foo"]; len(vv) != 1 || vv[0] != "bar" {
+			t.Fatalf("unexpected form values: %v", vv)
+		}
+		if ce := req.Header.ContentEncoding(); len(ce) != 0 {
+			t.Fatalf("ContentEncoding() after streamed MultipartForm = %q, want empty", ce)
+		}
+		if ce := req.Header.Peek("content-encoding"); len(ce) != 0 {
+			t.Fatalf("Peek(content-encoding) after streamed MultipartForm = %q, want empty", ce)
+		}
+	})
+
+	for _, tc := range []struct {
+		name       string
+		streamBody bool
+	}{
+		{name: "server_buffered", streamBody: false},
+		{name: "server_streamed", streamBody: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := &Server{
+				DisableHeaderNamesNormalizing: true,
+				StreamRequestBody:             tc.streamBody,
+				Handler: func(ctx *RequestCtx) {
+					f, err := ctx.MultipartForm()
+					if err != nil {
+						ctx.Error(err.Error(), StatusBadRequest)
+						return
+					}
+					if tc.streamBody {
+						if ce := ctx.Request.Header.Peek("content-encoding"); len(ce) != 0 {
+							ctx.Error("stale content-encoding: "+string(ce), StatusInternalServerError)
+							return
+						}
+						var forwarded bytes.Buffer
+						if _, err := ctx.Request.WriteTo(&forwarded); err != nil {
+							ctx.Error(err.Error(), StatusInternalServerError)
+							return
+						}
+						parsed, err := http.ReadRequest(bufio.NewReader(&forwarded))
+						if err != nil {
+							ctx.Error(err.Error(), StatusInternalServerError)
+							return
+						}
+						defer parsed.Body.Close()
+						if ce := parsed.Header.Get("Content-Encoding"); ce != "" {
+							ctx.Error("forwarded Content-Encoding: "+ce, StatusInternalServerError)
+							return
+						}
+						if got := parsed.FormValue("foo"); got != "bar" {
+							ctx.Error("forwarded foo: "+got, StatusInternalServerError)
+							return
+						}
+					}
+					if vv := f.Value["foo"]; len(vv) != 1 || vv[0] != "bar" {
+						ctx.Error("unexpected value", StatusInternalServerError)
+						return
+					}
+					ctx.SetBodyString("ok")
+				},
+			}
+
+			rw := &readWriter{}
+			rw.r.Write(buildWire("multipart/form-data; boundary="+boundary, "content-encoding", "gzip", gzippedBody))
+			if err := s.ServeConn(rw); err != nil {
+				t.Fatalf("ServeConn failed: %v", err)
+			}
+			var resp Response
+			if err := resp.Read(bufio.NewReader(&rw.w)); err != nil {
+				t.Fatalf("Response.Read failed: %v", err)
+			}
+			if resp.StatusCode() != StatusOK || string(resp.Body()) != "ok" {
+				t.Fatalf("got status %d body %q, want 200 %q", resp.StatusCode(), resp.Body(), "ok")
+			}
+		})
+	}
 }
 
 func TestResponseSwapBodySerial(t *testing.T) {
@@ -1430,6 +1675,36 @@ func testRequestSwapBody(t *testing.T) {
 		}
 	}
 	ReleaseRequest(r)
+}
+
+// A pre-parsed multipart form is the request body, so SwapBody must return it
+// and drop it like any other old body.
+func TestRequestSwapBodyMultipartForm(t *testing.T) {
+	t.Parallel()
+
+	const body = "--foobar\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--foobar--\r\n"
+	raw := "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Type: multipart/form-data; boundary=foobar\r\n" +
+		"Content-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
+
+	for _, newBody := range []string{"new body", ""} {
+		var req Request
+		if err := req.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !req.onlyMultipartForm() {
+			t.Fatal("expecting a pre-parsed multipart form")
+		}
+
+		if got := string(req.SwapBody([]byte(newBody))); got != body {
+			t.Fatalf("unexpected old body %q. Expecting %q", got, body)
+		}
+		if got := string(req.Body()); got != newBody {
+			t.Fatalf("unexpected body %q. Expecting %q", got, newBody)
+		}
+		if req.multipartForm != nil {
+			t.Fatal("expecting the old multipart form to be dropped")
+		}
+	}
 }
 
 func TestRequestHostFromRequestURI(t *testing.T) {
@@ -4441,6 +4716,57 @@ func TestReadBodyChunked(t *testing.T) {
 	testReadBodyChunked(t, 12343)
 }
 
+// markReader fills only the ends of p, so that most pages of a huge buffer
+// stay untouched.
+type markReader struct{}
+
+func (markReader) Read(p []byte) (int, error) {
+	p[0], p[len(p)-1] = 'a', 'b'
+	return len(p), nil
+}
+
+func TestReadBodyLargeCapacity(t *testing.T) {
+	// Not parallel, since the bodies are large.
+	if raceEnabled {
+		t.Skip("the race detector needs more than 1GB for these bodies")
+	}
+	const size = 100*1024*1024 + 1
+
+	for _, tc := range []struct {
+		name        string
+		chunked     bool
+		maxBodySize int
+		wantCap     int
+	}{
+		{"fixed size", false, 0, size},
+		{"chunked", true, 0, size + size/4},
+		{"chunked with a limit", true, size + 1000, size + 1000 + len(strCRLF)},
+		{"chunked with the maximum limit", true, math.MaxInt, size + size/4},
+	} {
+		body := io.LimitReader(markReader{}, size)
+		var b []byte
+		var err error
+		want := "b"
+		if tc.chunked {
+			want = "bcd"
+			r := io.MultiReader(strings.NewReader(fmt.Sprintf("%x\r\n", size)), body,
+				strings.NewReader("\r\n1\r\nc\r\n1\r\nd\r\n0\r\n"))
+			b, err = readBodyChunked(bufio.NewReader(r), tc.maxBodySize, nil)
+		} else {
+			b, err = readBody(bufio.NewReader(body), size, tc.maxBodySize, nil)
+		}
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if len(b) != size-1+len(want) || b[0] != 'a' || string(b[size-1:]) != want {
+			t.Fatalf("%s: unexpected body of %d bytes", tc.name, len(b))
+		}
+		if cap(b) != tc.wantCap {
+			t.Fatalf("%s: unexpected capacity %d for %d bytes. Expecting %d", tc.name, cap(b), len(b), tc.wantCap)
+		}
+	}
+}
+
 func TestRequestURITLS(t *testing.T) {
 	t.Parallel()
 
@@ -4561,6 +4887,141 @@ func TestRequestPostArgsAfterReadBody(t *testing.T) {
 	}
 }
 
+func TestRequestPostArgsContentType(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		setup func(req *Request)
+		want  string
+	}{
+		{"default", func(*Request) {}, "application/x-www-form-urlencoded"},
+		{"chunked", func(req *Request) {
+			if err := req.Header.SetTrailer("X-Trailer"); err != nil {
+				t.Fatal(err)
+			}
+		}, "application/x-www-form-urlencoded"},
+		{"explicit", func(req *Request) { req.Header.SetContentType("text/plain") }, "text/plain"},
+		{"no default", func(req *Request) { req.Header.SetNoDefaultContentType(true) }, ""},
+		{"raw body", func(req *Request) { req.SetBodyString("raw") }, "application/octet-stream"},
+		{"special headers disabled", func(req *Request) { req.Header.DisableSpecialHeader() }, ""},
+	} {
+		var req Request
+		req.Header.SetMethod(MethodPost)
+		req.SetRequestURI("http://example.com/")
+		req.PostArgs().Set("color", "red")
+		tc.setup(&req)
+
+		var buf bytes.Buffer
+		bw := bufio.NewWriter(&buf)
+		if err := req.Write(bw); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if err := bw.Flush(); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+
+		r, err := http.ReadRequest(bufio.NewReader(&buf))
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if got := r.Header.Get("Content-Type"); got != tc.want {
+			t.Errorf("%s: unexpected Content-Type %q. Expecting %q", tc.name, got, tc.want)
+		}
+		if tc.name == "default" || tc.name == "chunked" {
+			if got := r.PostFormValue("color"); got != "red" {
+				t.Errorf("%s: unexpected form value %q. Expecting %q", tc.name, got, "red")
+			}
+		}
+	}
+}
+
+func TestRequestPostArgsContentTypeNotStored(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	req.Header.SetMethod(MethodPost)
+	req.SetRequestURI("http://example.com/")
+	req.PostArgs().Set("color", "red")
+
+	contentType := func() string {
+		t.Helper()
+		var buf bytes.Buffer
+		bw := bufio.NewWriter(&buf)
+		if err := req.Write(bw); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if err := bw.Flush(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		r, err := http.ReadRequest(bufio.NewReader(&buf))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		return r.Header.Get("Content-Type")
+	}
+
+	if got := contentType(); got != "application/x-www-form-urlencoded" {
+		t.Fatalf("unexpected Content-Type %q. Expecting %q", got, "application/x-www-form-urlencoded")
+	}
+	if got := req.Header.ContentType(); len(got) != 0 {
+		t.Fatalf("the default Content-Type %q is stored on the request", got)
+	}
+	req.SetBodyString("color=raw")
+	if got := contentType(); got != "application/octet-stream" {
+		t.Fatalf("unexpected Content-Type %q. Expecting %q", got, "application/octet-stream")
+	}
+}
+
+type panicWriter struct{}
+
+func (panicWriter) Write([]byte) (int, error) {
+	panic("write failed")
+}
+
+func TestRequestPostArgsContentTypeAfterWriterPanic(t *testing.T) {
+	// Not parallel: without the fix this overwrites a shared package variable.
+	newRequest := func() *Request {
+		req := &Request{}
+		req.Header.SetMethod(MethodPost)
+		req.SetRequestURI("http://example.com/")
+		req.PostArgs().Set("color", "red")
+		return req
+	}
+
+	req := newRequest()
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expecting a panic from the writer")
+			}
+		}()
+		// The buffer is smaller than the header, so writing the header flushes it.
+		_ = req.Write(bufio.NewWriterSize(panicWriter{}, 16))
+	}()
+	if got := req.Header.ContentType(); len(got) != 0 {
+		t.Errorf("the default Content-Type %q is stored on the request", got)
+	}
+	req.Reset()
+	req.Header.SetContentType("text/plain")
+
+	var buf bytes.Buffer
+	bw := bufio.NewWriter(&buf)
+	if err := newRequest().Write(bw); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	r, err := http.ReadRequest(bufio.NewReader(&buf))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got, want := r.Header.Get("Content-Type"), "application/x-www-form-urlencoded"; got != want {
+		t.Fatalf("unexpected Content-Type %q. Expecting %q", got, want)
+	}
+}
+
 func TestRequestPostArgsAfterEmptyAppend(t *testing.T) {
 	t.Parallel()
 
@@ -4571,6 +5032,151 @@ func TestRequestPostArgsAfterEmptyAppend(t *testing.T) {
 	req.AppendBodyString("")
 	if got := req.PostArgs().String(); got != "color=red" {
 		t.Fatalf("empty append changed post args to %q", got)
+	}
+}
+
+func TestRequestResetPostArgsBuffers(t *testing.T) {
+	t.Parallel()
+
+	const mb = 1 << 20
+	manyArgs := strings.Repeat("a&", mb)
+	largeValue := "a=" + strings.Repeat("x", 4*mb)
+	// The value lands in another arg each time, growing the buffers of all.
+	movingValue := make([]string, 64)
+	for i := range movingValue {
+		movingValue[i] = strings.Repeat("a&", i) + "b=" + strings.Repeat("x", mb/8)
+	}
+	ordinary := strings.Repeat("key=value&", 500)
+
+	tests := []struct {
+		name   string
+		bodies []string
+		copied bool
+		keep   bool
+	}{
+		{name: "many args", bodies: []string{manyArgs}},
+		{name: "many args copied", bodies: []string{manyArgs}, copied: true},
+		{name: "large value", bodies: []string{largeValue}},
+		{name: "large value copied", bodies: []string{largeValue}, copied: true},
+		{name: "moving value", bodies: movingValue},
+		{name: "ordinary", bodies: slices.Repeat([]string{ordinary}, 2*mb/len(ordinary)), keep: true},
+		{name: "many short args", bodies: slices.Repeat([]string{strings.Repeat("a=b&", 3500)}, 100), keep: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var src, dst Request
+			req := &src
+			if tt.copied {
+				req = &dst
+			}
+			var first *argsKV
+			for _, body := range tt.bodies {
+				src.Header.SetContentTypeBytes(strPostArgsContentType)
+				src.SetBodyString(body)
+				n := src.PostArgs().Len()
+				if tt.copied {
+					src.CopyTo(&dst)
+				}
+				if got := req.PostArgs().Len(); got == 0 || got != n {
+					t.Fatalf("got %d post args, want %d", got, n)
+				}
+				used := &req.postArgs.args[0]
+				if first == nil {
+					first = used
+				}
+				if tt.keep && used != first {
+					t.Fatal("the post args buffers weren't reused")
+				}
+				src.Reset()
+				dst.Reset()
+			}
+
+			if retained := retainedArgsBytes(&req.postArgs); retained > 3*mb {
+				t.Fatalf("Reset kept %d bytes of post args buffers", retained)
+			}
+		})
+	}
+}
+
+func retainedArgsBytes(a *Args) int {
+	args := a.args[:cap(a.args)]
+	retained := cap(a.buf) + len(args)*int(unsafe.Sizeof(argsKV{}))
+	for _, kv := range args {
+		retained += cap(kv.key) + cap(kv.value)
+	}
+	return retained
+}
+
+func TestRequestResetSetPostArgsBuffers(t *testing.T) {
+	t.Parallel()
+
+	const mb = 1 << 20
+	var src, dst Request
+	src.PostArgs().Set("a", strings.Repeat("x", 4*mb))
+	src.CopyTo(&dst)
+	src.PostArgs().QueryString()
+	src.Reset()
+	dst.Reset()
+	if retained := retainedArgsBytes(&src.postArgs); retained > mb {
+		t.Fatalf("Reset kept %d bytes after QueryString", retained)
+	}
+	if retained := retainedArgsBytes(&dst.postArgs); retained > mb {
+		t.Fatalf("Reset kept %d bytes after CopyTo", retained)
+	}
+}
+
+func TestRequestResetMovingSetPostArgsBuffers(t *testing.T) {
+	t.Parallel()
+
+	const mb = 1 << 20
+	value := strings.Repeat("x", mb/8)
+	w := bufio.NewWriter(io.Discard)
+	var req Request
+	for i := range 64 {
+		req.Header.SetMethod(MethodPost)
+		req.SetRequestURI("http://example.com/")
+		// The value lands in another arg each time, growing the buffers of all.
+		for j := range i {
+			req.PostArgs().Set(strconv.Itoa(j), "")
+		}
+		req.PostArgs().Set("value", value)
+		if err := req.Write(w); err != nil {
+			t.Fatal(err)
+		}
+		// A smaller second write must not hide the first one.
+		req.PostArgs().Reset()
+		req.PostArgs().SetUint("id", i)
+		if err := req.Write(w); err != nil {
+			t.Fatal(err)
+		}
+		req.Reset()
+	}
+	if retained := retainedArgsBytes(&req.postArgs); retained > 3*mb {
+		t.Fatalf("Reset kept %d bytes of post args buffers", retained)
+	}
+}
+
+func TestRequestCopyToCountsCopiedPostArgs(t *testing.T) {
+	t.Parallel()
+
+	var src, dst Request
+	src.Header.SetContentTypeBytes(strPostArgsContentType)
+	src.SetBodyString("a=" + strings.Repeat("x", 600<<10))
+	src.PostArgs()
+	src.Reset()
+
+	// What src parsed before isn't copied, so dst must not count it.
+	src.CopyTo(&dst)
+	if dst.postArgsUsed != 0 {
+		t.Fatalf("counted %d bytes for a request without post args", dst.postArgsUsed)
+	}
+
+	src.PostArgs().Set("key", "value")
+	src.CopyTo(&dst)
+	if dst.postArgsUsed != len("keyvalue") {
+		t.Fatalf("counted %d bytes, want %d", dst.postArgsUsed, len("keyvalue"))
 	}
 }
 
@@ -5456,198 +6062,79 @@ func TestKeepBodyBufferWithPoolSizeLimit(t *testing.T) {
 	})
 
 	t.Run("PipelineClientRequestBodyPreserved", func(t *testing.T) {
-		slowCh := make(chan struct{})
-		t.Cleanup(func() {
-			select {
-			case <-slowCh:
-			default:
-				close(slowCh)
-			}
-		})
+		payload := bytes.Repeat([]byte("k"), 65536)
+		for _, keep := range []bool{true, false} {
+			t.Run(fmt.Sprintf("KeepBodyBuffer=%v", keep), func(t *testing.T) {
+				slow := make(chan struct{})
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, err := io.ReadAll(r.Body)
+					if err != nil || !bytes.Equal(body, payload) {
+						t.Error("unexpected request body")
+					}
+					if r.URL.Path == "/slow" {
+						<-slow
+					}
+				}))
+				defer server.Close()
+				client := PipelineClient{Addr: server.Listener.Addr().String()}
 
-		reqPayload64 := bytes.Repeat([]byte("k"), 65536)
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			body, _ := io.ReadAll(r.Body)
-			if r.URL.Path == "/slow" {
-				select {
-				case <-slowCh:
-				case <-r.Context().Done():
+				req := AcquireRequest()
+				defer ReleaseRequest(req)
+				req.Header.SetMethod(MethodPost)
+				req.SetRequestURI(server.URL)
+				req.KeepBodyBuffer = keep
+				req.SetBody(payload)
+				buf := req.body
+				body := buf.B
+				if !keep {
+					// Without KeepBodyBuffer, only calling Body exposes the buffer.
+					body = req.Body()
 				}
-				_, _ = w.Write([]byte("slow-done"))
-				return
-			}
-			if !bytes.Equal(body, reqPayload64) {
-				http.Error(w, "body mismatch", http.StatusBadRequest)
-				return
-			}
-			_, _ = w.Write([]byte("ok"))
-		}))
-		t.Cleanup(server.Close)
-
-		client := &PipelineClient{
-			Addr: strings.TrimPrefix(server.URL, "http://"),
-		}
-
-		// 1. Verify PipelineClient.Do preserves req.body address and capacity.
-		req := AcquireRequest()
-		defer ReleaseRequest(req)
-		req.Header.SetMethod(MethodPost)
-		req.SetRequestURI(server.URL)
-		req.KeepBodyBuffer = true
-		req.SetBody(reqPayload64)
-		buf := req.body
-		initialCap := cap(buf.B)
-
-		resp := AcquireResponse()
-		defer ReleaseResponse(resp)
-
-		if err := client.Do(req, resp); err != nil {
-			t.Fatalf("unexpected pipeline request error from Do: %v", err)
-		}
-		if req.body != buf {
-			t.Fatalf("expected req.body pointer to be preserved after Do, got %p != %p", req.body, buf)
-		}
-		if cap(req.body.B) != initialCap {
-			t.Fatalf("expected req.body capacity %d to be preserved, got %d", initialCap, cap(req.body.B))
-		}
-
-		// 2. Verify PipelineClient.DoTimeout preserves req.body address and capacity on success.
-		if err := client.DoTimeout(req, resp, 5*time.Second); err != nil {
-			t.Fatalf("unexpected pipeline request error from DoTimeout: %v", err)
-		}
-		if !req.KeepBodyBuffer {
-			t.Fatalf("expected req.KeepBodyBuffer to remain true")
-		}
-		if req.body == nil {
-			t.Fatalf("expected req.body to be non-nil after DoTimeout success")
-		}
-		if req.body != buf {
-			t.Fatalf("expected req.body pointer to be preserved after DoTimeout success, got %p != %p", req.body, buf)
-		}
-		if cap(req.body.B) != initialCap {
-			t.Fatalf("expected req.body capacity %d to be preserved, got %d", initialCap, cap(req.body.B))
-		}
-		if !bytes.Equal(req.Body(), reqPayload64) {
-			t.Fatalf("expected req body bytes to be intact")
-		}
-
-		// 3. Verify PipelineClient.DoDeadline preserves req.body address and capacity on success.
-		if err := client.DoDeadline(req, resp, time.Now().Add(5*time.Second)); err != nil {
-			t.Fatalf("unexpected pipeline request error from DoDeadline: %v", err)
-		}
-		if req.body != buf {
-			t.Fatalf("expected req.body pointer to be preserved after DoDeadline success, got %p != %p", req.body, buf)
-		}
-		if cap(req.body.B) != initialCap {
-			t.Fatalf("expected req.body capacity %d to be preserved, got %d", initialCap, cap(req.body.B))
-		}
-		if !bytes.Equal(req.Body(), reqPayload64) {
-			t.Fatalf("expected req body bytes to be intact")
-		}
-
-		// 4. Verify PipelineClient.DoTimeout preserves req.body address and capacity on ErrTimeout.
-		req.SetRequestURI(server.URL + "/slow")
-		err := client.DoTimeout(req, resp, 25*time.Millisecond)
-		if !errors.Is(err, ErrTimeout) {
-			t.Fatalf("expected ErrTimeout, got %v", err)
-		}
-		if !req.KeepBodyBuffer {
-			t.Fatalf("expected req.KeepBodyBuffer to remain true after timeout")
-		}
-		if req.body == nil {
-			t.Fatalf("expected req.body to be non-nil after DoTimeout timeout")
-		}
-		if req.body != buf {
-			t.Fatalf("expected req.body pointer to be preserved after DoTimeout timeout, got %p != %p", req.body, buf)
-		}
-		if cap(req.body.B) != initialCap {
-			t.Fatalf("expected req.body capacity %d to be preserved after timeout, got %d", initialCap, cap(req.body.B))
-		}
-		if !bytes.Equal(req.Body(), reqPayload64) {
-			t.Fatalf("expected req body bytes to be intact after timeout")
-		}
-
-		// Unblock the slow handler.
-		close(slowCh)
-
-		// 5. Subsequent request reuses the exact same request buffer.
-		req.SetRequestURI(server.URL)
-		if err := client.DoTimeout(req, resp, 5*time.Second); err != nil {
-			t.Fatalf("unexpected pipeline request error: %v", err)
-		}
-		if req.body != buf {
-			t.Fatalf("expected req.body pointer to stay identical after subsequent DoTimeout, got %p != %p", req.body, buf)
-		}
-		if cap(req.body.B) != initialCap {
-			t.Fatalf("expected capacity %d to be preserved, got %d", initialCap, cap(req.body.B))
-		}
-
-		// 6. Verify PipelineClient.DoDeadline preserves req.body address and capacity on ErrTimeout.
-		slowCh2 := make(chan struct{})
-		t.Cleanup(func() {
-			select {
-			case <-slowCh2:
-			default:
-				close(slowCh2)
-			}
-		})
-		server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			body, _ := io.ReadAll(r.Body)
-			if r.URL.Path == "/slow" {
-				select {
-				case <-slowCh2:
-				case <-r.Context().Done():
+				checkBody := func() {
+					t.Helper()
+					if req.KeepBodyBuffer != keep || req.body != buf || cap(buf.B) != cap(body) {
+						t.Fatal("request body buffer or retention setting changed")
+					}
+					if !bytes.Equal(buf.B, payload) || &buf.B[0] != &body[0] {
+						t.Fatal("request body slice changed")
+					}
 				}
-				_, _ = w.Write([]byte("slow-done"))
-				return
-			}
-			if !bytes.Equal(body, reqPayload64) {
-				http.Error(w, "body mismatch", http.StatusBadRequest)
-				return
-			}
-			_, _ = w.Write([]byte("ok"))
-		}))
-		t.Cleanup(server2.Close)
 
-		client2 := &PipelineClient{
-			Addr: strings.TrimPrefix(server2.URL, "http://"),
-		}
+				var resp Response
+				if err := client.Do(req, &resp); err != nil {
+					t.Fatal(err)
+				}
+				checkBody()
 
-		req.SetRequestURI(server2.URL + "/slow")
-		err = client2.DoDeadline(req, resp, time.Now().Add(25*time.Millisecond))
-		if !errors.Is(err, ErrTimeout) {
-			t.Fatalf("expected ErrTimeout from DoDeadline, got %v", err)
-		}
-		if req.body != buf {
-			t.Fatalf("expected req.body pointer to be preserved after DoDeadline timeout, got %p != %p", req.body, buf)
-		}
-		if cap(req.body.B) != initialCap {
-			t.Fatalf("expected capacity %d to be preserved, got %d", initialCap, cap(req.body.B))
-		}
+				if err := client.DoTimeout(req, &resp, 5*time.Second); err != nil {
+					t.Fatal(err)
+				}
+				checkBody()
 
-		close(slowCh2)
-		req.SetRequestURI(server2.URL)
-		if err := client2.DoDeadline(req, resp, time.Now().Add(5*time.Second)); err != nil {
-			t.Fatalf("unexpected pipeline request error: %v", err)
-		}
-		if req.body != buf {
-			t.Fatalf("expected req.body pointer to stay identical after subsequent DoDeadline, got %p != %p", req.body, buf)
-		}
-		if cap(req.body.B) != initialCap {
-			t.Fatalf("expected capacity %d to be preserved, got %d", initialCap, cap(req.body.B))
-		}
+				req.SetRequestURI(server.URL + "/slow")
+				err := client.DoDeadline(req, &resp, time.Now().Add(25*time.Millisecond))
+				close(slow)
+				if !errors.Is(err, ErrTimeout) {
+					t.Fatalf("expected ErrTimeout, got %v", err)
+				}
+				checkBody()
 
-		// 7. Contrast with req.KeepBodyBuffer=false where buffer is nil'd after DoTimeout/DoDeadline.
-		defaultReq := AcquireRequest()
-		defer ReleaseRequest(defaultReq)
-		defaultReq.Header.SetMethod(MethodPost)
-		defaultReq.SetRequestURI(server2.URL)
-		defaultReq.SetBody(reqPayload64)
-		if err := client2.DoTimeout(defaultReq, resp, 5*time.Second); err != nil {
-			t.Fatalf("unexpected pipeline request error: %v", err)
-		}
-		if defaultReq.body != nil {
-			t.Fatalf("expected defaultReq.body to be nil after DoTimeout when KeepBodyBuffer=false")
+				req.SetRequestURI(server.URL)
+				if err := client.DoDeadline(req, &resp, time.Now().Add(5*time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				checkBody()
+
+				// Reset clears exposure, so only KeepBodyBuffer retains the new buffer.
+				req.ResetBody()
+				req.SetBody(payload)
+				if err := client.DoTimeout(req, &resp, 5*time.Second); err != nil {
+					t.Fatal(err)
+				}
+				if (req.body != nil) != keep {
+					t.Fatalf("unexpected buffer retention after reset with KeepBodyBuffer=%v", keep)
+				}
+			})
 		}
 	})
 

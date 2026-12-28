@@ -1468,9 +1468,13 @@ func TestFSFileClosedOnReadHeaderError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
 	file := &seekFile{File: f}
 	h := &fsHandler{compressedFileSuffixes: FSCompressedFileSuffixes}
-	if _, err := h.newCompressedFSFile(file, name, "gzip"); err == nil {
+	if _, err := h.newCompressedFSFile(file, fi, name, "gzip"); err == nil {
 		t.Fatal("expected an error for invalid gzip data")
 	}
 	if file.closes != 1 {
@@ -1530,6 +1534,37 @@ func TestFSFSSmallFileServedFromMemory(t *testing.T) {
 	}
 }
 
+// TestFSNegativeSizeCompressedFileReplaced checks that a compressed file with
+// a negative size is still streamed until EOF when it was replaced.
+func TestFSNegativeSizeCompressedFileReplaced(t *testing.T) {
+	t.Parallel()
+
+	const name = "file.txt.fasthttp.gz"
+	body := []byte("small file body")
+	compressed := AppendGzipBytes(nil, body)
+	testFS := fstest.MapFS{"file.txt": {Data: body}, name: {Data: compressed}}
+	fsys := fileWrapFS{FS: testFS, extraSize: -int64(len(compressed)) - 1}
+	h := (&FS{FS: fsys, AllowEmptyRoot: true, Compress: true}).NewRequestHandler()
+
+	// The requests overlap, so the second one opens the file again.
+	var ctxs [2]RequestCtx
+	for i := range ctxs {
+		ctxs[i].Init(&Request{}, nil, TestLogger{t})
+		ctxs[i].Request.SetRequestURI("/file.txt")
+		ctxs[i].Request.Header.Set(HeaderAcceptEncoding, "gzip")
+		h(&ctxs[i])
+		testFS[name] = &fstest.MapFile{Data: compressed, ModTime: time.Now()}
+	}
+	for i := range ctxs {
+		resp := readResponseFromCtx(t, &ctxs[i], false)
+		got, err := resp.BodyGunzip()
+		if err != nil || resp.Header.ContentLength() != -1 || !bytes.Equal(got, body) {
+			t.Fatalf("request %d: got Content-Length %d, body %q, error %v, want -1 and %q",
+				i, resp.Header.ContentLength(), got, err, body)
+		}
+	}
+}
+
 // fileWrapFS hands out files without a ReadAt method, or, if extraSize is
 // set, files whose Stat reports a size extraSize off from what they hold.
 type fileWrapFS struct {
@@ -1547,6 +1582,124 @@ func (fsys fileWrapFS) Open(name string) (fs.File, error) {
 		return &resizedFile{seekFile: seekFile{File: f}, extraSize: fsys.extraSize}, nil
 	}
 	return &seekFile{File: f}, nil
+}
+
+// trackingFS remembers the files it opened. If noSeek is set, they can only
+// be read sequentially.
+type trackingFS struct {
+	fs.FS
+
+	files  []*seekFile
+	noSeek bool
+}
+
+func (fsys *trackingFS) Open(name string) (fs.File, error) {
+	f, err := fsys.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	file := &seekFile{File: f}
+	fsys.files = append(fsys.files, file)
+	if fsys.noSeek {
+		return struct{ fs.File }{file}, nil
+	}
+	return file, nil
+}
+
+func TestServeFSNonSeekableFile(t *testing.T) {
+	t.Parallel()
+
+	const body = "hello"
+	for _, method := range []string{MethodGet, MethodHead} {
+		t.Run(method, func(t *testing.T) {
+			fsys := &streamFS{FS: fstest.MapFS{"file.txt": {Data: []byte(body)}}}
+			var ctx RequestCtx
+			ctx.Init(&Request{}, nil, TestLogger{t: t})
+			ctx.Request.Header.SetMethod(method)
+			ServeFS(&ctx, fsys, "file.txt")
+
+			var buf bytes.Buffer
+			if _, err := ctx.Response.WriteTo(&buf); err != nil {
+				t.Fatal(err)
+			}
+			br := bufio.NewReader(&buf)
+			var resp Response
+			resp.SkipBody = method == MethodHead
+			if err := resp.Read(br); err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode() != StatusOK || resp.Header.ContentLength() != len(body) {
+				t.Fatalf("unexpected response headers: %s", &resp.Header)
+			}
+			if method == MethodHead {
+				if br.Buffered()+buf.Len() != 0 {
+					t.Fatal("unexpected body after HEAD response")
+				}
+			} else if got := string(resp.Body()); got != body {
+				t.Fatalf("got body %q, want %q", got, body)
+			}
+		})
+	}
+}
+
+// TestFSCustomFSOpenFiles checks how often files of a custom FS.FS are opened,
+// and that each one is closed exactly once.
+func TestFSCustomFSOpenFiles(t *testing.T) {
+	t.Parallel()
+
+	body := bytes.Repeat([]byte("0123456789"), 1000)
+	for _, tt := range []struct {
+		name      string
+		skipCache bool
+		noSeek    bool
+		opens     int
+	}{
+		{name: "cached", opens: 1},
+		{name: "SkipCache", skipCache: true, opens: 3},
+		// The compressibility check has already read from the open file, so
+		// it can't serve a request.
+		{name: "no seek", noSeek: true, opens: 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			fsys := &trackingFS{FS: fstest.MapFS{"big.json": {Data: body}}, noSeek: tt.noSeek}
+			cm := newCacheManager(&FS{SkipCache: tt.skipCache})
+			h := &fsHandler{
+				filesystem:             fsys,
+				cacheManager:           cm,
+				compress:               tt.noSeek,
+				skipCache:              tt.skipCache,
+				compressedFileSuffixes: FSCompressedFileSuffixes,
+			}
+			for range 3 {
+				var ctx RequestCtx
+				ctx.Init(&Request{}, nil, TestLogger{t: t})
+				ctx.Request.SetRequestURI("/big.json")
+				ctx.Request.Header.Set(HeaderAcceptEncoding, "gzip")
+				h.handleRequest(&ctx)
+				r, ok := ctx.Response.BodyStream().(*bigFileReader)
+				if !ok {
+					t.Fatalf("unexpected body stream %T", ctx.Response.BodyStream())
+				}
+				if got, err := io.ReadAll(r); err != nil || !bytes.Equal(got, body) {
+					t.Fatalf("got %d bytes, error %v, want %d bytes", len(got), err, len(body))
+				}
+				if err := r.Close(); err != nil {
+					t.Fatalf("unexpected Close error %v", err)
+				}
+			}
+			cm.Close()
+			if len(fsys.files) != tt.opens {
+				t.Errorf("got %d opened files, want %d", len(fsys.files), tt.opens)
+			}
+			for i, f := range fsys.files {
+				if f.closes != 1 {
+					t.Errorf("file %d closed %d times, want 1", i, f.closes)
+				}
+			}
+		})
+	}
 }
 
 // seekFile keeps the Seek method the file readers need and hides ReadAt.
@@ -1768,7 +1921,8 @@ func TestFSKeepHeadersOnError(t *testing.T) {
 			status: StatusInternalServerError, body: "Internal Server Error",
 		},
 		{
-			name: "head close", method: MethodHead, uri: "/a.txt", fsys: streamed,
+			name: "head close", method: MethodHead, uri: "/a.txt",
+			fsys:   func() fs.FS { return &streamFS{FS: files, failClose: true} },
 			status: StatusInternalServerError, body: "Internal Server Error",
 		},
 	}
@@ -1960,7 +2114,9 @@ func TestFSKeepHeadersOnErrorWire(t *testing.T) {
 	t.Run("file headers as trailers", func(t *testing.T) {
 		t.Parallel()
 
+		var h *ResponseHeader
 		s := serve(t, func(resp *Response) {
+			h = &resp.Header
 			if err := resp.Header.SetTrailer("ETag, Last-Modified, X-Trace"); err != nil {
 				t.Fatal(err)
 			}
@@ -1970,6 +2126,12 @@ func TestFSKeepHeadersOnErrorWire(t *testing.T) {
 		})
 		if !strings.Contains(s, "\r\nTrailer: X-Trace\r\n") || !strings.HasSuffix(s, "\r\n0\r\nX-Trace: 1\r\n\r\n") {
 			t.Errorf("want only X-Trace announced and sent:\n%s", s)
+		}
+		// Their names are headers again, X-Trace is still a trailer.
+		h.Set(HeaderETag, `"new"`)
+		h.Set("X-Trace", "2")
+		if got := string(h.TrailerHeader()); got != "X-Trace: 2\r\n\r\n" || !strings.Contains(h.String(), "\r\nEtag: \"new\"\r\n") {
+			t.Errorf("trailer section %q, header section %q, want only X-Trace as a trailer", got, h.String())
 		}
 	})
 
@@ -2084,6 +2246,7 @@ type streamFS struct {
 
 	opened     atomic.Bool
 	failReopen bool
+	failClose  bool
 }
 
 func (f *streamFS) Open(name string) (fs.File, error) {
@@ -2094,5 +2257,112 @@ func (f *streamFS) Open(name string) (fs.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	if f.failClose {
+		return closeErrorFile{file}, nil
+	}
 	return struct{ fs.File }{file}, nil
+}
+
+type closeErrorFile struct{ fs.File }
+
+func (f closeErrorFile) Close() error {
+	_ = f.File.Close()
+	return errors.New("cannot close file")
+}
+
+func TestFSFSIndexInDirectoryWithTrailingBackslash(t *testing.T) {
+	t.Parallel()
+
+	handler := (&FS{
+		FS: fstest.MapFS{
+			"docs/index.html":  {Data: []byte("docs")},
+			`docs\/index.html`: {Data: []byte("docs with backslash")},
+		},
+		IndexNames: []string{"index.html"},
+	}).NewRequestHandler()
+
+	for uri, want := range map[string]string{
+		"/docs/":    "docs",
+		"/docs%5C/": "docs with backslash",
+	} {
+		var ctx RequestCtx
+		var req Request
+		req.SetRequestURI("http://foobar.com" + uri)
+		ctx.Init(&req, nil, TestLogger{t: t})
+		handler(&ctx)
+
+		if got := string(ctx.Response.Body()); got != want {
+			t.Errorf("%s: unexpected body %q, expected %q", uri, got, want)
+		}
+	}
+}
+
+// TestFSFSRootDirectoryCompressed checks that clients which accept compression
+// get the root directory of an fs.FS, whose path is empty, like other clients.
+func TestFSFSRootDirectoryCompressed(t *testing.T) {
+	t.Parallel()
+
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Files named like the compressed copy of the empty path.
+	index := bytes.Repeat([]byte("index "), 100)
+	suffixFS := fstest.MapFS{
+		"index.html":    {Data: index},
+		".fasthttp.gz":  {Data: []byte("not the index")},
+		".fasthttp.br":  {Data: []byte("not the index")},
+		".fasthttp.zst": {Data: []byte("not the index")},
+	}
+
+	tests := []struct {
+		fsys       fs.FS
+		name       string
+		indexNames []string
+		want       []byte
+	}{
+		// os.DirFS refuses an empty path with fs.ErrInvalid, embed.FS with fs.ErrNotExist.
+		{name: "dir fs index", fsys: dirTestFilesystem, indexNames: []string{"README.md"}, want: readme},
+		{name: "embed fs index", fsys: fsTestFilesystem, indexNames: []string{"README.md"}, want: readme},
+		{name: "embed fs listing", fsys: fsTestFilesystem, want: []byte(`href="/README.md"`)},
+		{name: "suffix fs index", fsys: suffixFS, indexNames: []string{"index.html"}, want: index},
+	}
+	for _, tt := range tests {
+		for _, encoding := range []string{"", "gzip", "br", "zstd"} {
+			t.Run(tt.name+"/"+encoding, func(t *testing.T) {
+				t.Parallel()
+
+				h := (&FS{
+					FS:                 tt.fsys,
+					IndexNames:         tt.indexNames,
+					GenerateIndexPages: true,
+					Compress:           true,
+					CompressBrotli:     true,
+					CompressZstd:       true,
+				}).NewRequestHandler()
+
+				var ctx RequestCtx
+				ctx.Init(&Request{}, nil, TestLogger{t: t})
+				ctx.Request.SetRequestURI("http://foobar.com/")
+				ctx.Request.Header.Set(HeaderAcceptEncoding, encoding)
+				h(&ctx)
+
+				resp := readResponseFromCtx(t, &ctx, false)
+				if resp.StatusCode() != StatusOK {
+					t.Fatalf("unexpected status code %d, want %d", resp.StatusCode(), StatusOK)
+				}
+				if got := string(resp.Header.ContentEncoding()); got != encoding {
+					t.Fatalf("unexpected Content-Encoding %q, want %q", got, encoding)
+				}
+				body, err := resp.BodyUncompressed()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Contains(body, tt.want) {
+					t.Fatalf("unexpected body %q, want it to contain %q", body, tt.want)
+				}
+			})
+		}
+	}
 }

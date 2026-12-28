@@ -47,6 +47,8 @@ var (
 	strIfModifiedSince    = []byte(HeaderIfModifiedSince)
 	strLastModified       = []byte(HeaderLastModified)
 	strIfNoneMatch        = []byte(HeaderIfNoneMatch)
+	strIfMatch            = []byte(HeaderIfMatch)
+	strIfUnmodifiedSince  = []byte(HeaderIfUnmodifiedSince)
 	strAcceptRanges       = []byte(HeaderAcceptRanges)
 	strRange              = []byte(HeaderRange)
 	strIfRange            = []byte(HeaderIfRange)
@@ -79,6 +81,7 @@ var (
 
 	strClose               = []byte("close")
 	strGzip                = []byte("gzip")
+	strXGzip               = []byte("x-gzip")
 	strBr                  = []byte("br")
 	strZstd                = []byte("zstd")
 	strDeflate             = []byte("deflate")

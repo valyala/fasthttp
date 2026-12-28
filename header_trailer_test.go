@@ -2,6 +2,7 @@ package fasthttp
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
@@ -14,6 +15,7 @@ type trailerValueHeader interface {
 	Peek(string) []byte
 	PeekAll(string) [][]byte
 	SetTrailer(string) error
+	AddTrailer(string) error
 	Set(string, string)
 	Add(string, string)
 	Del(string)
@@ -226,6 +228,154 @@ func BenchmarkHeaderPeekTrailer(b *testing.B) {
 	})
 }
 
+// Replacing the announced set: on a new header every time, for what a first
+// call allocates, and on one header whose names stay or change.
+func BenchmarkHeaderSetTrailer(b *testing.B) {
+	// On both sides of the length that is copied on the stack.
+	for _, size := range []int{64, 65} {
+		b.Run(fmt.Sprintf("fresh header, %d byte list", size), func(b *testing.B) {
+			list := []byte("X-A," + strings.Repeat(" ", size-len("X-A,X-B")) + "X-B")
+			b.ReportAllocs()
+			for b.Loop() {
+				var h ResponseHeader
+				if err := h.AddTrailer("X-Old"); err != nil {
+					b.Fatal(err)
+				}
+				h.Set("X-Old", "v")
+				if err := h.SetTrailerBytes(list); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+	// A header keeps the room of the fields it once had.
+	b.Run("reset header that had 512 fields, 65 byte list", func(b *testing.B) {
+		list := []byte("X-A," + strings.Repeat(" ", 65-len("X-A,X-B")) + "X-B")
+		var h ResponseHeader
+		for i := range 512 {
+			h.Set(fmt.Sprintf("X-Field-%d", i), "v")
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			h.Reset()
+			if err := h.AddTrailer("X-Old"); err != nil {
+				b.Fatal(err)
+			}
+			h.Set("X-Old", "v")
+			if err := h.SetTrailerBytes(list); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	// A list that is the header's own, but isn't written over: that of a
+	// Server that stays announced, and of a Cookie field that is gone where
+	// what returns doesn't reach it, or nothing does.
+	b.Run("list from a Server that stays", func(b *testing.B) {
+		server := "Server," + strings.Repeat(" ", 55) + "X-B"
+		b.ReportAllocs()
+		for b.Loop() {
+			var h ResponseHeader
+			h.SetServer(server)
+			list := h.Server()
+			if err := h.AddTrailer("Server, X-Old"); err != nil {
+				b.Fatal(err)
+			}
+			h.Set("X-Old", "v")
+			if err := h.SetTrailerBytes(list); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("list from a Server that returns as it was", func(b *testing.B) {
+		server := "X-A," + strings.Repeat(" ", 58) + "X-B"
+		b.ReportAllocs()
+		for b.Loop() {
+			var h ResponseHeader
+			h.SetServer(server)
+			list := h.Server()
+			if err := h.AddTrailer("Server"); err != nil {
+				b.Fatal(err)
+			}
+			if err := h.SetTrailerBytes(list); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("list from a Server that returns with another prefix", func(b *testing.B) {
+		list := "X-A," + strings.Repeat(" ", 58) + "X-B"
+		before, after := "before="+list, "afterx="+list
+		b.ReportAllocs()
+		for b.Loop() {
+			var h ResponseHeader
+			h.SetServer(before)
+			names := h.Server()[len("before="):]
+			if err := h.AddTrailer("Server"); err != nil {
+				b.Fatal(err)
+			}
+			h.SetServer(after)
+			if err := h.SetTrailerBytes(names); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	for _, value := range []string{"", "v", strings.Repeat("v", 200)} {
+		b.Run(fmt.Sprintf("list from a Cookie field, %d bytes return", len(value)), func(b *testing.B) {
+			var h RequestHeader
+			b.ReportAllocs()
+			for b.Loop() {
+				h = RequestHeader{}
+				h.DisableSpecialHeader()
+				h.Add(HeaderCookie, "names=X-A,"+strings.Repeat(" ", 58)+"X-B")
+				h.disableSpecialHeader = false
+				list := h.Peek(HeaderCookie)[len("names="):]
+				h.Cookie("names")
+				if err := h.AddTrailer("X-Old"); err != nil {
+					b.Fatal(err)
+				}
+				if value != "" {
+					h.Set("X-Old", value)
+				}
+				if err := h.SetTrailerBytes(list); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+	b.Run("the same names", func(b *testing.B) {
+		var h ResponseHeader
+		list := []byte("Grpc-Status, Grpc-Message")
+		if err := h.SetTrailerBytes(list); err != nil {
+			b.Fatal(err)
+		}
+		h.Set("Grpc-Status", "0")
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := h.SetTrailerBytes(list); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("replace and restore", func(b *testing.B) {
+		var h ResponseHeader
+		one, two := []byte("X-Checksum, X-Size"), []byte("X-Size, X-Signature")
+		if err := h.SetTrailerBytes(one); err != nil {
+			b.Fatal(err)
+		}
+		h.Set("X-Checksum", "abcdef0123456789")
+		h.Set("X-Size", "1048576")
+		h.Set("X-Signature", "0123456789abcdef0123456789abcdef")
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := h.SetTrailerBytes(two); err != nil {
+				b.Fatal(err)
+			}
+			if err := h.SetTrailerBytes(one); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
 // A received trailer is chosen by the sender of the body, so it must not
 // stand in for a header a proxy in front of the server deleted.
 func TestRequestTrailerDoesNotFillHeaderGetters(t *testing.T) {
@@ -310,7 +460,7 @@ func TestRequestMixedTrailerValues(t *testing.T) {
 	}
 	h.Add("X-Mixed", "local")
 	h.Set("X-Set", "replacement")
-	if got := h.PeekAllTrailer("X-Mixed"); len(got) != 2 || string(got[0]) != "wire" || string(got[1]) != "local" {
+	if got := h.PeekAllTrailer("X-Mixed"); len(got) != 1 || string(got[0]) != "wire" {
 		t.Fatalf("PeekAllTrailer(X-Mixed) = %q", got)
 	}
 	check := func(h *RequestHeader) {
@@ -341,5 +491,112 @@ func TestRequestMixedTrailerValues(t *testing.T) {
 	h.Set("X-New", "new")
 	if got := string(h.Peek("X-New")); got != "new" {
 		t.Fatalf("Peek(X-New) = %q", got)
+	}
+}
+
+// A name the peer announced or sent as a trailer is still a header to the
+// setters: a value set later replaces the peer's instead of joining the
+// trailer section behind it. What was received is forwarded as it came.
+func TestSetReceivedTrailerName(t *testing.T) {
+	t.Parallel()
+
+	type header interface {
+		trailerValueHeader
+		Header() []byte
+		TrailerHeader() []byte
+	}
+	read := map[string]func(t *testing.T, fields string) header{
+		HeaderUserAgent: func(t *testing.T, fields string) header {
+			var req Request
+			if err := req.Read(bufio.NewReader(strings.NewReader("POST / HTTP/1.1\r\nHost: a\r\n" + fields))); err != nil {
+				t.Fatal(err)
+			}
+			var cp RequestHeader
+			req.Header.CopyTo(&cp)
+			return &cp
+		},
+		HeaderServer: func(t *testing.T, fields string) header {
+			var resp Response
+			if err := resp.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\n" + fields))); err != nil {
+				t.Fatal(err)
+			}
+			var cp ResponseHeader
+			resp.Header.CopyTo(&cp)
+			return &cp
+		},
+	}
+	for special, read := range read {
+		for _, name := range []string{"X-User", special} {
+			announce, section := "Trailer: X-Other, "+name+"\r\n", name+": wire\r\n"
+			for _, wire := range [][2]string{{announce, ""}, {announce, section}, {"", section}} {
+				for _, tc := range []struct {
+					name          string
+					set           func(h header)
+					head, trailer string
+				}{
+					{"nothing", func(header) {}, "old", wire[1]},
+					{"Set", func(h header) { h.Set(name, "new") }, "new", wire[1]},
+					{"Del, Set", func(h header) { h.Del(name); h.Set(name, "new") }, "new", ""},
+					{"Del, Add", func(h header) { h.Del(name); h.Add(name, "new") }, "new", ""},
+					{"AddTrailer of another, Set", func(h header) { _ = h.AddTrailer("X-Sum"); h.Set(name, "new") }, "new", wire[1]},
+					// Announced here as well, the name is a trailer.
+					{"AddTrailer, Set", func(h header) { _ = h.AddTrailer(name); h.Set(name, "new") }, "", name + ": new\r\n"},
+					{"SetTrailer, Set", func(h header) { _ = h.SetTrailer(name); h.Set(name, "new") }, "", name + ": new\r\n"},
+				} {
+					h := read(t, name+": old\r\n"+wire[0]+"Transfer-Encoding: chunked\r\n\r\n0\r\n"+wire[1]+"\r\n")
+					tc.set(h)
+					var head []string
+					for line := range strings.SplitSeq(string(h.Header()), "\r\n") {
+						if v, ok := strings.CutPrefix(line, name+": "); ok {
+							head = append(head, v)
+						}
+					}
+					if got := strings.Join(head, ","); got != tc.head {
+						t.Errorf("%s of %s after %q: header section has %q, want %q", tc.name, name, wire, got, tc.head)
+					}
+					if got := string(h.TrailerHeader()); got != tc.trailer+"\r\n" {
+						t.Errorf("%s of %s after %q: trailer section = %q, want %q", tc.name, name, wire, got, tc.trailer+"\r\n")
+					}
+					if got := string(h.Peek(name)); tc.name != "nothing" && got != "new" {
+						t.Errorf("%s of %s after %q: Peek = %q, want new", tc.name, name, wire, got)
+					}
+				}
+			}
+		}
+	}
+}
+
+// The names announced here are not limited to what 16 bits can count.
+func TestAnnounce65536Trailers(t *testing.T) {
+	t.Parallel()
+
+	var list strings.Builder
+	for i := range 1<<16 - 1 {
+		fmt.Fprintf(&list, "X-%d,", i)
+	}
+	for name, announce := range map[string]func(h trailerValueHeader) error{
+		"one more": func(h trailerValueHeader) error {
+			if err := h.SetTrailer(list.String()); err != nil {
+				return err
+			}
+			return h.AddTrailer("X-Last")
+		},
+		"at once": func(h trailerValueHeader) error {
+			return h.SetTrailer(list.String() + "X-Last")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var h ResponseHeader
+			if err := announce(&h); err != nil {
+				t.Fatal(err)
+			}
+			h.Set("X-0", "first")
+			h.Set("X-Last", "last")
+			if got := string(h.TrailerHeader()); got != "X-0: first\r\nX-Last: last\r\n\r\n" {
+				t.Fatalf("trailer section = %q, want both values", got)
+			}
+		})
 	}
 }

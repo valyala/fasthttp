@@ -2,14 +2,17 @@ package fasthttpproxy
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/valyala/fasthttp"
 	"golang.org/x/net/http/httpproxy"
@@ -165,6 +168,13 @@ func (d *Dialer) getDialFunc(useEnv bool, scheme string) (fasthttp.DialFunc, err
 			return nil, errors.New("proxy: unknown scheme: " + proxyURL.Scheme)
 		}
 		return func(addr string) (net.Conn, error) {
+			if useEnv && mayBeLoopback(addr) {
+				// Like net/http, a proxy from the environment is not used for
+				// localhost and loopback addresses, even without NO_PROXY.
+				if u, _ := proxyFunc(&url.URL{Scheme: reqURL.Scheme, Host: addr}); u == nil {
+					return d.Dial(network, addr)
+				}
+			}
 			return proxyDialer.Dial(network, addr)
 		}, nil
 	}
@@ -207,6 +217,28 @@ func (d *Dialer) getDialFunc(useEnv bool, scheme string) (fasthttp.DialFunc, err
 	}, nil
 }
 
+// mayBeLoopback reports whether httpproxy could treat addr as localhost or a
+// loopback address, without allocating for a regular host. It may return true
+// for other unusual addresses, so httpproxy still has to make the decision.
+func mayBeLoopback(addr string) bool {
+	// Split off the port and the brackets the way httpproxy does.
+	host := (&url.URL{Host: addr}).Hostname()
+	if host == "localhost" || strings.HasPrefix(host, "127.") {
+		return true
+	}
+	// httpproxy maps a non-ASCII host to ASCII, which can give localhost or a
+	// loopback address, and doesn't proxy a host with stray brackets.
+	if strings.ContainsFunc(host, func(r rune) bool { return r >= utf8.RuneSelf || r == '[' || r == ']' }) {
+		return true
+	}
+	if !strings.Contains(host, ":") {
+		return false
+	}
+	// ParseAddr only allocates for an invalid address or a zone.
+	ip, err := netip.ParseAddr(host)
+	return err != nil || ip.Unmap().IsLoopback()
+}
+
 // Dial is solely for implementing the proxy.Dialer interface.
 func (d *Dialer) Dial(network, addr string) (net.Conn, error) {
 	if network == "tcp4" {
@@ -242,6 +274,16 @@ type DialerFunc func(network, addr string) (net.Conn, error)
 
 func (d DialerFunc) Dial(network, addr string) (net.Conn, error) {
 	return d(network, addr)
+}
+
+// connectReadBufferSize limits the response header of a CONNECT request, which
+// has to fit in the read buffer. Proxies may add long cookies or policy headers.
+const connectReadBufferSize = 16 * 1024
+
+var connectReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, connectReadBufferSize)
+	},
 }
 
 // Establish a connection through an HTTP proxy.
@@ -282,7 +324,12 @@ func httpProxyDial(dialer proxy.Dialer, network, addr, proxyAddr, auth string) (
 	res := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseResponse(res)
 	res.SkipBody = true
-	br := bufio.NewReaderSize(conn, 1024)
+	br := connectReaderPool.Get().(*bufio.Reader) //nolint:forcetypeassert
+	br.Reset(conn)
+	defer func() {
+		br.Reset(nil) // Don't keep the connection alive from the pool.
+		connectReaderPool.Put(br)
+	}()
 	if err = res.Read(br); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -298,7 +345,8 @@ func httpProxyDial(dialer proxy.Dialer, network, addr, proxyAddr, auth string) (
 			_ = conn.Close()
 			return nil, peekErr
 		}
-		return &bufferedConn{Conn: conn, buf: buf}, nil
+		// The reader goes back to the pool, so the connection needs its own copy.
+		return &bufferedConn{Conn: conn, buf: bytes.Clone(buf)}, nil
 	}
 	return conn, nil
 }

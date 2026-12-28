@@ -22,7 +22,7 @@ type BalancingClient interface {
 //
 // It has the following features:
 //
-//   - Balances load among available clients using 'least loaded' + 'least total'
+//   - Balances load among available clients using 'least loaded' + 'least recently used'
 //     hybrid technique.
 //   - Dynamically decreases load on unhealthy clients.
 //
@@ -54,6 +54,8 @@ type LBClient struct {
 	cs []*lbClient
 
 	// Timeout is the request timeout used when calling LBClient.Do.
+	//
+	// A timeout set with Request.SetTimeout is used instead.
 	//
 	// DefaultLBClientTimeout is used by default.
 	Timeout time.Duration
@@ -88,10 +90,13 @@ func (cc *LBClient) DoTimeout(req *Request, resp *Response, timeout time.Duratio
 	return c.DoDeadline(req, resp, deadline)
 }
 
-// Do calculates timeout using LBClient.Timeout and calls DoTimeout
-// on the least loaded client.
+// Do calls DoTimeout on the least loaded client with the request timeout,
+// or with LBClient.Timeout if the request has none.
 func (cc *LBClient) Do(req *Request, resp *Response) error {
-	timeout := cc.Timeout
+	timeout := req.timeout
+	if timeout <= 0 {
+		timeout = cc.Timeout
+	}
 	if timeout <= 0 {
 		timeout = DefaultLBClientTimeout
 	}
@@ -170,19 +175,26 @@ func (cc *LBClient) get() *lbClient {
 		return nil
 	}
 
-	minC := cs[0]
-	minN := minC.PendingRequests()
-	minT := atomic.LoadUint64(&minC.total)
-	for _, c := range cs[1:] {
-		n := c.PendingRequests()
-		t := atomic.LoadUint64(&c.total)
-		if n < minN || (n == minN && t < minT) {
-			minC = c
-			minN = n
-			minT = t
+	for {
+		minC := cs[0]
+		minN := minC.PendingRequests()
+		minU := atomic.LoadUint64(&minC.lastUse)
+		maxU := minU
+		for _, c := range cs[1:] {
+			n := c.PendingRequests()
+			u := atomic.LoadUint64(&c.lastUse)
+			if n < minN || (n == minN && u < minU) {
+				minC = c
+				minN = n
+				minU = u
+			}
+			maxU = max(maxU, u)
+		}
+		// Look again if another goroutine has picked the same client meanwhile.
+		if atomic.CompareAndSwapUint64(&minC.lastUse, minU, maxU+1) {
+			return minC
 		}
 	}
-	return minC
 }
 
 type lbClient struct {
@@ -190,19 +202,24 @@ type lbClient struct {
 	healthCheck func(req *Request, resp *Response, err error) bool
 	penalty     uint32
 
-	// total amount of requests handled.
-	total uint64
+	// lastUse is higher for a client that was picked more recently.
+	//
+	// Don't compare the number of handled requests instead. A client that was
+	// added later or was unhealthy for a while has handled fewer, and would get
+	// all the requests until it has caught up.
+	lastUse uint64
 }
 
 func (c *lbClient) DoDeadline(req *Request, resp *Response, deadline time.Time) error {
+	timeout := req.timeout
 	err := c.c.DoDeadline(req, resp, deadline)
 	if !c.isHealthy(req, resp, err) && c.incPenalty() {
 		// Penalize the client returning error, so the next requests
 		// are routed to another clients.
 		time.AfterFunc(penaltyDuration, c.decPenalty)
-	} else {
-		atomic.AddUint64(&c.total, 1)
 	}
+	// A custom client may overwrite the timeout, but LBClient.Do reads it on the next call.
+	req.timeout = timeout
 	return err
 }
 

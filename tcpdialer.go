@@ -370,7 +370,9 @@ func (d *TCPDialer) tryDial(
 	defer cancelCtx()
 	conn, err := dialer.DialContext(ctx, network, addr)
 	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
+		// Don't rely on ctx.Err() here. The socket has the same deadline as ctx
+		// and may time out first.
+		if time.Until(deadline) <= 0 {
 			return nil, wrapDialWithUpstream(ErrDialTimeout, addr)
 		}
 		return nil, wrapDialWithUpstream(err, addr)
@@ -542,6 +544,10 @@ func resolveTCPAddrs(addr string, dualStack bool, resolver Resolver, deadline ti
 	defer cancel()
 	ipaddrs, err := resolver.LookupIPAddr(ctx, host)
 	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			// The lookup used up the dial timeout. Keep its error, which names the DNS server.
+			return nil, wrapDialWithUpstream(fmt.Errorf("%w: %w", ErrDialTimeout, err), addr)
+		}
 		return nil, err
 	}
 

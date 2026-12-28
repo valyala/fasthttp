@@ -771,6 +771,9 @@ func parseCookieExpires(src []byte) (time.Time, error) {
 	if t, ok := parseRFC1123DateGMT(src); ok {
 		return t, nil
 	}
+	if t, ok := parseTwoDigitYearDateGMT(src); ok {
+		return t, nil
+	}
 
 	s := b2s(src)
 
@@ -782,6 +785,26 @@ func parseCookieExpires(src []byte) (time.Time, error) {
 
 	// Legacy cookie date compatibility used by net/http.
 	return time.Parse("Mon, 02-Jan-2006 15:04:05 MST", s)
+}
+
+// parseTwoDigitYearDateGMT parses "Mon, 02-Jan-06 15:04:05 GMT", which nginx writes.
+func parseTwoDigitYearDateGMT(b []byte) (time.Time, bool) {
+	if len(b) != 27 || b[7] != '-' || b[11] != '-' {
+		return time.Time{}, false
+	}
+
+	// RFC 6265, section 5.1.1: 70 to 99 mean 19xx, 00 to 69 mean 20xx.
+	century := "20"
+	if b[12] >= '7' {
+		century = "19"
+	}
+
+	var buf [29]byte
+	copy(buf[:], b[:12])
+	buf[7], buf[11] = ' ', ' '
+	copy(buf[12:], century)
+	copy(buf[14:], b[12:])
+	return parseRFC1123DateGMT(buf[:])
 }
 
 func caseInsensitiveCompare(a, b []byte) bool {
