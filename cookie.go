@@ -801,8 +801,7 @@ func parseCookieDateRFC6265(src []byte) (time.Time, error) {
 		}
 		tok := src[start:i]
 
-		switch {
-		case !foundTime:
+		if !foundTime {
 			if h, m, s, ok := parseCookieTimeToken(tok); ok {
 				foundTime, hour, minute, second = true, h, m, s
 				continue
@@ -869,7 +868,7 @@ func parseCookieTimeToken(tok []byte) (hour, minute, second int, ok bool) {
 	// followed by optional non-digit *OCTET.
 	var vals [3]int
 	pos := 0
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if pos >= len(tok) || tok[pos] < '0' || tok[pos] > '9' {
 			return 0, 0, 0, false
 		}
