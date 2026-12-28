@@ -2950,8 +2950,7 @@ func (h *ResponseHeader) AddBytesKV(key, value []byte) {
 //
 // Use Add for setting multiple header values under the same key.
 func (h *ResponseHeader) Set(key, value string) {
-	h.bufK, h.bufV = initHeaderKV(h.bufK, h.bufV, key, value, h.disableNormalizing)
-	h.setCanonical(h.bufK, h.bufV)
+	h.SetBytesV(key, s2b(value))
 }
 
 // SetBytesK sets the given 'key: value' header.
@@ -3235,8 +3234,7 @@ func (h *RequestHeader) AddBytesKV(key, value []byte) {
 //
 // Use Add for setting multiple header values under the same key.
 func (h *RequestHeader) Set(key, value string) {
-	h.bufK, h.bufV = initHeaderKV(h.bufK, h.bufV, key, value, h.disableNormalizing)
-	h.setCanonical(h.bufK, h.bufV)
+	h.SetBytesV(key, s2b(value))
 }
 
 // SetBytesK sets the given 'key: value' header.
@@ -5257,6 +5255,9 @@ func initHeaderValueBytes(bufV, value []byte) []byte {
 // place lets parsing reject the request line as invalid. Clean words are
 // skipped whole, so a long target is not scanned byte by byte.
 func initRequestLineBytes(bufV, value []byte) []byte {
+	if len(value) > 64 && bytes.IndexByte(value, rChar) < 0 && bytes.IndexByte(value, nChar) < 0 {
+		return append(bufV[:0], value...)
+	}
 	bufV = append(bufV[:0], value...)
 	b := bufV
 	for len(b) > 0 {

@@ -582,3 +582,33 @@ func BenchmarkRequestHeaderAll(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkRequestHeaderSetRequestURILong(b *testing.B) {
+	var h RequestHeader
+	uri := "/" + strings.Repeat("a", 999)
+	h.SetRequestURI(uri)
+	b.ReportAllocs()
+	for b.Loop() {
+		h.SetRequestURI(uri)
+	}
+}
+
+func BenchmarkRequestHeaderSetLongValue(b *testing.B) {
+	var h RequestHeader
+	value := strings.Repeat("a", 1000)
+	h.Set("X-Long-Value", value)
+	b.ReportAllocs()
+	for b.Loop() {
+		h.Set("X-Long-Value", value)
+	}
+}
+
+func BenchmarkResponseHeaderSetLongValue(b *testing.B) {
+	var h ResponseHeader
+	value := strings.Repeat("a", 1000)
+	h.Set("X-Long-Value", value)
+	b.ReportAllocs()
+	for b.Loop() {
+		h.Set("X-Long-Value", value)
+	}
+}
