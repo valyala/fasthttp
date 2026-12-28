@@ -3056,12 +3056,22 @@ func callDialFunc(
 			}
 		}
 		conn, err := dialContext(dialCtx, addr)
-		if err != nil && reqTimeoutWon && errors.Is(err, context.DeadlineExceeded) &&
-			errors.Is(dialCtx.Err(), context.DeadlineExceeded) && contextErr(ctx) == nil {
-			if conn != nil {
-				_ = conn.Close()
+		if err != nil && reqTimeoutWon &&
+			errors.Is(contextErr(dialCtx), context.DeadlineExceeded) && contextErr(ctx) == nil {
+			isTimeout := errors.Is(err, context.DeadlineExceeded)
+			if !isTimeout {
+				netErr, ok := errors.AsType[interface {
+					error
+					Timeout() bool
+				}](err)
+				isTimeout = ok && netErr.Timeout()
 			}
-			return nil, ErrTimeout
+			if isTimeout {
+				if conn != nil {
+					_ = conn.Close()
+				}
+				return nil, ErrTimeout
+			}
 		}
 		return conn, err
 	}

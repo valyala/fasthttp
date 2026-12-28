@@ -13402,6 +13402,112 @@ func TestHostClientDoContext_DialContextTimeoutError(t *testing.T) {
 			t.Fatalf("expected original dialer error rather than ErrTimeout, got %v", err)
 		}
 	})
+
+	t.Run("DoTimeout_NetOpErrorDeadlineExceeded", func(t *testing.T) {
+		t.Parallel()
+
+		opErr := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+		dialerClient := &HostClient{
+			Addr: "example.invalid:80",
+			DialContext: func(ctx context.Context, addr string) (net.Conn, error) {
+				<-ctx.Done()
+				return nil, opErr
+			},
+		}
+
+		var req Request
+		var resp Response
+		req.SetRequestURI("http://example.invalid/test")
+
+		err := dialerClient.DoTimeout(&req, &resp, 20*time.Millisecond)
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected ErrTimeout, got %v", err)
+		}
+	})
+
+	t.Run("DoTimeout_NetOpErrorDialerDeadlineExpiresFirst", func(t *testing.T) {
+		t.Parallel()
+
+		opErr := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+		dialerClient := &HostClient{
+			Addr: "example.invalid:80",
+			DialContext: func(ctx context.Context, addr string) (net.Conn, error) {
+				lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Millisecond)
+				defer cancel()
+				<-lookupCtx.Done()
+				return nil, opErr
+			},
+		}
+
+		var req Request
+		var resp Response
+		req.SetRequestURI("http://example.invalid/test")
+
+		err := dialerClient.DoTimeout(&req, &resp, time.Second)
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("expected os.ErrDeadlineExceeded, got %v", err)
+		}
+		if _, ok := errors.AsType[*net.OpError](err); !ok {
+			t.Fatalf("expected *net.OpError, got %T: %v", err, err)
+		}
+		if errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected original dialer error rather than ErrTimeout, got %v", err)
+		}
+	})
+
+	t.Run("DoTimeout_DeadlineBeforeDialCtxErrSet", func(t *testing.T) {
+		t.Parallel()
+
+		const (
+			goroutines = 64
+			iterations = 10
+		)
+		var calls atomic.Int64
+		dialerClient := &HostClient{
+			Addr: "example.invalid:80",
+			DialContext: func(ctx context.Context, addr string) (net.Conn, error) {
+				dl, ok := ctx.Deadline()
+				if !ok {
+					return nil, errors.New("missing dial context deadline")
+				}
+				timer := time.NewTimer(time.Until(dl))
+				<-timer.C
+				timer.Stop()
+				if calls.Add(1)&1 == 0 {
+					return nil, context.DeadlineExceeded
+				}
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+			},
+		}
+
+		errCh := make(chan error, 1)
+		var wg sync.WaitGroup
+		wg.Add(goroutines)
+		for range goroutines {
+			go func() {
+				defer wg.Done()
+				var req Request
+				var resp Response
+				req.SetRequestURI("http://example.invalid/test")
+				for i := range iterations {
+					err := dialerClient.DoTimeout(&req, &resp, 5*time.Millisecond)
+					if !errors.Is(err, ErrTimeout) {
+						select {
+						case errCh <- fmt.Errorf("iteration %d: expected ErrTimeout, got %T: %v", i, err, err):
+						default:
+						}
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		select {
+		case err := <-errCh:
+			t.Fatal(err)
+		default:
+		}
+	})
 }
 
 type testHandshakeOnlyConn struct {
