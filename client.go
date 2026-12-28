@@ -3014,9 +3014,88 @@ type pipelineConnClient struct {
 }
 
 type pipelineConnChannels struct {
-	chW   chan *pipelineWork
-	chR   chan *pipelineWork
-	users int
+	chW      chan *pipelineWork
+	chR      chan *pipelineWork
+	pendingW atomic.Pointer[pipelineWork]
+	users    int
+}
+
+// pipelineConnState coordinates connection shutdown and in-flight request
+// tracking between a single worker's reader and writer goroutines.
+type pipelineConnState struct {
+	mu         sync.Mutex
+	stopping   bool
+	inReqWrite bool
+	pendingChR bool
+}
+
+func (s *pipelineConnState) stop() (inReqWrite bool) {
+	s.mu.Lock()
+	s.stopping = true
+	inReqWrite = s.inReqWrite
+	s.mu.Unlock()
+	return inReqWrite
+}
+
+func (s *pipelineConnState) isStopping() bool {
+	s.mu.Lock()
+	stopping := s.stopping
+	s.mu.Unlock()
+	return stopping
+}
+
+func (s *pipelineConnState) beginReqWrite(chs *pipelineConnChannels, w *pipelineWork) bool {
+	s.mu.Lock()
+	if s.stopping {
+		s.mu.Unlock()
+		chs.pendingW.Store(w)
+		return false
+	}
+	s.inReqWrite = true
+	s.mu.Unlock()
+	return true
+}
+
+func (s *pipelineConnState) finishReqWrite(
+	chR chan<- *pipelineWork, w *pipelineWork, writeErr error,
+) (enqueued, stopped bool) {
+	s.mu.Lock()
+	s.inReqWrite = false
+	if s.stopping {
+		s.mu.Unlock()
+		return false, true
+	}
+	if writeErr != nil {
+		s.mu.Unlock()
+		return false, false
+	}
+	select {
+	case chR <- w:
+		s.mu.Unlock()
+		return true, false
+	default:
+		s.pendingChR = true
+		s.mu.Unlock()
+		return false, false
+	}
+}
+
+func (s *pipelineConnState) clearPendingChR() (stopping bool) {
+	s.mu.Lock()
+	stopping = s.stopping
+	s.pendingChR = false
+	s.mu.Unlock()
+	return stopping
+}
+
+func (s *pipelineConnState) hasPendingResponse(chR <-chan *pipelineWork) bool {
+	if len(chR) > 0 {
+		return true
+	}
+	s.mu.Lock()
+	pending := s.inReqWrite || s.pendingChR || len(chR) > 0
+	s.mu.Unlock()
+	return pending
 }
 
 type pipelineWork struct {
@@ -3474,6 +3553,9 @@ func (c *pipelineConnClient) tryRetirePipelineConnChannels(chs *pipelineConnChan
 		// channels. Any remaining outgoing requests were abandoned on timeout.
 		// New callers acquire new channels. Reset work outside chLock, since
 		// closing a request body stream may call back into the client.
+		if w := chs.pendingW.Swap(nil); w != nil {
+			c.releasePipelineWork(w)
+		}
 		for len(chs.chW) > 0 {
 			c.releasePipelineWork(<-chs.chW)
 		}
@@ -3497,36 +3579,60 @@ func (c *pipelineConnClient) worker(chs *pipelineConnChannels) (bool, error) {
 	}
 
 	// Start reader and writer. After sending CONNECT the writer waits on
-	// connectCh until the reader knows the connection is still HTTP.
+	// connectCh until the reader knows the connection stays open for HTTP.
+	var state pipelineConnState
 	connectCh := make(chan struct{}, 1)
 	stopW := make(chan struct{})
 	doneW := make(chan error)
 	go func() {
-		doneW <- c.writer(conn, stopW, chs, connectCh)
+		doneW <- c.writer(conn, stopW, chs, connectCh, &state)
 	}()
+	type readerResult struct {
+		doneWork *pipelineWork
+		err      error
+	}
 	stopR := make(chan struct{})
-	doneR := make(chan error)
+	doneR := make(chan readerResult)
 	go func() {
-		doneR <- c.reader(conn, stopR, chs, connectCh)
+		doneWork, err := c.reader(conn, stopR, chs, connectCh, &state)
+		doneR <- readerResult{doneWork: doneWork, err: err}
 	}()
+
+	drainPendingReaders := func(doneWork *pipelineWork) {
+		for len(chs.chR) > 0 {
+			w := <-chs.chR
+			w.err = errPipelineConnStopped
+			w.done <- struct{}{}
+		}
+		if doneWork != nil {
+			doneWork.done <- struct{}{}
+		}
+	}
 
 	// Wait until reader and writer are stopped
 	select {
 	case err = <-doneW:
+		state.stop()
 		conn.Close()
 		close(stopR)
-		<-doneR
-	case err = <-doneR:
+		res := <-doneR
+		drainPendingReaders(res.doneWork)
+	case res := <-doneR:
+		err = res.err
+		inReqWrite := state.stop()
 		conn.Close()
 		close(stopW)
-		<-doneW
-	}
-
-	// Notify pending readers
-	for len(chs.chR) > 0 {
-		w := <-chs.chR
-		w.err = errPipelineConnStopped
-		w.done <- struct{}{}
+		if inReqWrite {
+			// The writer is inside w.req.Write(bw) and may be blocked on a
+			// caller's request body stream. Since stopping is set, it will fail
+			// that request on return without touching chW or chR again, so
+			// complete finished and queued responses before waiting for doneW.
+			drainPendingReaders(res.doneWork)
+			<-doneW
+		} else {
+			<-doneW
+			drainPendingReaders(res.doneWork)
+		}
 	}
 
 	return true, err
@@ -3558,7 +3664,11 @@ func (c *pipelineConnClient) ensureTLSConfig() error {
 }
 
 func (c *pipelineConnClient) writer(
-	conn net.Conn, stopCh <-chan struct{}, chs *pipelineConnChannels, connectCh <-chan struct{},
+	conn net.Conn,
+	stopCh <-chan struct{},
+	chs *pipelineConnChannels,
+	connectCh <-chan struct{},
+	state *pipelineConnState,
 ) error {
 	writeBufferSize := c.WriteBufferSize
 	if writeBufferSize <= 0 {
@@ -3587,58 +3697,84 @@ func (c *pipelineConnClient) writer(
 	)
 	close(instantTimerCh)
 	for {
-	againChW:
 		select {
-		case w = <-chW:
-			// Fast path: len(chW) > 0
+		case <-stopCh:
+			return nil
 		default:
-			// Slow path
-			stopTimer.Reset(maxIdleConnDuration)
+		}
+		if w = chs.pendingW.Swap(nil); w == nil {
+		againChW:
 			select {
 			case w = <-chW:
-			case <-stopTimer.C:
-				if c.canStopPipelineConn(chs) {
+				// Fast path: len(chW) > 0
+			default:
+				// Slow path
+				stopTimer.Reset(maxIdleConnDuration)
+				select {
+				case w = <-chW:
+				case <-stopTimer.C:
+					if c.canStopPipelineConn(chs) {
+						return nil
+					}
+					goto againChW
+				case <-stopCh:
 					return nil
+				case <-flushTimerCh:
+					if err = bw.Flush(); err != nil {
+						return err
+					}
+					flushTimerCh = nil
+					goto againChW
 				}
-				goto againChW
-			case <-stopCh:
-				return nil
-			case <-flushTimerCh:
-				if err = bw.Flush(); err != nil {
-					return err
-				}
-				flushTimerCh = nil
-				goto againChW
 			}
 		}
 
 		if !w.deadline.IsZero() && time.Since(w.deadline) >= 0 {
 			w.err = ErrTimeout
 			w.done <- struct{}{}
+			if state.isStopping() {
+				return nil
+			}
 			continue
 		}
-
-		w.resp.ParseNetConn(conn)
-		// w.req belongs to the caller once w reaches the reader, so check it
-		// now.
-		isConnect := w.req.Header.IsConnect()
 
 		if writeTimeout > 0 {
 			// Set Deadline every time, since golang has fixed the performance issue
 			// See https://github.com/golang/go/issues/15133#issuecomment-271571395 for details
 			currentTime := time.Now()
 			if err = conn.SetWriteDeadline(currentTime.Add(writeTimeout)); err != nil {
+				if state.isStopping() {
+					chs.pendingW.Store(w)
+					return nil
+				}
 				w.err = err
 				w.done <- struct{}{}
 				return err
 			}
 		}
-		if err = w.req.Write(bw); err != nil {
+		if !state.beginReqWrite(chs, w) {
+			return nil
+		}
+
+		w.resp.ParseNetConn(conn)
+		// w.req belongs to the caller once w reaches the reader, so check it
+		// now.
+		isConnect := w.req.Header.IsConnect()
+		reqClose := w.req.ConnectionClose()
+
+		err = w.req.Write(bw)
+		enqueued, stopped := state.finishReqWrite(chR, w, err)
+		if stopped {
+			w.err = errPipelineConnStopped
+			w.done <- struct{}{}
+			return nil
+		}
+		if err != nil {
 			w.err = err
 			w.done <- struct{}{}
 			return err
 		}
-		if flushTimerCh == nil && (len(chW) == 0 || len(chR) == cap(chR)) {
+		if flushTimerCh == nil && (len(chW) == 0 || !enqueued) {
 			if maxBatchDelay > 0 {
 				flushTimer.Reset(maxBatchDelay)
 				flushTimerCh = flushTimer.C
@@ -3647,20 +3783,23 @@ func (c *pipelineConnClient) writer(
 			}
 		}
 
-	againChR:
-		select {
-		case chR <- w:
-			// Fast path: len(chR) < cap(chR)
-		default:
-			// Slow path
+		if !enqueued {
+		againChR:
 			select {
 			case chR <- w:
+				state.clearPendingChR()
 			case <-stopCh:
+				state.clearPendingChR()
 				w.err = errPipelineConnStopped
 				w.done <- struct{}{}
 				return nil
 			case <-flushTimerCh:
 				if err = bw.Flush(); err != nil {
+					if state.clearPendingChR() {
+						w.err = errPipelineConnStopped
+						w.done <- struct{}{}
+						return nil
+					}
 					w.err = err
 					w.done <- struct{}{}
 					return err
@@ -3685,6 +3824,17 @@ func (c *pipelineConnClient) writer(
 				return nil
 			}
 		}
+		if reqClose {
+			// RFC 9112 section 9.6 forbids pipelining further requests after
+			// sending Connection: close. Flush this request and wait for the
+			// reader to close the connection after reading its response.
+			if err = bw.Flush(); err != nil {
+				return err
+			}
+			flushTimerCh = nil
+			<-stopCh
+			return nil
+		}
 	}
 }
 
@@ -3692,12 +3842,16 @@ func (c *pipelineConnClient) canStopPipelineConn(chs *pipelineConnChannels) bool
 	c.chLock.Lock()
 	canStop := c.chs == chs && chs.users == 0
 	c.chLock.Unlock()
-	return canStop && len(chs.chR) == 0 && len(chs.chW) == 0
+	return canStop && len(chs.chR) == 0 && len(chs.chW) == 0 && chs.pendingW.Load() == nil
 }
 
 func (c *pipelineConnClient) reader(
-	conn net.Conn, stopCh <-chan struct{}, chs *pipelineConnChannels, connectCh chan<- struct{},
-) error {
+	conn net.Conn,
+	stopCh <-chan struct{},
+	chs *pipelineConnChannels,
+	connectCh chan<- struct{},
+	state *pipelineConnState,
+) (*pipelineWork, error) {
 	readBufferSize := c.ReadBufferSize
 	if readBufferSize <= 0 {
 		readBufferSize = defaultReadBufferSize
@@ -3719,7 +3873,7 @@ func (c *pipelineConnClient) reader(
 			select {
 			case w = <-chR:
 			case <-stopCh:
-				return nil
+				return nil, nil
 			}
 		}
 
@@ -3729,8 +3883,7 @@ func (c *pipelineConnClient) reader(
 			currentTime := time.Now()
 			if err = conn.SetReadDeadline(currentTime.Add(readTimeout)); err != nil {
 				w.err = err
-				w.done <- struct{}{}
-				return err
+				return w, err
 			}
 		}
 		// A response to HEAD carries no body no matter what Content-Length
@@ -3739,6 +3892,7 @@ func (c *pipelineConnClient) reader(
 		// following pipelined responses as the body, the same reason
 		// transport.RoundTrip skips it.
 		isConnect := w.req.Header.IsConnect()
+		reqClose := w.req.ConnectionClose()
 		// PipelineClient must consume each response body before reading the
 		// next response from the shared connection. Preserve StreamBody's
 		// reader API with a buffered stream instead of leaving bytes in br.
@@ -3757,15 +3911,12 @@ func (c *pipelineConnClient) reader(
 		}
 		if err != nil {
 			w.err = err
-			w.done <- struct{}{}
-			return err
+			return w, err
 		}
 		if w.resp.StatusCode() == StatusSwitchingProtocols {
 			// Stop the writer before handing the response to the caller.
 			// Bytes after the 101 belong to the upgraded protocol.
-			conn.Close()
-			w.done <- struct{}{}
-			return nil
+			return w, nil
 		}
 
 		// After a 2xx response to CONNECT the connection is a tunnel, so no
@@ -3773,16 +3924,19 @@ func (c *pipelineConnClient) reader(
 		// signaling done: w may be reused as soon as the caller wakes up.
 		//
 		// The writer waits after sending CONNECT. Let it go on only if the
-		// connection is still HTTP; for a tunnel the worker stops it, and the
+		// connection stays open for HTTP; otherwise the worker stops it, and
 		// queued requests are sent on a new connection.
 		tunnel := w.resp.isConnectTunnel()
-		if isConnect && !tunnel {
+		respClose := w.resp.ConnectionClose()
+		closeConn := tunnel || reqClose || respClose ||
+			(len(chR) == 0 && hasSurplus(br) && !state.hasPendingResponse(chR))
+		if isConnect && !closeConn {
 			connectCh <- struct{}{}
 		}
-		w.done <- struct{}{}
-		if tunnel {
-			return nil
+		if closeConn {
+			return w, nil
 		}
+		w.done <- struct{}{}
 	}
 }
 
@@ -3817,6 +3971,9 @@ func (c *pipelineConnClient) PendingRequests() int {
 	n := 0
 	if c.chs != nil {
 		n = len(c.chs.chR) + len(c.chs.chW)
+		if c.chs.pendingW.Load() != nil {
+			n++
+		}
 	}
 	c.chLock.Unlock()
 	return n
