@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -2835,4 +2836,88 @@ func TestConvertRequestEmptyBodyKeepsTrailers(t *testing.T) {
 			t.Errorf("announced with %q: trailer = %q, want %q", announcement, value, "done")
 		}
 	}
+}
+
+func TestConvertNetHTTPRequestAuthorizationCaseInsensitive(t *testing.T) {
+	t.Parallel()
+
+	writeConverted := func(t *testing.T, httpReq *http.Request, disableNormalizing bool) string {
+		t.Helper()
+		var req fasthttp.Request
+		if disableNormalizing {
+			req.Header.DisableNormalizing()
+		}
+		ConvertNetHTTPRequestToFastHTTPRequest(httpReq, &req)
+		var buf bytes.Buffer
+		w := bufio.NewWriter(&buf)
+		if err := errors.Join(req.Write(w), w.Flush()); err != nil {
+			t.Fatalf("writing converted request: %v", err)
+		}
+		return buf.String()
+	}
+
+	t.Run("non-canonical header wins over URL credentials", func(t *testing.T) {
+		t.Parallel()
+		for _, key := range []string{"authorization", "AUTHORIZATION", "Authorization", "aUtHoRiZaTiOn"} {
+			for _, disableNormalizing := range []bool{false, true} {
+				t.Run(key+fmt.Sprintf("/disableNormalizing=%v", disableNormalizing), func(t *testing.T) {
+					t.Parallel()
+					u, err := url.Parse("https://urluser:urlpass@example.com/api")
+					if err != nil {
+						t.Fatal(err)
+					}
+					wire := writeConverted(t, &http.Request{
+						Method:     http.MethodGet,
+						RequestURI: "/api",
+						Proto:      "HTTP/1.1",
+						Host:       "example.com",
+						URL:        u,
+						Header:     http.Header{key: {"Bearer explicit-token"}},
+					}, disableNormalizing)
+
+					got, err := http.ReadRequest(bufio.NewReader(strings.NewReader(wire)))
+					if err != nil {
+						t.Fatalf("reading converted wire request: %v\n%s", err, wire)
+					}
+					if vals := got.Header.Values("Authorization"); len(vals) != 1 || vals[0] != "Bearer explicit-token" {
+						t.Errorf("Authorization values = %q, want [Bearer explicit-token]\nwire:\n%s", vals, wire)
+					}
+					if strings.Contains(wire, "Basic") || strings.Contains(wire, "urluser") || strings.Contains(wire, "urlpass") {
+						t.Errorf("URL credentials leaked into the request:\n%s", wire)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("non-canonical header strips absolute-form userinfo", func(t *testing.T) {
+		t.Parallel()
+		for _, disableNormalizing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("disableNormalizing=%v", disableNormalizing), func(t *testing.T) {
+				t.Parallel()
+				wire := writeConverted(t, &http.Request{
+					Method:     http.MethodGet,
+					RequestURI: "http://urluser:urlpass@proxy.example:8080/path?q=1",
+					Proto:      "HTTP/1.1",
+					Host:       "proxy.example:8080",
+					Header:     http.Header{"authorization": {"Bearer explicit-token"}},
+				}, disableNormalizing)
+
+				got, err := http.ReadRequest(bufio.NewReader(strings.NewReader(wire)))
+				if err != nil {
+					t.Fatalf("reading converted wire request: %v\n%s", err, wire)
+				}
+				if got.RequestURI != "/path?q=1" || got.URL.String() != "/path?q=1" {
+					t.Errorf("request target = %q (%s), want origin-form /path?q=1 without userinfo\nwire:\n%s",
+						got.RequestURI, got.URL.String(), wire)
+				}
+				if vals := got.Header.Values("Authorization"); len(vals) != 1 || vals[0] != "Bearer explicit-token" {
+					t.Errorf("Authorization values = %q, want [Bearer explicit-token]\nwire:\n%s", vals, wire)
+				}
+				if strings.Contains(wire, "urlpass") || strings.Contains(wire, "urluser") {
+					t.Errorf("userinfo from RequestURI remained on the wire:\n%s", wire)
+				}
+			})
+		}
+	})
 }

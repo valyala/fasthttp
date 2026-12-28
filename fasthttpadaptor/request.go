@@ -614,7 +614,7 @@ func ConvertNetHTTPRequestToFastHTTPRequest(r *http.Request, req *fasthttp.Reque
 		req.URI().SetScheme(scheme)
 	}
 
-	if firstValue(r.Header[fasthttp.HeaderAuthorization]) != "" {
+	if hasAuthorizationHeader(r.Header) {
 		if targetIsAbsoluteForm(r.RequestURI) {
 			uri := req.URI()
 			uri.SetUsername("")
@@ -649,6 +649,23 @@ func isFramingHeader(k string) bool {
 		return strings.EqualFold(k, fasthttp.HeaderContentLength)
 	case len(fasthttp.HeaderTransferEncoding):
 		return strings.EqualFold(k, fasthttp.HeaderTransferEncoding)
+	}
+	return false
+}
+
+// hasAuthorizationHeader reports whether h carries a non-empty Authorization
+// value in any casing (RFC 9110, Section 5.1). Indexing h by the canonical name
+// alone misses non-canonical spellings in caller-built or unnormalized maps.
+func hasAuthorizationHeader(h http.Header) bool {
+	if firstValue(h[fasthttp.HeaderAuthorization]) != "" {
+		return true
+	}
+	for k, values := range h {
+		if len(k) == len(fasthttp.HeaderAuthorization) &&
+			strings.EqualFold(k, fasthttp.HeaderAuthorization) &&
+			firstValue(values) != "" {
+			return true
+		}
 	}
 	return false
 }
