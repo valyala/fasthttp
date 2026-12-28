@@ -1469,7 +1469,8 @@ func doRequestFollowRedirects(
 		}
 		// A relative location keeps the userinfo of the current URI, while
 		// an absolute one only has its own, as with url.URL.ResolveReference.
-		if !hasAuthority(location) {
+		newAuthority := hasAuthority(location)
+		if !newAuthority {
 			redirectURI.SetUsernameBytes(req.uri.username)
 			redirectURI.SetPasswordBytes(req.uri.password)
 		}
@@ -1507,6 +1508,12 @@ func doRequestFollowRedirects(
 		}
 
 		stripSensitiveHeadersOnRedirect(req, initialHost, wasHTTPS, redirectURI)
+
+		// A custom Host header is for the authority it was set for, so keep it
+		// only if the location doesn't name one.
+		if req.UseHostHeader && newAuthority {
+			req.Header.SetHostBytes(redirectURI.Host())
+		}
 
 		// Set the URI here and not at the top of the loop: DoRedirects
 		// passes req.URI().String() as url, which leaves out the userinfo,

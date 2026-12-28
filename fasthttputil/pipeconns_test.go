@@ -35,6 +35,26 @@ func TestPipeConnsDeadlineExceeded(t *testing.T) {
 	}
 }
 
+func TestPipeConnsEmptyWrite(t *testing.T) {
+	t.Parallel()
+
+	pc := NewPipeConns()
+	writer, reader := pc.Conn1(), pc.Conn2()
+	if n, err := writer.Write(nil); n != 0 || err != nil {
+		t.Fatalf("Write(nil) = %d, %v, want 0, nil", n, err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var buf [1]byte
+	if n, err := reader.Read(buf[:]); n != 0 || err != io.EOF {
+		t.Fatalf("Read after close = %d, %v, want 0, EOF", n, err)
+	}
+	if n, err := writer.Write(nil); n != 0 || err != ErrConnectionClosed {
+		t.Fatalf("Write(nil) after close = %d, %v, want 0, ErrConnectionClosed", n, err)
+	}
+}
+
 func TestPipeConnsWriteTimeout(t *testing.T) {
 	t.Parallel()
 
