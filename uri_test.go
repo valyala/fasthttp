@@ -335,7 +335,10 @@ func TestURIUpdatePathWithoutLeadingSlash(t *testing.T) {
 func TestURIUpdateKeepsUserinfo(t *testing.T) {
 	t.Parallel()
 
+	const base = "http://user:p%40ss@example.com/a/b/c"
+
 	for _, tc := range []struct {
+		base     string
 		update   string
 		username string
 		password string
@@ -348,13 +351,22 @@ func TestURIUpdateKeepsUserinfo(t *testing.T) {
 		{update: "http:d", username: "user", password: "p@ss", fullURI: "http://example.com/a/b/d"},
 		{update: "?x=1", username: "user", password: "p@ss", fullURI: "http://example.com/a/b/c?x=1"},
 		{update: "#h", username: "user", password: "p@ss", fullURI: "http://example.com/a/b/c#h"},
+		// The password is kept without a username too.
+		{base: "http://:p%40ss@example.com/a/b/c", update: "d", password: "p@ss", fullURI: "http://example.com/a/b/d"},
+		{base: "http://:p%40ss@example.com/a/b/c", update: "/d", password: "p@ss", fullURI: "http://example.com/d"},
+		{base: "http://user@example.com/a/b/c", update: "d", username: "user", fullURI: "http://example.com/a/b/d"},
+		// Without userinfo there is nothing to keep.
+		{base: "http://example.com/a/b/c", update: "d", fullURI: "http://example.com/a/b/d"},
 		// A reference with an authority only has its own.
 		{update: "//example.org/d", fullURI: "http://example.org/d"},
 		{update: "https://example.org/d", fullURI: "https://example.org/d"},
 		{update: "//other@example.org/d", username: "other", fullURI: "http://example.org/d"},
 	} {
+		if tc.base == "" {
+			tc.base = base
+		}
 		var u URI
-		if err := u.Parse(nil, []byte("http://user:p%40ss@example.com/a/b/c")); err != nil {
+		if err := u.Parse(nil, []byte(tc.base)); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if err := u.UpdateBytesErr([]byte(tc.update)); err != nil {

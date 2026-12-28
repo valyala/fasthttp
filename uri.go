@@ -1097,6 +1097,9 @@ func (u *URI) parseUpdate(uri []byte) error {
 // and host. Such a uri has no userinfo to parse, and a reference without an
 // authority keeps the one of its base (RFC 3986, section 5.2.2).
 func (u *URI) parseUpdateKeepUserinfo(uri []byte) error {
+	if len(u.username) == 0 && len(u.password) == 0 {
+		return u.parseUpdate(uri)
+	}
 	username, password := u.username, u.password
 	u.username, u.password = nil, nil
 	err := u.parseUpdate(uri)
