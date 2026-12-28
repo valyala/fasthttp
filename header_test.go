@@ -187,18 +187,18 @@ func TestRequestHeaderKeySettersSanitizeDelimiters(t *testing.T) {
 func TestRemoveNewLines(t *testing.T) {
 	t.Parallel()
 
-	// Lengths on both sides of the switch to bytes.IndexByte, with a CR or
-	// LF, or another control byte the word check stops at, in every
-	// position, and a CR at the end that the check must still reach.
+	// Every control byte in every position, at lengths on both sides of a
+	// word, with a CR at the end that the check must still reach. HTAB is a
+	// valid value byte and stays.
 	for n := range 80 {
 		for pos := range n {
-			for _, c := range []byte{'\r', '\n', '\t', 0, 0x7f} {
+			for _, c := range []byte{'\r', '\n', '\t', 0, '\v', '\f', 0x7f, 0x80} {
 				src := bytes.Repeat([]byte{'a'}, n)
 				src[n-1] = '\r'
 				src[pos] = c
 				want := bytes.Clone(src)
 				for i, c := range want {
-					if c == '\r' || c == '\n' {
+					if (c < 0x20 && c != '\t') || c == 0x7f {
 						want[i] = ' '
 					}
 				}
@@ -207,6 +207,90 @@ func TestRemoveNewLines(t *testing.T) {
 				}
 			}
 		}
+	}
+
+	// Every byte value in every position, on both sides of the word and
+	// four-word rounds, against a clean fill and against a fill of HTAB,
+	// which must not hide the byte next to it or be replaced itself.
+	for _, n := range []int{1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 100} {
+		for _, fill := range []byte{'a', '\t', 0x80} {
+			for pos := range n {
+				for c := range 256 {
+					src := bytes.Repeat([]byte{fill}, n)
+					src[pos] = byte(c)
+					want := bytes.Clone(src)
+					for i, c := range want {
+						if (c < 0x20 && c != '\t') || c == 0x7f {
+							want[i] = ' '
+						}
+					}
+					if got := removeNewLines(bytes.Clone(src)); !bytes.Equal(got, want) {
+						t.Fatalf("removeNewLines(%q) = %q, want %q", src, got, want)
+					}
+				}
+			}
+		}
+	}
+
+	// Several invalid bytes in one word, next to HTAB and obs-text.
+	pattern := []byte{'a', '\t', 0, 0x7f, '\r', '\n', 0x80, '\v', '\f', 0x1f}
+	for n := range 130 {
+		src := make([]byte, n)
+		for i := range src {
+			src[i] = pattern[i%len(pattern)]
+		}
+		want := bytes.Clone(src)
+		for i, c := range want {
+			if (c < 0x20 && c != '\t') || c == 0x7f {
+				want[i] = ' '
+			}
+		}
+		if got := removeNewLines(bytes.Clone(src)); !bytes.Equal(got, want) {
+			t.Fatalf("removeNewLines(%q) = %q, want %q", src, got, want)
+		}
+	}
+}
+
+// The method and the request target are request line parts, where a space
+// is the delimiter: their setters replace only CR and LF and leave every
+// other control byte, NUL included, exactly as set. A header value is the
+// opposite: control bytes become a space, HTAB and obs-text stay.
+func TestRequestLineSettersOnlyReplaceCRLF(t *testing.T) {
+	t.Parallel()
+
+	long := strings.Repeat("a", 100)
+	for _, tc := range []struct{ in, want string }{
+		{in: "GET", want: "GET"},
+		{in: "GE\x00T", want: "GE\x00T"},
+		{in: "G\x0bE\x7fT\t", want: "G\x0bE\x7fT\t"},
+		{in: "GET\r\n", want: "GET  "},
+		{in: "/a\x00b\rc\nd", want: "/a\x00b c d"},
+		{in: long + "\r" + long + "\x00\n" + long, want: long + " " + long + "\x00 " + long},
+		{in: long + "\t\x00\x7f", want: long + "\t\x00\x7f"},
+	} {
+		var h RequestHeader
+		h.SetMethod(tc.in)
+		if got := string(h.Method()); got != tc.want {
+			t.Fatalf("SetMethod(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		h.SetMethodBytes([]byte(tc.in))
+		if got := string(h.Method()); got != tc.want {
+			t.Fatalf("SetMethodBytes(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		h.SetRequestURI(tc.in)
+		if got := string(h.requestURI); got != tc.want {
+			t.Fatalf("SetRequestURI(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		h.SetRequestURIBytes([]byte(tc.in))
+		if got := string(h.requestURI); got != tc.want {
+			t.Fatalf("SetRequestURIBytes(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	var h RequestHeader
+	h.Set("X-Test", "a\x00b\tc\x80d\x7fe\r\nf")
+	if got, want := string(h.Peek("X-Test")), "a b\tc\x80d e  f"; got != want {
+		t.Fatalf("header value = %q, want %q", got, want)
 	}
 }
 
@@ -227,6 +311,8 @@ func TestNormalizeHeaderKey(t *testing.T) {
 		{key: "x foo", normalized: "x foo", raw: "x foo"},
 		{key: "x-foo\r\nInjected: yes", normalized: "x-foo  Injected_ yes", raw: "x-foo  Injected_ yes"},
 		{key: "x\n", normalized: "x_", raw: "x_"},
+		{key: "x\x00foo", normalized: "x foo", raw: "x foo"},
+		{key: "x\vfoo\x7f", normalized: "x foo_", raw: "x foo_"},
 	}
 	for _, tc := range testCases {
 		for _, disableNormalizing := range []bool{false, true} {
