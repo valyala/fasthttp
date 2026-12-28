@@ -768,23 +768,150 @@ func trimCookieArgNoCopy(src []byte, skipQuotes bool) []byte {
 // caseInsensitiveCompare does a case insensitive equality comparison of
 // two []byte. Assumes only letters need to be matched.
 func parseCookieExpires(src []byte) (time.Time, error) {
-	if t, ok := parseRFC1123DateGMT(src); ok {
+	if t, ok := parseRFC1123DateGMT(src); ok && t.Year() >= 1601 {
 		return t, nil
 	}
 	if t, ok := parseTwoDigitYearDateGMT(src); ok {
 		return t, nil
 	}
+	return parseCookieDateRFC6265(src)
+}
 
-	s := b2s(src)
+// parseCookieDateRFC6265 implements the cookie-date token algorithm of
+// RFC 6265, section 5.1.1, as a fallback for dates outside the fixed layouts
+// (e.g. full weekday names, single-digit fields, or two-digit years not in GMT).
+func parseCookieDateRFC6265(src []byte) (time.Time, error) {
+	var (
+		foundTime, foundDay, foundMonth, foundYear bool
+		hour, minute, second, day, year            int
+		month                                      time.Month
+	)
 
-	// UTC-anchored RFC1123 parsing behavior for non-GMT.
-	t, err := time.ParseInLocation(time.RFC1123, s, time.UTC)
-	if err == nil {
-		return t, nil
+	for i := 0; i < len(src); {
+		// delimiter = %x09 / %x20-2F / %x3B-40 / %x5B-60 / %x7B-7E
+		c := src[i]
+		if isCookieDateDelimiter(c) {
+			i++
+			continue
+		}
+		start := i
+		// non-delimiter = %x00-08 / %x0A-1F / DIGIT / ":" / ALPHA / %x7F-FF
+		for i < len(src) && !isCookieDateDelimiter(src[i]) {
+			i++
+		}
+		tok := src[start:i]
+
+		switch {
+		case !foundTime:
+			if h, m, s, ok := parseCookieTimeToken(tok); ok {
+				foundTime, hour, minute, second = true, h, m, s
+				continue
+			}
+		}
+		if !foundDay {
+			if d, ok := parseCookieDigitsPrefix(tok); ok {
+				foundDay, day = true, d
+				continue
+			}
+		}
+		if !foundMonth && len(tok) >= 3 {
+			if m, ok := parseMonth3(tok[0], tok[1], tok[2]); ok {
+				foundMonth, month = true, m
+				continue
+			}
+		}
+		if !foundYear {
+			if y, ok := parseCookieYearToken(tok); ok {
+				foundYear, year = true, y
+			}
+		}
 	}
 
-	// Legacy cookie date compatibility used by net/http.
-	return time.Parse("Mon, 02-Jan-2006 15:04:05 MST", s)
+	switch {
+	case year >= 70 && year <= 99:
+		year += 1900
+	case year >= 0 && year <= 69:
+		year += 2000
+	}
+	if !foundTime || !foundDay || !foundMonth || !foundYear ||
+		day < 1 || day > 31 || year < 1601 ||
+		hour > 23 || minute > 59 || second > 59 {
+		return time.Time{}, ErrInvalidCookieValue
+	}
+	t := time.Date(year, month, day, hour, minute, second, 0, time.UTC)
+	if t.Year() != year || t.Month() != month || t.Day() != day {
+		return time.Time{}, ErrInvalidCookieValue
+	}
+	return t, nil
+}
+
+func isCookieDateDelimiter(c byte) bool {
+	return c == '\t' || (c >= 0x20 && c <= 0x2f) ||
+		(c >= 0x3b && c <= 0x40) || (c >= 0x5b && c <= 0x60) || (c >= 0x7b && c <= 0x7e)
+}
+
+func parseCookieDigitsPrefix(b []byte) (int, bool) {
+	if len(b) < 1 || len(b) > 2 || b[0] < '0' || b[0] > '9' {
+		return 0, false
+	}
+	n := int(b[0] - '0')
+	if len(b) == 2 {
+		if b[1] < '0' || b[1] > '9' {
+			return 0, false
+		}
+		n = n*10 + int(b[1]-'0')
+	}
+	return n, true
+}
+
+func parseCookieTimeToken(tok []byte) (hour, minute, second int, ok bool) {
+	// hms-time = time-field ":" time-field ":" time-field, each 1*2DIGIT,
+	// followed by optional non-digit *OCTET.
+	var vals [3]int
+	pos := 0
+	for i := 0; i < 3; i++ {
+		if pos >= len(tok) || tok[pos] < '0' || tok[pos] > '9' {
+			return 0, 0, 0, false
+		}
+		v := int(tok[pos] - '0')
+		pos++
+		if pos < len(tok) && tok[pos] >= '0' && tok[pos] <= '9' {
+			v = v*10 + int(tok[pos]-'0')
+			pos++
+		}
+		vals[i] = v
+		if i < 2 {
+			if pos >= len(tok) || tok[pos] != ':' {
+				return 0, 0, 0, false
+			}
+			pos++
+		}
+	}
+	if pos < len(tok) {
+		c := tok[pos]
+		if (c >= '0' && c <= '9') || c == ':' {
+			return 0, 0, 0, false
+		}
+	}
+	return vals[0], vals[1], vals[2], true
+}
+
+func parseCookieYearToken(tok []byte) (int, bool) {
+	// year = 2*4DIGIT ( non-digit *OCTET )
+	if len(tok) < 2 || len(tok) > 4 {
+		return 0, false
+	}
+	n := 0
+	digits := 0
+	for digits < len(tok) && tok[digits] >= '0' && tok[digits] <= '9' {
+		c := tok[digits]
+		n = n*10 + int(c-'0')
+		digits++
+	}
+	if digits < 2 || digits > 4 {
+		return 0, false
+	}
+	return n, true
 }
 
 // parseTwoDigitYearDateGMT parses "Mon, 02-Jan-06 15:04:05 GMT", which nginx writes.
