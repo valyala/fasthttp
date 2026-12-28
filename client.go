@@ -4013,8 +4013,11 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 		if broken, ok := err.(ErrBrokenChunk); ok {
 			cause = broken.error
 		}
-		var x interface{ Timeout() bool }
-		if errors.As(cause, &x) && x.Timeout() {
+		// errors.As would allocate its target on every read error.
+		if x, ok := errors.AsType[interface {
+			error
+			Timeout() bool
+		}](cause); ok && x.Timeout() {
 			err = ErrTimeout
 		}
 		// Don't retry in case of ErrBodyTooLarge since we will just get the same again.
