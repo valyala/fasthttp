@@ -2,6 +2,7 @@ package fasthttpproxy
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -279,6 +280,12 @@ func (d DialerFunc) Dial(network, addr string) (net.Conn, error) {
 // has to fit in the read buffer. Proxies may add long cookies or policy headers.
 const connectReadBufferSize = 16 * 1024
 
+var connectReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, connectReadBufferSize)
+	},
+}
+
 // Establish a connection through an HTTP proxy.
 func httpProxyDial(dialer proxy.Dialer, network, addr, proxyAddr, auth string) (net.Conn, error) {
 	if strings.ContainsAny(addr, "\r\n") {
@@ -317,7 +324,12 @@ func httpProxyDial(dialer proxy.Dialer, network, addr, proxyAddr, auth string) (
 	res := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseResponse(res)
 	res.SkipBody = true
-	br := bufio.NewReaderSize(conn, connectReadBufferSize)
+	br := connectReaderPool.Get().(*bufio.Reader) //nolint:forcetypeassert
+	br.Reset(conn)
+	defer func() {
+		br.Reset(nil) // Don't keep the connection alive from the pool.
+		connectReaderPool.Put(br)
+	}()
 	if err = res.Read(br); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -333,7 +345,8 @@ func httpProxyDial(dialer proxy.Dialer, network, addr, proxyAddr, auth string) (
 			_ = conn.Close()
 			return nil, peekErr
 		}
-		return &bufferedConn{Conn: conn, buf: buf}, nil
+		// The reader goes back to the pool, so the connection needs its own copy.
+		return &bufferedConn{Conn: conn, buf: bytes.Clone(buf)}, nil
 	}
 	return conn, nil
 }

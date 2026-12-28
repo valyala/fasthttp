@@ -753,6 +753,36 @@ func TestHTTPProxyDialPreservesBufferedTunnelBytes(t *testing.T) {
 	})
 }
 
+// The reader of the CONNECT response is pooled, so later dials must not
+// overwrite tunnel bytes that an earlier connection hasn't read yet.
+func TestHTTPProxyDialReusedReaderKeepsTunnelBytes(t *testing.T) {
+	t.Parallel()
+
+	conns := make([]net.Conn, 20)
+	want := make([]string, len(conns))
+	for i := range conns {
+		want[i] = strings.Repeat(string(rune('a'+i)), 64)
+		pc := &connectConn{}
+		pc.response.Reset("HTTP/1.1 200 Connection Established\r\n\r\n" + want[i])
+		conn, err := httpProxyDial(DialerFunc(func(_, _ string) (net.Conn, error) {
+			return pc, nil
+		}), "tcp4", "target.example:443", "127.0.0.1:8080", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns[i] = conn
+	}
+	for i, conn := range conns {
+		got, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want[i] {
+			t.Errorf("connection %d: read %q, want %q", i, got, want[i])
+		}
+	}
+}
+
 func TestHTTPProxyDialLongResponseHeader(t *testing.T) {
 	t.Parallel()
 
