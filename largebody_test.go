@@ -893,6 +893,60 @@ func TestServerContextKeepsSmallBodyBuffers(t *testing.T) {
 	}
 }
 
+// Something else than the server may take the large buffer of a body. The small
+// one that it has replaced is used again then, as after any large body, and
+// doesn't stay with a message that keeps no buffers.
+func TestSmallBodyBufferAfterLargeOneIsGone(t *testing.T) {
+	t.Parallel()
+
+	large := make([]byte, largeBodyTestSize)
+	gone := map[string]func(req *Request, resp *Response){
+		"ReleaseBody": func(req *Request, resp *Response) {
+			req.ReleaseBody(maxKeptBodySize)
+			resp.ReleaseBody(maxKeptBodySize)
+		},
+		// What PipelineClient does with the bodies.
+		"swapped": func(req *Request, resp *Response) {
+			var otherReq Request
+			var otherResp Response
+			swapRequestBody(req, &otherReq)
+			swapResponseBody(resp, &otherResp)
+		},
+	}
+	for name, take := range gone {
+		for _, reduceMemoryUsage := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, ReduceMemoryUsage=%v", name, reduceMemoryUsage), func(t *testing.T) {
+				t.Parallel()
+
+				ctx := (&Server{ReduceMemoryUsage: reduceMemoryUsage}).acquireCtx(nil)
+				reqBuf, respBuf := &bytebufferpool.ByteBuffer{}, &bytebufferpool.ByteBuffer{}
+				ctx.Request.body, ctx.Response.body = reqBuf, respBuf
+				ctx.Request.SetBodyString("small")
+				ctx.Response.SetBodyString("small")
+				ctx.Request.SetBody(large)
+				ctx.Response.SetBody(large)
+				take(&ctx.Request, &ctx.Response)
+
+				ctx.Request.Reset()
+				ctx.Response.Reset()
+				if ctx.Request.spareBody != nil || ctx.Response.spareBody != nil {
+					t.Error("a small buffer is still set aside")
+				}
+				if reduceMemoryUsage {
+					reqBuf, respBuf = nil, nil
+				}
+				if ctx.Request.body != reqBuf || ctx.Response.body != respBuf {
+					t.Errorf("the buffers of the context are %v and %v. Expecting %v and %v",
+						ctx.Request.body, ctx.Response.body, reqBuf, respBuf)
+				}
+				if reqBuf != nil && len(reqBuf.B)+len(respBuf.B) != 0 {
+					t.Error("the buffers aren't empty")
+				}
+			})
+		}
+	}
+}
+
 // largeBodyTestTrim does what the pool does after each idleTime.
 func largeBodyTestTrim(p *largeBodyPool) {
 	p.mu.Lock()

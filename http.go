@@ -1127,6 +1127,7 @@ func (resp *Response) ReleaseBody(size int) {
 		resp.closeBodyStream(nil) //nolint:errcheck
 		resp.body = nil
 		resp.setBodyExposed(false)
+		restoreSpareBody(&resp.body, &resp.spareBody)
 	}
 }
 
@@ -1149,6 +1150,7 @@ func (req *Request) ReleaseBody(size int) {
 		req.closeBodyStream() //nolint:errcheck
 		req.body = nil
 		req.bodyExposed = false
+		restoreSpareBody(&req.body, &req.spareBody)
 	}
 }
 
@@ -1397,6 +1399,9 @@ func (resp *Response) copyToSkipBody(dst *Response) {
 
 func swapRequestBody(a, b *Request) {
 	a.body, b.body = b.body, a.body
+	// The small buffers that were set aside stay where they are.
+	restoreSpareBody(&a.body, &a.spareBody)
+	restoreSpareBody(&b.body, &b.spareBody)
 	a.bodyRaw, b.bodyRaw = b.bodyRaw, a.bodyRaw
 	a.bodyStream, b.bodyStream = b.bodyStream, a.bodyStream
 
@@ -1411,6 +1416,9 @@ func swapRequestBody(a, b *Request) {
 
 func swapResponseBody(a, b *Response) {
 	a.body, b.body = b.body, a.body
+	// The small buffers that were set aside stay where they are.
+	restoreSpareBody(&a.body, &a.spareBody)
+	restoreSpareBody(&b.body, &b.spareBody)
 	a.bodyRaw, b.bodyRaw = b.bodyRaw, a.bodyRaw
 	a.bodyStream, b.bodyStream = b.bodyStream, a.bodyStream
 }

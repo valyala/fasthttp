@@ -375,6 +375,15 @@ func releaseLargeBody(body, spare **bytebufferpool.ByteBuffer) {
 	*body, *spare = b, nil
 }
 
+// restoreSpareBody brings back the small buffer in *spare if something else
+// than releaseLargeBody has taken the large one.
+func restoreSpareBody(body, spare **bytebufferpool.ByteBuffer) {
+	if *body == nil && *spare != nil {
+		*body, *spare = *spare, nil
+		(*body).Reset()
+	}
+}
+
 // acquireBody returns a buffer for replaceBody that a body of size bytes is
 // going to be compressed into.
 func (resp *Response) acquireBody(size int) *bytebufferpool.ByteBuffer {
