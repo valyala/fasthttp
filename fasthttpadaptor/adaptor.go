@@ -418,9 +418,9 @@ func (b *streamBody) Read(p []byte) (int, error) {
 // SupportsBodyWriteTo has the server use WriteTo, which sends what Read reads.
 func (b *streamBody) SupportsBodyWriteTo() bool { return true }
 
-// WriteTo reads up to bufferSize at once, where the server reads 4 KiB. It has
-// a buffer that large only while there is more to read than fits into one of
-// 4 KiB: a stream of events would otherwise keep it while it idles.
+// WriteTo reads up to bufferSize at once. The server would do that only once a
+// read has filled 4 KiB, and could keep a buffer that large while the stream
+// idles, as it doesn't know how much there is to read.
 func (b *streamBody) WriteTo(dst io.Writer) (int64, error) {
 	var written int64
 	pool := &smallBufferPool

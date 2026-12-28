@@ -218,7 +218,7 @@ type streamBatchWriter interface {
 }
 
 // WriteTo lets the HTTP chunk writer consume each block without copying it
-// through copyBufPool. Ownership stays here until the destination Write returns.
+// through a copyBuf. Ownership stays here until the destination Write returns.
 func (p *streamPipe) WriteTo(w io.Writer) (int64, error) {
 	var total int64
 	bw, batched := w.(streamBatchWriter)

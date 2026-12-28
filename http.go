@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -3677,7 +3678,7 @@ func (cw *chunkedBodyWriter) Write(p []byte) (int, error) {
 // writeBodyChunked flushes each chunk; the last one stays buffered for the
 // trailer section that completes the body.
 func writeBodyChunked(w *bufio.Writer, r io.Reader) error {
-	// Frame WriteTo output directly, skipping copyBufPool, for bodies whose
+	// Frame WriteTo output directly, skipping the copyBuf, for bodies whose
 	// WriteTo is known to match reading.
 	var wt io.WriterTo
 	switch v := r.(type) {
@@ -3701,28 +3702,10 @@ func writeBodyChunked(w *bufio.Writer, r io.Reader) error {
 		return writeChunkNoFlush(w, nil)
 	}
 
-	vbuf := copyBufPool.Get()
-	buf := vbuf.([]byte) //nolint:forcetypeassert
-
-	var err error
-	var n int
-	for {
-		n, err = r.Read(buf)
-		if n > 0 {
-			if writeErr := writeChunk(w, buf[:n]); writeErr != nil {
-				err = writeErr
-				break
-			}
-		}
-		if err != nil {
-			if err == io.EOF {
-				err = writeChunkNoFlush(w, nil)
-			}
-			break
-		}
-	}
-
-	copyBufPool.Put(vbuf)
+	var buf copyBuf
+	buf.acquire(smallCopyBufPool)
+	err := buf.copyChunked(w, r)
+	buf.release()
 	return err
 }
 
@@ -3786,7 +3769,12 @@ func (w *fixedSizeBodyWriter) ReadFrom(r io.Reader) (int64, error) {
 	if limited != nil {
 		w.limitedReader.N = min(w.limitedReader.N, limited.N)
 	}
-	n, err := w.w.ReadFrom(&w.limitedReader)
+	var src io.Reader = &w.limitedReader
+	if _, ok := stream.(syscall.Conn); !ok {
+		// There is no descriptor to send from, so it is a copy anyway.
+		src = (*copyReader)(&w.limitedReader)
+	}
+	n, err := w.w.ReadFrom(src)
 	w.remaining -= n
 	if limited != nil {
 		limited.N -= n
@@ -3848,11 +3836,7 @@ func copyBodyStream(w io.Writer, r io.Reader) (int64, error) {
 			return bwt.WriteTo(w)
 		}
 
-		vbuf := copyBufPool.Get()
-		buf := vbuf.([]byte) //nolint:forcetypeassert
-		n, err := copyBuffer(w, r, buf)
-		copyBufPool.Put(vbuf)
-		return n, err
+		return copyPooled(w, r)
 	}
 
 	return copyZeroAlloc(w, r)
@@ -3920,50 +3904,7 @@ func copyZeroAlloc(w io.Writer, r io.Reader) (int64, error) {
 		return w.ReadFrom(r)
 	}
 
-	vbuf := copyBufPool.Get()
-	buf := vbuf.([]byte) //nolint:forcetypeassert
-	n, err := copyBuffer(w, r, buf)
-	copyBufPool.Put(vbuf)
-	return n, err
-}
-
-// copyBuffer is rewritten from io.copyBuffer. We do not check if src has a
-// WriteTo method, if dst has a ReadFrom method, or if buf is empty.
-func copyBuffer(dst io.Writer, src io.Reader, buf []byte) (written int64, err error) {
-	for {
-		nr, er := src.Read(buf)
-		if nr > 0 {
-			nw, ew := dst.Write(buf[0:nr])
-			if nw < 0 || nr < nw {
-				nw = 0
-				if ew == nil {
-					ew = errors.New("invalid write result")
-				}
-			}
-			written += int64(nw)
-			if ew != nil {
-				err = ew
-				break
-			}
-			if nr != nw {
-				err = io.ErrShortWrite
-				break
-			}
-		}
-		if er != nil {
-			if er != io.EOF {
-				err = er
-			}
-			break
-		}
-	}
-	return written, err
-}
-
-var copyBufPool = sync.Pool{
-	New: func() any {
-		return make([]byte, 4096)
-	},
+	return copyPooled(w, r)
 }
 
 func writeChunk(w *bufio.Writer, b []byte) error {

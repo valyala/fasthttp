@@ -527,7 +527,7 @@ func copyFlate(w io.Writer, r io.Reader, maxBodySize int) (int64, error) {
 		err = nil
 	case nil:
 		buf := flateScratchPool.Get()
-		_, err = copyBuffer(dst, r, buf.([]byte)) //nolint:forcetypeassert
+		_, err = copyBuffer(dst, r, &copyBuf{b: buf.([]byte), fixed: true}) //nolint:forcetypeassert
 		flateScratchPool.Put(buf)
 	}
 	return int64(len(dst.b) - start), err
