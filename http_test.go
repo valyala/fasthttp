@@ -4744,20 +4744,21 @@ func TestReadBodyLargeCapacity(t *testing.T) {
 		{"chunked with the maximum limit", true, math.MaxInt, size + size/4},
 	} {
 		body := io.LimitReader(markReader{}, size)
-		var b []byte
+		var req Request
 		var err error
 		want := "b"
 		if tc.chunked {
 			want = "bcd"
 			r := io.MultiReader(strings.NewReader(fmt.Sprintf("%x\r\n", size)), body,
 				strings.NewReader("\r\n1\r\nc\r\n1\r\nd\r\n0\r\n"))
-			b, err = readBodyChunked(bufio.NewReader(r), tc.maxBodySize, nil)
+			err = readBodyChunked(bufio.NewReader(r), tc.maxBodySize, &req)
 		} else {
-			b, err = readBody(bufio.NewReader(body), size, tc.maxBodySize, nil)
+			err = readBody(bufio.NewReader(body), size, tc.maxBodySize, &req)
 		}
 		if err != nil {
 			t.Fatalf("%s: unexpected error: %v", tc.name, err)
 		}
+		b := req.body.B
 		if len(b) != size-1+len(want) || b[0] != 'a' || string(b[size-1:]) != want {
 			t.Fatalf("%s: unexpected body of %d bytes", tc.name, len(b))
 		}
@@ -5239,10 +5240,11 @@ func testReadBodyChunked(t *testing.T, bodySize int) {
 
 	r := bytes.NewBuffer(chunkedBody)
 	br := bufio.NewReader(r)
-	b, err := readBodyChunked(br, 0, nil)
-	if err != nil {
+	var req Request
+	if err := readBodyChunked(br, 0, &req); err != nil {
 		t.Fatalf("Unexpected error for bodySize=%d: %v. body=%q, chunkedBody=%q", bodySize, err, body, chunkedBody)
 	}
+	b := req.Body()
 	if !bytes.Equal(b, body) {
 		t.Fatalf("Unexpected response read for bodySize=%d: %q. Expected %q. chunkedBody=%q", bodySize, b, body, chunkedBody)
 	}
@@ -5252,10 +5254,11 @@ func testReadBodyFixedSize(t *testing.T, bodySize int) {
 	body := createFixedBody(bodySize)
 	r := bytes.NewBuffer(body)
 	br := bufio.NewReader(r)
-	b, err := readBody(br, bodySize, 0, nil)
-	if err != nil {
+	var req Request
+	if err := readBody(br, bodySize, 0, &req); err != nil {
 		t.Fatalf("Unexpected error in ReadResponseBody(%d): %v", bodySize, err)
 	}
+	b := req.Body()
 	if !bytes.Equal(b, body) {
 		t.Fatalf("Unexpected response read for bodySize=%d: %q. Expected %q", bodySize, b, body)
 	}

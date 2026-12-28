@@ -3164,7 +3164,8 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 		w.reqCopy.bodyRaw = req.bodyRaw
 	case req.onlyMultipartForm() && req.bodyStream == nil:
 		// The caller owns the form's temporary files and can remove them after a timeout.
-		if err := WriteMultipartForm(w.reqCopy.bodyBuffer(), req.multipartForm, req.multipartFormBoundary); err != nil {
+		body := (*requestBodyAppender)(&w.reqCopy)
+		if err := WriteMultipartForm(body, req.multipartForm, req.multipartFormBoundary); err != nil {
 			c.releasePipelineWork(w)
 			return err
 		}
@@ -3179,7 +3180,7 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 				rs.clonePrefetchedBytes()
 			}
 		} else if len(req.body.B) > 0 {
-			w.reqCopy.bodyBuffer().Set(req.body.B)
+			w.reqCopy.emptyBodyBuffer(len(req.body.B)).Set(req.body.B)
 		}
 	default:
 		swapRequestBody(req, &w.reqCopy)

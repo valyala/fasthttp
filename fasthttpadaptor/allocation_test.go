@@ -3,8 +3,10 @@
 package fasthttpadaptor
 
 import (
+	"bufio"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"runtime"
@@ -96,4 +98,186 @@ func TestPipeWriterAllocations(t *testing.T) {
 	}); allocs != 0 {
 		t.Errorf("%v allocations for an event, want none", allocs)
 	}
+}
+
+// The server doesn't leave the buffer of a large body with its connection, so
+// the handler has to get it from where the server puts it. Smaller bodies on
+// the same connection must not cost it a buffer either.
+func TestHandlerReusesLargeBodyBuffer(t *testing.T) {
+	const (
+		conns  = 8
+		rounds = 4
+		size   = 1 << 20
+	)
+	body := make([]byte, size)
+	write := func(piece int) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			for n := 0; n < size; n += piece {
+				if _, err := w.Write(body[n : n+piece]); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+	}
+	get := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	for _, tc := range []struct {
+		name    string
+		handler http.HandlerFunc
+		request []byte
+	}{
+		{"small writes", write(4096), get},
+		{"one write", write(size), get},
+		{"copied through a wrapper", func(w http.ResponseWriter, r *http.Request) {
+			if _, err := io.Copy(struct{ io.Writer }{w}, r.Body); err != nil {
+				t.Error(err)
+			}
+		}, append(fmt.Appendf(nil, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n\r\n", size), body...)},
+	} {
+		for _, small := range []string{"", "small"} {
+			t.Run(fmt.Sprintf("%s, then %q", tc.name, small), func(t *testing.T) {
+				c := serveAdapted(t, func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/small":
+						_, _ = io.WriteString(w, small)
+					case "/empty":
+					default:
+						tc.handler(w, r)
+					}
+				}, conns)
+				round := func() {
+					for i := range conns {
+						if got := c.roundTrip(i, tc.request); len(got) != size {
+							t.Fatalf("unexpected body of %d bytes. Expecting %d", len(got), size)
+						}
+						if small != "" {
+							if got := c.roundTrip(i, []byte("GET /small HTTP/1.1\r\nHost: example.com\r\n\r\n")); string(got) != small {
+								t.Fatalf("unexpected body %.10q. Expecting %q", got, small)
+							}
+						}
+						// The server may put a buffer back after it has sent the
+						// response, but has done so once it serves the next request.
+						c.roundTrip(i, []byte("GET /empty HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+					}
+				}
+				// Every connection gets its small buffer first.
+				round()
+				round()
+
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				for range rounds {
+					round()
+				}
+				runtime.ReadMemStats(&after)
+				if got := (after.TotalAlloc - before.TotalAlloc) / (conns * rounds); got > 32<<10 {
+					t.Errorf("allocated %d bytes for a body of %d", got, size)
+				}
+			})
+		}
+	}
+}
+
+// A stream may be open for long, so it must not hold a buffer that it doesn't
+// need, however large those are that others have left.
+//
+// Not parallel: it measures the heap.
+func TestHandlerStreamHoldsNoLargeBuffer(t *testing.T) {
+	for _, first := range []int{0, 200_000} {
+		t.Run(fmt.Sprintf("%d bytes before the first event", first), func(t *testing.T) {
+			testHandlerStreamHoldsNoLargeBuffer(t, first)
+		})
+	}
+}
+
+func testHandlerStreamHoldsNoLargeBuffer(t *testing.T, first int) {
+	const (
+		streams = 16
+		size    = 1 << 20
+	)
+	done := make(chan struct{})
+	c := serveAdapted(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			return
+		}
+		piece := strings.Repeat("x", 4000)
+		for n := 0; n < first; n += len(piece) {
+			_, _ = io.WriteString(w, piece)
+		}
+		_, _ = io.WriteString(w, "\nevent\n")
+		w.(http.Flusher).Flush() //nolint:forcetypeassert
+		<-done
+	}, streams+1)
+	t.Cleanup(func() { close(done) })
+	upload := append(fmt.Appendf(nil, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n\r\n", size), make([]byte, size)...)
+	heap := func() uint64 {
+		var m runtime.MemStats
+		runtime.GC()
+		runtime.GC()
+		runtime.ReadMemStats(&m)
+		return m.HeapAlloc
+	}
+
+	c.roundTrip(streams, upload)
+	before := heap()
+	for i := range streams {
+		// The buffer of this one is there for the next one, or for the stream.
+		c.roundTrip(streams, upload)
+		if _, err := io.WriteString(c.conns[i], "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		for line := ""; line != "event\n"; {
+			var err error
+			if line, err = c.readers[i].ReadString('\n'); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if after := heap(); after > before+streams*size/8 {
+		t.Errorf("%d open streams hold %d bytes", streams, after-before)
+	}
+}
+
+// adaptedConns are connections to a server.
+type adaptedConns struct {
+	t       *testing.T
+	conns   []net.Conn
+	readers []*bufio.Reader
+	resp    fasthttp.Response
+}
+
+func serveAdapted(t *testing.T, h http.HandlerFunc, conns int) *adaptedConns {
+	t.Helper()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go (&fasthttp.Server{Handler: NewFastHTTPHandlerFunc(h)}).Serve(ln) //nolint:errcheck
+
+	c := &adaptedConns{t: t}
+	c.resp.KeepBodyBuffer = true
+	for range conns {
+		conn, err := net.Dial("tcp4", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		c.conns = append(c.conns, conn)
+		c.readers = append(c.readers, bufio.NewReader(conn))
+	}
+	return c
+}
+
+// roundTrip returns the body of the response, which is valid until the next one.
+func (c *adaptedConns) roundTrip(i int, req []byte) []byte {
+	c.t.Helper()
+
+	if _, err := c.conns[i].Write(req); err != nil {
+		c.t.Fatal(err)
+	}
+	if err := c.resp.Read(c.readers[i]); err != nil {
+		c.t.Fatal(err)
+	}
+	return c.resp.Body()
 }

@@ -1234,6 +1234,9 @@ func (ctx *RequestCtx) reset() {
 
 	ctx.Request.Reset()
 	ctx.Response.Reset()
+	ctx.Request.bodyExposed = false
+	ctx.Response.setBodyExposed(false)
+	ctx.releaseLargeBodies()
 	ctx.resetConn()
 }
 
@@ -3615,6 +3618,11 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		ctx.Response.KeepBodyBuffer = false
 		ctx.Request.Reset()
 		ctx.Response.Reset()
+		ctx.Request.bodyExposed = false
+		ctx.Response.setBodyExposed(false)
+		if ctx.holdsLargeBody() {
+			ctx.releaseLargeBodies()
+		}
 		ctx.remoteAddr = nil
 		if ctx.s != nil {
 			keepBodyBuffer := !ctx.s.ReduceMemoryUsage

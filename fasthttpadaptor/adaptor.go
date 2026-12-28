@@ -252,11 +252,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			}
 			switch {
 			case w.tail != nil:
-				// SwapBody would read a previous stream. Discard it first,
-				// keeping the response buffer to join the blocks in.
-				ctx.Response.SetBody(nil)
-				dst := ctx.Response.SwapBody(nil)
-				ctx.Response.SwapBody(w.joinBody(dst))
+				w.joinInResponse()
 			case len(w.responseBody) == 0:
 				// The body the response has, if any, stays.
 			case w.bufPool != nil && cap(w.responseBody) <= bufferSize:
@@ -1158,6 +1154,12 @@ func (w *writer) Write(p []byte) (int, error) {
 		}
 		w.startBody()
 	}
+	// A body that is too large for the buffers of the pool goes on in the
+	// response.
+	if w.tail == nil && len(p) > cap(w.responseBody)-len(w.responseBody) &&
+		len(w.responseBody)+len(p) > bufferSize && !w.body.copying.Load() && w.growInResponse(p) {
+		return len(p), nil
+	}
 	// If the buffer of the response is too small, the body goes on in one of
 	// the pool. It stays if blocks follow it, but there has to be enough in
 	// front of them for sniffing and framing.
@@ -1216,6 +1218,27 @@ func (w *writer) startBody() {
 	w.responseBody = w.bufPool.data
 }
 
+// growInResponse has the response append p to the body, as it gets a large
+// buffer from a pool of those, and takes the buffer again. It reports whether it
+// could: the response may have another body by now, or keep its own buffer for
+// the caller.
+func (w *writer) growInResponse(p []byte) bool {
+	resp := &w.ctx.Response
+	if resp.KeepBodyBuffer || resp.IsBodyStream() || len(resp.Body()) > 0 {
+		return false
+	}
+	if !w.lent {
+		buf := resp.SwapBody(nil)[:0]
+		buf = append(buf, w.responseBody...)
+		w.releaseBuffers()
+		w.lent, w.responseBody = true, buf
+	}
+	resp.SwapBody(w.responseBody)
+	resp.AppendBody(p)
+	w.responseBody = resp.SwapBody(nil)
+	return true
+}
+
 // leaveBuffer moves the body out of the buffer of the response, to one of the
 // pool, which it can outgrow.
 func (w *writer) leaveBuffer() {
@@ -1260,17 +1283,33 @@ func (w *writer) writeBlocks(p []byte) {
 	}
 }
 
-// joinBody copies the prefix and its following blocks once, when the
-// response is handed off. Only the fixed-size buffers go back to the pool.
-func (w *writer) joinBody(dst []byte) []byte {
+// joinInResponse makes the prefix and its following blocks the body of the
+// response, which gets a large buffer for them as in growInResponse.
+func (w *writer) joinInResponse() {
+	resp := &w.ctx.Response
+	// SwapBody would read a previous stream. Discard it first, keeping the
+	// buffer of the response.
+	resp.SetBody(nil)
+	if w.lent {
+		w.lent = false
+		resp.SwapBody(w.responseBody)
+	} else {
+		resp.SetBody(w.responseBody)
+	}
+	for b := w.bufPool.next; b != nil; b = b.next {
+		resp.AppendBody(b.data)
+	}
+	w.releaseBuffers()
+}
+
+// joinBody returns a copy of the prefix and its following blocks. Only the
+// fixed-size buffers go back to the pool.
+func (w *writer) joinBody() []byte {
 	n := len(w.responseBody)
 	for b := w.bufPool.next; b != nil; b = b.next {
 		n += len(b.data)
 	}
-	if cap(dst) < n {
-		dst = make([]byte, 0, n)
-	}
-	dst = append(dst[:0], w.responseBody...)
+	dst := append(make([]byte, 0, n), w.responseBody...)
 	for b := w.bufPool.next; b != nil; b = b.next {
 		dst = append(dst, b.data...)
 	}
@@ -1431,7 +1470,7 @@ func (w *writer) consumePreflush() []byte {
 	switch {
 	case w.tail != nil:
 		w.returnBuffer()
-		return w.joinBody(nil)
+		return w.joinBody()
 	case len(w.responseBody) == 0:
 		w.returnBuffer()
 		w.responseBody = nil
