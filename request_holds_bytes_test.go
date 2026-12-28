@@ -2,6 +2,7 @@ package fasthttp
 
 import (
 	"bufio"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -78,5 +79,55 @@ func TestRequestHoldsBytes(t *testing.T) {
 	req.SetBodyRaw(raw[:4])
 	if !req.HoldsBytes(raw[1:4]) || req.HoldsBytes(raw[4:]) || req.HoldsBytes(raw[3:5]) {
 		t.Error("HoldsBytes of a raw body isn't about the body alone")
+	}
+}
+
+// The server uses the buffer of a body again that its handler has replaced.
+func TestRequestHoldsBytesOfReplacedBody(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name          string
+		stream, close bool
+	}{
+		{name: "buffered"},
+		{name: "stream", stream: true},
+		// Body returns what was read ahead then, and the server still drains it.
+		{name: "closed stream", stream: true, close: true},
+	} {
+		for _, reduce := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, ReduceMemoryUsage=%v", tc.name, reduce), func(t *testing.T) {
+				t.Parallel()
+
+				handled := false
+				s := &Server{
+					ReduceMemoryUsage: reduce,
+					StreamRequestBody: tc.stream,
+					Logger:            &testLogger{}, // Body warns about reading a stream.
+					Handler: func(ctx *RequestCtx) {
+						handled = true
+						if tc.close {
+							ctx.Request.CloseBodyStream() //nolint:errcheck
+						}
+						b := ctx.PostBody()
+						if string(b) != "body" {
+							t.Errorf("got body %q. Expecting %q", b, "body")
+						}
+						ctx.Request.SetBodyRaw([]byte("replaced"))
+						if !ctx.Request.HoldsBytes(b[1:2]) {
+							t.Error("HoldsBytes of a part of the replaced body = false")
+						}
+					},
+				}
+				rw := &readWriter{}
+				rw.r.WriteString("POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\nbody")
+				if err := s.ServeConn(rw); err != nil {
+					t.Fatal(err)
+				}
+				if !handled {
+					t.Fatal("the handler didn't run")
+				}
+			})
+		}
 	}
 }

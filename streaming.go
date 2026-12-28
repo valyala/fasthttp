@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/valyala/bytebufferpool"
 )
@@ -201,7 +202,9 @@ func acquireResponseStream(b *bytebufferpool.ByteBuffer, r *bufio.Reader, h body
 func releaseRequestStream(rs *requestStream) {
 	rs.prefetchedBytes.Reset(nil)
 	if rs.body != nil {
-		requestBodyPool.Put(rs.body)
+		if limit := int(atomic.LoadInt64(&requestBodyPoolSizeLimit)); limit < 0 || cap(rs.body.B) <= limit {
+			requestBodyPool.Put(rs.body)
+		}
 		rs.body = nil
 	}
 	rs.totalBytesRead = 0

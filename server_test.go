@@ -23,6 +23,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp/fasthttputil"
 )
 
@@ -11309,10 +11310,10 @@ func TestServerKeepsPrefetchedBodyWhenHandlerResetsRequest(t *testing.T) {
 	// Not parallel: the check below needs the pool to hand back the buffer
 	// that was just put into it.
 
-	// With ReduceMemoryUsage the request body buffer goes back to the pool on
-	// Reset. The stream's prefetched bytes live in that buffer and the server
-	// still drains them after the handler returns, so the buffer must not be
-	// pooled, and reused by another request, before then.
+	// With ReduceMemoryUsage the request body buffer goes back to the pool once
+	// the handler has returned. The stream's prefetched bytes live in that
+	// buffer and the server still drains them then, so the buffer must not be
+	// pooled, and reused by another request, before the stream is released.
 	smuggled := "GET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n"
 	body := strings.Repeat("a", 8*1024) + smuggled
 
@@ -11366,6 +11367,131 @@ func TestServerKeepsPrefetchedBodyWhenHandlerResetsRequest(t *testing.T) {
 				t.Fatalf("handler paths = %q; want [/first /next]", paths)
 			}
 		})
+	}
+}
+
+// The first bytes of a streamed request body are read ahead into the buffer
+// of the request's body. A handler can hold on to the stream while it replaces
+// the body, and what it sets as the body then mustn't overwrite them.
+func TestServerRequestStreamOutlivesReplacedBody(t *testing.T) {
+	t.Parallel()
+
+	var b strings.Builder
+	for i := 0; b.Len() < 20<<10; i++ {
+		fmt.Fprintf(&b, "line %d;", i)
+	}
+	body := b.String()
+
+	for _, tc := range []struct {
+		handler RequestHandler
+		name    string
+		want    string
+	}{
+		{
+			name: "SetBody",
+			handler: func(ctx *RequestCtx) {
+				ctx.SetBodyStream(ctx.RequestBodyStream(), len(body))
+				ctx.Request.SetBody([]byte("another body"))
+			},
+			want: body,
+		},
+		{
+			name: "SetBodyString",
+			handler: func(ctx *RequestCtx) {
+				ctx.SetBodyStream(ctx.RequestBodyStream(), len(body))
+				ctx.Request.SetBodyString("another body")
+			},
+			want: body,
+		},
+		{
+			name: "ResetBody",
+			handler: func(ctx *RequestCtx) {
+				ctx.SetBodyStream(ctx.RequestBodyStream(), len(body))
+				ctx.Request.ResetBody()
+				ctx.Request.AppendBodyString("another body")
+			},
+			want: body,
+		},
+		{
+			name: "SetBodyStream",
+			handler: func(ctx *RequestCtx) {
+				ctx.Request.SetBodyStream(io.MultiReader(strings.NewReader("prefix;"), ctx.RequestBodyStream()), -1)
+				ctx.SetBody(ctx.Request.Body())
+			},
+			want: "prefix;" + body,
+		},
+		{
+			// Another goroutine reads the stream before the body is replaced.
+			name: "SetBodyStreamWriter",
+			handler: func(ctx *RequestCtx) {
+				stream := ctx.RequestBodyStream()
+				ctx.Request.SetBodyStreamWriter(func(w *bufio.Writer) {
+					w.WriteString("prefix;") //nolint:errcheck
+					io.Copy(w, stream)       //nolint:errcheck
+				})
+				ctx.SetBody(ctx.Request.Body())
+			},
+			want: "prefix;" + body,
+		},
+	} {
+		for _, reduce := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, ReduceMemoryUsage=%v", tc.name, reduce), func(t *testing.T) {
+				t.Parallel()
+
+				s := &Server{
+					ReduceMemoryUsage: reduce,
+					StreamRequestBody: true,
+					Logger:            &testLogger{}, // Body warns about reading a stream.
+					Handler: func(ctx *RequestCtx) {
+						if ctx.IsPost() {
+							tc.handler(ctx)
+						} else {
+							ctx.SetBodyString("next")
+						}
+					},
+				}
+				rw := &readWriter{}
+				fmt.Fprintf(&rw.r, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+				rw.r.WriteString("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+				if err := s.ServeConn(rw); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				br := bufio.NewReader(&rw.w)
+				for _, want := range []string{tc.want, "next"} {
+					var resp Response
+					if err := resp.Read(br); err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+					if got := string(resp.Body()); got != want {
+						t.Fatalf("got a body of %d bytes, %.60q... Expecting %d bytes, %.60q...", len(got), got, len(want), want)
+					}
+				}
+			})
+		}
+	}
+}
+
+// The stream of a request goes back to a pool, so a context that does must not
+// lead to the stream of its last request.
+func TestServerReleasedCtxHasNoRequestStream(t *testing.T) {
+	t.Parallel()
+
+	var ctx *RequestCtx
+	s := &Server{
+		StreamRequestBody: true,
+		DisableKeepalive:  true,
+		Handler:           func(c *RequestCtx) { ctx = c },
+	}
+	rw := &readWriter{}
+	rw.r.WriteString("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nbody")
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ctx == nil {
+		t.Fatal("the handler didn't run")
+	}
+	if ctx.Request.serverStream != nil {
+		t.Fatal("the released context still has the request stream")
 	}
 }
 
@@ -11911,6 +12037,73 @@ func TestServerKeepBodyBufferClearedBetweenRequests(t *testing.T) {
 	}
 }
 
+// Not parallel: SetBodySizePoolLimit is global, and other tests would take the
+// buffer from the pool.
+func TestServerPoolLimitForBufferOfStream(t *testing.T) {
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	SetBodySizePoolLimit(1024, int(oldResponseLimit))
+	t.Cleanup(func() {
+		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
+	})
+
+	for _, reduce := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ReduceMemoryUsage=%v", reduce), func(t *testing.T) {
+			var buf *bytebufferpool.ByteBuffer
+			s := &Server{
+				ReduceMemoryUsage: reduce,
+				StreamRequestBody: true,
+				Handler: func(ctx *RequestCtx) {
+					buf = ctx.Request.body
+					// The stream has the buffer then, until the server has drained it.
+					ctx.Request.ResetBody()
+				},
+			}
+			rw := &readWriter{}
+			rw.r.WriteString("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4096\r\n\r\n" + strings.Repeat("a", 4096))
+			if err := s.ServeConn(rw); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if buf == nil {
+				t.Fatal("the handler didn't get a buffer with the start of the body")
+			}
+			if requestBodyPool.Get() == buf {
+				t.Fatalf("the pool has a buffer of %d bytes over a limit of 1024", cap(buf.B))
+			}
+		})
+	}
+}
+
+// A stream that has been read to its end needs the buffer no more, so that it
+// stays with the request as KeepBodyBuffer says.
+func TestServerKeepBodyBufferOfReadStream(t *testing.T) {
+	t.Parallel()
+
+	handled := false
+	s := &Server{
+		StreamRequestBody: true,
+		Logger:            &testLogger{}, // PostBody warns about reading a stream.
+		Handler: func(ctx *RequestCtx) {
+			handled = true
+			ctx.Request.KeepBodyBuffer = true
+			ctx.PostBody()
+			buf := ctx.Request.body
+			ctx.Request.ResetBody()
+			if buf == nil || ctx.Request.body != buf {
+				t.Error("ResetBody hasn't kept the buffer")
+			}
+		},
+	}
+	rw := &readWriter{}
+	rw.r.WriteString("POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\nbody")
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !handled {
+		t.Fatal("the handler didn't run")
+	}
+}
+
 func TestServerReduceMemoryUsageKeepBodyBufferCleanup(t *testing.T) {
 	s := &Server{
 		ReduceMemoryUsage: true,
@@ -11971,6 +12164,228 @@ func TestServerReduceMemoryUsageKeepBodyBufferConnectionLifecycle(t *testing.T) 
 	}
 	if handledCtx.Response.body != nil {
 		t.Fatalf("expected handledCtx.Response.body to be nil after connection closed")
+	}
+}
+
+// The slice that Body returns stays valid until the handler returns, also once
+// the handler has replaced the body: the buffer mustn't take the body of
+// another connection before. That holds for everything the server runs with a
+// RequestCtx, and for a handler that goes on after its timeout.
+//
+// Not parallel: it changes GOMAXPROCS, and other tests would take the buffers
+// from the pools.
+func TestBodySliceStaysValidInHandler(t *testing.T) {
+	// A pool keeps a buffer where only the P that has put it back finds it.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+	const token = "the first client's token"
+	for _, reduce := range []bool{false, true} {
+		for _, runner := range []string{"Handler", "ExpectHandler", "ErrorHandler", "timed out Handler"} {
+			for _, side := range []string{"request", "response"} {
+				t.Run(fmt.Sprintf("%s, %s, ReduceMemoryUsage=%v", runner, side, reduce), func(t *testing.T) {
+					answered, holding, look := make(chan struct{}), make(chan struct{}), make(chan struct{})
+					seen := make(chan string, 1)
+					hold := func(ctx *RequestCtx) {
+						if len(ctx.PostBody()) == 0 {
+							// Only the Handler gets the body of its request.
+							ctx.Request.SetBodyString(token)
+						}
+						b := ctx.PostBody()
+						if side == "response" {
+							ctx.SetBody(b)
+							b = ctx.Response.Body()
+						}
+						if runner == "timed out Handler" {
+							<-answered
+						}
+						if side == "response" {
+							ctx.Response.SetBodyRaw([]byte("replaced"))
+						} else {
+							ctx.Request.SetBodyRaw([]byte("replaced"))
+						}
+						close(holding)
+						<-look
+						seen <- string(b)
+					}
+					// The others keep their buffers for a moment, so that together they
+					// empty the pools.
+					echo := func(ctx *RequestCtx) {
+						ctx.SetBody(ctx.PostBody())
+						time.Sleep(time.Millisecond)
+					}
+					holdFirst := func(ctx *RequestCtx) {
+						if string(ctx.Path()) == "/first" {
+							hold(ctx)
+						} else {
+							echo(ctx)
+						}
+					}
+					s := &Server{ReduceMemoryUsage: reduce, Handler: echo, Logger: &testLogger{}}
+					var header string
+					switch runner {
+					case "Handler":
+						s.Handler = holdFirst
+					case "ExpectHandler":
+						header = "Expect: 100-continue\r\n"
+						s.ExpectHandler = func(ctx *RequestCtx) int {
+							hold(ctx)
+							return StatusExpectationFailed
+						}
+					case "ErrorHandler":
+						header = "Transfer-Encoding: unsupported\r\n"
+						s.ErrorHandler = func(ctx *RequestCtx, _ error) { hold(ctx) }
+					case "timed out Handler":
+						s.Handler = TimeoutHandler(holdFirst, 10*time.Millisecond, "timeout")
+					}
+					ln, err := net.Listen("tcp4", "127.0.0.1:0")
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer ln.Close()
+					go s.Serve(ln) //nolint:errcheck
+					post := func(c net.Conn, path, header, body string) error {
+						_, err := fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: a\r\n%sContent-Length: %d\r\n\r\n%s", path, header, len(body), body)
+						return err
+					}
+					first, err := net.Dial("tcp4", ln.Addr().String())
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer first.Close()
+					if err := post(first, "/first", header, token); err != nil {
+						t.Fatal(err)
+					}
+					var resp Response
+					if runner == "timed out Handler" {
+						if err := resp.Read(bufio.NewReader(first)); err != nil {
+							t.Fatal(err)
+						}
+						close(answered)
+					}
+					streamAwait(t, holding, "the first request")
+					var clients sync.WaitGroup
+					for range 16 {
+						clients.Go(func() {
+							c, err := net.Dial("tcp4", ln.Addr().String())
+							if err != nil {
+								t.Error(err)
+								return
+							}
+							defer c.Close()
+							br := bufio.NewReader(c)
+							for range 5 {
+								if err := post(c, "/", "", strings.Repeat("ANOTHER ", len(token)/8)); err != nil {
+									t.Error(err)
+									return
+								}
+								var resp Response
+								if err := resp.Read(br); err != nil {
+									t.Error(err)
+									return
+								}
+							}
+						})
+					}
+					clients.Wait()
+					close(look)
+					if got := streamAwait(t, seen, "the first request's slice"); got != token {
+						t.Errorf("the slice that Body returned reads %q. Expecting %q", got, token)
+					}
+				})
+			}
+		}
+	}
+}
+
+// idleReadWriter calls idle on the server's goroutine once the server waits
+// for another request, and then ends the connection.
+type idleReadWriter struct {
+	readWriter
+
+	idle func()
+}
+
+func (rw *idleReadWriter) Read(b []byte) (int, error) {
+	if rw.r.Len() == 0 {
+		rw.idle()
+	}
+	return rw.readWriter.Read(b)
+}
+
+// ReduceMemoryUsage is for servers with many idle connections, so none of them
+// may hold a body buffer, also after a handler has replaced the bodies.
+func TestServerReduceMemoryUsageIdleConnHoldsNoBodies(t *testing.T) {
+	t.Parallel()
+
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("StreamRequestBody=%v", stream), func(t *testing.T) {
+			var ctx *RequestCtx
+			s := &Server{
+				ReduceMemoryUsage: true,
+				StreamRequestBody: stream,
+				Logger:            &testLogger{}, // PostBody warns about reading a stream.
+				Handler: func(c *RequestCtx) {
+					ctx = c
+					ctx.SetBody(ctx.PostBody())
+					ctx.Request.SetBodyRaw([]byte("replaced"))
+					ctx.Response.SetBodyRaw([]byte("replaced"))
+					if ctx.Request.body == nil || ctx.Response.body == nil {
+						t.Error("a replaced body has lost its buffer before the handler returned")
+					}
+				},
+			}
+			waited := false
+			rw := &idleReadWriter{idle: func() {
+				waited = true
+				if ctx.Request.body != nil {
+					t.Error("the idle connection holds the buffer of its request body")
+				}
+				if ctx.Response.body != nil {
+					t.Error("the idle connection holds the buffer of its response body")
+				}
+			}}
+			rw.r.WriteString("POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\nbody")
+			if err := s.ServeConn(rw); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !waited {
+				t.Fatal("the server didn't wait for another request")
+			}
+		})
+	}
+}
+
+// A pool makes new buffers of the length that most buffers have when they come
+// back, and drops those that are larger. The buffer of a body that the handler
+// has replaced is empty by then, and must not count as an empty one: the server
+// would allocate a new buffer for every body.
+func TestServerReduceMemoryUsagePoolsBuffersOfReplacedBodies(t *testing.T) {
+	// The pools are global, and other tests would have to do with what this
+	// one makes of them.
+	if !inChildProcess(t) {
+		return
+	}
+
+	const bodySize = 1000
+	s := &Server{ReduceMemoryUsage: true, Handler: func(ctx *RequestCtx) {
+		ctx.SetBody(ctx.PostBody())
+		ctx.Request.SetBodyRaw([]byte("replaced"))
+		ctx.Response.SetBodyRaw([]byte("replaced"))
+	}}
+	request := fmt.Sprintf("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s", bodySize, strings.Repeat("a", bodySize))
+	// A pool looks at the lengths once it has got 42,000 buffers.
+	for range 43 {
+		rw := &readWriter{}
+		rw.r.WriteString(strings.Repeat(request, 1000))
+		if err := s.ServeConn(rw); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	if size := cap(requestBodyPool.Get().B); size < bodySize {
+		t.Errorf("the pool has buffers of %d bytes for request bodies of %d", size, bodySize)
+	}
+	if size := cap(responseBodyPool.Get().B); size < bodySize {
+		t.Errorf("the pool has buffers of %d bytes for response bodies of %d", size, bodySize)
 	}
 }
 

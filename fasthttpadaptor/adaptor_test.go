@@ -1926,6 +1926,79 @@ func TestHandlerContextOutlivesRequestCtx(t *testing.T) {
 	}
 }
 
+// A middleware can keep a part of the body as a user value and replace the
+// body. The value is a part of the request all the same, and a handler that
+// outlives the RequestCtx gets a copy: the buffer takes other bodies then.
+//
+// Not parallel: it changes GOMAXPROCS, and other tests would take the buffer
+// from the pool.
+func TestHandlerValueOfReplacedBodyOutlivesRequestCtx(t *testing.T) {
+	// A pool keeps a buffer where only the P that has put it back finds it.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+	const token = "the first client's token"
+	for _, reduce := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ReduceMemoryUsage=%v", reduce), func(t *testing.T) {
+			left, look := make(chan struct{}), make(chan struct{})
+			seen := make(chan string, 1)
+			adapted := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.(http.Flusher).Flush() //nolint:forcetypeassert
+				// A Write fails once the server has given up on the client.
+				for {
+					if _, err := w.Write([]byte("more")); err != nil {
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
+				close(left)
+				<-look
+				value, _ := r.Context().Value("token").([]byte)
+				seen <- string(value)
+			})
+			s := &fasthttp.Server{ReduceMemoryUsage: reduce, Handler: func(ctx *fasthttp.RequestCtx) {
+				if string(ctx.Path()) != "/first" {
+					ctx.SetBody(ctx.PostBody())
+					return
+				}
+				ctx.SetUserValue("token", ctx.PostBody())
+				ctx.Request.SetBodyRaw([]byte("replaced"))
+				adapted(ctx)
+			}}
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			go s.Serve(ln) //nolint:errcheck
+			post := func(path, body string) {
+				t.Helper()
+				c, err := net.Dial("tcp4", ln.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: a\r\nContent-Length: %d\r\n\r\n%s", path, len(body), body)
+				if _, err := c.Read(make([]byte, 1)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			post("/first", token)
+			select {
+			case <-left:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the server didn't give up on the client")
+			}
+			for range 20 {
+				post("/", strings.Repeat("ANOTHER ", len(token)/8))
+			}
+			close(look)
+			if got := <-seen; got != token {
+				t.Errorf("the value of the replaced body reads %q, want %q", got, token)
+			}
+		})
+	}
+}
+
 // http.TimeoutHandler leaves its handler running after a timeout. What that
 // one then reads must not be of the request that the RequestCtx serves next.
 func TestHandlerRequestOutlivesServeHTTP(t *testing.T) {

@@ -50,7 +50,7 @@ type Request struct {
 	// serverStream is the request stream the server drains and releases
 	// after the handler returns. Its prefetched bytes live in body, so body
 	// must stay out of the pool until then, whether or not the stream is
-	// still installed as bodyStream.
+	// still installed as bodyStream. See leaveBodyToStream.
 	serverStream *requestStream
 
 	multipartForm         *multipart.Form
@@ -62,6 +62,10 @@ type Request struct {
 	userValues   userData
 
 	bodyRaw []byte
+
+	// resetBodySize is the size of the largest body that was reset while body
+	// kept its buffer. See restoreBodySize.
+	resetBodySize int
 
 	logger Logger
 
@@ -76,15 +80,19 @@ type Request struct {
 	// if <= 0, means not set
 	timeout time.Duration
 
-	// Keep the four flags cleared by resetSkipHeader together so the compiler
-	// can reset them with a single store.
+	// Keep the flags cleared by resetSkipHeader together so the compiler can
+	// merge the stores that reset them.
 	parsedURI      bool
 	parsedPostArgs bool
-	bodyExposed    bool // Body may have returned a slice backed by body.
 
 	// Used by Server to indicate the request was received on a HTTPS endpoint.
 	// Client/HostClient shouldn't use this field but should depend on the uri.scheme instead.
 	isTLS bool
+
+	// bodyExposed is set if Body may have returned a slice backed by body. It
+	// stays set after Reset, if body keeps its buffer. The server clears it
+	// once the handler has returned.
+	bodyExposed bool
 
 	secureErrorLogMessage bool
 
@@ -143,6 +151,9 @@ type Response struct {
 	body  *bytebufferpool.ByteBuffer
 
 	bodyRaw []byte
+
+	// resetBodySize is the same as in Request.
+	resetBodySize int
 
 	// completionCallback is called by Reset, see SetCompletionCallback.
 	completionCallback func()
@@ -613,6 +624,11 @@ func (req *Request) bodyBytes() []byte {
 		stream := req.bodyStream
 		_, err := copyBodyStream(bodyBuf, stream)
 		req.closeBodyStream() //nolint:errcheck
+		if rs, ok := stream.(*requestStream); ok {
+			// The prefetched bytes have been read, so the buffer is the
+			// body's alone now.
+			rs.prefetchedBytes.Reset(nil)
+		}
 		if err != nil {
 			// Body and SwapBody cannot return an error. Keep the bytes
 			// received before a premature EOF on a fixed-length request.
@@ -673,6 +689,15 @@ var (
 	responseBodyPool bytebufferpool.Pool
 	requestBodyPool  bytebufferpool.Pool
 )
+
+// restoreBodySize gives b the length back that it had before its body was
+// reset, for the pool that it goes to next. The pool makes new buffers of the
+// length that most of those it gets have, and drops the ones that are larger.
+func restoreBodySize(b *bytebufferpool.ByteBuffer, size int) {
+	if size > len(b.B) {
+		b.B = b.B[:min(size, cap(b.B))]
+	}
+}
 
 // BodyGunzip returns un-gzipped body data.
 //
@@ -1039,8 +1064,13 @@ func (resp *Response) ResetBody() {
 	resp.closeBodyStream(nil) //nolint:errcheck
 	if resp.body != nil {
 		if resp.KeepBodyBuffer || resp.keepBodyBuffer {
+			if size := len(resp.body.B); size > resp.resetBodySize {
+				resp.resetBodySize = size
+			}
 			resp.body.Reset()
 		} else {
+			restoreBodySize(resp.body, resp.resetBodySize)
+			resp.resetBodySize = 0
 			responseBodyPool.Put(resp.body)
 			resp.body = nil
 		}
@@ -1219,6 +1249,7 @@ func (req *Request) SetBody(body []byte) {
 	req.resetPostArgs()
 	req.RemoveMultipartFormFiles()
 	req.closeBodyStream() //nolint:errcheck
+	req.leaveBodyToStream()
 	req.bodyBuffer().Set(body)
 }
 
@@ -1227,39 +1258,52 @@ func (req *Request) SetBodyString(body string) {
 	req.resetPostArgs()
 	req.RemoveMultipartFormFiles()
 	req.closeBodyStream() //nolint:errcheck
+	req.leaveBodyToStream()
 	req.bodyBuffer().SetString(body)
 }
 
 // ResetBody resets request body.
 func (req *Request) ResetBody() {
 	req.resetPostArgs()
-	req.bodyExposed = false
 	req.resetBody()
 }
 
-// resetBody leaves bodyExposed for the caller to clear with the other flags.
 func (req *Request) resetBody() {
 	req.bodyRaw = nil
 	req.RemoveMultipartFormFiles()
 	req.closeBodyStream() //nolint:errcheck
+	req.leaveBodyToStream()
+	if req.body != nil {
+		if req.KeepBodyBuffer || req.keepBodyBuffer {
+			if size := len(req.body.B); size > req.resetBodySize {
+				req.resetBodySize = size
+			}
+			req.body.Reset()
+		} else {
+			restoreBodySize(req.body, req.resetBodySize)
+			req.resetBodySize = 0
+			requestBodyPool.Put(req.body)
+			req.body = nil
+			req.bodyExposed = false
+		}
+	}
+}
+
+// leaveBodyToStream leaves the body buffer to serverStream, if that has its
+// prefetched bytes there, for the next body not to overwrite them. The handler
+// can go on reading the stream, and the server drains it after the handler
+// returns. The buffer is pooled when the stream is released.
+//
+// Another goroutine may be reading the stream. So this doesn't look at how much
+// of it has been read.
+func (req *Request) leaveBodyToStream() {
 	// Not req.bodyStream: the handler may have closed the stream already,
 	// which takes it off the request while the server still drains it.
 	rs := req.serverStream
-	req.serverStream = nil
-	if req.body != nil {
-		switch {
-		case req.KeepBodyBuffer || req.keepBodyBuffer:
-			req.body.Reset()
-		case rs != nil:
-			// The server still drains rs after the handler returns, and it
-			// reads its prefetched bytes from this buffer, so leave the buffer
-			// to be pooled when the stream is released rather than now.
-			rs.body = req.body
-			req.body = nil
-		default:
-			requestBodyPool.Put(req.body)
-			req.body = nil
-		}
+	if rs != nil && rs.body == nil && rs.prefetchedBytes.Size() > 0 {
+		rs.body = req.body
+		req.body = nil
+		req.bodyExposed = false
 	}
 }
 
@@ -1846,7 +1890,6 @@ func (req *Request) resetSkipHeader() {
 	req.releaseLargePostArgs()
 	req.parsedURI = false
 	req.parsedPostArgs = false
-	req.bodyExposed = false
 	req.isTLS = false
 }
 
