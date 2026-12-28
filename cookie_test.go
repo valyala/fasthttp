@@ -643,7 +643,7 @@ func TestCookieAppendBytes(t *testing.T) {
 	testCookieAppendBytes(t, c, "", "bar", "bar")
 	testCookieAppendBytes(t, c, "", "user=root", "=user=root")
 	testCookieAppendBytes(t, c, "foo", "", "foo=")
-	testCookieAppendBytes(t, c, "ффф", "12 лодлы", "ффф=12 лодлы")
+	testCookieAppendBytes(t, c, "ффф", "12 лодлы", `ффф="12 лодлы"`)
 
 	c.SetDomain("foobar.com")
 	testCookieAppendBytes(t, c, "a", "b", "a=b; domain=foobar.com")
@@ -1224,5 +1224,30 @@ func BenchmarkCookieAppendBytesLongTrailingTab(b *testing.B) {
 				dst = c.AppendBytes(dst[:0])
 			}
 		})
+	}
+}
+
+func TestCookieSpaceAndCommaValueQuoting(t *testing.T) {
+	t.Parallel()
+
+	// Space and comma are not cookie-octets (RFC 6265, section 4.1.1), so
+	// a value carrying either must be quoted on emit, as net/http does,
+	// not only when the whitespace is at an edge.
+	for _, value := range []string{"b c", "b,c", "a b c"} {
+		var c Cookie
+		c.SetKey("k")
+		c.SetValue(value)
+		want := `k="` + value + `"`
+		if got := string(c.Cookie()); got != want {
+			t.Errorf("value %q: got %q, want %q", value, got, want)
+		}
+
+		var c2 Cookie
+		if err := c2.ParseBytes(c.Cookie()); err != nil {
+			t.Fatalf("re-parse of %q failed: %v", c.Cookie(), err)
+		}
+		if string(c2.Value()) != value {
+			t.Errorf("value %q changed on round trip to %q", value, c2.Value())
+		}
 	}
 }

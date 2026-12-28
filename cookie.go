@@ -544,8 +544,9 @@ func appendCookiePart(dst, key, value []byte) []byte {
 	return append(dst, value...)
 }
 
-// appendCookieValue emits a cookie value, quoting it when it carries leading
-// or trailing whitespace. The parser strips DQUOTEs after trimming
+// appendCookieValue emits a cookie value, quoting it when it carries a
+// space or a comma, neither of which is a cookie-octet (RFC 6265,
+// section 4.1.1). The parser strips DQUOTEs after trimming
 // (decodeCookieArg, trimCookieArgNoCopy), so a quoted value keeps its inner
 // edge whitespace, while a raw emit would be trimmed on the next parse and
 // the cookie would be silently changed or, for a whitespace-only value,
@@ -553,11 +554,9 @@ func appendCookiePart(dst, key, value []byte) []byte {
 // a parse (validCookieValue rejects them) and quoting them would nest.
 // Values containing a tab are left raw too: net/http trims the tab and still
 // returns the cookie, while a quoted tab value is rejected outright.
-// A trailing tab rules out quoting even if a leading space would trigger the scan.
+// A tab anywhere in the value rules out quoting.
 func appendCookieValue(dst, value []byte) []byte {
-	if len(value) > 0 &&
-		(value[0] == ' ' || value[len(value)-1] == ' ') &&
-		value[len(value)-1] != '\t' &&
+	if bytes.ContainsAny(value, " ,") &&
 		!bytes.ContainsAny(value, "\"\\\t") {
 		// Grow once for the value and both quotes, so a Peek on the header
 		// stays at the allocations a raw value needs.

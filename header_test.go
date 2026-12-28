@@ -3315,7 +3315,7 @@ func TestRequestHeaderCookieChangeAfterRead(t *testing.T) {
 	}{
 		{"SetCookie replaces", []string{"sid=2; user=me"}, func(h *RequestHeader) { h.SetCookie("sid", "2") }},
 		{"SetCookie adds", []string{"sid=1; user=me; new=3"}, func(h *RequestHeader) { h.SetCookie("new", "3") }},
-		{"SetCookie line breaks", []string{"sid=1; user=me; x=1  X-Injected: 1  a=2"}, func(h *RequestHeader) {
+		{"SetCookie line breaks", []string{`sid=1; user=me; x="1  X-Injected: 1  a=2"`}, func(h *RequestHeader) {
 			h.SetCookie("x", "1\r\nX-Injected: 1; a=2")
 		}},
 		{"DelCookie", []string{"user=me"}, func(h *RequestHeader) { h.DelCookie("sid") }},
@@ -3324,7 +3324,7 @@ func TestRequestHeaderCookieChangeAfterRead(t *testing.T) {
 		{"DelAllCookies", nil, func(h *RequestHeader) { h.DelAllCookies() }},
 		{"Del", nil, func(h *RequestHeader) { h.Del(HeaderCookie) }},
 		{"Add", []string{"sid=1; user=me; b=2"}, func(h *RequestHeader) { h.Add(HeaderCookie, "b=2") }},
-		{"Add line breaks", []string{"sid=1; user=me; b=2  X-Injected: 1"}, func(h *RequestHeader) {
+		{"Add line breaks", []string{`sid=1; user=me; b="2  X-Injected: 1"`}, func(h *RequestHeader) {
 			h.Add(HeaderCookie, "b=2\r\nX-Injected: 1")
 		}},
 	}
