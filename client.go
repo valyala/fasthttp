@@ -2644,7 +2644,12 @@ func dialAddr(
 			return tls.Client(conn, tlsConfig), nil
 		}
 		// The dial may have taken longer than writeTimeout, so start it only now.
-		return tlsClientHandshake(conn, tlsConfig, clientDeadline(requestDeadline, writeTimeout))
+		// A negative writeTimeout times out immediately.
+		deadline := time.Now().Add(writeTimeout)
+		if dialTimeout > 0 && requestDeadline.Before(deadline) {
+			deadline = requestDeadline
+		}
+		return tlsClientHandshake(conn, tlsConfig, deadline)
 	}
 	return conn, nil
 }

@@ -8109,6 +8109,7 @@ func TestClientTLSHandshakeDeadline(t *testing.T) {
 		{name: "request", requestTimeout: 50 * time.Millisecond, want: ErrTimeout},
 		{name: "read", readTimeout: 50 * time.Millisecond, want: ErrTimeout},
 		{name: "longer write", writeTimeout: time.Minute, requestTimeout: 50 * time.Millisecond, want: ErrTLSHandshakeTimeout},
+		{name: "negative write", readTimeout: 30 * time.Millisecond, writeTimeout: -1, want: ErrTLSHandshakeTimeout},
 		{name: "unused pooled connection", preconnect: true, requestTimeout: 50 * time.Millisecond, want: ErrTimeout},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
