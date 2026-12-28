@@ -605,17 +605,25 @@ func TestFSBigFileReusesOpenFile(t *testing.T) {
 }
 
 // TestFSBigFileReplacedAfterCached checks that overlapping requests get the
-// cached version of a big file after it was replaced, and after it was removed.
+// cached version of a big file after it was replaced, also by a file of the same
+// size and modification time, and after it was removed.
 func TestFSBigFileReplacedAfterCached(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	path, newPath := filepath.Join(dir, "big.txt"), filepath.Join(dir, "new.txt")
+	path := filepath.Join(dir, "big.txt")
 	oldBody := bytes.Repeat([]byte("a"), 2*maxSmallFileSize)
 	fsRootTestWriteFiles(t, dir, map[string][]byte{
-		"big.txt": oldBody,
-		"new.txt": bytes.Repeat([]byte("b"), 3*maxSmallFileSize),
+		"big.txt":    oldBody,
+		"same.txt":   bytes.Repeat([]byte("b"), len(oldBody)),
+		"longer.txt": bytes.Repeat([]byte("c"), 3*maxSmallFileSize),
 	})
+	mtime := time.Now()
+	for _, name := range []string{"big.txt", "same.txt"} {
+		if err := os.Chtimes(filepath.Join(dir, name), mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	// Closing stop releases the cached file, whose open handles would
 	// otherwise keep t.TempDir cleanup from removing it on Windows.
@@ -623,7 +631,7 @@ func TestFSBigFileReplacedAfterCached(t *testing.T) {
 	defer close(stop)
 	h := (&FS{Root: dir, CleanStop: stop}).NewRequestHandler()
 
-	var ctxs [3]RequestCtx
+	var ctxs [4]RequestCtx
 	for i := range ctxs {
 		ctxs[i].Init(&Request{}, nil, TestLogger{t: t})
 		ctxs[i].Request.SetRequestURI("/big.txt")
@@ -632,8 +640,10 @@ func TestFSBigFileReplacedAfterCached(t *testing.T) {
 		var err error
 		switch i {
 		case 0:
-			err = os.Rename(newPath, path)
+			err = os.Rename(filepath.Join(dir, "same.txt"), path)
 		case 1:
+			err = os.Rename(filepath.Join(dir, "longer.txt"), path)
+		case 2:
 			err = os.Remove(path)
 		}
 		if err != nil {

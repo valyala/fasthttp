@@ -922,11 +922,12 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 // isCachedFile reports whether info is of the file ff.f has open, not of one
 // that replaced it. The file itself may have been written to since.
 func (ff *fsFile) isCachedFile(info fs.FileInfo) bool {
-	if info.Size() == int64(ff.contentLength) && info.ModTime().Equal(ff.lastModified) {
-		return true
+	if _, ok := ff.f.(*os.File); ok {
+		cached, err := ff.f.Stat()
+		return err == nil && os.SameFile(cached, info)
 	}
-	cached, err := ff.f.Stat()
-	return err == nil && os.SameFile(cached, info)
+	// os.SameFile only knows the files of the os package.
+	return info.Size() == int64(ff.contentLength) && info.ModTime().Equal(ff.lastModified)
 }
 
 // reopen opens the file ff serves once more, in the root it was opened in.
