@@ -10447,8 +10447,8 @@ func TestPipelineClientSequentialConnectionClose(t *testing.T) {
 					t.Fatalf("iteration %d got body %q, want %q", i, got, "ok")
 				}
 			}
-			if got := conns.Load(); got < iterations {
-				t.Fatalf("expected at least %d connections, got %d", iterations, got)
+			if got := conns.Load(); got != iterations {
+				t.Fatalf("expected %d connections, got %d", iterations, got)
 			}
 		})
 	}
@@ -11000,4 +11000,254 @@ func TestPipelineClientConcurrentConnectionCloseFullChR(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestPipelineClientSingleConnectionCloseDialsOnce(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		useTimeout bool
+		reqClose   bool
+		resp       string
+	}{
+		{
+			name: "do_response_connection_close",
+			resp: "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+		},
+		{
+			name:       "dotimeout_response_connection_close",
+			useTimeout: true,
+			resp:       "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+		},
+		{
+			name:     "do_request_connection_close",
+			reqClose: true,
+			resp:     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ln := fasthttputil.NewInmemoryListener()
+			defer ln.Close()
+
+			go func() {
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func(c net.Conn) {
+						defer c.Close()
+						br := bufio.NewReader(c)
+						var req Request
+						if err := req.Read(br); err != nil {
+							return
+						}
+						_, _ = c.Write([]byte(tc.resp))
+					}(conn)
+				}
+			}()
+
+			const numClients = 20
+			var totalDials atomic.Int32
+			clientDials := make([]atomic.Int32, numClients)
+			clients := make([]*PipelineClient, numClients)
+			for i := range numClients {
+				clients[i] = &PipelineClient{
+					Addr:                "example.com",
+					MaxConns:            1,
+					MaxIdleConnDuration: 20 * time.Millisecond,
+					Logger:              log.New(io.Discard, "", 0),
+					Dial: func(string) (net.Conn, error) {
+						clientDials[i].Add(1)
+						totalDials.Add(1)
+						return ln.Dial()
+					},
+				}
+			}
+
+			var wg sync.WaitGroup
+			for i := range numClients {
+				wg.Go(func() {
+					var req Request
+					var resp Response
+					req.Header.SetMethod(MethodGet)
+					req.SetRequestURI("http://example.com/")
+					if tc.reqClose {
+						req.SetConnectionClose()
+					}
+					var err error
+					if tc.useTimeout {
+						err = clients[i].DoTimeout(&req, &resp, testTimeout(2*time.Second))
+					} else {
+						err = clients[i].Do(&req, &resp)
+					}
+					if err != nil {
+						t.Errorf("client %d request failed: %v", i, err)
+						return
+					}
+					if got := string(resp.Body()); got != "ok" {
+						t.Errorf("client %d body = %q, want %q", i, got, "ok")
+					}
+				})
+			}
+			wg.Wait()
+
+			for i, c := range clients {
+				waitPipelineClientStopped(t, c)
+				if got := clientDials[i].Load(); got != 1 {
+					t.Fatalf("client %d dialed %d times, want 1", i, got)
+				}
+			}
+			if got := totalDials.Load(); got != numClients {
+				t.Fatalf("total dials = %d, want %d", got, numClients)
+			}
+		})
+	}
+}
+
+func TestPipelineClientRequestConnectionCloseTimeoutClosesIdleConn(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name               string
+		waitIdleBeforeNext bool
+		precedingRequest   bool
+	}{
+		{
+			name:               "after_idle_duration",
+			waitIdleBeforeNext: true,
+		},
+		{
+			name:               "next_request_queued_immediately",
+			waitIdleBeforeNext: false,
+		},
+		{
+			name:               "pipelined_timeout_before_connection_close",
+			waitIdleBeforeNext: true,
+			precedingRequest:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ln := fasthttputil.NewInmemoryListener()
+			defer ln.Close()
+
+			conn1Closed := make(chan struct{})
+			releaseServer := make(chan struct{})
+			defer close(releaseServer)
+
+			var accepted atomic.Int32
+			go func() {
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					id := accepted.Add(1)
+					go func(c net.Conn, connID int32) {
+						defer c.Close()
+						br := bufio.NewReader(c)
+						var req Request
+						if err := req.Read(br); err != nil {
+							return
+						}
+						if connID == 1 {
+							// Never respond on the stalled first connection; wait
+							// until the client closes it (or test cleanup exits).
+							done := make(chan struct{})
+							go func() {
+								_, _ = io.Copy(io.Discard, br)
+								close(done)
+							}()
+							select {
+							case <-done:
+								close(conn1Closed)
+							case <-releaseServer:
+							}
+							return
+						}
+						_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"))
+					}(conn, id)
+				}
+			}()
+
+			var dials atomic.Int32
+			pc := &PipelineClient{
+				Addr:                "example.com",
+				MaxConns:            1,
+				MaxIdleConnDuration: 30 * time.Millisecond,
+				Logger:              log.New(io.Discard, "", 0),
+				Dial: func(string) (net.Conn, error) {
+					dials.Add(1)
+					return ln.Dial()
+				},
+			}
+			t.Cleanup(func() {
+				waitPipelineClientStopped(t, pc)
+			})
+
+			var prevDone chan error
+			if tc.precedingRequest {
+				prevDone = make(chan error, 1)
+				go func() {
+					var req0 Request
+					var resp0 Response
+					req0.Header.SetMethod(MethodGet)
+					req0.SetRequestURI("http://example.com/preceding")
+					prevDone <- pc.DoTimeout(&req0, &resp0, testTimeout(30*time.Millisecond))
+				}()
+			}
+
+			var req1 Request
+			var resp1 Response
+			req1.Header.SetMethod(MethodGet)
+			req1.SetRequestURI("http://example.com/stalled")
+			req1.SetConnectionClose()
+			if err := pc.DoTimeout(&req1, &resp1, testTimeout(30*time.Millisecond)); !errors.Is(err, ErrTimeout) {
+				t.Fatalf("stalled request error = %v, want %v", err, ErrTimeout)
+			}
+			if prevDone != nil {
+				if err := <-prevDone; !errors.Is(err, ErrTimeout) {
+					t.Fatalf("preceding stalled request error = %v, want %v", err, ErrTimeout)
+				}
+			}
+
+			if tc.waitIdleBeforeNext {
+				select {
+				case <-conn1Closed:
+				case <-time.After(testTimeout(2 * time.Second)):
+					t.Fatal("stalled Connection: close connection was not closed after MaxIdleConnDuration")
+				}
+				waitPipelineClientStopped(t, pc)
+			}
+
+			var req2 Request
+			var resp2 Response
+			req2.Header.SetMethod(MethodGet)
+			req2.SetRequestURI("http://example.com/recovered")
+			if err := pc.DoTimeout(&req2, &resp2, testTimeout(2*time.Second)); err != nil {
+				t.Fatalf("follow-up request failed: %v", err)
+			}
+			if got := string(resp2.Body()); got != "OK" {
+				t.Fatalf("follow-up body = %q, want %q", got, "OK")
+			}
+
+			select {
+			case <-conn1Closed:
+			case <-time.After(testTimeout(2 * time.Second)):
+				t.Fatal("stalled first connection did not close")
+			}
+			if got := dials.Load(); got != 2 {
+				t.Fatalf("dials = %d, want 2", got)
+			}
+		})
+	}
 }
