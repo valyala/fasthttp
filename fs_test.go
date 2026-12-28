@@ -3852,7 +3852,7 @@ func TestFSCompressedWhileCopied(t *testing.T) {
 	full := bytes.Repeat([]byte("compressible-data-"), 1000)
 	h := (&FS{Root: root, Compress: true, SkipCache: true}).NewRequestHandler()
 
-	mtime := time.Now().Truncate(time.Second).Add(100 * time.Millisecond)
+	mtime := time.Now().Truncate(time.Second)
 	for _, content := range [][]byte{full[:len(full)/2], full} {
 		fsRootTestWriteFiles(t, root, map[string][]byte{"app.js": content})
 		if err := os.Chtimes(filepath.Join(root, "app.js"), mtime, mtime); err != nil {
