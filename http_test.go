@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -5755,6 +5756,62 @@ func TestKeepBodyBufferCopyTo(t *testing.T) {
 	resp1.CopyTo(&resp2)
 	if resp2.KeepBodyBuffer {
 		t.Fatalf("expected resp2.KeepBodyBuffer to remain false when copying from resp with KeepBodyBuffer=true")
+	}
+}
+
+// The limit holds for the buffer of the uncompressed body as well, whether Body
+// has returned it or not. Reset only sees the buffer that has replaced it.
+//
+// Not parallel: SetBodySizePoolLimit is global, and other tests would take the
+// buffer from the pool.
+func TestCompressionRespectsBodySizePoolLimit(t *testing.T) {
+	// A pool keeps a buffer where only the P that has put it back finds it.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+	const limit = 1024
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	SetBodySizePoolLimit(int(oldRequestLimit), limit)
+	t.Cleanup(func() {
+		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
+	})
+
+	// KeepBodyBuffer keeps large buffers, but this one leaves the response.
+	for name, compress := range map[string]func(resp *Response){
+		"gzip":    func(resp *Response) { resp.gzipBody(CompressBestSpeed) },
+		"deflate": func(resp *Response) { resp.deflateBody(CompressBestSpeed) },
+		"br":      func(resp *Response) { resp.brotliBody(CompressBrotliBestSpeed) },
+		"zstd":    func(resp *Response) { resp.zstdBody(CompressZstdBestSpeed) },
+	} {
+		for _, read := range []bool{false, true} {
+			for _, keep := range []bool{false, true} {
+				for _, size := range []int{limit, limit + 1} {
+					pooled := false
+					// With the race detector a pool drops some of the buffers.
+					for range 20 {
+						resp := AcquireResponse()
+						resp.KeepBodyBuffer = keep
+						resp.Header.SetContentType("text/plain")
+						resp.SwapBody(make([]byte, size))
+						buf := resp.body
+						if read {
+							resp.Body()
+						}
+						compress(resp)
+						if resp.body == buf {
+							t.Fatalf("%s: the body wasn't compressed", name)
+						}
+						ReleaseResponse(resp)
+						for range 10 {
+							pooled = pooled || responseBodyPool.Get() == buf
+						}
+					}
+					if want := size <= limit; pooled != want {
+						t.Errorf("%s, Body called: %v, KeepBodyBuffer=%v: a buffer of %d bytes went to the pool: %v. Expecting %v", name, read, keep, size, pooled, want)
+					}
+				}
+			}
+		}
 	}
 }
 

@@ -12546,20 +12546,19 @@ func TestServerPoolLimitForBufferSetAside(t *testing.T) {
 		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
 	})
 
-	for name, replace := range map[string]func(resp *Response){
-		"compressed": func(resp *Response) { resp.WriteGzip(bufio.NewWriter(io.Discard)) }, //nolint:errcheck
-		// As a PipelineClient does that has read a response without a body.
-		"no body": (*Response).setBodyAside,
-	} {
+	for _, nextBody := range []string{"", "body"} {
 		for _, reduce := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s, ReduceMemoryUsage=%v", name, reduce), func(t *testing.T) {
+			t.Run(fmt.Sprintf("next body %q, ReduceMemoryUsage=%v", nextBody, reduce), func(t *testing.T) {
 				var buf *bytebufferpool.ByteBuffer
 				s := &Server{ReduceMemoryUsage: reduce, Handler: func(ctx *RequestCtx) {
-					ctx.SetContentType("text/plain")
 					ctx.SetBodyString(strings.Repeat("a", 4096))
 					ctx.Response.Body()
 					buf = ctx.Response.body
-					replace(&ctx.Response)
+					// As a PipelineClient does that reads another response.
+					ctx.Response.setBodyAside()
+					if nextBody != "" {
+						ctx.SetBodyString(nextBody)
+					}
 					if ctx.Response.replacedBody != buf {
 						t.Error("the buffer that the handler may still read wasn't set aside")
 					}

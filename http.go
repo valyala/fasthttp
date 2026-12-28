@@ -1101,6 +1101,10 @@ func (resp *Response) poolBody() {
 
 // replaceBody makes b, which the body has been compressed into, the body.
 func (resp *Response) replaceBody(b *bytebufferpool.ByteBuffer) {
+	// SetBodySizePoolLimit holds for the old buffer too. Reset will only see b.
+	if limit := int(atomic.LoadInt64(&responseBodyPoolSizeLimit)); limit >= 0 {
+		resp.ReleaseBody(limit)
+	}
 	resp.setBodyAside()
 	resp.poolBody()
 	resp.body = b
