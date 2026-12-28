@@ -1441,6 +1441,26 @@ func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
 		{"If-Range with weak application ETag", hAppWeakETag, "/file.txt", MethodGet, headers{HeaderIfRange: `"x"`, HeaderRange: "bytes=2-4"}, StatusOK},
 		{"If-Range with application ETag replaced by FS", withETag(`"x"`, hETag), "/file.txt", MethodGet, headers{HeaderIfRange: `"x"`, HeaderRange: "bytes=2-4"}, StatusOK},
 		{"If-Range with application ETag kept without a modification time", withETag(`"x"`, hETag), "/notime.txt", MethodGet, headers{HeaderIfRange: `"x"`, HeaderRange: "bytes=2-4"}, StatusPartialContent},
+
+		{"If-None-Match ETag of the application", hAppETag, "/file.txt", MethodGet, headers{HeaderIfNoneMatch: `"x"`}, StatusNotModified},
+		{"If-None-Match ETag of the application with HEAD", hAppETag, "/file.txt", MethodHead, headers{HeaderIfNoneMatch: `"x"`}, StatusNotModified},
+		{"If-None-Match ETag of the application with POST", hAppETag, "/file.txt", MethodPost, headers{HeaderIfNoneMatch: `"x"`}, StatusPreconditionFailed},
+		{"If-None-Match ETag of the application with PUT", hAppETag, "/file.txt", MethodPut, headers{HeaderIfNoneMatch: `"x"`}, StatusPreconditionFailed},
+		{"If-None-Match weak form of the application ETag", hAppETag, "/file.txt", MethodGet, headers{HeaderIfNoneMatch: `W/"x"`}, StatusNotModified},
+		{"If-None-Match list with the application ETag", hAppETag, "/file.txt", MethodGet, headers{HeaderIfNoneMatch: `"y", W/"x"`}, StatusNotModified},
+		{"If-None-Match any with the application ETag", hAppETag, "/file.txt", MethodGet, headers{HeaderIfNoneMatch: "*"}, StatusNotModified},
+		{"If-None-Match any with the application ETag and POST", hAppETag, "/file.txt", MethodPost, headers{HeaderIfNoneMatch: "*"}, StatusPreconditionFailed},
+		{"If-None-Match weak application ETag", hAppWeakETag, "/file.txt", MethodGet, headers{HeaderIfNoneMatch: `"x"`}, StatusNotModified},
+		{"If-None-Match weak application ETag with weak validator", hAppWeakETag, "/file.txt", MethodGet, headers{HeaderIfNoneMatch: `W/"x"`}, StatusNotModified},
+		{"If-None-Match other than the application ETag", hAppETag, "/file.txt", MethodGet, headers{HeaderIfNoneMatch: `"y"`}, StatusOK},
+		{"If-None-Match other than the application ETag overrides If-Modified-Since", hAppETag, "/file.txt", MethodGet, headers{HeaderIfNoneMatch: `"y"`, HeaderIfModifiedSince: newer}, StatusOK},
+		{"If-None-Match application ETag with range", hAppETag, "/file.txt", MethodGet, headers{HeaderIfNoneMatch: `"x"`, HeaderRange: "bytes=2-4"}, StatusNotModified},
+		{"If-None-Match malformed with the application ETag", hAppETag, "/file.txt", MethodGet, headers{HeaderIfNoneMatch: "foo"}, StatusOK},
+		{"If-None-Match application ETag replaced by FS", withETag(`"x"`, hETag), "/file.txt", MethodGet, headers{HeaderIfNoneMatch: `"x"`}, StatusOK},
+		{"If-None-Match generated ETag replaces application ETag", withETag(`"x"`, hETag), "/file.txt", MethodGet, headers{HeaderIfNoneMatch: etag}, StatusNotModified},
+		{"If-None-Match application ETag kept with an unknown modification time", withETag(`"x"`, hETag), "/notime.txt", MethodGet, headers{HeaderIfNoneMatch: `"x"`}, StatusNotModified},
+		{"empty If-None-Match with application ETag overrides If-Modified-Since", hAppETag, "/file.txt", MethodGet, headers{HeaderIfNoneMatch: "", HeaderIfModifiedSince: newer}, StatusOK},
+		{"If-Match evaluated before If-None-Match with application ETag", hAppETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`, HeaderIfNoneMatch: `"x"`}, StatusPreconditionFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := testFSETagRequest(t, tc.h, func(req *Request) {
@@ -1479,6 +1499,8 @@ func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
 		{"lowercase If-Modified-Since", h, headers{"if-modified-since": same}, StatusNotModified},
 		{"lowercase If-None-Match", hETag, headers{"if-none-match": etag}, StatusNotModified},
 		{"multiple If-None-Match lines", hETag, headers{HeaderIfNoneMatch: `"other"`, "IF-NONE-MATCH": etag}, StatusNotModified},
+		{"lowercase If-None-Match with mixed case ETag", h, headers{"if-none-match": `"x"`}, StatusNotModified},
+		{"multiple If-None-Match lines with mixed case ETag", h, headers{HeaderIfNoneMatch: `"other"`, "IF-NONE-MATCH": `"x"`}, StatusNotModified},
 		{"mixed case ETag", h, headers{"range": "bytes=2-4", HeaderIfMatch: `"x"`}, StatusPartialContent},
 		{"multiple If-Match lines", h, headers{HeaderRange: "bytes=2-4", HeaderIfMatch: `"other"`, "IF-MATCH": `"x"`}, StatusPartialContent},
 	} {
@@ -3227,6 +3249,132 @@ func TestFSGenerateETagDisabled(t *testing.T) {
 	})
 	if resp.StatusCode() != StatusNotModified {
 		t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusNotModified)
+	}
+}
+
+func TestFSIfNoneMatchApplicationETagHeaders(t *testing.T) {
+	t.Parallel()
+
+	fsys := fstest.MapFS{
+		"file.txt":   {Data: []byte("body"), ModTime: time.Unix(1700000000, 0)},
+		"notime.txt": {Data: []byte("body")},
+	}
+
+	stop := make(chan struct{})
+	defer close(stop)
+
+	base := (&FS{
+		FS:        fsys,
+		CleanStop: stop,
+	}).NewRequestHandler()
+
+	withAppETag := func(ctx *RequestCtx) {
+		ctx.Response.Header.Set(HeaderETag, `"app-v1"`)
+		base(ctx)
+	}
+
+	// 304 Not Modified preserves the application ETag.
+	resp := testFSETagRequest(t, withAppETag, func(req *Request) {
+		req.Header.Set(HeaderIfNoneMatch, `"app-v1"`)
+	})
+	if resp.StatusCode() != StatusNotModified {
+		t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusNotModified)
+	}
+	if got := string(resp.Header.Peek(HeaderETag)); got != `"app-v1"` {
+		t.Fatalf("unexpected ETag on 304: %q. Expecting %q", got, `"app-v1"`)
+	}
+	if len(resp.Body()) != 0 {
+		t.Fatalf("unexpected body on 304: %q", resp.Body())
+	}
+
+	// 304 Not Modified preserves the application ETag when GenerateETag is enabled
+	// and the file has an unknown modification time.
+	withGenETag := (&FS{
+		FS:           fsys,
+		GenerateETag: true,
+		CleanStop:    stop,
+	}).NewRequestHandler()
+	resp = testFSETagRequest(t, func(ctx *RequestCtx) {
+		ctx.Response.Header.Set(HeaderETag, `"app-v1"`)
+		withGenETag(ctx)
+	}, func(req *Request) {
+		req.SetRequestURI("/notime.txt")
+		req.Header.Set(HeaderIfNoneMatch, `"app-v1"`)
+	})
+	if resp.StatusCode() != StatusNotModified {
+		t.Fatalf("unexpected status code on unknown modtime: %d. Expecting %d", resp.StatusCode(), StatusNotModified)
+	}
+	if got := string(resp.Header.Peek(HeaderETag)); got != `"app-v1"` {
+		t.Fatalf("unexpected ETag on 304 with unknown modtime: %q. Expecting %q", got, `"app-v1"`)
+	}
+
+	// 412 Precondition Failed drops the application ETag even with KeepHeadersOnError.
+	keepHeaders := (&FS{
+		FS:                 fsys,
+		KeepHeadersOnError: true,
+		CleanStop:          stop,
+	}).NewRequestHandler()
+	resp = testFSETagRequest(t, func(ctx *RequestCtx) {
+		ctx.Response.Header.Set("X-Custom", "kept")
+		ctx.Response.Header.Set(HeaderETag, `"app-v1"`)
+		keepHeaders(ctx)
+	}, func(req *Request) {
+		req.Header.SetMethod(MethodPost)
+		req.Header.Set(HeaderIfNoneMatch, `"app-v1"`)
+	})
+	if resp.StatusCode() != StatusPreconditionFailed {
+		t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusPreconditionFailed)
+	}
+	if got := resp.Header.Peek(HeaderETag); len(got) != 0 {
+		t.Fatalf("unexpected ETag on 412: %q", got)
+	}
+	if got := string(resp.Header.Peek("X-Custom")); got != "kept" {
+		t.Fatalf("unexpected X-Custom on 412: %q. Expecting %q", got, "kept")
+	}
+
+	// Mixed-case ETag with DisableNormalizing is preserved once with its original key.
+	withMixedETag := func(ctx *RequestCtx) {
+		ctx.Response.Header.DisableNormalizing()
+		ctx.Response.Header.Set("Etag", `"app-v1"`)
+		base(ctx)
+	}
+	resp = testFSETagRequest(t, withMixedETag, func(req *Request) {
+		req.Header.DisableNormalizing()
+		req.Header.Set("if-none-match", `"app-v1"`)
+	})
+	if resp.StatusCode() != StatusNotModified {
+		t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusNotModified)
+	}
+	var etagCount int
+	var etagKey, etagVal string
+	for k, v := range resp.Header.All() {
+		if caseInsensitiveCompare(k, strETag) {
+			etagCount++
+			etagKey = string(k)
+			etagVal = string(v)
+		}
+	}
+	if etagCount != 1 || etagKey != "Etag" || etagVal != `"app-v1"` {
+		t.Fatalf("unexpected ETag headers on 304 with DisableNormalizing: count=%d key=%q val=%q", etagCount, etagKey, etagVal)
+	}
+
+	// Trailer-only application ETag matched by If-None-Match is emitted on 304.
+	withTrailerETag := func(ctx *RequestCtx) {
+		if err := ctx.Response.Header.SetTrailer(HeaderETag); err != nil {
+			t.Errorf("SetTrailer failed: %v", err)
+			return
+		}
+		ctx.Response.Header.Set(HeaderETag, `"trailer-v1"`)
+		base(ctx)
+	}
+	resp = testFSETagRequest(t, withTrailerETag, func(req *Request) {
+		req.Header.Set(HeaderIfNoneMatch, `"trailer-v1"`)
+	})
+	if resp.StatusCode() != StatusNotModified {
+		t.Fatalf("unexpected status code for trailer ETag: %d. Expecting %d", resp.StatusCode(), StatusNotModified)
+	}
+	if got := string(resp.Header.Peek(HeaderETag)); got != `"trailer-v1"` {
+		t.Fatalf("unexpected ETag on 304 for trailer ETag: %q. Expecting %q", got, `"trailer-v1"`)
 	}
 }
 
