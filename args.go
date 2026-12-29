@@ -6,7 +6,6 @@ import (
 	"io"
 	"iter"
 	"slices"
-	"sort"
 	"sync"
 )
 
@@ -145,12 +144,12 @@ func (a *Args) QueryString() []byte {
 // than, equal to, or greater than y, respectively.
 // For example args.Sort(bytes.Compare).
 func (a *Args) Sort(f func(x, y []byte) int) {
-	sort.SliceStable(a.args, func(i, j int) bool {
-		n := f(a.args[i].key, a.args[j].key)
+	slices.SortStableFunc(a.args, func(x, y argsKV) int {
+		n := f(x.key, y.key)
 		if n == 0 {
-			return f(a.args[i].value, a.args[j].value) < 0
+			return f(x.value, y.value)
 		}
-		return n < 0
+		return n
 	})
 }
 
@@ -160,8 +159,8 @@ func (a *Args) Sort(f func(x, y []byte) int) {
 // than, equal to, or greater than y, respectively.
 // For example args.SortKeys(bytes.Compare).
 func (a *Args) SortKeys(f func(x, y []byte) int) {
-	sort.SliceStable(a.args, func(i, j int) bool {
-		return f(a.args[i].key, a.args[j].key) < 0
+	slices.SortStableFunc(a.args, func(x, y argsKV) int {
+		return f(x.key, y.key)
 	})
 }
 

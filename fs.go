@@ -885,15 +885,15 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 
 	if r == nil {
 		f, err := ff.reopen()
-		if _, ok := ff.f.(io.ReaderAt); ok && ff.compressed && ff.contentLength >= 0 {
-			// The compressed file may have been removed, or replaced by another
-			// handler. Read the version the cached headers describe from ff.f then.
+		if _, ok := ff.f.(io.ReaderAt); ok && ff.contentLength >= 0 {
+			// The file may have been removed or replaced since it was cached.
+			// Read the version the cached headers describe from ff.f then.
 			// smallFileReader can't read a file with a negative size until EOF.
 			if err != nil {
 				return ff.smallFileReader(), nil //nolint:nilerr
 			}
 			fileInfo, err := f.Stat()
-			if err != nil || fileInfo.Size() != int64(ff.contentLength) || !fileInfo.ModTime().Equal(ff.lastModified) {
+			if err != nil || !ff.isCachedFile(fileInfo) {
 				_ = f.Close()
 				return ff.smallFileReader(), nil //nolint:nilerr
 			}
@@ -917,6 +917,17 @@ func (ff *fsFile) bigFileReader() (io.Reader, error) {
 		r.r = &r.lr
 	}
 	return r, nil
+}
+
+// isCachedFile reports whether info is of the file ff.f has open, not of one
+// that replaced it. The file itself may have been written to since.
+func (ff *fsFile) isCachedFile(info fs.FileInfo) bool {
+	if _, ok := ff.f.(*os.File); ok {
+		cached, err := ff.f.Stat()
+		return err == nil && os.SameFile(cached, info)
+	}
+	// os.SameFile only knows the files of the os package.
+	return info.Size() == int64(ff.contentLength) && info.ModTime().Equal(ff.lastModified)
 }
 
 // reopen opens the file ff serves once more, in the root it was opened in.
@@ -2592,11 +2603,11 @@ func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding 
 
 // isCompressedFileStale reports whether a compressed file is older than its original.
 //
-// Only re-create the compressed file if there was more than a second between the mod times.
-// On macOS the gzip seems to truncate the nanoseconds in the mod time causing the original file
-// to look newer than the gzipped file.
+// The compressed file gets the mod time of the original, but the filesystem
+// may drop the nanoseconds. A bigger difference means that the original changed
+// after it was compressed, for example since it was still being copied.
 func isCompressedFileStale(original, compressed time.Time) bool {
-	return original.Sub(compressed) >= time.Second
+	return original.Sub(compressed) >= time.Microsecond
 }
 
 func (h *fsHandler) newFSFile(f fs.File, fileInfo fs.FileInfo, compressed bool, filePath, fileEncoding string) (*fsFile, error) {

@@ -604,6 +604,63 @@ func TestFSBigFileReusesOpenFile(t *testing.T) {
 	}
 }
 
+// TestFSBigFileReplacedAfterCached checks that overlapping requests get the
+// cached version of a big file after it was replaced, also by a file of the same
+// size and modification time, and after it was removed.
+func TestFSBigFileReplacedAfterCached(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "big.txt")
+	oldBody := bytes.Repeat([]byte("a"), 2*maxSmallFileSize)
+	fsRootTestWriteFiles(t, dir, map[string][]byte{
+		"big.txt":    oldBody,
+		"same.txt":   bytes.Repeat([]byte("b"), len(oldBody)),
+		"longer.txt": bytes.Repeat([]byte("c"), 3*maxSmallFileSize),
+	})
+	mtime := time.Now()
+	for _, name := range []string{"big.txt", "same.txt"} {
+		if err := os.Chtimes(filepath.Join(dir, name), mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Closing stop releases the cached file, whose open handles would
+	// otherwise keep t.TempDir cleanup from removing it on Windows.
+	stop := make(chan struct{})
+	defer close(stop)
+	h := (&FS{Root: dir, CleanStop: stop}).NewRequestHandler()
+
+	var ctxs [4]RequestCtx
+	for i := range ctxs {
+		ctxs[i].Init(&Request{}, nil, TestLogger{t: t})
+		ctxs[i].Request.SetRequestURI("/big.txt")
+		h(&ctxs[i])
+
+		var err error
+		switch i {
+		case 0:
+			err = os.Rename(filepath.Join(dir, "same.txt"), path)
+		case 1:
+			err = os.Rename(filepath.Join(dir, "longer.txt"), path)
+		case 2:
+			err = os.Remove(path)
+		}
+		if err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("cannot replace or remove an open file: %v", err)
+			}
+			t.Fatal(err)
+		}
+	}
+	for i := range ctxs {
+		resp := readResponseFromCtx(t, &ctxs[i], false)
+		if resp.StatusCode() != StatusOK || !bytes.Equal(resp.Body(), oldBody) {
+			t.Fatalf("request %d: got status %d and %d bytes, want the cached file", i, resp.StatusCode(), len(resp.Body()))
+		}
+	}
+}
+
 func TestFSBigFileGrownAfterCached(t *testing.T) {
 	t.Parallel()
 
@@ -3840,6 +3897,30 @@ func TestFSRootStaleCompressedFiles(t *testing.T) {
 			t.Errorf("AllowSymlinksOutsideRoot=%v: compressed file wasn't written to CompressRoot (read error %v)",
 				allowSymlinksOutsideRoot, err)
 		}
+	}
+}
+
+// TestFSCompressedWhileCopied checks that a file compressed while it was still
+// being copied is compressed again, even if the copy ended within a second.
+func TestFSCompressedWhileCopied(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	full := bytes.Repeat([]byte("compressible-data-"), 1000)
+	h := (&FS{Root: root, Compress: true, SkipCache: true}).NewRequestHandler()
+
+	mtime := time.Now().Truncate(time.Second)
+	for _, content := range [][]byte{full[:len(full)/2], full} {
+		fsRootTestWriteFiles(t, root, map[string][]byte{"app.js": content})
+		if err := os.Chtimes(filepath.Join(root, "app.js"), mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+		resp := fsRootTestGet(t, h, "/app.js", "gzip", "")
+		body, err := AppendGunzipBytes(nil, []byte(resp.body))
+		if err != nil || !bytes.Equal(body, content) {
+			t.Fatalf("got %d bytes (gunzip error %v), want the %d bytes of the file", len(body), err, len(content))
+		}
+		mtime = mtime.Add(500 * time.Millisecond)
 	}
 }
 

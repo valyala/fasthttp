@@ -6425,6 +6425,17 @@ func TestRequestCtxInit(t *testing.T) {
 	}
 }
 
+func TestRequestCtxRemoteIPTypedNil(t *testing.T) {
+	t.Parallel()
+
+	var ctx RequestCtx
+	var logger testLogger
+	ctx.Init(&ctx.Request, (*net.TCPAddr)(nil), &logger)
+	if ip := ctx.RemoteIP(); !ip.Equal(net.IPv4zero) {
+		t.Fatalf("unexpected RemoteIP: %q. Expected %q", ip, net.IPv4zero)
+	}
+}
+
 func TestRequestCtxNextRequest(t *testing.T) {
 	t.Parallel()
 

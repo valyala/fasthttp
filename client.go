@@ -2976,7 +2976,10 @@ func dialAddrContext(
 	dialDualStack, isTLS bool,
 	tlsConfig *tls.Config, dialTimeout, writeTimeout time.Duration,
 ) (net.Conn, error) {
-	start := time.Now()
+	var requestDeadline time.Time
+	if dialTimeout > 0 {
+		requestDeadline = time.Now().Add(dialTimeout)
+	}
 	conn, err := callDialFunc(ctx, addr, dial, dialWithTimeout, dialContext, dialDualStack, isTLS, dialTimeout)
 	if ctxErr := contextErr(ctx); ctxErr != nil {
 		if conn != nil {
@@ -2999,14 +3002,13 @@ func dialAddrContext(
 		if writeTimeout == 0 {
 			return tls.Client(conn, tlsConfig), nil
 		}
-		deadline := start.Add(writeTimeout)
+		// The dial may have taken longer than writeTimeout, so start it only now.
+		// A negative writeTimeout times out immediately.
+		deadline := time.Now().Add(writeTimeout)
 		dialDeadlineWon := false
-		if dialTimeout > 0 {
-			timeoutDeadline := start.Add(dialTimeout)
-			if !timeoutDeadline.After(deadline) {
-				deadline = timeoutDeadline
-				dialDeadlineWon = true
-			}
+		if dialTimeout > 0 && !requestDeadline.After(deadline) {
+			deadline = requestDeadline
+			dialDeadlineWon = true
 		}
 		if !time.Now().Before(deadline) {
 			_ = conn.Close()
@@ -4688,6 +4690,20 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 			if ctxErr := contextErr(req.ctx); ctxErr != nil {
 				return false, ctxErr
 			}
+		}
+		// Return ErrTimeout on any timeout. The header reader only does so
+		// for a timeout before the first byte.
+		// ErrBrokenChunk has no Unwrap, so look at the error inside it.
+		cause := err
+		if broken, ok := err.(ErrBrokenChunk); ok {
+			cause = broken.error
+		}
+		// errors.As would allocate its target on every read error.
+		if x, ok := errors.AsType[interface {
+			error
+			Timeout() bool
+		}](cause); ok && x.Timeout() {
+			err = ErrTimeout
 		}
 		// Don't retry in case of ErrBodyTooLarge since we will just get the same again.
 		needRetry := err != ErrBodyTooLarge

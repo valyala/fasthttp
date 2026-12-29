@@ -1795,7 +1795,7 @@ func (ctx *RequestCtx) LocalIP() net.IP {
 
 func addrToIP(addr net.Addr) net.IP {
 	x, ok := addr.(*net.TCPAddr)
-	if !ok {
+	if !ok || x == nil {
 		return net.IPv4zero
 	}
 	return x.IP
