@@ -1738,12 +1738,12 @@ func (h *RequestHeader) Method() []byte {
 
 // SetMethod sets HTTP request method.
 func (h *RequestHeader) SetMethod(method string) {
-	h.method = initHeaderValueString(h.method, method)
+	h.method = initRequestLineBytes(h.method, s2b(method))
 }
 
 // SetMethodBytes sets HTTP request method.
 func (h *RequestHeader) SetMethodBytes(method []byte) {
-	h.method = initHeaderValueBytes(h.method, method)
+	h.method = initRequestLineBytes(h.method, method)
 }
 
 // Protocol returns HTTP protocol.
@@ -1785,14 +1785,14 @@ func (h *RequestHeader) RequestURI() []byte {
 // RequestURI must be properly encoded.
 // Use URI.RequestURI for constructing proper RequestURI if unsure.
 func (h *RequestHeader) SetRequestURI(requestURI string) {
-	h.requestURI = initHeaderValueString(h.requestURI, requestURI)
+	h.requestURI = initRequestLineBytes(h.requestURI, s2b(requestURI))
 }
 
 // SetRequestURIBytes sets RequestURI for the first HTTP request line.
 // RequestURI must be properly encoded.
 // Use URI.RequestURI for constructing proper RequestURI if unsure.
 func (h *RequestHeader) SetRequestURIBytes(requestURI []byte) {
-	h.requestURI = initHeaderValueBytes(h.requestURI, requestURI)
+	h.requestURI = initRequestLineBytes(h.requestURI, requestURI)
 }
 
 // IsGet returns true if request method is GET.
@@ -2950,8 +2950,7 @@ func (h *ResponseHeader) AddBytesKV(key, value []byte) {
 //
 // Use Add for setting multiple header values under the same key.
 func (h *ResponseHeader) Set(key, value string) {
-	h.bufK, h.bufV = initHeaderKV(h.bufK, h.bufV, key, value, h.disableNormalizing)
-	h.setCanonical(h.bufK, h.bufV)
+	h.SetBytesV(key, s2b(value))
 }
 
 // SetBytesK sets the given 'key: value' header.
@@ -3235,8 +3234,7 @@ func (h *RequestHeader) AddBytesKV(key, value []byte) {
 //
 // Use Add for setting multiple header values under the same key.
 func (h *RequestHeader) Set(key, value string) {
-	h.bufK, h.bufV = initHeaderKV(h.bufK, h.bufV, key, value, h.disableNormalizing)
-	h.setCanonical(h.bufK, h.bufV)
+	h.SetBytesV(key, s2b(value))
 }
 
 // SetBytesK sets the given 'key: value' header.
@@ -5250,6 +5248,31 @@ func initHeaderValueBytes(bufV, value []byte) []byte {
 	return bufV
 }
 
+// initRequestLineBytes copies a request line part, the method or the
+// request target, replacing only CR and LF. Other control bytes stay: a
+// space is the request line delimiter, so rewriting one to a space would
+// silently turn it into a different method or target, while leaving it in
+// place lets parsing reject the request line as invalid. Clean words are
+// skipped whole, so a long target is not scanned byte by byte.
+func initRequestLineBytes(bufV, value []byte) []byte {
+	if len(value) > 64 && bytes.IndexByte(value, rChar) < 0 && bytes.IndexByte(value, nChar) < 0 {
+		return append(bufV[:0], value...)
+	}
+	bufV = append(bufV[:0], value...)
+	b := bufV
+	for len(b) > 0 {
+		b = skipCleanWords(b)
+		n := min(8, len(b))
+		for i, c := range b[:n] {
+			if c == rChar || c == nChar {
+				b[i] = ' '
+			}
+		}
+		b = b[n:]
+	}
+	return bufV
+}
+
 func getHeaderKeyBytes(bufK []byte, key string, disableNormalizing bool) []byte {
 	bufK = append(bufK[:0], key...)
 	normalizeHeaderKey(bufK, disableNormalizing)
@@ -5277,10 +5300,12 @@ const setterStackCopySize = 64
 // peers see the header name or line end. Only edge whitespace is structural.
 func sanitizeInvalidHeaderKey(b []byte) {
 	for i, c := range b {
-		switch c {
-		case ':':
+		switch {
+		case c == ':':
 			b[i] = '_'
-		case '\r', '\n':
+		case c < 0x20 || c == 0x7f:
+			// Control bytes are not valid in a field name, and peers
+			// disagree on where a name carrying one ends.
 			b[i] = ' '
 		}
 	}
@@ -5354,49 +5379,79 @@ func canonicalizeHeaderKey(dst, src []byte) {
 	}
 }
 
-// removeNewLines will replace `\r` and `\n` with an empty space.
+// removeNewLines replaces every byte that cannot appear in a field value
+// with a space: CR and LF, which would end the line, and the other control
+// bytes and DEL, which the parsers reject in a received value. RFC 9110,
+// section 5.5 requires CR, LF and NUL in a field value to be rejected or
+// replaced with SP before the message is forwarded, and peers disagree on
+// the rest, treating some as whitespace or line breaks and truncating at
+// others. HTAB and obs-text are valid value bytes and are kept.
 func removeNewLines(raw []byte) []byte {
-	if len(raw) < 64 {
-		// Most values are short, and skipping the words that hold no control
-		// byte checks them faster than the two scans below, which win only
-		// once a value is longer than this.
-		b := skipCleanWords(raw)
-		for i, c := range b {
-			if c == rChar || c == nChar {
-				b[i] = ' '
+	// Eight bytes at a time, four words per round so the lane checks
+	// overlap. A round with no control byte at all, the common case for a
+	// long value, costs only the checks and no store. A word that does
+	// hold a control byte is then checked lane by lane: HTAB is valid and
+	// needs no store, and a word holding an invalid byte is fixed in
+	// place from its lane mask instead of byte by byte.
+	b := raw
+	for len(b) >= 32 {
+		w0 := loadWord(b[0:8])
+		w1 := loadWord(b[8:16])
+		w2 := loadWord(b[16:24])
+		w3 := loadWord(b[24:32])
+		c0 := anyByteIsCTL(w0)
+		c1 := anyByteIsCTL(w1)
+		c2 := anyByteIsCTL(w2)
+		c3 := anyByteIsCTL(w3)
+		if c0 || c1 || c2 || c3 {
+			if c0 {
+				if m := invalidHeaderValueLanes(w0); m != 0 {
+					spaceInvalidHeaderValueLanes(b[0:8], w0, m)
+				}
+			}
+			if c1 {
+				if m := invalidHeaderValueLanes(w1); m != 0 {
+					spaceInvalidHeaderValueLanes(b[8:16], w1, m)
+				}
+			}
+			if c2 {
+				if m := invalidHeaderValueLanes(w2); m != 0 {
+					spaceInvalidHeaderValueLanes(b[16:24], w2, m)
+				}
+			}
+			if c3 {
+				if m := invalidHeaderValueLanes(w3); m != 0 {
+					spaceInvalidHeaderValueLanes(b[24:32], w3, m)
+				}
 			}
 		}
-		return raw
+		b = b[32:]
 	}
-
-	// check if a `\r` is present and save the position.
-	// if no `\r` is found, check if a `\n` is present.
-	foundR := bytes.IndexByte(raw, rChar)
-	foundN := bytes.IndexByte(raw, nChar)
-	start := 0
-
-	switch {
-	case foundN != -1:
-		if foundR > foundN {
-			start = foundN
-		} else if foundR != -1 {
-			start = foundR
+	for len(b) >= 8 {
+		w := loadWord(b)
+		if anyByteIsCTL(w) {
+			if m := invalidHeaderValueLanes(w); m != 0 {
+				spaceInvalidHeaderValueLanes(b, w, m)
+			}
 		}
-	case foundR != -1:
-		start = foundR
-	default:
-		return raw
+		b = b[8:]
 	}
-
-	for i := start; i < len(raw); i++ {
-		switch raw[i] {
-		case rChar, nChar:
-			raw[i] = ' '
-		default:
-			continue
+	for i, c := range b {
+		if (c < 0x20 && c != '\t') || c == 0x7f {
+			b[i] = ' '
 		}
 	}
 	return raw
+}
+
+// spaceInvalidHeaderValueLanes stores w into b with a space in every lane
+// m flags. Shifting m right by seven puts a one in bit 0 of each flagged
+// lane, and multiplying by 0xff fills exactly those lanes: each term of
+// the product is 0xff in one lane and zero elsewhere, so the terms never
+// overlap.
+func spaceInvalidHeaderValueLanes(b []byte, w, m uint64) {
+	expand := (m >> 7) * 0xff
+	storeWord(b, w&^expand|(' '*lowBits)&expand)
 }
 
 // AppendNormalizedHeaderKey appends normalized header key (name) to dst
