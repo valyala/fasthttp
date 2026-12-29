@@ -283,17 +283,18 @@ func (h *RequestHeader) rawContentLength() int {
 	var contentLength []byte
 	for i := range h.h {
 		kv := &h.h[i]
+		if contentLength == nil && (string(kv.key) == HeaderContentLength || caseInsensitiveCompare(kv.key, strContentLength)) {
+			contentLength = kv.value
+			continue
+		}
 		if caseInsensitiveCompare(kv.key, strTransferEncoding) && caseInsensitiveCompare(kv.value, strChunked) {
 			return -1 // chunked
-		}
-		if caseInsensitiveCompare(kv.key, strContentLength) && contentLength == nil {
-			contentLength = kv.value
 		}
 	}
 	if len(contentLength) == 0 {
 		return -2 // identity
 	}
-	n, err := parseContentLength(contentLength)
+	n, err := ParseUint(contentLength)
 	if err != nil {
 		return -2 // identity on parse error
 	}
