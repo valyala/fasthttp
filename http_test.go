@@ -4870,6 +4870,61 @@ func TestRequestPostArgsAfterBodyChange(t *testing.T) {
 	}
 }
 
+func TestRequestPostArgsAfterReleaseBody(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		set  func(*Request, []byte)
+	}{
+		{"buffered", (*Request).SetBody},
+		{"raw", (*Request).SetBodyRaw},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req Request
+			defer req.Reset()
+			req.SetRequestURI("http://example.org/")
+			req.Header.SetMethod(MethodPost)
+			req.Header.SetContentTypeBytes(strPostArgsContentType)
+			tc.set(&req, []byte("color=red"))
+			if got := req.PostArgs().String(); got != "color=red" {
+				t.Fatalf("initial post args = %q", got)
+			}
+			req.ReleaseBody(0)
+			if body := req.Body(); len(body) != 0 {
+				t.Fatalf("body after release = %q", body)
+			}
+			if got := req.PostArgs().String(); got != "" {
+				t.Errorf("post args after release = %q", got)
+			}
+			// Write falls back to PostArgs when the body is empty.
+			checkOnlyRequestOnWire(t, writeRequestForFramingTest(t, &req), nil)
+		})
+	}
+}
+
+func TestRequestReleaseBodyKeepsPostArgsWithoutDiscardingBytes(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	defer req.Reset()
+	req.KeepBodyBuffer = true
+	req.Header.SetContentTypeBytes(strPostArgsContentType)
+	req.SetBodyString("color=red")
+	req.PostArgs().Set("color", "blue")
+	req.ReleaseBody(cap(req.body.B))
+	if got := req.PostArgs().String(); got != "color=blue" {
+		t.Errorf("post args with retained body = %q", got)
+	}
+
+	req.ResetBody()
+	req.PostArgs().Set("color", "green")
+	req.ReleaseBody(0)
+	if got := req.PostArgs().String(); got != "color=green" {
+		t.Errorf("post args after dropping an empty buffer = %q", got)
+	}
+}
+
 func TestRequestPostArgsAfterReadBody(t *testing.T) {
 	t.Parallel()
 
