@@ -1989,6 +1989,15 @@ func appendFSETag(dst []byte, lastModified time.Time, size int) []byte {
 	return append(dst, '"')
 }
 
+// trimETagLeft skips optional whitespace. Commas may be skipped only
+// while looking for the next list element, not when checking its separator.
+func trimETagLeft(b []byte, skipCommas bool) []byte {
+	for len(b) > 0 && (b[0] == ' ' || b[0] == '\t' || (skipCommas && b[0] == ',')) {
+		b = b[1:]
+	}
+	return b
+}
+
 // fsETagMatch reports whether the given If-Match or If-None-Match header values
 // match etag using the strong or the weak comparison. Multiple header lines are
 // treated the same as a single comma-separated list. The combined field value
@@ -2006,7 +2015,7 @@ func fsETagMatch(values [][]byte, etag []byte, strong bool) bool {
 		for {
 			// Empty list elements are allowed.
 			// See https://www.rfc-editor.org/rfc/rfc9110#section-5.6.1.2
-			v = bytes.TrimLeft(v, " \t,")
+			v = trimETagLeft(v, true)
 			if len(v) == 0 {
 				break
 			}
@@ -2027,7 +2036,7 @@ func fsETagMatch(values [][]byte, etag []byte, strong bool) bool {
 				v = rest
 			}
 			// Elements must be separated by a comma.
-			v = bytes.TrimLeft(v, " \t")
+			v = trimETagLeft(v, false)
 			if len(v) > 0 && v[0] != ',' {
 				return false
 			}

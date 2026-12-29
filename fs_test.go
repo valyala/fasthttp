@@ -2951,6 +2951,8 @@ func TestFSGenerateETag(t *testing.T) {
 		{"missing comma with space", `"other" ` + expectedETag, "", StatusOK},
 		{"missing comma after match", expectedETag + ` "other"`, "", StatusOK},
 		{"trailing garbage after match", expectedETag + `x`, "", StatusOK},
+		{"tab before and after tag", "\t,\t" + expectedETag + "\t,\t", "", StatusNotModified},
+		{"tab without comma", expectedETag + "\t\"other\"", "", StatusOK},
 		{"empty list elements", ` , ` + expectedETag + ` ,, "other" , `, "", StatusNotModified},
 		// "*" is only valid as the whole field value.
 		{"any with whitespace", " * ", "", StatusNotModified},
