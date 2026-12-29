@@ -2536,6 +2536,64 @@ func TestRequestContinueReadBody(t *testing.T) {
 	}
 }
 
+// Continuing after Expect can finish before a body buffer is filled.
+// Arguments set while deciding whether to continue must still be dropped.
+func TestRequestContinueReadBodyResetsPostArgs(t *testing.T) {
+	t.Parallel()
+
+	const head = "POST / HTTP/1.1\r\nHost: example.com\r\nExpect: 100-continue\r\n"
+	const next = "GET /next HTTP/1.1\r\nHost: example.com\r\n\r\n"
+	const form = "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nnew\r\n--x--\r\n"
+	formHeaders := fmt.Sprintf("Content-Type: multipart/form-data; boundary=x\r\nContent-Length: %d\r\n", len(form))
+	for _, tc := range []struct {
+		name, headers, body string
+		limit               int
+	}{
+		{name: "no framing"},
+		{name: "multipart", headers: formHeaders, body: form},
+		{name: "over limit", headers: formHeaders, body: form, limit: 4},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				var req Request
+				defer req.Reset()
+				br := bufio.NewReader(strings.NewReader(head + tc.headers + "\r\n" + tc.body + next))
+				if err := req.Read(br); err != nil {
+					t.Fatal(err)
+				}
+				req.PostArgs().Set("old", "value")
+
+				read := req.ContinueReadBody
+				if stream {
+					read = req.ContinueReadBodyStream
+				}
+				err := read(br, tc.limit)
+				wantTail := next
+				if tc.limit > 0 && !stream {
+					if !errors.Is(err, ErrBodyTooLarge) {
+						t.Fatalf("got %v, want ErrBodyTooLarge", err)
+					}
+					wantTail = tc.body + next
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				if got := req.PostArgs().String(); got != "" {
+					t.Fatalf("stale post args %q", got)
+				}
+				if wantStream := tc.limit > 0 && stream; req.IsBodyStream() != wantStream {
+					t.Fatalf("IsBodyStream() = %t, want %t", req.IsBodyStream(), wantStream)
+				}
+				if req.IsBodyStream() && string(req.Body()) != tc.body {
+					t.Fatal("expected the full body on the stream")
+				}
+				if tail, err := io.ReadAll(br); err != nil || string(tail) != wantTail {
+					t.Fatalf("unread input %q, %v, want %q", tail, err, wantTail)
+				}
+			})
+		}
+	}
+}
+
 func TestRequestReadKeepsHeaderWhenBodyFails(t *testing.T) {
 	t.Parallel()
 
