@@ -165,6 +165,10 @@ func (rs *requestStream) bodyOverflows(limit int) bool {
 // where the next request starts. It gives up after limit bytes and reports
 // whether the end of the body was reached.
 func (rs *requestStream) discard(limit int) bool {
+	// Don't start a drain we already know cannot finish within the limit.
+	if rs.bodyOverflows(limit) {
+		return false
+	}
 	_, err := io.CopyN(io.Discard, rs, int64(limit)+1)
 	return err == io.EOF
 }

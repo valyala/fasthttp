@@ -6268,6 +6268,40 @@ func TestRequestCtxHijackNoResponse(t *testing.T) {
 	}
 }
 
+type hijackDeadlineErrorConn struct {
+	readWriter
+
+	flushed bool
+}
+
+func (c *hijackDeadlineErrorConn) SetDeadline(time.Time) error {
+	c.flushed = strings.HasSuffix(c.w.String(), "\r\n\r\nok")
+	return net.ErrClosed
+}
+
+func TestRequestCtxHijackDeadlineError(t *testing.T) {
+	t.Parallel()
+
+	// Buffered input would normally allow batching the response. It must
+	// reach the peer before clearing the deadlines for the hijack.
+	c := &hijackDeadlineErrorConn{}
+	c.r.WriteString("GET / HTTP/1.1\r\nHost: example.org\r\n\r\nearly bytes")
+	var state ConnState
+	s := &Server{
+		ConnState: func(_ net.Conn, st ConnState) { state = st },
+		Handler: func(ctx *RequestCtx) {
+			ctx.SetBodyString("ok")
+			ctx.Hijack(func(net.Conn) {})
+		},
+	}
+	if err := s.ServeConn(c); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("ServeConn returned %v, want net.ErrClosed", err)
+	}
+	if !c.flushed || state != StateClosed {
+		t.Fatalf("response flushed=%t, final state %v, want true and StateClosed", c.flushed, state)
+	}
+}
+
 func TestRequestCtxHijackClearsDeadlines(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, server := net.Pipe()

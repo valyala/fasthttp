@@ -3463,21 +3463,9 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				connectionClose = true
 			}
 
-			// Draining an unread streamed body may block waiting for the client.
-			// Flush the response first so a handler that answered from the headers
-			// alone does not leave the client waiting for that answer. A fully
-			// consumed body can still batch pipelined responses in the writer.
-			unreadStreamBody := reqStream != nil && !reqStream.eof &&
-				(reqStream.contentLength == -1 || reqStream.totalBytesRead < reqStream.contentLength)
-			// Only flush the writer if we don't have another request in the pipeline.
-			// This is a big of an ugly optimization for https://www.techempower.com/benchmarks/
-			// This benchmark will send 16 pipelined requests. It is faster to pack as many responses
-			// in a TCP packet and send it back at once than waiting for a flush every request.
-			// In real world circumstances this behaviour could be argued as being wrong.
-			if unreadStreamBody || br == nil || br.Buffered() == 0 || connectionClose ||
-				ctx.handlerWriteDeadlineSet.Load() || (s.ReduceMemoryUsage && hijackHandler == nil) {
-				err = bw.Flush()
-				if err != nil {
+			releaseAfterWrite := s.ReduceMemoryUsage && hijackHandler == nil
+			if connectionClose || releaseAfterWrite || !ctx.canBatchResponse(br, reqStream) {
+				if err = bw.Flush(); err != nil {
 					break
 				}
 			}
@@ -3486,14 +3474,13 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			// (for example a body that streams straight from it). Discard what
 			// the handler left behind so it isn't parsed as the next request; if
 			// there is still too much on the wire, close the connection instead.
-			if reqStream != nil && !connectionClose && hijackHandler == nil &&
-				(reqStream.bodyOverflows(maxUnreadStreamBodySize) || !reqStream.discard(maxUnreadStreamBodySize)) {
-				connectionClose = true
-			}
 			if connectionClose {
 				break
 			}
-			if s.ReduceMemoryUsage && hijackHandler == nil {
+			if reqStream != nil && hijackHandler == nil && !reqStream.discard(maxUnreadStreamBodySize) {
+				break
+			}
+			if releaseAfterWrite {
 				releaseWriter(s, bw)
 				bw = nil
 			}
@@ -3514,11 +3501,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 					break
 				}
 			}
-			var hjr io.Reader = c
-			if br != nil {
-				hjr = br
-			}
-			go hijackConnHandler(ctx, hjr, c, s, hijackHandler)
+			go hijackConnHandler(ctx, br, c, s, hijackHandler)
 			// The hijack handler now owns the context and its request stream,
 			// and br, which reads through iw.
 			br, ctx, reqStream = nil, nil, nil
@@ -3662,12 +3645,25 @@ func (s *Server) setState(nc net.Conn, state ConnState) {
 	}
 }
 
-func hijackConnHandler(ctx *RequestCtx, r io.Reader, c net.Conn, s *Server, h HijackHandler) {
-	if br, ok := r.(*bufio.Reader); ok && s.KeepHijackedConns && s.ReduceMemoryUsage {
-		// With ReduceMemoryUsage the reader reads through ctx.fbr, which is
-		// reset with ctx below and reused for other connections. Have it read
-		// the connection itself; a request stream sharing it keeps working.
-		detachReader(br, c)
+// canBatchResponse reports whether the writer can wait for the next
+// pipelined request. Draining a partially read body may block on the client,
+// so send the response first even if some body bytes are already buffered.
+func (ctx *RequestCtx) canBatchResponse(br *bufio.Reader, rs *requestStream) bool {
+	if rs != nil && !rs.eof && (rs.contentLength == -1 || rs.totalBytesRead < rs.contentLength) {
+		return false
+	}
+	return br != nil && br.Buffered() > 0 && !ctx.handlerWriteDeadlineSet.Load()
+}
+
+func hijackConnHandler(ctx *RequestCtx, br *bufio.Reader, c net.Conn, s *Server, h HijackHandler) {
+	var r io.Reader = c
+	if br != nil {
+		if s.KeepHijackedConns && s.ReduceMemoryUsage {
+			// br reads through ctx.fbr, which is reused with ctx. Detach it
+			// before the handler can keep the connection beyond its return.
+			detachReader(br, c)
+		}
+		r = br
 	}
 	hjc := s.acquireHijackConn(r, c)
 	h(hjc)
@@ -3680,7 +3676,7 @@ func hijackConnHandler(ctx *RequestCtx, r io.Reader, c net.Conn, s *Server, h Hi
 
 	// When the caller keeps using the hijacked connection after return,
 	// the buffered reader must remain owned by that escaped connection.
-	if br, ok := r.(*bufio.Reader); ok && !s.KeepHijackedConns {
+	if br != nil && !s.KeepHijackedConns {
 		releaseReader(s, br)
 	}
 }
