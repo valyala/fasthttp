@@ -5280,14 +5280,23 @@ func getHeaderKeyBytes(bufK []byte, key string, disableNormalizing bool) []byte 
 }
 
 func normalizeHeaderKey(b []byte, disableNormalizing bool) {
-	// If the header isn't valid, we don't normalize it.
-	for _, c := range b {
+	// Check the whole key before changing its case. Invalid names are
+	// sanitized without normalizing their otherwise valid bytes.
+	rest := b
+	for len(rest) >= 4 {
+		if !validHeaderFieldByte(rest[0]) || !validHeaderFieldByte(rest[1]) ||
+			!validHeaderFieldByte(rest[2]) || !validHeaderFieldByte(rest[3]) {
+			sanitizeInvalidHeaderKey(b)
+			return
+		}
+		rest = rest[4:]
+	}
+	for _, c := range rest {
 		if !validHeaderFieldByte(c) {
 			sanitizeInvalidHeaderKey(b)
 			return
 		}
 	}
-
 	normalizeHeaderKeyValidated(b, disableNormalizing)
 }
 

@@ -329,6 +329,34 @@ func TestNormalizeHeaderKey(t *testing.T) {
 	}
 }
 
+func TestNormalizeHeaderKeyBytePositions(t *testing.T) {
+	t.Parallel()
+
+	// Vary every byte in two full groups and a partial last group.
+	// Invalid bytes must cause the entire original key to be sanitized.
+	const name = "x-MiXeD-Key"
+	for _, disabled := range []bool{false, true} {
+		for n := 1; n <= len(name); n++ {
+			for pos := range n {
+				for value := range 256 {
+					key := []byte(name[:n])
+					key[pos] = byte(value)
+					want := bytes.Clone(key)
+					if validHeaderFieldByte(key[pos]) {
+						normalizeHeaderKeyValidated(want, disabled)
+					} else {
+						sanitizeInvalidHeaderKey(want)
+					}
+					normalizeHeaderKey(key, disabled)
+					if !bytes.Equal(key, want) {
+						t.Fatalf("length %d, index %d, byte %x, disabled=%t: got %q, want %q", n, pos, value, disabled, key, want)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestHeaderNormalizingDisabled(t *testing.T) {
 	t.Parallel()
 
