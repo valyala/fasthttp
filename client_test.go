@@ -1377,6 +1377,47 @@ func TestPipelineClientClosesAbandonedRequestStream(t *testing.T) {
 	}
 }
 
+func TestPipelineClientDeadlineStreamOwnership(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		capacity   int
+		wantClosed int
+	}{
+		{"before enqueue", 0, 1},
+		{"after enqueue", 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Leave the queue without a worker so the deadline expires
+				// either waiting for a slot or waiting for the response.
+				chs := &pipelineConnChannels{chW: make(chan *pipelineWork, tc.capacity)}
+				c := &pipelineConnClient{chs: chs}
+				var req Request
+				var closed int
+				req.SetRequestURI("http://example.test/")
+				req.SetBodyStream(&testReader{onClose: func() error {
+					closed++
+					return nil
+				}}, 1)
+				err := c.DoDeadline(&req, nil, time.Now().Add(time.Second))
+				if !errors.Is(err, ErrTimeout) {
+					t.Fatalf("got %v, want ErrTimeout", err)
+				}
+				req.Reset()
+				if closed != tc.wantClosed {
+					t.Fatalf("closed %d times at timeout, want %d", closed, tc.wantClosed)
+				}
+				c.tryRetirePipelineConnChannels(chs)
+				if closed != 1 {
+					t.Fatalf("closed %d times after retirement, want 1", closed)
+				}
+			})
+		})
+	}
+}
+
 func TestPipelineClientPendingRequestsDoesNotStartWorker(t *testing.T) {
 	t.Parallel()
 
@@ -2899,6 +2940,7 @@ func TestPipelineClientDeadlineMethodsPreserveStreamBody(t *testing.T) {
 	tests := []struct {
 		name string
 		do   func(*PipelineClient, *Request, *Response) error
+		keep bool
 	}{
 		{
 			name: "DoTimeout",
@@ -2908,6 +2950,13 @@ func TestPipelineClientDeadlineMethodsPreserveStreamBody(t *testing.T) {
 		},
 		{
 			name: "DoDeadline",
+			do: func(c *PipelineClient, req *Request, resp *Response) error {
+				return c.DoDeadline(req, resp, time.Now().Add(time.Second))
+			},
+		},
+		{
+			name: "DoDeadline/keep buffer",
+			keep: true,
 			do: func(c *PipelineClient, req *Request, resp *Response) error {
 				return c.DoDeadline(req, resp, time.Now().Add(time.Second))
 			},
@@ -2943,6 +2992,11 @@ func TestPipelineClientDeadlineMethodsPreserveStreamBody(t *testing.T) {
 			var req Request
 			req.SetRequestURI("http://example.com/")
 			var resp Response
+			if tc.keep {
+				resp.KeepBodyBuffer = true
+				resp.SetBodyString("previous response")
+			}
+			original := resp.body
 			resp.StreamBody = true
 			resp.StreamBodyIf = func(*ResponseHeader) bool {
 				t.Error("PipelineClient called StreamBodyIf")
@@ -2951,6 +3005,9 @@ func TestPipelineClientDeadlineMethodsPreserveStreamBody(t *testing.T) {
 
 			if err := tc.do(&client, &req, &resp); err != nil {
 				t.Fatalf("request failed: %v", err)
+			}
+			if tc.keep && resp.body != original {
+				t.Fatal("the worker replaced the caller's response buffer")
 			}
 			if !resp.StreamBody || !resp.IsBodyStream() {
 				t.Fatalf("stream body setting was lost: enabled=%v, stream=%T", resp.StreamBody, resp.BodyStream())
