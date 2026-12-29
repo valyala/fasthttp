@@ -3995,14 +3995,14 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 
 // writeRequest reports whether the connection has reached MaxConnDuration.
 // In that case only this write should carry Connection: close.
-func (hc *HostClient) writeRequest(cc *clientConn, req *Request, deadline time.Time) (bool, error) {
-	writeDeadline := clientDeadline(deadline, hc.WriteTimeout)
+func (c *HostClient) writeRequest(cc *clientConn, req *Request, deadline time.Time) (bool, error) {
+	writeDeadline := clientDeadline(deadline, c.WriteTimeout)
 	if cc.firstRequest {
 		cc.firstRequest = false
-		if hc.IsTLS && (hc.ReadTimeout > 0 || !writeDeadline.IsZero()) {
+		if c.IsTLS && (c.ReadTimeout > 0 || !writeDeadline.IsZero()) {
 			handshakeDeadline := writeDeadline
-			if hc.WriteTimeout == 0 {
-				handshakeDeadline = clientDeadline(deadline, hc.ReadTimeout)
+			if c.WriteTimeout == 0 {
+				handshakeDeadline = clientDeadline(deadline, c.ReadTimeout)
 			}
 			if err := cc.handshake(handshakeDeadline); err != nil {
 				return false, err
@@ -4018,12 +4018,12 @@ func (hc *HostClient) writeRequest(cc *clientConn, req *Request, deadline time.T
 	}
 
 	expired := false
-	if hc.MaxConnDuration > 0 && time.Since(cc.createdTime) > hc.MaxConnDuration && !req.ConnectionClose() {
+	if c.MaxConnDuration > 0 && time.Since(cc.createdTime) > c.MaxConnDuration && !req.ConnectionClose() {
 		req.SetConnectionClose()
 		expired = true
 	}
 
-	bw := hc.AcquireWriter(cc.c)
+	bw := c.AcquireWriter(cc.c)
 	err := req.Write(bw)
 
 	if expired {
@@ -4033,7 +4033,7 @@ func (hc *HostClient) writeRequest(cc *clientConn, req *Request, deadline time.T
 	if err == nil {
 		err = bw.Flush()
 	}
-	hc.ReleaseWriter(bw)
+	c.ReleaseWriter(bw)
 
 	// Return ErrTimeout on any timeout.
 	if x, ok := err.(interface{ Timeout() bool }); ok && x.Timeout() {
@@ -4062,7 +4062,7 @@ func clientReadError(err error) error {
 
 // streamResponse keeps the reader and connection until the caller closes
 // the stream. A body that StreamBodyIf kept buffered never comes here.
-func (hc *HostClient) streamResponse(cc *clientConn, br *bufio.Reader, resp *Response, closeConn bool) {
+func (c *HostClient) streamResponse(cc *clientConn, br *bufio.Reader, resp *Response, closeConn bool) {
 	rs := resp.bodyStream.(*requestStream) //nolint:forcetypeassert
 	conn := cc.c
 	resp.bodyStream = &clientStreamBody{
@@ -4073,22 +4073,22 @@ func (hc *HostClient) streamResponse(cc *clientConn, br *bufio.Reader, resp *Res
 		},
 		release: func(discard bool) {
 			// The caller may have requested a close while reading the body.
-			hc.finishResponse(cc, br, rs, closeConn || discard || resp.ConnectionClose())
+			c.finishResponse(cc, br, rs, closeConn || discard || resp.ConnectionClose())
 		},
 	}
 }
 
 // Check for surplus bytes before returning the reader to its pool. A
 // stream's release callback runs only after any in-flight Read has stopped.
-func (hc *HostClient) finishResponse(cc *clientConn, br *bufio.Reader, rs *requestStream, closeConn bool) {
+func (c *HostClient) finishResponse(cc *clientConn, br *bufio.Reader, rs *requestStream, closeConn bool) {
 	closeConn = closeConn || hasSurplus(br)
-	hc.ReleaseReader(br)
+	c.ReleaseReader(br)
 	if rs != nil {
 		releaseRequestStream(rs)
 	}
 	if closeConn {
-		hc.CloseConn(cc)
+		c.CloseConn(cc)
 	} else {
-		hc.releaseConn(cc)
+		c.releaseConn(cc)
 	}
 }
