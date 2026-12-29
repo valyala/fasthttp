@@ -815,14 +815,20 @@ type fsFile struct {
 	servesDir bool
 }
 
-func (ff *fsFile) NewReader() (io.Reader, error) {
+type fsFileReader interface {
+	io.ReadCloser
+	io.WriterTo
+	UpdateByteRange(startPos, endPos int) error
+}
+
+func (ff *fsFile) NewReader() (fsFileReader, error) {
 	if ff.isBig() {
 		return ff.bigFileReader()
 	}
 	return ff.smallFileReader(), nil
 }
 
-func (ff *fsFile) smallFileReader() io.Reader {
+func (ff *fsFile) smallFileReader() *fsSmallFileReader {
 	v := ff.h.smallFileReaderPool.Get()
 	if v == nil {
 		v = &fsSmallFileReader{}
@@ -857,7 +863,7 @@ func (ff *fsFile) isBig() bool {
 // for every request in the largest burst until the file expires.
 const maxIdleBigFileReaders = 16
 
-func (ff *fsFile) bigFileReader() (io.Reader, error) {
+func (ff *fsFile) bigFileReader() (fsFileReader, error) {
 	if ff.f == nil {
 		return nil, errors.New("bug: ff.f must be non-nil in big file reader")
 	}
@@ -1648,7 +1654,7 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		if isSingleByteRange(byteRange) && fsIfRangeMatch(ctx, ff) {
 			startPos, endPos, err := ParseByteRange(byteRange, contentLength)
 			if err != nil {
-				_ = r.(io.Closer).Close() //nolint:forcetypeassert
+				_ = r.Close()
 				ctx.Logger().Printf("cannot parse byte range %q for path=%q: %v", byteRange, path, err)
 				h.sendError(ctx, "Range Not Satisfiable", StatusRequestedRangeNotSatisfiable)
 				// Tell the client the current length, as RFC 9110 section 15.5.17 asks.
@@ -1656,8 +1662,8 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 				return
 			}
 
-			if err = r.(byteRangeUpdater).UpdateByteRange(startPos, endPos); err != nil { //nolint:forcetypeassert
-				_ = r.(io.Closer).Close() //nolint:forcetypeassert
+			if err = r.UpdateByteRange(startPos, endPos); err != nil {
+				_ = r.Close()
 				ctx.Logger().Printf("cannot seek byte range %q for path=%q: %v", byteRange, path, err)
 				h.sendError(ctx, "Internal Server Error", StatusInternalServerError)
 				return
@@ -1678,12 +1684,10 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	if !ctx.IsHead() {
 		ctx.SetBodyStream(r, contentLength)
 	} else {
-		if rc, ok := r.(io.Closer); ok {
-			if err := rc.Close(); err != nil {
-				ctx.Logger().Printf("cannot close file reader: %v", err)
-				h.sendError(ctx, "Internal Server Error", StatusInternalServerError)
-				return
-			}
+		if err := r.Close(); err != nil {
+			ctx.Logger().Printf("cannot close file reader: %v", err)
+			h.sendError(ctx, "Internal Server Error", StatusInternalServerError)
+			return
 		}
 		ctx.Response.ResetBody()
 		ctx.Response.SkipBody = true
@@ -2070,10 +2074,6 @@ func trimWeakETagPrefix(etag []byte) []byte {
 		return etag[2:]
 	}
 	return etag
-}
-
-type byteRangeUpdater interface {
-	UpdateByteRange(startPos, endPos int) error
 }
 
 // isSingleByteRange reports whether byteRange asks for a single range in
