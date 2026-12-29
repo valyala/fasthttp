@@ -2683,6 +2683,46 @@ func TestRequestMultipartFormAfterReadBody(t *testing.T) {
 	}
 }
 
+func TestRequestMultipartFileAfterContinueReadBody(t *testing.T) {
+	t.Parallel()
+
+	// The stream parser keeps at most 8 KiB of file data in memory.
+	old := "--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"old.txt\"\r\n\r\n" +
+		strings.Repeat("x", 16*1024) + "\r\n--x--\r\n"
+	var req Request
+	defer req.Reset()
+	req.Header.SetMultipartFormBoundary("x")
+	req.SetBodyStream(strings.NewReader(old), len(old))
+	form, err := req.MultipartForm()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer form.RemoveAll() //nolint:errcheck
+	file := form.File["f"][0]
+
+	const next = "--x\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nnew\r\n--x--\r\n"
+	req.Header.SetContentLength(len(next))
+	br := bufio.NewReader(strings.NewReader(next))
+	if err := req.ContinueReadBody(br, 1); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("got %v, want ErrBodyTooLarge", err)
+	}
+	f, err := file.Open()
+	if err != nil {
+		t.Fatalf("rejecting the new body removed the old file: %v", err)
+	}
+	f.Close()
+
+	if err := req.ContinueReadBody(br, 0); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := file.Open(); err == nil {
+		f.Close()
+		t.Fatal("replacing the form left its temporary file behind")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+}
+
 func TestRequestBodyFailureResetsPostArgs(t *testing.T) {
 	t.Parallel()
 
