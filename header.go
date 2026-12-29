@@ -364,14 +364,17 @@ func (h *RequestHeader) SetContentLength(contentLength int) {
 	}
 }
 
-// Even a request without a body may have framing left over from a previous write.
+// Raw fields need checking even for a bodyless request. A previous write
+// may also have left a length or transfer encoding to clear.
+func (h *RequestHeader) needsEmptyBodyFraming() bool {
+	return h.disableSpecialHeader || h.contentLength > 0 || len(peekArgBytes(h.h, strTransferEncoding)) > 0
+}
+
 func (h *RequestHeader) setBufferedBodyFraming(contentLength int, hasBody bool) error {
 	if h.disableSpecialHeader {
 		return h.setRawBodyFraming(contentLength, hasBody)
 	}
-	if hasBody || h.contentLength > 0 || len(peekArgBytes(h.h, strTransferEncoding)) > 0 {
-		h.SetContentLength(contentLength)
-	}
+	h.SetContentLength(contentLength)
 	return nil
 }
 

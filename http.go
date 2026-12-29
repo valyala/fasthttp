@@ -2565,8 +2565,10 @@ func (req *Request) Write(w *bufio.Writer) error {
 	if chunked {
 		contentLength = -1
 	}
-	if err = req.Header.setBufferedBodyFraming(contentLength, hasBody); err != nil {
-		return err
+	if hasBody || req.Header.needsEmptyBodyFraming() {
+		if err = req.Header.setBufferedBodyFraming(contentLength, hasBody); err != nil {
+			return err
+		}
 	}
 	if chunked && len(body) > 0 && !req.Header.noDefaultContentType && len(req.Header.ContentType()) == 0 {
 		req.Header.SetContentTypeBytes(strDefaultContentType)

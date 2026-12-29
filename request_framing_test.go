@@ -40,6 +40,19 @@ func checkOnlyRequestOnWire(t *testing.T, wire, wantBody []byte) *http.Request {
 	return parsed
 }
 
+func TestRequestWriteClearsFramingForBodylessGet(t *testing.T) {
+	t.Parallel()
+	for _, oldLength := range []int{42, -1} {
+		var req Request
+		req.SetRequestURI("http://example.org/")
+		req.Header.SetContentLength(oldLength)
+		parsed := checkOnlyRequestOnWire(t, writeRequestForFramingTest(t, &req), nil)
+		if parsed.ContentLength != 0 || len(parsed.TransferEncoding) != 0 {
+			t.Fatalf("old length %d: Content-Length = %d, Transfer-Encoding = %v", oldLength, parsed.ContentLength, parsed.TransferEncoding)
+		}
+	}
+}
+
 func TestRequestWriteRawContentLengthMatchesBody(t *testing.T) {
 	t.Parallel()
 	body := []byte("body")
