@@ -2545,6 +2545,15 @@ func TestFSDirectoryRedirect(t *testing.T) {
 			if ctx.Response.StatusCode() != StatusOK {
 				t.Fatalf("unexpected status code %d for %q. Expecting %d", ctx.Response.StatusCode(), location, StatusOK)
 			}
+
+			// A cached index must redirect to the same public URI even when
+			// PathRewrite changes the host, path or query.
+			ctx.Response.Reset()
+			ctx.Init(&req, nil, TestLogger{t})
+			h(&ctx)
+			if got := string(ctx.Response.Header.Peek(HeaderLocation)); ctx.Response.StatusCode() != StatusFound || got != tt.location {
+				t.Fatalf("cached directory: got %d %q, want %d %q", ctx.Response.StatusCode(), got, StatusFound, tt.location)
+			}
 		})
 	}
 }

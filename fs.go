@@ -279,7 +279,7 @@ type PathRewriteFunc func(ctx *RequestCtx) []byte
 func NewVHostPathRewriter(slashesCount int) PathRewriteFunc {
 	return func(ctx *RequestCtx) []byte {
 		path := ctx.Path()
-		clientSlash := len(path) > 0 && path[len(path)-1] == '/'
+		clientSlash := pathEndsInSlash(path)
 		path = stripLeadingSlashes(path, slashesCount)
 		if len(path) == 0 {
 			// Only a directory may be served for the host itself. Tell FS
@@ -1459,7 +1459,7 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		path = h.pathRewrite(ctx)
 		addedSlash = ctx.pathRewriteAddedSlash
 	}
-	hasTrailingSlash := len(path) > 0 && path[len(path)-1] == '/'
+	hasTrailingSlash := pathEndsInSlash(path)
 
 	if n := bytes.IndexByte(path, 0); n >= 0 {
 		ctx.Logger().Printf("cannot serve path with nil byte at position %d: %q", n, path)
@@ -1511,9 +1511,6 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		}
 	}
 
-	// PathRewrite may take off the slash the client sent. Such a request asks
-	// for the directory, so it is cached under the path with the slash: a
-	// request without one never finds it and is still redirected.
 	cacheKey := path
 	clientSlash := hasTrailingSlash
 	// Only a rewriter can drop the client's slash; the built-in strippers do so
@@ -1523,12 +1520,12 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		if reqPath == nil {
 			reqPath = ctx.Path()
 		}
-		if len(reqPath) > 0 && reqPath[len(reqPath)-1] == '/' {
+		if pathEndsInSlash(reqPath) {
+			// Restore the slash in the cache key so requests without it
+			// still get a redirect. The cache copies the key on insertion.
 			clientSlash = true
-			// Pooled: the cache copies the key only when it stores an entry.
-			kb := bytebufferpool.Get()
+			kb := acquireDirCacheKey(path)
 			defer bytebufferpool.Put(kb)
-			kb.B = append(append(kb.B[:0], path...), '/')
 			cacheKey = kb.B
 		}
 	}
@@ -1541,22 +1538,12 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	} else {
 		ff, ok = h.cacheManager.GetFileFromCache(fileCacheKind, cacheKey)
 	}
-	// A directory whose index is cached is redirected without opening it again.
-	if !ok && !hasTrailingSlash && !clientSlash && len(path) > 0 {
-		kb := bytebufferpool.Get()
-		kb.B = append(append(kb.B[:0], path...), '/')
-		dir, cached := h.cacheManager.GetFileFromCache(fileCacheKind, kb.B)
-		bytebufferpool.Put(kb)
-		if cached {
-			isDir := dir.servesDir
-			dir.decReadersCount()
-			if isDir {
-				redirectToDir(ctx, uriSchemeHost, uriPath, uriQuery)
-				return
-			}
-		}
-	}
 	if !ok {
+		// Redirect a cached directory without opening it again.
+		if !hasTrailingSlash && !clientSlash && len(path) > 0 && h.hasCachedDir(fileCacheKind, path) {
+			redirectToDir(ctx, uriSchemeHost, uriPath, uriQuery)
+			return
+		}
 		filePath := h.pathToFilePath(path, hasTrailingSlash)
 
 		var err error
@@ -1804,6 +1791,31 @@ func describesBody(key []byte) bool {
 		caseInsensitiveCompare(key, s2b("Repr-Digest")) ||
 		caseInsensitiveCompare(key, s2b("Digest")) ||
 		caseInsensitiveCompare(key, s2b("Content-MD5"))
+}
+
+func pathEndsInSlash(path []byte) bool {
+	return len(path) > 0 && path[len(path)-1] == '/'
+}
+
+// acquireDirCacheKey builds the same key for a stripped slash and for
+// looking up a cached index. The caller returns it after the last cache use.
+func acquireDirCacheKey(path []byte) *bytebufferpool.ByteBuffer {
+	b := bytebufferpool.Get()
+	b.B = append(append(b.B[:0], path...), '/')
+	return b
+}
+
+func (h *fsHandler) hasCachedDir(kind CacheKind, path []byte) bool {
+	key := acquireDirCacheKey(path)
+	ff, ok := h.cacheManager.GetFileFromCache(kind, key.B)
+	bytebufferpool.Put(key)
+	if !ok {
+		return false
+	}
+	// A rewriter may also have cached a regular file under this key.
+	isDir := ff.servesDir
+	ff.decReadersCount()
+	return isDir
 }
 
 // redirectToDir redirects the request for a directory to the same path with
