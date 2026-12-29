@@ -2627,6 +2627,62 @@ func TestRequestReadBodyKeepsContentLengthWhenBodyFails(t *testing.T) {
 	}
 }
 
+func TestRequestMultipartFormAfterReadBody(t *testing.T) {
+	t.Parallel()
+
+	const (
+		start = "--x\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\n"
+		end   = "\r\n--x--\r\n"
+		old   = start + "old" + end
+		body  = start + "new" + end
+	)
+	for _, tt := range []struct {
+		name string
+		read func(*Request, *bufio.Reader) error
+	}{
+		{"ReadBody", func(r *Request, br *bufio.Reader) error { return r.ReadBody(br, len(body), 0) }},
+		{"ContinueReadBody", func(r *Request, br *bufio.Reader) error { return r.ContinueReadBody(br, 0, false) }},
+		{"ContinueReadBodyStream", func(r *Request, br *bufio.Reader) error { return r.ContinueReadBodyStream(br, 1) }},
+		{"preparsed", func(r *Request, br *bufio.Reader) error { return r.ContinueReadBody(br, 0) }},
+		{"preparsed stream", func(r *Request, br *bufio.Reader) error { return r.ContinueReadBodyStream(br, 1024) }},
+	} {
+		for _, previous := range []string{"buffered", "raw", "form only"} {
+			t.Run(tt.name+"/"+previous, func(t *testing.T) {
+				var req Request
+				defer req.Reset()
+				req.Header.SetContentType("multipart/form-data; boundary=x")
+				req.Header.SetContentLength(len(body))
+				req.Header.Set(HeaderExpect, "100-continue")
+				switch previous {
+				case "buffered":
+					req.SetBodyString(old)
+				case "raw":
+					req.SetBodyRaw([]byte(old))
+				case "form only":
+					req.SetBodyStream(strings.NewReader(old), len(old))
+				}
+				if _, err := req.MultipartForm(); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := tt.read(&req, bufio.NewReader(strings.NewReader(body))); err != nil {
+					t.Fatal(err)
+				}
+				form, err := req.MultipartForm()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := form.Value["field"]; len(got) != 1 || got[0] != "new" {
+					t.Fatalf("form field = %q, want new", got)
+				}
+				if got := string(req.Body()); got != body {
+					t.Fatalf("body = %q, want %q", got, body)
+				}
+			})
+		}
+	}
+}
+
 func TestRequestBodyFailureResetsPostArgs(t *testing.T) {
 	t.Parallel()
 

@@ -1726,6 +1726,12 @@ func (req *Request) preReadMultipartForm(r *bufio.Reader, contentLength int) (re
 	if err != nil {
 		req.resetFailedBody()
 	} else {
+		// The form is now the body. Body and Write must not prefer the
+		// bytes of a previous body over the newly parsed form.
+		req.bodyRaw = nil
+		if req.body != nil {
+			req.body.Reset()
+		}
 		req.preParsedFormSize = contentLength
 	}
 	return true, err
@@ -2066,13 +2072,19 @@ func (req *Request) continueReadBody(r *bufio.Reader, maxBodySize int, preParseM
 		return nil
 	}
 
-	if maxBodySize > 0 && contentLength > maxBodySize {
-		// In streaming mode the limit only bounds the prefetch. Skip
-		// multipart pre-parsing so the rest stays on the stream.
-		if mode == bufferRequestBody {
-			return ErrBodyTooLarge
-		}
-	} else if contentLength > 0 && preParseMultipartForm {
+	overLimit := maxBodySize > 0 && contentLength > maxBodySize
+	if overLimit && mode == bufferRequestBody {
+		return ErrBodyTooLarge
+	}
+
+	// A body is about to replace the old one, even if it will be streamed.
+	// Drop the old form before pre-parsing can overwrite its only reference.
+	if req.multipartForm != nil {
+		req.RemoveMultipartFormFiles()
+	}
+	// In streaming mode the limit only bounds the prefetch. Skip multipart
+	// pre-parsing for large bodies so the rest stays on the stream.
+	if !overLimit && contentLength > 0 && preParseMultipartForm {
 		if read, err := req.preReadMultipartForm(r, contentLength); read {
 			return err
 		}
@@ -2108,6 +2120,9 @@ func (req *Request) continueReadBody(r *bufio.Reader, maxBodySize int, preParseM
 // If reading the body fails, the body is reset and the header is kept.
 func (req *Request) ReadBody(r *bufio.Reader, contentLength, maxBodySize int) (err error) {
 	req.resetPostArgs()
+	if req.multipartForm != nil {
+		req.RemoveMultipartFormFiles()
+	}
 	return req.readBufferedBody(r, contentLength, maxBodySize)
 }
 
