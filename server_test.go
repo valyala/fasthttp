@@ -9767,6 +9767,39 @@ func TestMaxBodySizePerRequest(t *testing.T) {
 	}
 }
 
+func TestHeaderReceivedBodyLimitKeepAlive(t *testing.T) {
+	t.Parallel()
+
+	s := &Server{
+		MaxRequestBodySize: 4,
+		HeaderReceived: func(h *RequestHeader) RequestConfig {
+			if string(h.RequestURI()) == "/first" {
+				return RequestConfig{MaxRequestBodySize: 5}
+			}
+			return RequestConfig{}
+		},
+		Handler: func(ctx *RequestCtx) {
+			ctx.SetBody(ctx.PostBody())
+		},
+	}
+	c := &readWriter{}
+	c.r.WriteString("POST /first HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n12345" +
+		"POST /second HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+	if err := s.ServeConn(c); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("ServeConn returned %v, want ErrBodyTooLarge", err)
+	}
+	br := bufio.NewReader(&c.w)
+	verifyResponse(t, br, StatusOK, string(defaultContentType), "12345")
+	// The second request must use the server limit before sending 100 Continue.
+	var h ResponseHeader
+	if err := h.Read(br); err != nil {
+		t.Fatal(err)
+	}
+	if h.StatusCode() != StatusRequestEntityTooLarge {
+		t.Fatalf("second response status = %d, want 413", h.StatusCode())
+	}
+}
+
 func TestStreamRequestBody(t *testing.T) {
 	t.Parallel()
 
