@@ -364,6 +364,17 @@ func (h *RequestHeader) SetContentLength(contentLength int) {
 	}
 }
 
+// Even a request without a body may have framing left over from a previous write.
+func (h *RequestHeader) setBufferedBodyFraming(contentLength int, hasBody bool) error {
+	if h.disableSpecialHeader {
+		return h.setRawBodyFraming(contentLength, hasBody)
+	}
+	if hasBody || h.contentLength > 0 || len(peekArgBytes(h.h, strTransferEncoding)) > 0 {
+		h.SetContentLength(contentLength)
+	}
+	return nil
+}
+
 var errConflictingRequestFraming = errors.New("fasthttp: request content-length and transfer-encoding conflict")
 
 // setRawBodyFraming makes the framing of a written request agree with its body.

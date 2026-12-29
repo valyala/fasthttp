@@ -159,15 +159,22 @@ func TestRequestWriteRawChunkedFraming(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Header.Set("X-Trailer", "done")
+	check := func(wantBody string) {
+		t.Helper()
+		wire := writeRequestForFramingTest(t, &req)
+		if bytes.Count(wire, []byte("transfer-encoding: chunked\r\n")) != 1 {
+			t.Fatalf("chunked framing field missing or duplicated: %q", wire)
+		}
+		parsed := checkOnlyRequestOnWire(t, wire, []byte(wantBody))
+		if got := parsed.Trailer.Get("X-Trailer"); got != "done" {
+			t.Fatalf("trailer = %q, want done", got)
+		}
+	}
+
+	req.PostArgs().Set("color", "red")
+	check("color=red")
 	req.SetBodyString("body")
-	wire := writeRequestForFramingTest(t, &req)
-	if bytes.Count(wire, []byte("transfer-encoding: chunked\r\n")) != 1 {
-		t.Fatalf("chunked framing field missing or duplicated: %q", wire)
-	}
-	parsed := checkOnlyRequestOnWire(t, wire, []byte("body"))
-	if got := parsed.Trailer.Get("X-Trailer"); got != "done" {
-		t.Fatalf("trailer = %q, want done", got)
-	}
+	check("body")
 }
 
 type bodyReadFromBuffer struct {

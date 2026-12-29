@@ -2565,37 +2565,29 @@ func (req *Request) Write(w *bufio.Writer) error {
 	if chunked {
 		contentLength = -1
 	}
-	if req.Header.disableSpecialHeader {
-		if err = req.Header.setRawBodyFraming(contentLength, hasBody); err != nil {
-			return err
-		}
-	} else if hasBody || req.Header.contentLength > 0 || len(peekArgBytes(req.Header.h, strTransferEncoding)) > 0 {
-		req.Header.SetContentLength(contentLength)
+	if err = req.Header.setBufferedBodyFraming(contentLength, hasBody); err != nil {
+		return err
 	}
-	if chunked {
-		if len(body) > 0 && !req.Header.noDefaultContentType && len(req.Header.ContentType()) == 0 {
-			req.Header.SetContentTypeBytes(strDefaultContentType)
-		}
-		if err = req.writeHeader(w); err != nil {
-			return err
-		}
-		if err = writeBufferedBodyChunked(w, body); err != nil {
-			return err
-		}
-		return req.Header.writeTrailer(w)
+	if chunked && len(body) > 0 && !req.Header.noDefaultContentType && len(req.Header.ContentType()) == 0 {
+		req.Header.SetContentTypeBytes(strDefaultContentType)
 	}
 	if err = req.writeHeader(w); err != nil {
 		return err
 	}
+	if chunked {
+		return req.writeBufferedBodyWithTrailers(w, body)
+	}
 	if hasBody {
 		_, err = w.Write(body)
-	} else if len(body) > 0 {
-		if req.secureErrorLogMessage {
-			return errors.New("non-zero body for non-post request")
-		}
-		return fmt.Errorf("non-zero body for non-post request: body=%q", body)
 	}
 	return err
+}
+
+func (req *Request) writeBufferedBodyWithTrailers(w *bufio.Writer, body []byte) error {
+	if err := writeBufferedBodyChunked(w, body); err != nil {
+		return err
+	}
+	return req.Header.writeTrailer(w)
 }
 
 // writePostArgs writes the header and body, the encoded PostArgs. They get the
@@ -2611,23 +2603,14 @@ func (req *Request) writePostArgs(w *bufio.Writer, body []byte) error {
 	if chunked {
 		contentLength = -1
 	}
-	if h.disableSpecialHeader {
-		if err := h.setRawBodyFraming(contentLength, true); err != nil {
-			return err
-		}
-	} else {
-		h.SetContentLength(contentLength)
+	if err := h.setBufferedBodyFraming(contentLength, true); err != nil {
+		return err
 	}
-
 	if err := req.writePostArgsHeader(w); err != nil {
 		return err
 	}
-
 	if chunked {
-		if err := writeBufferedBodyChunked(w, body); err != nil {
-			return err
-		}
-		return h.writeTrailer(w)
+		return req.writeBufferedBodyWithTrailers(w, body)
 	}
 	_, err := w.Write(body)
 	return err
