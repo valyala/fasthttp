@@ -3025,11 +3025,70 @@ type pipelineConnChannels struct {
 // pipelineConnState coordinates connection shutdown and in-flight request
 // tracking between a single worker's reader and writer goroutines.
 type pipelineConnState struct {
-	readSeq    atomic.Uint64
-	mu         sync.Mutex
-	stopping   bool
-	inReqWrite bool
-	pendingChR bool
+	readDoneSeq atomic.Uint64
+	mu          sync.Mutex
+	stopping    bool
+	inReqWrite  bool
+	pendingChR  bool
+}
+
+type pipelineDeadline struct {
+	seq      uint64
+	deadline time.Time
+}
+
+// pipelineInflightDeadlines tracks the maximum caller deadline among
+// requests written to a connection whose responses have not finished yet.
+type pipelineInflightDeadlines struct {
+	lastNoDeadlineSeq uint64
+	deadlines         []pipelineDeadline
+	inline            [4]pipelineDeadline
+}
+
+func (d *pipelineInflightDeadlines) prune(doneSeq uint64) {
+	i := 0
+	for i < len(d.deadlines) && d.deadlines[i].seq <= doneSeq {
+		i++
+	}
+	if i == 0 {
+		return
+	}
+	if i == len(d.deadlines) {
+		d.deadlines = d.inline[:0]
+		return
+	}
+	n := copy(d.deadlines, d.deadlines[i:])
+	d.deadlines = d.deadlines[:n]
+}
+
+func (d *pipelineInflightDeadlines) record(seq, doneSeq uint64, deadline time.Time) {
+	d.prune(doneSeq)
+	if seq <= doneSeq {
+		return
+	}
+	if deadline.IsZero() {
+		d.lastNoDeadlineSeq = seq
+		d.deadlines = d.inline[:0]
+		return
+	}
+	for len(d.deadlines) > 0 && !d.deadlines[len(d.deadlines)-1].deadline.After(deadline) {
+		d.deadlines = d.deadlines[:len(d.deadlines)-1]
+	}
+	if len(d.deadlines) == 0 {
+		d.deadlines = d.inline[:0]
+	}
+	d.deadlines = append(d.deadlines, pipelineDeadline{seq: seq, deadline: deadline})
+}
+
+func (d *pipelineInflightDeadlines) maxDeadline(doneSeq uint64) (time.Time, bool) {
+	if d.lastNoDeadlineSeq > doneSeq {
+		return zeroTime, false
+	}
+	d.prune(doneSeq)
+	if len(d.deadlines) == 0 {
+		return zeroTime, false
+	}
+	return d.deadlines[0].deadline, true
 }
 
 func (s *pipelineConnState) stop() (inReqWrite bool) {
@@ -3743,6 +3802,7 @@ func (c *pipelineConnClient) writer(
 
 		w        *pipelineWork
 		writeSeq uint64
+		inflight pipelineInflightDeadlines
 		err      error
 	)
 	defer stopTimer.Stop()
@@ -3863,6 +3923,7 @@ func (c *pipelineConnClient) writer(
 		}
 
 		writeSeq++
+		inflight.record(writeSeq, state.readDoneSeq.Load(), reqDeadline)
 
 		if isConnect {
 			// A 2xx response turns the connection into a tunnel, so nothing
@@ -3882,7 +3943,7 @@ func (c *pipelineConnClient) writer(
 				case <-stopCh:
 					return nil
 				case <-stopTimer.C:
-					if c.canStopBlockedPipelineConn(chs, state, reqDeadline, maxIdleConnDuration, writeSeq) {
+					if c.canStopBlockedPipelineConn(chs, state, &inflight, maxIdleConnDuration) {
 						return nil
 					}
 				}
@@ -3902,7 +3963,7 @@ func (c *pipelineConnClient) writer(
 				case <-stopCh:
 					return nil
 				case <-stopTimer.C:
-					if c.canStopBlockedPipelineConn(chs, state, reqDeadline, maxIdleConnDuration, writeSeq) {
+					if c.canStopBlockedPipelineConn(chs, state, &inflight, maxIdleConnDuration) {
 						return nil
 					}
 				}
@@ -3921,16 +3982,14 @@ func (c *pipelineConnClient) canStopPipelineConn(chs *pipelineConnChannels) bool
 func (c *pipelineConnClient) canStopBlockedPipelineConn(
 	chs *pipelineConnChannels,
 	state *pipelineConnState,
-	reqDeadline time.Time,
+	inflight *pipelineInflightDeadlines,
 	maxIdleConnDuration time.Duration,
-	writeSeq uint64,
 ) bool {
 	if c.canStopPipelineConn(chs) {
 		return true
 	}
-	return !reqDeadline.IsZero() &&
-		time.Since(reqDeadline) >= maxIdleConnDuration &&
-		state.readSeq.Load() == writeSeq
+	maxDeadline, ok := inflight.maxDeadline(state.readDoneSeq.Load())
+	return ok && time.Since(maxDeadline) >= maxIdleConnDuration
 }
 
 type pipelineReaderResult struct {
@@ -3969,7 +4028,6 @@ func (c *pipelineConnClient) reader(
 				return pipelineReaderResult{}
 			}
 		}
-		state.readSeq.Add(1)
 
 		if readTimeout > 0 {
 			// Set Deadline every time, since golang has fixed the performance issue
@@ -4024,11 +4082,12 @@ func (c *pipelineConnClient) reader(
 		respClose := w.resp.ConnectionClose()
 		closeConn := tunnel || reqClose || respClose ||
 			(len(chR) == 0 && hasSurplus(br) && !state.hasPendingResponse(chR))
-		if isConnect && !closeConn {
-			connectCh <- struct{}{}
-		}
 		if closeConn {
 			return pipelineReaderResult{doneWork: w}
+		}
+		state.readDoneSeq.Add(1)
+		if isConnect {
+			connectCh <- struct{}{}
 		}
 		w.done <- struct{}{}
 	}

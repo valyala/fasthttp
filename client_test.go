@@ -11131,6 +11131,11 @@ func TestPipelineClientRequestConnectionCloseTimeoutClosesIdleConn(t *testing.T)
 			waitIdleBeforeNext: true,
 			precedingRequest:   true,
 		},
+		{
+			name:               "pipelined_timeout_before_connection_close_immediate_next",
+			waitIdleBeforeNext: false,
+			precedingRequest:   true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -11140,6 +11145,7 @@ func TestPipelineClientRequestConnectionCloseTimeoutClosesIdleConn(t *testing.T)
 			ln := fasthttputil.NewInmemoryListener()
 			defer ln.Close()
 
+			firstReqReceived := make(chan struct{})
 			conn1Closed := make(chan struct{})
 			releaseServer := make(chan struct{})
 			defer close(releaseServer)
@@ -11160,6 +11166,7 @@ func TestPipelineClientRequestConnectionCloseTimeoutClosesIdleConn(t *testing.T)
 							return
 						}
 						if connID == 1 {
+							close(firstReqReceived)
 							// Never respond on the stalled first connection; wait
 							// until the client closes it (or test cleanup exits).
 							done := make(chan struct{})
@@ -11183,7 +11190,7 @@ func TestPipelineClientRequestConnectionCloseTimeoutClosesIdleConn(t *testing.T)
 			pc := &PipelineClient{
 				Addr:                "example.com",
 				MaxConns:            1,
-				MaxIdleConnDuration: 30 * time.Millisecond,
+				MaxIdleConnDuration: 20 * time.Millisecond,
 				Logger:              log.New(io.Discard, "", 0),
 				Dial: func(string) (net.Conn, error) {
 					dials.Add(1)
@@ -11204,6 +11211,11 @@ func TestPipelineClientRequestConnectionCloseTimeoutClosesIdleConn(t *testing.T)
 					req0.SetRequestURI("http://example.com/preceding")
 					prevDone <- pc.DoTimeout(&req0, &resp0, testTimeout(30*time.Millisecond))
 				}()
+				select {
+				case <-firstReqReceived:
+				case <-time.After(testTimeout(2 * time.Second)):
+					t.Fatal("server did not receive preceding request")
+				}
 			}
 
 			var req1 Request
@@ -11233,7 +11245,7 @@ func TestPipelineClientRequestConnectionCloseTimeoutClosesIdleConn(t *testing.T)
 			var resp2 Response
 			req2.Header.SetMethod(MethodGet)
 			req2.SetRequestURI("http://example.com/recovered")
-			if err := pc.DoTimeout(&req2, &resp2, testTimeout(2*time.Second)); err != nil {
+			if err := pc.DoTimeout(&req2, &resp2, testTimeout(400*time.Millisecond)); err != nil {
 				t.Fatalf("follow-up request failed: %v", err)
 			}
 			if got := string(resp2.Body()); got != "OK" {
@@ -11244,6 +11256,170 @@ func TestPipelineClientRequestConnectionCloseTimeoutClosesIdleConn(t *testing.T)
 			case <-conn1Closed:
 			case <-time.After(testTimeout(2 * time.Second)):
 				t.Fatal("stalled first connection did not close")
+			}
+			if got := dials.Load(); got != 2 {
+				t.Fatalf("dials = %d, want 2", got)
+			}
+		})
+	}
+}
+
+func TestPipelineClientRequestConnectionCloseTimeoutPreservesLivePrecedingRequest(t *testing.T) {
+	t.Parallel()
+
+	for _, noDeadline := range []bool{false, true} {
+		name := "longer_deadline"
+		if noDeadline {
+			name = "no_deadline"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ln := fasthttputil.NewInmemoryListener()
+			defer ln.Close()
+
+			firstReqReceived := make(chan struct{})
+			secondReqReceived := make(chan struct{})
+			releaseFirstResp := make(chan struct{})
+			conn1Closed := make(chan struct{})
+			releaseServer := make(chan struct{})
+			defer close(releaseServer)
+
+			var accepted atomic.Int32
+			go func() {
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					id := accepted.Add(1)
+					go func(c net.Conn, connID int32) {
+						defer c.Close()
+						br := bufio.NewReader(c)
+						var req Request
+						if err := req.Read(br); err != nil {
+							return
+						}
+						if connID == 1 {
+							close(firstReqReceived)
+							var req2 Request
+							if err := req2.Read(br); err != nil {
+								return
+							}
+							close(secondReqReceived)
+							select {
+							case <-releaseFirstResp:
+							case <-releaseServer:
+								return
+							}
+							_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst"))
+							// Stall on the second (Connection: close) request until client closes conn1.
+							done := make(chan struct{})
+							go func() {
+								_, _ = io.Copy(io.Discard, br)
+								close(done)
+							}()
+							select {
+							case <-done:
+								close(conn1Closed)
+							case <-releaseServer:
+							}
+							return
+						}
+						_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"))
+					}(conn, id)
+				}
+			}()
+
+			var dials atomic.Int32
+			pc := &PipelineClient{
+				Addr:                "example.com",
+				MaxConns:            1,
+				MaxIdleConnDuration: 20 * time.Millisecond,
+				Logger:              log.New(io.Discard, "", 0),
+				Dial: func(string) (net.Conn, error) {
+					dials.Add(1)
+					return ln.Dial()
+				},
+			}
+			t.Cleanup(func() {
+				waitPipelineClientStopped(t, pc)
+			})
+
+			type result struct {
+				body string
+				err  error
+			}
+			firstDone := make(chan result, 1)
+			go func() {
+				var req0 Request
+				var resp0 Response
+				req0.Header.SetMethod(MethodGet)
+				req0.SetRequestURI("http://example.com/first")
+				var err error
+				if noDeadline {
+					err = pc.Do(&req0, &resp0)
+				} else {
+					err = pc.DoTimeout(&req0, &resp0, testTimeout(2*time.Second))
+				}
+				firstDone <- result{body: string(resp0.Body()), err: err}
+			}()
+
+			select {
+			case <-firstReqReceived:
+			case <-time.After(testTimeout(2 * time.Second)):
+				t.Fatal("server did not receive first request")
+			}
+
+			var req1 Request
+			var resp1 Response
+			req1.Header.SetMethod(MethodGet)
+			req1.SetRequestURI("http://example.com/close")
+			req1.SetConnectionClose()
+			if err := pc.DoTimeout(&req1, &resp1, testTimeout(30*time.Millisecond)); !errors.Is(err, ErrTimeout) {
+				t.Fatalf("second request error = %v, want %v", err, ErrTimeout)
+			}
+
+			select {
+			case <-secondReqReceived:
+			case <-time.After(testTimeout(2 * time.Second)):
+				t.Fatal("server did not receive second request")
+			}
+
+			// Queue a third request while the first request is still live.
+			thirdDone := make(chan result, 1)
+			go func() {
+				var req2 Request
+				var resp2 Response
+				req2.Header.SetMethod(MethodGet)
+				req2.SetRequestURI("http://example.com/third")
+				err := pc.DoTimeout(&req2, &resp2, testTimeout(2*time.Second))
+				thirdDone <- result{body: string(resp2.Body()), err: err}
+			}()
+
+			// Wait past MaxIdleConnDuration; conn1 must stay open for the live first request.
+			select {
+			case <-conn1Closed:
+				t.Fatal("first connection closed while preceding request was still live")
+			case <-time.After(60 * time.Millisecond):
+			}
+
+			close(releaseFirstResp)
+
+			res0 := <-firstDone
+			if res0.err != nil || res0.body != "first" {
+				t.Fatalf("first request = (%q, %v), want (%q, nil)", res0.body, res0.err, "first")
+			}
+
+			res2 := <-thirdDone
+			if res2.err != nil || res2.body != "OK" {
+				t.Fatalf("third request = (%q, %v), want (%q, nil)", res2.body, res2.err, "OK")
+			}
+
+			select {
+			case <-conn1Closed:
+			case <-time.After(testTimeout(2 * time.Second)):
+				t.Fatal("stalled first connection did not close after first response completed")
 			}
 			if got := dials.Load(); got != 2 {
 				t.Fatalf("dials = %d, want 2", got)
