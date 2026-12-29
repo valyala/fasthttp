@@ -4431,7 +4431,8 @@ func (h *ResponseHeader) parse(buf []byte) (int, error) {
 }
 
 func (h *RequestHeader) ignoreBody() bool {
-	return h.IsGet() || h.IsHead()
+	method := h.Method()
+	return string(method) == MethodGet || string(method) == MethodHead
 }
 
 func (h *RequestHeader) parse(buf []byte) (int, error) {

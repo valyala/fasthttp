@@ -286,13 +286,20 @@ func (req *Request) RequestURI() []byte {
 // instead of becoming "/%2A". Only when there's no query to write though,
 // since "*?x=1" isn't a valid target.
 func (req *Request) requestURIFromURI() []byte {
-	disablePathNormalizing := req.uri.DisablePathNormalizing || req.Header.IsConnect()
-	if !disablePathNormalizing && req.Header.IsOptions() && string(req.uri.PathOriginal()) == "*" {
-		if requestURI := req.uri.requestURIBytes(true); string(requestURI) == "*" {
-			return requestURI
+	if req.uri.DisablePathNormalizing {
+		return req.uri.requestURIBytes(true)
+	}
+	switch string(req.Header.Method()) {
+	case MethodConnect:
+		return req.uri.requestURIBytes(true)
+	case MethodOptions:
+		if string(req.uri.PathOriginal()) == "*" {
+			if target := req.uri.requestURIBytes(true); string(target) == "*" {
+				return target
+			}
 		}
 	}
-	return req.uri.requestURIBytes(disablePathNormalizing)
+	return req.uri.requestURIBytes(false)
 }
 
 // StatusCode returns response status code.
@@ -2565,10 +2572,11 @@ func (req *Request) Write(w *bufio.Writer) error {
 	if chunked {
 		contentLength = -1
 	}
-	if hasBody || req.Header.needsEmptyBodyFraming() {
-		if err = req.Header.setBufferedBodyFraming(contentLength, hasBody); err != nil {
-			return err
-		}
+	if !hasBody && !req.Header.needsEmptyBodyFraming() {
+		return req.writeHeader(w)
+	}
+	if err = req.Header.setBufferedBodyFraming(contentLength, hasBody); err != nil {
+		return err
 	}
 	if chunked && len(body) > 0 && !req.Header.noDefaultContentType && len(req.Header.ContentType()) == 0 {
 		req.Header.SetContentTypeBytes(strDefaultContentType)
