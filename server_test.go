@@ -8472,6 +8472,52 @@ func TestServerNewConnectionThatSendsNothing(t *testing.T) {
 	}
 }
 
+type readErrorAfterInput struct {
+	readWriter
+}
+
+func (c *readErrorAfterInput) Read(p []byte) (int, error) {
+	if c.r.Len() == 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	return c.r.Read(p)
+}
+
+func TestServerErrorBeforeRequestByte(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		input  string
+		want   error
+		reduce bool
+	}{
+		{name: "first request", want: io.ErrUnexpectedEOF},
+		{name: "byte reader", reduce: true},
+		{name: "keep-alive", input: "GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reported error
+			s := &Server{
+				ReduceMemoryUsage: tc.reduce,
+				Handler:           func(ctx *RequestCtx) { ctx.SetBodyString("ok") },
+				ErrorHandler: func(ctx *RequestCtx, err error) {
+					reported = err
+					ctx.Error("bad request", StatusBadRequest)
+				},
+			}
+			c := &readErrorAfterInput{}
+			c.r.WriteString(tc.input)
+			if err := s.ServeConn(c); err != tc.want || reported != tc.want {
+				t.Fatalf("ServeConn returned %v, ErrorHandler got %v, want %v", err, reported, tc.want)
+			}
+			if c.w.Len() != 0 && tc.input == "" && tc.want == nil {
+				t.Fatalf("unexpected response: %q", c.w.Bytes())
+			}
+		})
+	}
+}
+
 type sliceAddr []byte
 
 func (sliceAddr) Network() string  { return "test" }

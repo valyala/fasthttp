@@ -2877,18 +2877,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 
 	connTime := time.Now()
 	s.idleConnsMu.Lock()
-	if s.idleConns == nil {
-		s.idleConns = make(map[net.Conn]*atomic.Int64)
-	}
-	idleConnTime, ok := s.idleConns[c]
-	if !ok {
-		v := idleConnTimePool.Get()
-		if v == nil {
-			v = &atomic.Int64{}
-		}
-		idleConnTime = v.(*atomic.Int64) //nolint:forcetypeassert
-		s.idleConns[c] = idleConnTime
-	}
+	idleConnTime := s.idleConnTimeLocked(c)
 
 	// The grace period covers the TLS handshake and first request headers.
 	// Like net/http.Server, track new connections in whole seconds.
@@ -2957,14 +2946,8 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		continueReadingRequest = true
 
 		// iw waits for the next request without holding br, bw and ctx.
-		// It is acquired the first time the server wants to wait that way,
-		// and released once the connection has been served. A br that iw
-		// has returned reads through it, so iw is dropped instead wherever
-		// br is handed to code that may read it after this function has
-		// returned. noIdleWaiter records that the connection or the
-		// platform doesn't support iw, so that it isn't tried again.
-		iw           *idleWaiter
-		noIdleWaiter bool
+		// Detach it if another goroutine keeps the reader.
+		iw connIdleWait
 	)
 	for {
 		connRequestNum++
@@ -2991,14 +2974,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			}
 		}
 
-		// releaseIdle reports whether br, bw and ctx go back to their pools
-		// if the connection has to wait for the request.
-		releaseIdle := !noIdleWaiter && (s.ReduceMemoryUsage || s.open.Load() >= idleReleaseMinConns)
-		if releaseIdle && iw == nil {
-			iw = newIdleWaiter(s, c)
-			noIdleWaiter = iw == nil
-			releaseIdle = iw != nil
-		}
+		releaseIdle := iw.prepare(s, c)
 
 		switch {
 		case releaseIdle && (br == nil || br.Buffered() == 0):
@@ -3205,25 +3181,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		}
 
 		if err != nil {
-			if err == io.EOF {
-				err = nil
-			} else if nr, ok := err.(ErrNothingRead); ok {
-				if connRequestNum > 1 || (isConnReadError(c, nr.error) && !ctx.tlsFailedAfterHello()) {
-					// A keep-alive connection closing, or a new one that was never
-					// used: close it without an error response. A client that sent
-					// its TLS hello did use it, so that failed handshake is reported.
-					err = nil
-				} else {
-					err = nr.error
-				}
-			}
-			// A connection the server closed itself, as Shutdown does with an
-			// idle one, gets no error response.
-			if err != nil && (idleConnTime.Load() == idleConnClaimedByShutdown || errors.Is(err, net.ErrClosed)) {
-				err = nil
-			}
-
-			if err != nil {
+			if err = ctx.requestReadError(err, idleConnTime); err != nil {
 				bw = s.writeErrorResponse(bw, ctx, serverName, err, writeTimeout, previousWriteTimeout)
 			}
 			break
@@ -3373,7 +3331,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				connectionClose = true
 				br = nil
 				// br reads through iw.
-				iw, noIdleWaiter = nil, true
+				iw.detach()
 			}
 			reqStream = nil
 			oldCtx := ctx
@@ -3495,7 +3453,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 					go s.releaseAfterCompression(cs.done, br, ctx, reqStream)
 					br, ctx, reqStream = nil, nil, nil
 					// br reads through iw.
-					iw = nil
+					iw.detach()
 				}
 				break
 			}
@@ -3564,7 +3522,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			// The hijack handler now owns the context and its request stream,
 			// and br, which reads through iw.
 			br, ctx, reqStream = nil, nil, nil
-			iw = nil
+			iw.detach()
 			err = errHijacked
 			break
 		}
@@ -3650,12 +3608,29 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		releaseReader(s, br)
 	}
 	// And the reader reads through iw.
-	if iw != nil {
+	if iw.idleWaiter != nil {
 		iw.release()
 	}
 
 	s.removeIdleConn(c)
 	return err
+}
+
+// idleConnTimeLocked returns the timestamp shared with closeIdleConns.
+// The caller holds idleConnsMu until the grace deadline is stored.
+func (s *Server) idleConnTimeLocked(c net.Conn) *atomic.Int64 {
+	if s.idleConns == nil {
+		s.idleConns = make(map[net.Conn]*atomic.Int64)
+	}
+	if t, ok := s.idleConns[c]; ok {
+		return t
+	}
+	t, _ := idleConnTimePool.Get().(*atomic.Int64)
+	if t == nil {
+		t = &atomic.Int64{}
+	}
+	s.idleConns[c] = t
+	return t
 }
 
 // removeIdleConn stops tracking c and reports whether Shutdown left it open.
@@ -3833,6 +3808,33 @@ const (
 	defaultReadBufferSize  = 4096
 	defaultWriteBufferSize = 4096
 )
+
+// connIdleWait acquires an idleWaiter at most once per connection.
+// A reader returned by wait continues reading through the waiter.
+type connIdleWait struct {
+	*idleWaiter
+
+	disabled bool
+}
+
+// prepare reports whether wait can release the buffers and context while
+// waiting for this request. The server's connection count can change.
+func (w *connIdleWait) prepare(s *Server, c net.Conn) bool {
+	if w.disabled || (!s.ReduceMemoryUsage && s.open.Load() < idleReleaseMinConns) {
+		return false
+	}
+	if w.idleWaiter == nil {
+		w.idleWaiter = newIdleWaiter(s, c)
+		w.disabled = w.idleWaiter == nil
+	}
+	return w.idleWaiter != nil
+}
+
+// detach keeps the waiter out of the pool when the reader outlives the loop.
+func (w *connIdleWait) detach() {
+	w.idleWaiter = nil
+	w.disabled = true
+}
 
 // idleReleaseMinConns is the value of Server.open at which a server starts
 // releasing the buffers and the RequestCtx of a connection while it waits
@@ -4183,6 +4185,27 @@ func (s *Server) writeFastError(w io.Writer, statusCode int, msg string) {
 		"\r\n"+
 		"%s",
 		len(msg), msg)
+}
+
+// requestReadError returns the error to report to ErrorHandler and the
+// caller, or nil when the connection should be closed silently.
+func (ctx *RequestCtx) requestReadError(err error, idleConnTime *atomic.Int64) error {
+	if err == io.EOF {
+		return nil
+	}
+	if nr, ok := err.(ErrNothingRead); ok {
+		// A keep-alive connection closing, or a new one that was never
+		// used. A client that sent its TLS hello did use the connection,
+		// so report the failed handshake.
+		if ctx.connRequestNum > 1 || (isConnReadError(ctx.c, nr.error) && !ctx.tlsFailedAfterHello()) {
+			return nil
+		}
+		err = nr.error
+	}
+	if err != nil && (idleConnTime.Load() == idleConnClaimedByShutdown || errors.Is(err, net.ErrClosed)) {
+		return nil
+	}
+	return err
 }
 
 // isConnReadError reports whether err comes from reading c itself. A tls.Config
