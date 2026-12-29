@@ -8218,6 +8218,27 @@ func TestHeaderSetterWithArgumentFromHeader(t *testing.T) {
 		"request":  func() setter { return &RequestHeader{} },
 		"response": func() setter { return &ResponseHeader{} },
 	} {
+		// Sanitizing the key must not change the value, even if they are
+		// the same slice. Exercise both sides of the stack copy limit.
+		for _, n := range []int{64, 65} {
+			t.Run(fmt.Sprintf("%s/SetCanonical/shared argument/%d", name, n), func(t *testing.T) {
+				t.Parallel()
+
+				h := h()
+				suffix := strings.Repeat("a", n-2)
+				value := "X:" + suffix
+				h.Set("X-Source", value)
+				arg := h.Peek("X-Source")
+				h.SetCanonical(arg, arg)
+				if got := h.Peek("X-Source"); string(got) != value {
+					t.Fatalf("SetCanonical changed X-Source to %q", got)
+				}
+				if got := h.Peek("X_" + suffix); string(got) != value {
+					t.Fatalf("value under the sanitized key is %q, want %q", got, value)
+				}
+			})
+		}
+
 		for _, method := range []string{"SetBytesK", "SetCanonical"} {
 			// SetCanonical copies a key on the stack or, past 64 bytes, in
 			// a buffer of the header.
