@@ -272,29 +272,32 @@ func (h *ResponseHeader) ContentLength() int {
 // -2 means Transfer-Encoding: identity.
 func (h *RequestHeader) ContentLength() int {
 	if h.disableSpecialHeader {
-		// Parse framing headers from raw headers when special headers are disabled.
-		// Transfer-Encoding takes precedence over Content-Length, matching
-		// the normal parser path.
-		var contentLength []byte
-		for i := range h.h {
-			kv := &h.h[i]
-			if caseInsensitiveCompare(kv.key, strTransferEncoding) && caseInsensitiveCompare(kv.value, strChunked) {
-				return -1 // chunked
-			}
-			if caseInsensitiveCompare(kv.key, strContentLength) && contentLength == nil {
-				contentLength = kv.value
-			}
-		}
-		if len(contentLength) == 0 {
-			return -2 // identity
-		}
-		n, err := parseContentLength(contentLength)
-		if err != nil {
-			return -2 // identity on parse error
-		}
-		return n
+		return h.rawContentLength()
 	}
 	return h.contentLength
+}
+
+func (h *RequestHeader) rawContentLength() int {
+	// Transfer-Encoding takes precedence over Content-Length, matching
+	// the normal parser path.
+	var contentLength []byte
+	for i := range h.h {
+		kv := &h.h[i]
+		if caseInsensitiveCompare(kv.key, strTransferEncoding) && caseInsensitiveCompare(kv.value, strChunked) {
+			return -1 // chunked
+		}
+		if caseInsensitiveCompare(kv.key, strContentLength) && contentLength == nil {
+			contentLength = kv.value
+		}
+	}
+	if len(contentLength) == 0 {
+		return -2 // identity
+	}
+	n, err := parseContentLength(contentLength)
+	if err != nil {
+		return -2 // identity on parse error
+	}
+	return n
 }
 
 // SetContentLength sets Content-Length header value.
