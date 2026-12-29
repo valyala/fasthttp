@@ -2167,41 +2167,120 @@ func TestResponseHeaderSwap(t *testing.T) {
 	}
 }
 
-func TestHeaderSwapAllFields(t *testing.T) {
+func TestHeaderFields(t *testing.T) {
 	t.Parallel()
 
-	testHeaderSwapAllFields(t, (*RequestHeader).Swap, func() *RequestHeader {
-		return &RequestHeader{
-			header: header{contentLength: 1}, method: []byte("a"), requestURI: []byte("b"), host: []byte("c"),
-			userAgent: []byte("d"), rawHeaders: []byte("e"), disableSpecialHeader: true, cookiesParsed: true, cookiesCollected: true,
-			userAgentSet: true,
+	fill := func(h *header, full bool) {
+		h.h = []argsKV{{key: []byte("X-A"), value: []byte("a")}}
+		h.trailerH = []argsKV{{key: []byte("X-B"), value: []byte("b")}}
+		h.cookies = []argsKV{{key: []byte("c"), value: []byte("d")}}
+		h.contentLengthBytes, h.contentLength = []byte("42"), 42
+		h.contentType, h.protocol = []byte("text/plain"), []byte("HTTP/1.0")
+		h.trailer, h.localTrailers = [][]byte{[]byte("X-B")}, 1
+		h.disableNormalizing, h.noDefaultContentType = true, true
+		h.noHTTP11, h.connectionClose = true, true
+		if full {
+			// CopyTo doesn't transfer scratch space, the logging policy
+			// or the state of a write in progress.
+			h.bufK, h.bufV = []byte("key"), []byte("value")
+			h.mulHeader = [][]byte{h.contentType}
+			h.secureErrorLogMessage, h.written = true, true
 		}
+	}
+
+	testHeaderFields(t, func(full bool) *RequestHeader {
+		h := new(RequestHeader)
+		fill(&h.header, full)
+		h.method, h.requestURI = []byte("POST"), []byte("/foo")
+		h.host, h.userAgent = []byte("example.com"), []byte("agent")
+		h.rawHeaders = []byte("X-A: a\r\n")
+		h.disableSpecialHeader, h.userAgentSet = true, true
+		h.cookiesParsed, h.cookiesCollected = true, true
+		return h
 	})
-	testHeaderSwapAllFields(t, (*ResponseHeader).Swap, func() *ResponseHeader {
-		return &ResponseHeader{
-			header: header{contentLength: 1}, statusMessage: []byte("a"), contentEncoding: []byte("b"), server: []byte("c"),
-			serverDefaultLine: []byte("d"), statusCode: 1, noDefaultDate: true, serverSet: true,
-		}
+	testHeaderFields(t, func(full bool) *ResponseHeader {
+		h := new(ResponseHeader)
+		fill(&h.header, full)
+		h.statusCode, h.statusMessage = StatusNotFound, []byte("Not Found")
+		h.contentEncoding, h.server = []byte("gzip"), []byte("server")
+		h.serverDefaultLine = []byte("Server: default\r\n")
+		h.noDefaultDate, h.serverSet = true, true
+		return h
 	})
 }
 
-// testHeaderSwapAllFields fails when filled leaves a field unset, or when
-// swap leaves one behind.
-func testHeaderSwapAllFields[T any](t *testing.T, swap func(a, b *T), filled func() *T) {
+// Give every field a non-zero value above, including fields of embedded
+// structs. By default a field is copied, swapped and cleared on reset.
+func testHeaderFields[T any, H interface {
+	*T
+	Reset()
+	Read(*bufio.Reader) error
+	CopyTo(*T)
+	Swap(*T)
+}](t *testing.T, fixture func(full bool) H) {
 	t.Helper()
 
-	a, want := filled(), filled()
-	v := reflect.ValueOf(a).Elem()
-	for i := range v.NumField() {
-		if name := v.Type().Field(i).Name; name != "noCopy" && v.Field(i).IsZero() {
-			t.Fatalf("set %T.%s here and make Swap exchange it", a, name)
+	src, dst, reused := fixture(true), H(new(T)), fixture(true)
+	src.CopyTo(dst)
+	H(new(T)).CopyTo(reused)
+	reset, read := fixture(true), fixture(true)
+	reset.Reset()
+	if err := read.Read(bufio.NewReader(strings.NewReader(""))); err != io.EOF {
+		t.Fatal(err)
+	}
+
+	for _, f := range headerTestFields(reflect.TypeFor[T]()) {
+		field := func(h H) reflect.Value { return reflect.ValueOf(h).Elem().FieldByIndex(f.Index) }
+		check := func(op string, h H, wantSet bool) {
+			t.Helper()
+			v := field(h)
+			set := !v.IsZero()
+			// Reset keeps empty buffers for reuse. The default Server line
+			// belongs to the server and must be dropped altogether.
+			if v.Kind() == reflect.Slice && f.Name != "serverDefaultLine" {
+				set = v.Len() != 0
+			}
+			if set != wantSet {
+				t.Errorf("%T.%s after %s: set=%t, want %t", h, f.Name, op, set, wantSet)
+			}
+		}
+		local := f.Name == "bufK" || f.Name == "bufV" || f.Name == "secureErrorLogMessage"
+		option := f.Name == "disableNormalizing" || f.Name == "noDefaultContentType" ||
+			f.Name == "disableSpecialHeader" || f.Name == "noDefaultDate"
+		check("initialization", src, true)
+		check("Reset", reset, local)
+		check("Read", read, local || option)
+		check("CopyTo from an empty header", reused, local)
+		if f.Type.Kind() == reflect.Slice && f.Name != "serverDefaultLine" &&
+			field(dst).Len() > 0 && field(dst).Pointer() == field(src).Pointer() {
+			t.Errorf("%T.CopyTo shared the %s buffer", src, f.Name)
 		}
 	}
-	b := new(T)
-	swap(a, b)
-	if !reflect.DeepEqual(b, want) || !reflect.DeepEqual(a, new(T)) {
-		t.Fatalf("%T.Swap left fields behind:\n%+v\n%+v", a, a, b)
+	if !reflect.DeepEqual(dst, fixture(false)) {
+		t.Errorf("%T.CopyTo didn't copy the expected fields", src)
 	}
+
+	other := H(new(T))
+	src.Swap(other)
+	if !reflect.DeepEqual(other, fixture(true)) || !reflect.DeepEqual(src, new(T)) {
+		t.Fatalf("%T.Swap left fields behind", src)
+	}
+}
+
+// Walk the embedded groups directly so even a shadowed field is tested.
+func headerTestFields(typ reflect.Type) []reflect.StructField {
+	var fields []reflect.StructField
+	for f := range typ.Fields() {
+		if f.Anonymous && f.Type.Kind() == reflect.Struct {
+			for _, inner := range headerTestFields(f.Type) {
+				inner.Index = slices.Concat(f.Index, inner.Index)
+				fields = append(fields, inner)
+			}
+		} else if f.Type != reflect.TypeFor[noCopy]() {
+			fields = append(fields, f)
+		}
+	}
+	return fields
 }
 
 func TestResponseContentTypeNoDefaultNotEmpty(t *testing.T) {
