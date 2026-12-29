@@ -2688,7 +2688,30 @@ func (h *RequestHeader) delBytesCaseInsensitive(key []byte) {
 	h.trailerH = delAllArgsCaseInsensitive(h.trailerH, key)
 }
 
-// setSpecialHeader handles special headers and return true when a header is processed.
+// Set and Add keep the original spelling of a valid length and leave the
+// previous value alone when the new length is invalid.
+func (h *header) setContentLengthBytes(value []byte) {
+	if n, err := parseContentLength(value); err == nil {
+		h.contentLength = n
+		h.contentLengthBytes = append(h.contentLengthBytes[:0], value...)
+	}
+}
+
+// A lone close is represented by the flag. A list containing close also
+// needs the original field to retain the other connection options.
+func (h *header) setConnection(key, value []byte) {
+	if hasHeaderValue(value, strClose) {
+		h.connectionClose = true
+		if !hasOtherHeaderValue(value, strClose) {
+			h.h = delAllArgs(h.h, HeaderConnection)
+			return
+		}
+	} else {
+		h.ResetConnectionClose()
+	}
+	h.setNonSpecial(key, value)
+}
+
 // setSpecialHeader handles special headers and returns true when the header
 // is processed. add selects extend-vs-replace for set-typed headers (Trailer).
 func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
@@ -2705,26 +2728,13 @@ func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 			h.SetContentTypeBytes(value)
 			return true
 		case caseInsensitiveCompare(strContentLength, key):
-			if contentLength, err := parseContentLength(value); err == nil {
-				h.contentLength = contentLength
-				h.contentLengthBytes = append(h.contentLengthBytes[:0], value...)
-			}
+			h.setContentLengthBytes(value)
 			return true
 		case caseInsensitiveCompare(strContentEncoding, key):
 			h.SetContentEncodingBytes(value)
 			return true
 		case caseInsensitiveCompare(strConnection, key):
-			if hasHeaderValue(value, strClose) {
-				h.connectionClose = true
-				if hasOtherHeaderValue(value, strClose) {
-					h.setNonSpecial(key, value)
-				} else {
-					h.h = delAllArgs(h.h, HeaderConnection)
-				}
-			} else {
-				h.ResetConnectionClose()
-				h.setNonSpecial(key, value)
-			}
+			h.setConnection(key, value)
 			return true
 		}
 	case 's':
@@ -2824,23 +2834,10 @@ func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
 			h.SetContentTypeBytes(value)
 			return true
 		case caseInsensitiveCompare(strContentLength, key):
-			if contentLength, err := parseContentLength(value); err == nil {
-				h.contentLength = contentLength
-				h.contentLengthBytes = append(h.contentLengthBytes[:0], value...)
-			}
+			h.setContentLengthBytes(value)
 			return true
 		case caseInsensitiveCompare(strConnection, key):
-			if hasHeaderValue(value, strClose) {
-				h.connectionClose = true
-				if hasOtherHeaderValue(value, strClose) {
-					h.setNonSpecial(key, value)
-				} else {
-					h.h = delAllArgs(h.h, HeaderConnection)
-				}
-			} else {
-				h.ResetConnectionClose()
-				h.setNonSpecial(key, value)
-			}
+			h.setConnection(key, value)
 			return true
 		case caseInsensitiveCompare(strCookie, key):
 			h.collectCookies()

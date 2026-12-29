@@ -4158,6 +4158,37 @@ func TestHeaderConnectionCloseVariants(t *testing.T) {
 	}
 }
 
+func TestHeaderReplaceSpecialFields(t *testing.T) {
+	t.Parallel()
+
+	type fields interface {
+		Set(string, string)
+		Add(string, string)
+		Peek(string) []byte
+		ContentLength() int
+		ConnectionClose() bool
+	}
+	for name, h := range map[string]fields{"request": &RequestHeader{}, "response": &ResponseHeader{}} {
+		t.Run(name, func(t *testing.T) {
+			h.Set(HeaderContentLength, "0042")
+			h.Add(HeaderContentLength, "invalid")
+			if got := h.Peek(HeaderContentLength); h.ContentLength() != 42 || string(got) != "0042" {
+				t.Fatalf("invalid length changed the previous value: %d, %q", h.ContentLength(), got)
+			}
+
+			h.Set(HeaderConnection, "Upgrade, close")
+			h.Add(HeaderConnection, "keep-alive")
+			if got := h.Peek(HeaderConnection); h.ConnectionClose() || string(got) != "keep-alive" {
+				t.Fatalf("replacing close left Connection %q", got)
+			}
+			h.Set(HeaderConnection, "close")
+			if got := h.Peek(HeaderConnection); !h.ConnectionClose() || string(got) != "close" {
+				t.Fatalf("replacing keep-alive left Connection %q", got)
+			}
+		})
+	}
+}
+
 func TestHeaderConnectionPreserveOptions(t *testing.T) {
 	t.Parallel()
 
