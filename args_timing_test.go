@@ -48,3 +48,24 @@ func BenchmarkArgsPeek(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkArgsSort(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		query string
+	}{
+		{"short", "page=2&limit=50&filter=active"},
+		{"filters", "page=2&limit=50&sort=name&order=desc&tag=go&tag=api&fields=id,name,email"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var input, a Args
+			input.Parse(tc.query)
+			input.CopyTo(&a)
+			b.ReportAllocs()
+			for b.Loop() {
+				input.CopyTo(&a)
+				a.Sort(bytes.Compare)
+			}
+		})
+	}
+}
