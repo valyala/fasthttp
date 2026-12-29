@@ -21,7 +21,11 @@ type requestStream struct {
 	// body is the request body buffer holding prefetchedBytes, once the
 	// request has let go of it while the server still has to drain the
 	// stream. It goes back to the pool when the stream is released.
-	body           *bytebufferpool.ByteBuffer
+	body *bytebufferpool.ByteBuffer
+	// prefetchedRead is set once all of prefetchedBytes have been read: the
+	// stream doesn't need their buffer any more then. It is atomic because a
+	// handler may reset the body while another goroutine reads the stream.
+	prefetchedRead atomic.Bool
 	reader         *bufio.Reader
 	contentLength  int
 	totalBytesRead int
@@ -121,6 +125,9 @@ func (rs *requestStream) read(p []byte) (int, error) {
 		}
 		n, err := rs.prefetchedBytes.Read(p)
 		rs.totalBytesRead += n
+		if rs.totalBytesRead == prefetchedSize {
+			rs.prefetchedRead.Store(true)
+		}
 		if rs.totalBytesRead == contentLength {
 			rs.eof = true
 			return n, io.EOF
@@ -187,6 +194,7 @@ func (rs *requestStream) clonePrefetchedBytes() {
 func acquireRequestStream(b *bytebufferpool.ByteBuffer, r *bufio.Reader, h bodyStreamHeader) *requestStream {
 	rs := requestStreamPool.Get().(*requestStream) //nolint:forcetypeassert
 	rs.prefetchedBytes.Reset(b.B)
+	rs.prefetchedRead.Store(len(b.B) == 0)
 	rs.reader = r
 	rs.header = h
 	rs.contentLength = h.ContentLength()

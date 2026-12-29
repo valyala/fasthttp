@@ -12110,28 +12110,132 @@ func TestServerPoolLimitForBufferOfStream(t *testing.T) {
 	}
 }
 
-// A stream that has been read to its end needs the buffer no more, so that it
-// stays with the request as KeepBodyBuffer says.
+// A stream that has read what is in the buffer needs it no more, so that it
+// stays with the request as KeepBodyBuffer says. Until then ResetBody leaves it
+// to the stream, for the next body not to overwrite the bytes there.
 func TestServerKeepBodyBufferOfReadStream(t *testing.T) {
 	t.Parallel()
 
+	// The server reads that much of a body into the buffer before the handler
+	// runs, but nothing of a chunked one.
+	const readAhead = 8 * 1024
+	var b strings.Builder
+	for i := 0; b.Len() < readAhead+1000; i++ {
+		fmt.Fprintf(&b, "line %d;", i)
+	}
+	body := b.String()
+	read := func(n int) func(ctx *RequestCtx) {
+		return func(ctx *RequestCtx) {
+			if _, err := io.CopyN(io.Discard, ctx.RequestBodyStream(), int64(n)); err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		read    func(ctx *RequestCtx)
+		name    string
+		size    int // of what the handler reads
+		chunked bool
+		keep    bool
+	}{
+		{name: "PostBody", read: func(ctx *RequestCtx) { ctx.PostBody() }, size: len(body), keep: true},
+		{name: "whole stream", read: func(ctx *RequestCtx) {
+			if _, err := io.Copy(io.Discard, ctx.RequestBodyStream()); err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+		}, size: len(body), keep: true},
+		{name: "all that is in the buffer", read: read(readAhead), size: readAhead, keep: true},
+		{name: "all but a byte of that", read: read(readAhead - 1), size: readAhead - 1},
+		{name: "nothing", read: read(0)},
+		{name: "nothing of a chunked body", read: read(0), chunked: true, keep: true},
+	} {
+		for _, keepBodyBuffer := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, KeepBodyBuffer=%v", tc.name, keepBodyBuffer), func(t *testing.T) {
+				handled := false
+				s := &Server{
+					StreamRequestBody: true,
+					Logger:            &testLogger{}, // PostBody warns about reading a stream.
+					Handler: func(ctx *RequestCtx) {
+						handled = true
+						ctx.Request.KeepBodyBuffer = keepBodyBuffer
+						buf, stream := ctx.Request.body, ctx.RequestBodyStream()
+						tc.read(ctx)
+						ctx.Request.ResetBody()
+						if keep := buf != nil && ctx.Request.body == buf; keep != tc.keep {
+							t.Errorf("the request keeps the buffer: %v. Expecting %v", keep, tc.keep)
+						}
+						// There is room for this one in the buffer.
+						ctx.Request.SetBodyString(strings.Repeat("x", readAhead))
+						rest, err := io.ReadAll(stream)
+						if err != nil {
+							t.Errorf("unexpected error: %v", err)
+						}
+						if string(rest) != body[tc.size:] {
+							t.Errorf("the rest of the stream is %d bytes, %.40q... Expecting %d bytes, %.40q...", len(rest), rest, len(body)-tc.size, body[tc.size:])
+						}
+					},
+				}
+				rw := &readWriter{}
+				rw.r.WriteString("POST / HTTP/1.1\r\nHost: example.com\r\n")
+				if tc.chunked {
+					fmt.Fprintf(&rw.r, "Transfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(body), body)
+				} else {
+					fmt.Fprintf(&rw.r, "Content-Length: %d\r\n\r\n%s", len(body), body)
+				}
+				if err := s.ServeConn(rw); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if !handled {
+					t.Fatal("the handler didn't run")
+				}
+			})
+		}
+	}
+}
+
+// Another goroutine may read the stream. As soon as that has read what is in
+// the buffer, the handler can put the next body there.
+func TestServerReusesBodyBufferWhileStreamIsRead(t *testing.T) {
+	t.Parallel()
+
+	// As much as the server reads ahead into the buffer, and a bit more.
+	const readAhead = 8 * 1024
+	body := strings.Repeat("a", readAhead+1000)
 	handled := false
 	s := &Server{
 		StreamRequestBody: true,
-		Logger:            &testLogger{}, // PostBody warns about reading a stream.
 		Handler: func(ctx *RequestCtx) {
 			handled = true
-			ctx.Request.KeepBodyBuffer = true
-			ctx.PostBody()
-			buf := ctx.Request.body
-			ctx.Request.ResetBody()
-			if buf == nil || ctx.Request.body != buf {
-				t.Error("ResetBody hasn't kept the buffer")
+			buf, stream := ctx.Request.body, ctx.RequestBodyStream()
+			read := make(chan string, 1)
+			go func() {
+				b := make([]byte, len(body))
+				if _, err := io.ReadFull(stream, b); err != nil {
+					t.Errorf("unexpected error: %v", err)
+				}
+				read <- string(b)
+			}()
+			deadline := time.Now().Add(testTimeout(5 * time.Second))
+			for !ctx.Request.serverStream.prefetchedRead.Load() {
+				if time.Now().After(deadline) {
+					t.Error("the stream doesn't say that it has read what is in the buffer")
+					<-read
+					return
+				}
+				runtime.Gosched()
+			}
+			ctx.Request.SetBodyString(strings.Repeat("x", readAhead))
+			if ctx.Request.body != buf {
+				t.Error("the request hasn't kept the buffer")
+			}
+			if got := <-read; got != body {
+				t.Error("the next body has overwritten the stream")
 			}
 		},
 	}
 	rw := &readWriter{}
-	rw.r.WriteString("POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\nbody")
+	fmt.Fprintf(&rw.r, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
 	if err := s.ServeConn(rw); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

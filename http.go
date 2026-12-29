@@ -113,6 +113,8 @@ type Request struct {
 	//   - Server contexts clear the public setting between requests.
 	//   - PipelineClient.DoTimeout and DoDeadline may copy the body to keep
 	//     the buffer attached to the request across timeouts.
+	//   - With Server.StreamRequestBody, a reset leaves the buffer to the stream
+	//     if the handler hasn't read yet what the server has read ahead into it.
 	KeepBodyBuffer bool
 	keepBodyBuffer bool
 
@@ -637,11 +639,6 @@ func (req *Request) bodyBytes() []byte {
 		stream := req.bodyStream
 		_, err := copyBodyStream(bodyBuf, stream)
 		req.closeBodyStream() //nolint:errcheck
-		if rs, ok := stream.(*requestStream); ok {
-			// The prefetched bytes have been read, so the buffer is the
-			// body's alone now.
-			rs.prefetchedBytes.Reset(nil)
-		}
 		if err != nil {
 			// Body and SwapBody cannot return an error. Keep the bytes
 			// received before a premature EOF on a fixed-length request.
@@ -1365,18 +1362,15 @@ func (req *Request) resetBody() {
 	}
 }
 
-// leaveBodyToStream leaves the body buffer to serverStream, if that has its
-// prefetched bytes there, for the next body not to overwrite them. The handler
-// can go on reading the stream, and the server drains it after the handler
-// returns. The buffer is pooled when the stream is released.
-//
-// Another goroutine may be reading the stream. So this doesn't look at how much
-// of it has been read.
+// leaveBodyToStream leaves the body buffer to serverStream, if that still has
+// prefetched bytes to read there, for the next body not to overwrite them. The
+// handler can go on reading the stream, and the server drains it after the
+// handler returns. The buffer is pooled when the stream is released.
 func (req *Request) leaveBodyToStream() {
 	// Not req.bodyStream: the handler may have closed the stream already,
 	// which takes it off the request while the server still drains it.
 	rs := req.serverStream
-	if rs != nil && rs.body == nil && rs.prefetchedBytes.Size() > 0 {
+	if rs != nil && rs.body == nil && !rs.prefetchedRead.Load() {
 		rs.body = req.body
 		req.body = nil
 		req.resetBodySize = 0
