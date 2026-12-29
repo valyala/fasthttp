@@ -1752,30 +1752,19 @@ func (h *fsHandler) sendError(ctx *RequestCtx, msg string, statusCode int) {
 	ctx.SetBodyString(msg)
 }
 
-// resetResponse resets the response for an error. With KeepHeadersOnError
-// it removes only the body, the fields describing it, the status line and
-// what Reset clears outside the header; Connection: close stays, whoever set it.
+// With KeepHeadersOnError, clear the status line and the fields describing
+// the old body. Connection: close stays, whoever set it.
 func (h *fsHandler) resetResponse(ctx *RequestCtx) {
 	resp := &ctx.Response
 	if !h.keepHeadersOnError {
 		resp.Reset()
 		return
 	}
-	// The size check of Reset: ResetBody alone pools a buffer of any size.
-	if !resp.preserveBodyBuffer && !resp.KeepBodyBuffer {
-		if limit := int(atomic.LoadInt64(&responseBodyPoolSizeLimit)); limit >= 0 {
-			resp.ReleaseBody(limit)
-		}
-	}
+	// Leave the completion callback for the next full Reset.
+	resp.releaseBodyOverPoolLimit()
 	resp.ResetBody()
-	resp.SkipBody = false
-	resp.headResponse = false
-	resp.connectResponse = false
-	resp.raddr = nil
-	resp.laddr = nil
-	resp.ImmediateHeaderFlush = false
-	resp.StreamBody = false
-	resp.StreamBodyIf = nil
+	resp.resetOptionsAndAddrs()
+
 	hdr := &resp.Header
 	hdr.statusMessage = hdr.statusMessage[:0]
 	hdr.protocol = hdr.protocol[:0]
