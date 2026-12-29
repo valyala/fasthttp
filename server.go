@@ -3847,20 +3847,15 @@ func (w *connIdleWait) detach() {
 const idleReleaseMinConns = 128
 
 func acquireByteReader(ctxP **RequestCtx) (*bufio.Reader, error) {
-	ctx := *ctxP
-	s := ctx.s
-	c := ctx.c
-	s.releaseCtx(ctx)
-
-	//nolint:wastedassign // Make GC happy, so it could garbage collect ctx while we wait for the
-	// next request.
-	ctx = nil
+	// Keep only the server and connection while waiting for the first byte.
+	s, c := (*ctxP).s, (*ctxP).c
+	s.releaseCtx(*ctxP)
 	*ctxP = nil
 
 	var b [1]byte
 	n, err := c.Read(b[:])
 
-	ctx = s.acquireCtx(c)
+	ctx := s.acquireCtx(c)
 	*ctxP = ctx
 	if err != nil {
 		// Treat all errors as EOF on unsuccessful read
