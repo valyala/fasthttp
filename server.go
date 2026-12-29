@@ -1801,14 +1801,20 @@ func addrToIP(addr net.Addr) net.IP {
 	return x.IP
 }
 
+// resetResponse keeps the handler's normalization setting for headers
+// set after Error, NotFound or NotModified.
+func (ctx *RequestCtx) resetResponse() {
+	disableNormalizing := ctx.Response.Header.disableNormalizing
+	ctx.Response.Reset()
+	ctx.Response.Header.disableNormalizing = disableNormalizing
+}
+
 // Error sets response status code to the given value and sets response body
 // to the given message.
 //
 // Warning: this will reset the response headers and body already set!
 func (ctx *RequestCtx) Error(msg string, statusCode int) {
-	disableNormalizing := ctx.Response.Header.disableNormalizing
-	ctx.Response.Reset()
-	ctx.Response.Header.disableNormalizing = disableNormalizing
+	ctx.resetResponse()
 	ctx.SetStatusCode(statusCode)
 	ctx.SetContentTypeBytes(defaultContentType)
 	ctx.SetBodyString(msg)
@@ -2035,11 +2041,9 @@ func (ctx *RequestCtx) NotModified() {
 		}
 		n++
 	}
-	disableNormalizing := h.disableNormalizing
-	resp.Reset()
+	ctx.resetResponse()
 	// Reset only truncates h.h, so the fields moved to its front are still there.
 	h.h = h.h[:n]
-	h.disableNormalizing = disableNormalizing
 	ctx.SetStatusCode(StatusNotModified)
 }
 
@@ -2054,9 +2058,7 @@ func isNotModifiedHeader(key []byte) bool {
 
 // NotFound resets response and sets '404 Not Found' response status code.
 func (ctx *RequestCtx) NotFound() {
-	disableNormalizing := ctx.Response.Header.disableNormalizing
-	ctx.Response.Reset()
-	ctx.Response.Header.disableNormalizing = disableNormalizing
+	ctx.resetResponse()
 	ctx.SetStatusCode(StatusNotFound)
 	ctx.SetBodyString("404 Page not found")
 }
