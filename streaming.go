@@ -161,16 +161,29 @@ func (rs *requestStream) bodyOverflows(limit int) bool {
 	return rs.contentLength >= 0 && rs.contentLength-rs.totalBytesRead > limit
 }
 
-// discard reads and drops what is left of the body, so that the reader ends
-// where the next request starts. It gives up after limit bytes and reports
-// whether the end of the body was reached.
-func (rs *requestStream) discard(limit int) bool {
-	// Don't start a drain we already know cannot finish within the limit.
-	if rs.bodyOverflows(limit) {
+// discard reports whether the unread body fits the server's drain limit
+// and has been consumed, leaving the reader at the next request.
+func (rs *requestStream) discard() bool {
+	if rs.bodyOverflows(maxUnreadStreamBodySize) {
 		return false
 	}
-	_, err := io.CopyN(io.Discard, rs, int64(limit)+1)
-	return err == io.EOF
+	if rs.contentLength >= 0 {
+		// The connection is already past the prefetched bytes.
+		if n := rs.prefetchedBytes.Len(); n != 0 {
+			rs.totalBytesRead += n
+			rs.prefetchedBytes.Reset(nil)
+		}
+		if rs.totalBytesRead == rs.contentLength {
+			rs.eof = true
+			return true
+		}
+		// Read already stops at the declared length.
+		_, err := io.Copy(io.Discard, rs)
+		return err == nil
+	}
+	// A chunked body needs the extra byte to distinguish an exact fit.
+	_, err := copyZeroAllocWithLimit(io.Discard, rs, maxUnreadStreamBodySize)
+	return err == nil
 }
 
 // clonePrefetchedBytes gives the requestStream its own independent copy of prefetchedBytes

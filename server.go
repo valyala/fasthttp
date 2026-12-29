@@ -3482,7 +3482,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			if connectionClose {
 				break
 			}
-			if reqStream != nil && hijackHandler == nil && !reqStream.discard(maxUnreadStreamBodySize) {
+			if reqStream != nil && hijackHandler == nil && !reqStream.discard() {
 				break
 			}
 			if releaseAfterWrite {
