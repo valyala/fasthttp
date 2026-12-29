@@ -1762,12 +1762,6 @@ func (h *fsHandler) resetResponse(ctx *RequestCtx) {
 		resp.Reset()
 		return
 	}
-	// The size check of Reset: ResetBody alone pools a buffer of any size.
-	if !resp.preserveBodyBuffer && !resp.KeepBodyBuffer {
-		if limit := int(atomic.LoadInt64(&responseBodyPoolSizeLimit)); limit >= 0 {
-			resp.ReleaseBody(limit)
-		}
-	}
 	resp.ResetBody()
 	resp.SkipBody = false
 	resp.headResponse = false

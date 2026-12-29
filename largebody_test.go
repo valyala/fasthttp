@@ -530,6 +530,49 @@ func TestServerLargeBodiesPoolLimit(t *testing.T) {
 	}
 }
 
+// A response gives up its large buffer as soon as its body is reset. The limit
+// holds there too, not only at the end of the request.
+//
+// Not parallel: SetBodySizePoolLimit is global.
+func TestResponseResetBodyPoolLimit(t *testing.T) {
+	defer SetBodySizePoolLimit(-1, -1)
+
+	for name, reset := range map[string]func(ctx *RequestCtx){
+		"ResetBody":     func(ctx *RequestCtx) { ctx.Response.ResetBody() },
+		"SetBodyRaw":    func(ctx *RequestCtx) { ctx.Response.SetBodyRaw([]byte("ok")) },
+		"SetBodyStream": func(ctx *RequestCtx) { ctx.SetBodyStream(strings.NewReader("ok"), 2) },
+		"Read": func(ctx *RequestCtx) {
+			r := bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+			if err := ctx.Response.Read(r); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		// A server keeps the buffer of a response, unless it reduces its memory
+		// usage. Others put it back into the pool.
+		for _, keep := range []bool{true, false} {
+			for _, limit := range []int{4096, largeBodyTestSize - 1, 2 * largeBodyTestSize, -1} {
+				SetBodySizePoolLimit(-1, limit)
+				largeBodyTestPooled() // Empty the pool.
+
+				ctx := (&Server{}).acquireCtx(nil)
+				ctx.Response.keepBodyBuffer = keep
+				ctx.SetBody(make([]byte, largeBodyTestSize))
+				body := ctx.Response.body.B
+				reset(ctx)
+				if isLargeBody(ctx.Response.body) {
+					t.Errorf("%s, keep %v, limit %d: the response still has the large buffer", name, keep, limit)
+				}
+				want := limit < 0 || limit > largeBodyTestSize
+				if got := largeBodyTestPooled(body); got != want {
+					t.Errorf("%s, keep %v, limit %d: a buffer of %d bytes went to the pool: %v. Expecting %v",
+						name, keep, limit, cap(body), got, want)
+				}
+			}
+		}
+	}
+}
+
 // The buffers that a response has are the same after it was compressed and
 // sent, or come from the pools that have got the others.
 //

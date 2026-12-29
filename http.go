@@ -1072,6 +1072,7 @@ func (resp *Response) SetBodyString(body string) {
 
 // ResetBody resets response body.
 func (resp *Response) ResetBody() {
+	resp.releaseBodyOverPoolLimit()
 	resp.bodyRaw = nil
 	resp.closeBodyStream(nil) //nolint:errcheck
 	if resp.body != nil {
@@ -1928,11 +1929,6 @@ func (req *Request) RemoveMultipartFormFiles() {
 
 // Reset clears response contents.
 func (resp *Response) Reset() {
-	if !resp.preserveBodyBuffer && !resp.KeepBodyBuffer {
-		if bodyPoolSizeLimit := int(atomic.LoadInt64(&responseBodyPoolSizeLimit)); bodyPoolSizeLimit >= 0 && resp.body != nil {
-			resp.ReleaseBody(bodyPoolSizeLimit)
-		}
-	}
 	resp.resetSkipHeader()
 	resp.Header.Reset()
 	resp.SkipBody = false
@@ -1967,6 +1963,16 @@ func (resp *Response) Reset() {
 // Setting a callback replaces the previous one. Pass nil to remove it.
 func (resp *Response) SetCompletionCallback(callback func()) {
 	resp.completionCallback = callback
+}
+
+// releaseBodyOverPoolLimit is the same as for Request.
+func (resp *Response) releaseBodyOverPoolLimit() {
+	if resp.preserveBodyBuffer || resp.KeepBodyBuffer {
+		return
+	}
+	if bodyPoolSizeLimit := int(atomic.LoadInt64(&responseBodyPoolSizeLimit)); bodyPoolSizeLimit >= 0 {
+		resp.ReleaseBody(bodyPoolSizeLimit)
+	}
 }
 
 func (resp *Response) resetSkipHeader() {
