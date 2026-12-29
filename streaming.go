@@ -185,11 +185,15 @@ func (rs *requestStream) clonePrefetchedBytes() {
 
 func acquireRequestStream(b *bytebufferpool.ByteBuffer, r *bufio.Reader, h bodyStreamHeader) *requestStream {
 	rs := requestStreamPool.Get().(*requestStream) //nolint:forcetypeassert
+	rs.init(b, r, h, h.ContentLength())
+	return rs
+}
+
+func (rs *requestStream) init(b *bytebufferpool.ByteBuffer, r *bufio.Reader, h bodyStreamHeader, length int) {
 	rs.prefetchedBytes.Reset(b.B)
 	rs.reader = r
 	rs.header = h
-	rs.contentLength = h.ContentLength()
-	return rs
+	rs.contentLength = length
 }
 
 func acquireResponseStream(b *bytebufferpool.ByteBuffer, r *bufio.Reader, h bodyStreamHeader) *requestStream {

@@ -2018,7 +2018,11 @@ func (req *Request) readBodyAfterHeader(
 //     with ContinueReadBody.
 //   - Or close the connection.
 func (req *Request) MayContinue() bool {
-	return req.Header.IsHTTP11() && caseInsensitiveCompare(req.Header.peek(strExpect), str100Continue)
+	// Expect is an ordinary field. A request with only dedicated fields
+	// such as Host has no header or trailer entries to search.
+	h := &req.Header
+	return h.IsHTTP11() && (len(h.h) != 0 || len(h.trailerH) != 0) &&
+		caseInsensitiveCompare(h.peekSections(strExpect), str100Continue)
 }
 
 // ContinueReadBody reads request body if request header contains
@@ -2126,15 +2130,7 @@ func (req *Request) readBufferedBody(r *bufio.Reader, contentLength, maxBodySize
 // A body larger than a positive maxBodySize is made available through
 // BodyStream, including multipart forms that would otherwise be pre-parsed.
 func (req *Request) ContinueReadBodyStream(r *bufio.Reader, maxBodySize int, preParseMultipartForm ...bool) error {
-	return req.continueReadBodyStream(r, maxBodySize, len(preParseMultipartForm) == 0 || preParseMultipartForm[0], false)
-}
-
-func (req *Request) continueReadBodyStream(r *bufio.Reader, maxBodySize int, preParseMultipartForm, serverOwned bool) error {
-	mode := streamRequestBody
-	if serverOwned {
-		mode = streamServerRequestBody
-	}
-	return req.continueReadBody(r, maxBodySize, preParseMultipartForm, mode)
+	return req.continueReadBody(r, maxBodySize, len(preParseMultipartForm) == 0 || preParseMultipartForm[0], streamRequestBody)
 }
 
 func (req *Request) startBodyStream(r *bufio.Reader, contentLength, maxBodySize int, serverOwned bool) error {
@@ -2153,9 +2149,17 @@ func (req *Request) startBodyStream(r *bufio.Reader, contentLength, maxBodySize 
 		req.Header.SetContentLength(contentLength)
 	}
 
-	rs := acquireRequestStream(bodyBuf, r, &req.Header)
-	rs.serverOwned = serverOwned
-	req.bodyStream = rs
+	if serverOwned {
+		rs := acquireRequestStream(bodyBuf, r, &req.Header)
+		rs.serverOwned = true
+		req.bodyStream = rs
+	} else {
+		// Only the server releases its request streams. A caller-owned stream
+		// never returns to the pool, so don't take one from it.
+		rs := new(requestStream)
+		rs.init(bodyBuf, r, &req.Header, contentLength)
+		req.bodyStream = rs
+	}
 	return nil
 }
 
