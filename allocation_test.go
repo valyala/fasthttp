@@ -227,6 +227,18 @@ func TestAllocationResponseHeaderDateReturnsFromTrailer(t *testing.T) {
 	}
 }
 
+func TestAllocationSetInvalidContentLength(t *testing.T) {
+	var req RequestHeader
+	var resp ResponseHeader
+	allocs := testing.AllocsPerRun(100, func() {
+		req.Set(HeaderContentLength, "42x")
+		resp.Add(HeaderContentLength, "invalid")
+	})
+	if allocs != 0 {
+		t.Fatalf("ignoring invalid lengths took %v allocations", allocs)
+	}
+}
+
 func TestAllocationHeaderTrailer(t *testing.T) {
 	var resp ResponseHeader
 	if err := resp.SetTrailer("Grpc-Status, Grpc-Message"); err != nil {
