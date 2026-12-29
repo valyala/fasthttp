@@ -3421,22 +3421,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		// A handler that took the deadlines may already use the connection.
 		if (writeTimeout > 0 || previousWriteTimeout > 0) &&
 			(hijackHandler == nil || !ctx.hijackTookDeadlines) {
-			ctx.deadlineMu.Lock()
-			switch {
-			case ctx.handlerWriteDeadlineSet.Load():
-				previousWriteTimeout = 0
-			case writeTimeout > 0:
-				if err = c.SetWriteDeadline(time.Now().Add(writeTimeout)); err == nil {
-					previousWriteTimeout = writeTimeout
-				}
-			case previousWriteTimeout > 0:
-				// We don't want a write timeout but we previously set one, remove it.
-				if err = c.SetWriteDeadline(zeroTime); err == nil {
-					previousWriteTimeout = 0
-				}
-			}
-			ctx.deadlineMu.Unlock()
-			if err != nil {
+			if err = ctx.startResponseWriteTimeout(c, writeTimeout, &previousWriteTimeout); err != nil {
 				break
 			}
 		}
@@ -3578,30 +3563,9 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		ctx.Request.serverStream = nil
 
 		if ctx.handlerDeadlineSet.Load() {
-			ctx.deadlineMu.Lock()
-			if ctx.handlerReadDeadlineSet {
-				if err = c.SetReadDeadline(zeroTime); err != nil {
-					ctx.deadlineMu.Unlock()
-					break
-				}
-				ctx.handlerReadDeadlineSet = false
+			if err = ctx.clearHandlerDeadlines(c, bw, &previousWriteTimeout); err != nil {
+				break
 			}
-			if ctx.handlerWriteDeadlineSet.Load() {
-				if bw != nil && bw.Buffered() > 0 {
-					if err = bw.Flush(); err != nil {
-						ctx.deadlineMu.Unlock()
-						break
-					}
-				}
-				if err = c.SetWriteDeadline(zeroTime); err != nil {
-					ctx.deadlineMu.Unlock()
-					break
-				}
-				ctx.handlerWriteDeadlineSet.Store(false)
-				previousWriteTimeout = 0
-			}
-			ctx.handlerDeadlineSet.Store(false)
-			ctx.deadlineMu.Unlock()
 		}
 
 		// A response held back for the next pipelined request hasn't been sent,
@@ -4224,6 +4188,51 @@ func startWriteTimeout(c net.Conn, timeout, previousTimeout time.Duration) error
 	case previousTimeout > 0:
 		return c.SetWriteDeadline(zeroTime)
 	}
+	return nil
+}
+
+// startResponseWriteTimeout tracks only deadlines set by the server.
+// A handler may replace or clear the deadline for this response.
+func (ctx *RequestCtx) startResponseWriteTimeout(c net.Conn, timeout time.Duration, previousTimeout *time.Duration) error {
+	ctx.deadlineMu.Lock()
+	defer ctx.deadlineMu.Unlock()
+
+	if ctx.handlerWriteDeadlineSet.Load() {
+		*previousTimeout = 0
+		return nil
+	}
+	if err := startWriteTimeout(c, timeout, *previousTimeout); err != nil {
+		return err
+	}
+	*previousTimeout = max(timeout, 0)
+	return nil
+}
+
+// clearHandlerDeadlines finishes any buffered writes under the handler's
+// deadline before clearing it for the next request.
+func (ctx *RequestCtx) clearHandlerDeadlines(c net.Conn, bw *bufio.Writer, previousWriteTimeout *time.Duration) error {
+	ctx.deadlineMu.Lock()
+	defer ctx.deadlineMu.Unlock()
+
+	if ctx.handlerReadDeadlineSet {
+		if err := c.SetReadDeadline(zeroTime); err != nil {
+			return err
+		}
+		ctx.handlerReadDeadlineSet = false
+	}
+	if ctx.handlerWriteDeadlineSet.Load() {
+		if bw != nil && bw.Buffered() > 0 {
+			if err := bw.Flush(); err != nil {
+				return err
+			}
+		}
+		if err := c.SetWriteDeadline(zeroTime); err != nil {
+			return err
+		}
+		ctx.handlerWriteDeadlineSet.Store(false)
+		*previousWriteTimeout = 0
+	}
+	ctx.handlerDeadlineSet.Store(false)
 	return nil
 }
 

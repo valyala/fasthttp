@@ -11609,6 +11609,31 @@ func (c *writeDeadlineRecorder) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
+func TestHeaderReceivedWriteTimeoutKeepAlive(t *testing.T) {
+	t.Parallel()
+
+	c := &writeDeadlineRecorder{}
+	c.r.WriteString("GET /first HTTP/1.1\r\nHost: a\r\n\r\n" +
+		"GET /second HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	s := &Server{
+		HeaderReceived: func(h *RequestHeader) RequestConfig {
+			if string(h.RequestURI()) == "/first" {
+				return RequestConfig{ReadTimeout: time.Second, WriteTimeout: time.Minute}
+			}
+			return RequestConfig{}
+		},
+		Handler: func(*RequestCtx) {},
+	}
+	if err := s.ServeConn(c); err != nil {
+		t.Fatal(err)
+	}
+	// Clearing the first request's read deadline must leave the server's
+	// write timeout tracked so the second response can remove it.
+	if len(c.deadlines) != 2 || c.deadlines[0].IsZero() || !c.deadlines[1].IsZero() {
+		t.Fatalf("expected a write deadline followed by a reset, got %v", c.deadlines)
+	}
+}
+
 func TestServerKeepsWriteDeadlineOfOthers(t *testing.T) {
 	t.Parallel()
 
