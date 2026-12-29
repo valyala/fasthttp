@@ -1394,6 +1394,29 @@ func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
 	}
 }
 
+func TestFSByteRangeWithCompression(t *testing.T) {
+	t.Parallel()
+
+	stop := make(chan struct{})
+	defer close(stop)
+	h := (&FS{
+		FS:              fstest.MapFS{"file.txt": {Data: bytes.Repeat([]byte("0123456789"), 100)}},
+		Compress:        true,
+		AcceptByteRange: true,
+		CleanStop:       stop,
+	}).NewRequestHandler()
+
+	// A range still selects the original file when a gzip copy is cached.
+	full := fsRootTestGet(t, h, "/file.txt", "gzip", "")
+	if full.status != StatusOK || full.contentEncoding != "gzip" {
+		t.Fatalf("full response: status %d, encoding %q", full.status, full.contentEncoding)
+	}
+	partial := fsRootTestGet(t, h, "/file.txt", "gzip", "bytes=2-4")
+	if partial.status != StatusPartialContent || partial.contentEncoding != "" || partial.body != "234" {
+		t.Fatalf("range response: status %d, encoding %q, body %q", partial.status, partial.contentEncoding, partial.body)
+	}
+}
+
 func TestFSByteRangeMethods(t *testing.T) {
 	t.Parallel()
 

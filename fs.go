@@ -1432,6 +1432,21 @@ func (h *fsHandler) filePathToCompressed(filePath string) string {
 	return filepath.FromSlash(h.compressRoot + relative)
 }
 
+// selectEncoding pairs the preferred encoding with its cache. The selected
+// cache can also hold an uncompressed file if compression wasn't possible.
+func (h *fsHandler) selectEncoding(header *RequestHeader) (CacheKind, string) {
+	switch {
+	case h.compressBrotli && header.HasAcceptEncodingBytes(strBr):
+		return brotliCacheKind, "br"
+	case h.compressZstd && header.HasAcceptEncodingBytes(strZstd):
+		return zstdCacheKind, "zstd"
+	case header.HasAcceptEncodingBytes(strGzip):
+		return gzipCacheKind, "gzip"
+	default:
+		return defaultCacheKind, ""
+	}
+}
+
 func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	// uriSchemeHost, uriPath and uriQuery are the parts of ctx.URI() as FS
 	// got it, for a redirect. They stay nil while ctx.URI() keeps them.
@@ -1485,30 +1500,15 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		}
 	}
 
-	mustCompress := false
-	fileCacheKind := defaultCacheKind
-	fileEncoding := ""
 	var byteRange []byte
 	if ctx.IsGet() || ctx.IsHead() {
 		// Range handling is only defined for GET, and HEAD gets the same
 		// headers as GET. See https://www.rfc-editor.org/rfc/rfc9110#section-14.2
 		byteRange = fsHeader(&ctx.Request.Header, strRange)
 	}
+	fileCacheKind, fileEncoding := defaultCacheKind, ""
 	if len(byteRange) == 0 && h.compress {
-		switch {
-		case h.compressBrotli && ctx.Request.Header.HasAcceptEncodingBytes(strBr):
-			mustCompress = true
-			fileCacheKind = brotliCacheKind
-			fileEncoding = "br"
-		case h.compressZstd && ctx.Request.Header.HasAcceptEncodingBytes(strZstd):
-			mustCompress = true
-			fileCacheKind = zstdCacheKind
-			fileEncoding = "zstd"
-		case ctx.Request.Header.HasAcceptEncodingBytes(strGzip):
-			mustCompress = true
-			fileCacheKind = gzipCacheKind
-			fileEncoding = "gzip"
-		}
+		fileCacheKind, fileEncoding = h.selectEncoding(&ctx.Request.Header)
 	}
 
 	cacheKey := path
@@ -1545,6 +1545,7 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 			return
 		}
 		filePath := h.pathToFilePath(path, hasTrailingSlash)
+		mustCompress := fileEncoding != ""
 
 		var err error
 		if hasTrailingSlash && len(path) > 1 {
@@ -1635,18 +1636,9 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	}
 
 	hdr := &ctx.Response.Header
-	if ff.compressed {
-		switch fileEncoding {
-		case "br":
-			hdr.SetContentEncodingBytes(strBr)
-			hdr.addVaryBytes(strAcceptEncoding)
-		case "gzip":
-			hdr.SetContentEncodingBytes(strGzip)
-			hdr.addVaryBytes(strAcceptEncoding)
-		case "zstd":
-			hdr.SetContentEncodingBytes(strZstd)
-			hdr.addVaryBytes(strAcceptEncoding)
-		}
+	if ff.compressed && fileEncoding != "" {
+		hdr.SetContentEncoding(fileEncoding)
+		hdr.addVaryBytes(strAcceptEncoding)
 	}
 
 	statusCode := StatusOK
