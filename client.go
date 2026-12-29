@@ -4013,6 +4013,20 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 	if err != nil {
 		hc.ReleaseReader(br)
 		hc.CloseConn(cc)
+		// Return ErrTimeout on any timeout. The header reader only does so
+		// for a timeout before the first byte.
+		// ErrBrokenChunk has no Unwrap, so look at the error inside it.
+		cause := err
+		if broken, ok := err.(ErrBrokenChunk); ok {
+			cause = broken.error
+		}
+		// errors.As would allocate its target on every read error.
+		if x, ok := errors.AsType[interface {
+			error
+			Timeout() bool
+		}](cause); ok && x.Timeout() {
+			err = ErrTimeout
+		}
 		// Don't retry in case of ErrBodyTooLarge since we will just get the same again.
 		needRetry := err != ErrBodyTooLarge
 		return needRetry, err
