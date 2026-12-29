@@ -8819,6 +8819,40 @@ func TestServerMaxRequestsPerConn(t *testing.T) {
 	}
 }
 
+func TestServerMaxRequestsPerConnAfterTimeout(t *testing.T) {
+	t.Parallel()
+
+	// A timeout replaces the request context. The request still counts
+	// towards the connection limit and its response must announce the close.
+	var calls int
+	s := &Server{
+		MaxRequestsPerConn: 2,
+		Handler: func(ctx *RequestCtx) {
+			calls++
+			ctx.TimeoutError("timeout")
+		},
+	}
+	rw := &readWriter{}
+	rw.r.WriteString(strings.Repeat("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 3))
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("handler called %d times, want 2", calls)
+	}
+
+	br := bufio.NewReader(&rw.w)
+	var resp Response
+	for i := range calls {
+		if err := resp.Read(br); err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode() != StatusRequestTimeout || resp.ConnectionClose() != (i == calls-1) {
+			t.Fatalf("unexpected response %d: %s", i+1, &resp.Header)
+		}
+	}
+}
+
 func TestServerConnectionClose(t *testing.T) {
 	t.Parallel()
 

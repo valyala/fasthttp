@@ -3375,29 +3375,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				iw, noIdleWaiter = nil, true
 			}
 			reqStream = nil
-			oldCtx := ctx
-			// Acquire a new ctx because the old one will still be in use by the timeout out handler.
-			ctx = s.acquireCtx(c)
-			ctx.connTime = connTime
-			ctx.time = reqTime
-			timeoutResponse.CopyTo(&ctx.Response)
-
-			oldCtx.deadlineMu.Lock()
-			err = oldCtx.earlyHintsErr
-			if oldCtx.handlerReadDeadlineSet {
-				ctx.handlerReadDeadlineSet = true
-				ctx.handlerDeadlineSet.Store(true)
-			}
-			if oldCtx.handlerWriteDeadlineSet.Load() {
-				ctx.handlerWriteDeadlineSet.Store(true)
-				ctx.handlerDeadlineSet.Store(true)
-			}
-			oldCtx.deadlineMu.Unlock()
-			if oldCtx.dropTimeoutHandlerRef() {
-				// User value closers may be slow. Don't let them hold up
-				// the timeout response.
-				go oldCtx.releaseTimeoutResources()
-			}
+			ctx, err = s.acquireTimeoutCtx(c, ctx, timeoutResponse, connTime, reqTime)
 			if err != nil {
 				// EarlyHints may still be writing through bw.
 				bw = nil
@@ -3427,27 +3405,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		}
 
 		connectionClose = connectionClose ||
-			ctx.Response.Header.ConnectionClose() ||
-			(reqStream != nil && reqStream.failed) ||
-			(s.CloseOnShutdown && s.stop.Load() == 1)
-		// DisableKeepalive and MaxRequestsPerConn end the connection's use for
-		// requests, which a hijack does as well, so they do not skip it.
-		if hijackHandler == nil {
-			connectionClose = connectionClose || s.DisableKeepalive ||
-				(s.MaxRequestsPerConn > 0 && connRequestNum >= uint64(s.MaxRequestsPerConn)) // #nosec G115
-		}
-
-		// If no response stream can consume the request body, a known-length
-		// body over the drain limit means the connection must close. Decide
-		// that now so the response includes Connection: close. A response stream
-		// may read the request body while it is written, so check its remaining
-		// length after writeResponse instead.
-		if reqStream != nil && !connectionClose && hijackHandler == nil &&
-			ctx.Response.bodyStream == nil &&
-			reqStream.bodyOverflows(maxUnreadStreamBodySize) {
-			connectionClose = true
-		}
-
+			s.shouldCloseAfterResponse(&ctx.Response, reqStream, connRequestNum, hijackHandler != nil)
 		if connectionClose {
 			ctx.Response.Header.SetConnectionClose()
 		} else if !isHTTP11 {
@@ -3631,6 +3589,55 @@ func (s *Server) removeIdleConn(c net.Conn) bool {
 	}
 	s.idleConnsMu.Unlock()
 	return ok
+}
+
+// acquireTimeoutCtx replaces a context that the timed-out handler may still
+// use. The connection keeps the deadlines set by the handler.
+func (s *Server) acquireTimeoutCtx(
+	c net.Conn, oldCtx *RequestCtx, timeoutResponse *Response, connTime, reqTime time.Time,
+) (*RequestCtx, error) {
+	ctx := s.acquireCtx(c)
+	ctx.connTime = connTime
+	ctx.time = reqTime
+	timeoutResponse.CopyTo(&ctx.Response)
+
+	oldCtx.deadlineMu.Lock()
+	err := oldCtx.earlyHintsErr
+	if oldCtx.handlerReadDeadlineSet {
+		ctx.handlerReadDeadlineSet = true
+		ctx.handlerDeadlineSet.Store(true)
+	}
+	if oldCtx.handlerWriteDeadlineSet.Load() {
+		ctx.handlerWriteDeadlineSet.Store(true)
+		ctx.handlerDeadlineSet.Store(true)
+	}
+	oldCtx.deadlineMu.Unlock()
+	if oldCtx.dropTimeoutHandlerRef() {
+		// User value closers may be slow. Don't let them hold up
+		// the timeout response.
+		go oldCtx.releaseTimeoutResources()
+	}
+	return ctx, err
+}
+
+// shouldCloseAfterResponse reports whether to announce Connection: close
+// before writing the response. A response stream may still consume the request
+// body or encounter a framing error during the write.
+func (s *Server) shouldCloseAfterResponse(resp *Response, reqStream *requestStream, connRequestNum uint64, hijacked bool) bool {
+	if resp.Header.ConnectionClose() ||
+		(reqStream != nil && reqStream.failed) ||
+		(s.CloseOnShutdown && s.stop.Load() == 1) {
+		return true
+	}
+	// A hijack already ends the connection's use for HTTP requests.
+	if hijacked {
+		return false
+	}
+	if s.DisableKeepalive || (s.MaxRequestsPerConn > 0 && connRequestNum >= uint64(s.MaxRequestsPerConn)) { // #nosec G115
+		return true
+	}
+	// Without a response stream the unread body can't shrink before the drain.
+	return reqStream != nil && resp.bodyStream == nil && reqStream.bodyOverflows(maxUnreadStreamBodySize)
 }
 
 func (s *Server) releaseAfterCompression(done <-chan struct{}, br *bufio.Reader, ctx *RequestCtx, reqStream *requestStream) {
