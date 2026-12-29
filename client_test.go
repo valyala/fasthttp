@@ -8229,6 +8229,7 @@ func TestClientTLSHandshakeDeadline(t *testing.T) {
 		{name: "request", requestTimeout: 50 * time.Millisecond, want: ErrTimeout},
 		{name: "read", readTimeout: 50 * time.Millisecond, want: ErrTimeout},
 		{name: "longer write", writeTimeout: time.Minute, requestTimeout: 50 * time.Millisecond, want: ErrTLSHandshakeTimeout},
+		{name: "negative write", readTimeout: 30 * time.Millisecond, writeTimeout: -1, want: ErrTLSHandshakeTimeout},
 		{name: "unused pooled connection", preconnect: true, requestTimeout: 50 * time.Millisecond, want: ErrTimeout},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -8268,6 +8269,29 @@ func TestClientTLSHandshakeDeadline(t *testing.T) {
 				t.Fatalf("TLS handshake exceeded timeout (returned %v after closing peer)", <-done)
 			}
 		})
+	}
+}
+
+func TestClientTLSHandshakeAfterSlowDial(t *testing.T) {
+	t.Parallel()
+
+	s := startEchoServerTLS(t, "tcp", "127.0.0.1:0")
+	defer s.Stop()
+
+	writeTimeout := testTimeout(200 * time.Millisecond)
+	c := &HostClient{
+		Addr:         s.Addr(),
+		IsTLS:        true,
+		TLSConfig:    &tls.Config{InsecureSkipVerify: true},
+		WriteTimeout: writeTimeout,
+		Dial: func(addr string) (net.Conn, error) {
+			time.Sleep(writeTimeout)
+			return net.Dial("tcp", addr)
+		},
+	}
+	defer c.CloseIdleConnections()
+	if _, _, err := c.Get(nil, "https://"+s.Addr()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
@@ -9215,6 +9239,56 @@ func TestTCPDialerDNSCacheDualStack(t *testing.T) {
 		}
 		if len(addrs) != expected {
 			t.Fatalf("unexpected addresses %v with dualStack=%v. Expecting %d", addrs, dualStack, expected)
+		}
+	}
+}
+
+func TestTCPDialerUnresponsiveAddress(t *testing.T) {
+	t.Parallel()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer ln.Close()
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Nothing answers on 192.0.2.1, an address reserved for documentation.
+	dialer := &TCPDialer{Resolver: &staticResolver{
+		addrs: []net.IPAddr{{IP: net.IPv4(192, 0, 2, 1)}, {IP: net.IPv4(127, 0, 0, 1)}},
+	}}
+
+	// The addresses take turns being the first one, so one of these dials
+	// starts with the address that doesn't answer.
+	for range 2 {
+		conn, err := dialer.DialTimeout("example.com:"+port, 4*time.Second)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		conn.Close()
+	}
+}
+
+func TestTCPDialerAddrDeadline(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	for _, tc := range []struct {
+		timeLeft  time.Duration
+		addrsLeft uint32
+		want      time.Duration
+	}{
+		{timeLeft: 10 * time.Second, addrsLeft: 1, want: 10 * time.Second},
+		{timeLeft: 10 * time.Second, addrsLeft: 2, want: 5 * time.Second},
+		{timeLeft: 3 * time.Second, addrsLeft: 2, want: 2 * time.Second},
+		{timeLeft: time.Second, addrsLeft: 2, want: time.Second},
+		{timeLeft: -time.Second, addrsLeft: 2, want: -time.Second},
+	} {
+		if got := addrDeadline(now, now.Add(tc.timeLeft), tc.addrsLeft).Sub(now); got != tc.want {
+			t.Errorf("unexpected share %v of %v with %d addresses left. Expecting %v", got, tc.timeLeft, tc.addrsLeft, tc.want)
 		}
 	}
 }
