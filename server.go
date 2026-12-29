@@ -965,12 +965,21 @@ func (ctx *RequestCtx) Hijack(handler HijackHandler) {
 	}
 }
 
-func init() { //nolint:gochecknoinits // fasthttpadaptor needs the hooks
+func init() { //nolint:gochecknoinits // fasthttpadaptor and websocket need the hooks
 	hijack.TakeDeadlines = func(ctx any) error {
 		return ctx.(*RequestCtx).takeDeadlines() //nolint:forcetypeassert
 	}
 	hijack.Buffered = func(ctx any) []byte {
 		return ctx.(*RequestCtx).buffered() //nolint:forcetypeassert
+	}
+	hijack.Unbuffered = func(c net.Conn) bool {
+		hjc, ok := c.(*hijackConn)
+		return ok && hjc.unbuffered()
+	}
+	hijack.TakeClose = func(c net.Conn) {
+		if hjc, ok := c.(*hijackConn); ok {
+			hjc.closeTaken = true
+		}
 	}
 }
 
@@ -3698,7 +3707,9 @@ func hijackConnHandler(ctx *RequestCtx, r io.Reader, c net.Conn, s *Server, h Hi
 	h(hjc)
 
 	if !s.KeepHijackedConns {
-		c.Close()
+		if !hjc.closeTaken {
+			c.Close()
+		}
 		s.releaseHijackConn(hjc)
 	}
 	s.releaseCtx(ctx)
@@ -3742,6 +3753,7 @@ func (s *Server) acquireHijackConn(r io.Reader, c net.Conn) *hijackConn {
 func (s *Server) releaseHijackConn(hjc *hijackConn) {
 	hjc.Conn = nil
 	hjc.r = nil
+	hjc.closeTaken = false
 	s.hijackConnPool.Put(hjc)
 }
 
@@ -3750,6 +3762,8 @@ type hijackConn struct {
 
 	r io.Reader
 	s *Server
+
+	closeTaken bool // Set by hijack.TakeClose.
 }
 
 // UnsafeConn returns the connection under the hijacked one as the server
@@ -3784,12 +3798,18 @@ func (c *hijackConn) UnsafeRawConn() net.Conn {
 	return c.Conn
 }
 
+// unbuffered implements hijack.Unbuffered.
+func (c *hijackConn) unbuffered() bool {
+	_, ok := c.r.(*bufio.Reader)
+	return !ok
+}
+
 func (c *hijackConn) Read(p []byte) (int, error) {
 	return c.r.Read(p)
 }
 
 func (c *hijackConn) Close() error {
-	if !c.s.KeepHijackedConns {
+	if !c.s.KeepHijackedConns && !c.closeTaken {
 		switch c.Conn.(type) {
 		case *perIPConn, *perIPTLSConn:
 			// A connection counted for MaxConnsPerIP gives its place back

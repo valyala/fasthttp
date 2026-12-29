@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp/fasthttputil"
+	"github.com/valyala/fasthttp/internal/hijack"
 )
 
 // Make sure RequestCtx implements context.Context.
@@ -6097,6 +6098,48 @@ func TestRequestCtxHijackKeepHijackedConnsKeepsReaderOutOfPool(t *testing.T) {
 
 	if v := s.readerPool.Get(); v != nil {
 		t.Fatal("did not expect hijacked reader to be released after close")
+	}
+}
+
+// closeCountingConn counts its Close calls.
+type closeCountingConn struct {
+	net.Conn
+
+	closes int
+}
+
+func (c *closeCountingConn) Close() error {
+	c.closes++
+	return nil
+}
+
+// After hijack.TakeClose the Close of a hijacked connection closes it at once,
+// and the server doesn't close it again. It closes the next connection itself
+// as always, though it uses the same hijackConn for that.
+func TestHijackTakeClose(t *testing.T) {
+	t.Parallel()
+
+	for _, keep := range []bool{false, true} {
+		s := &Server{KeepHijackedConns: keep}
+		for i := range 10 {
+			take := i%2 == 0
+			c := &closeCountingConn{}
+			hijackConnHandler(&RequestCtx{s: s}, c, c, s, func(hjc net.Conn) {
+				want := 0
+				if take {
+					hijack.TakeClose(hjc)
+				}
+				if take || keep {
+					want = 1
+				}
+				if err := hjc.Close(); err != nil || c.closes != want {
+					t.Errorf("keep=%v take=%v: Close returned %v and closed the connection %d times, want %d", keep, take, err, c.closes, want)
+				}
+			})
+			if c.closes != 1 {
+				t.Errorf("keep=%v take=%v: the connection was closed %d times", keep, take, c.closes)
+			}
+		}
 	}
 }
 

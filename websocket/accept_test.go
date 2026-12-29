@@ -2,10 +2,13 @@ package websocket
 
 import (
 	"bufio"
+	"bytes"
+	"fmt"
 	"io"
 	"iter"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -391,5 +394,63 @@ func TestAcceptSetsHTTP11(t *testing.T) {
 	_ = c.CloseNow()
 	if p := string(resp.Header.Protocol()); p != "HTTP/1.1" {
 		t.Fatalf("protocol %q", p)
+	}
+}
+
+// readCountConn counts the reads from the transport.
+type readCountConn struct {
+	net.Conn
+
+	n *atomic.Int64
+}
+
+func (c readCountConn) Read(p []byte) (int, error) {
+	c.n.Add(1)
+	return c.Conn.Read(p)
+}
+
+// A small message takes one read from the transport, also when the server has
+// given its read buffer back.
+func TestAcceptReadsSmallMessageAtOnce(t *testing.T) {
+	for _, reduce := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ReduceMemoryUsage=%v", reduce), func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { ln.Close() })
+			var reads atomic.Int64
+			s := &fasthttp.Server{
+				Handler:           func(ctx *fasthttp.RequestCtx) { _ = Accept(ctx, nil, echo) },
+				ReduceMemoryUsage: reduce,
+			}
+			wrap := func(nc net.Conn) net.Conn { return readCountConn{Conn: nc, n: &reads} }
+			go func() { _ = s.Serve(wrapListener{Listener: ln, wrap: wrap}) }()
+			ts := &testServer{addr: ln.Addr().String(), reads: make(chan struct{}, 64)}
+			c := ts.dial(t, nil)
+			roundTrip := func(size int) {
+				t.Helper()
+				msg := patternPayload(size)
+				if err := c.Write(t.Context(), MessageBinary, msg); err != nil {
+					t.Fatal(err)
+				}
+				if _, got, err := c.Read(t.Context()); err != nil || !bytes.Equal(got, msg) {
+					t.Fatalf("read %d bytes of %d: %v", len(got), size, err)
+				}
+			}
+			roundTrip(1)
+			before := reads.Load()
+			const n = 50
+			for range n {
+				roundTrip(100)
+			}
+			// The last read may be waiting for the next message already.
+			if got := reads.Load() - before; got > n+1 {
+				t.Fatalf("%d reads for %d messages", got, n)
+			}
+			for _, size := range []int{0, 125, 126, 250, 256, 300, 5000, 70000} {
+				roundTrip(size)
+			}
+		})
 	}
 }

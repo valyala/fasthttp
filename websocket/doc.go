@@ -21,7 +21,22 @@
 //	var ce CloseError
 //	if errors.As(err, &ce) { ... }
 //
-// A cancelled or expired context yields its error; ReadTimeout and
+// After a violation, a message over MaxMessageSize included, the read that
+// finds it tells the peer why with a Close frame. The connection is then over:
+// [Conn.Context] is cancelled, and reads, writes and pings return the violation.
+// The read itself first drops what the peer still sends, so that the frame is
+// not lost with a reset, until the peer ends its side, has been silent for a
+// second or five seconds have passed, or the read reaches its deadline. Then it
+// closes the transport. An application that cleans up meanwhile does not cut
+// that short: [Conn.CloseNow] returns at once and leaves the transport to the
+// read, and cancelling the read's context has no effect anymore. A handler that
+// returns waits for the read. So does [Conn.Close] while its context lasts,
+// unless it is that read itself; a program that is about to exit should call it.
+//
+// Likewise, the reason in a Close frame from the peer explains whatever fails
+// after it arrived, such as a write that was still in progress.
+//
+// Otherwise a cancelled or expired context yields its error; ReadTimeout and
 // WriteTimeout yield a timeout error; closing with [Conn.CloseNow], or writing
 // after the Close frame has been sent, yields [net.ErrClosed], and a ping or
 // pong callback that panicked or exited its goroutine an error wrapping it.
