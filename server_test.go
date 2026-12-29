@@ -8545,7 +8545,12 @@ func TestServerErrorBeforeRequestByte(t *testing.T) {
 			if err := s.ServeConn(c); err != tc.want || reported != tc.want {
 				t.Fatalf("ServeConn returned %v, ErrorHandler got %v, want %v", err, reported, tc.want)
 			}
-			if c.w.Len() != 0 && tc.input == "" && tc.want == nil {
+			switch {
+			case tc.want != nil:
+				verifyResponse(t, bufio.NewReader(&c.w), StatusBadRequest, string(defaultContentType), "bad request")
+			case tc.input != "":
+				verifyResponse(t, bufio.NewReader(&c.w), StatusOK, string(defaultContentType), "ok")
+			case c.w.Len() != 0:
 				t.Fatalf("unexpected response: %q", c.w.Bytes())
 			}
 		})
