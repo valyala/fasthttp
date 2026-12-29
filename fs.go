@@ -1472,8 +1472,28 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	}
 	hasTrailingSlash := len(path) > 0 && path[len(path)-1] == '/'
 
-	if !h.validatePath(ctx, path) {
+	if n := bytes.IndexByte(path, 0); n >= 0 {
+		ctx.Logger().Printf("cannot serve path with nil byte at position %d: %q", n, path)
+		h.sendError(ctx, "Are you a hacker?", StatusBadRequest)
 		return
+	}
+	// Custom filesystems define their own path syntax.
+	if _, ok := h.filesystem.(*osFS); ok && hasWindowsReservedPath(path, h.root == "") {
+		ctx.Logger().Printf("cannot serve Windows-reserved path: %q", path)
+		h.sendError(ctx, "Forbidden", StatusForbidden)
+		return
+	}
+
+	// Rewritten paths bypass ctx.Path()'s normalization, so they must be
+	// checked for '..' segments here. On Windows also check normalized paths
+	// before handing them to a filesystem that accepts both separators.
+	// See https://github.com/valyala/fasthttp/issues/1691.
+	if h.pathRewrite != nil || filepath.Separator == '\\' {
+		if hasDotDotPathSegment(path) {
+			ctx.Logger().Printf("cannot serve path with '..' path segment due to security reasons: %q", path)
+			h.sendError(ctx, "Internal Server Error", StatusInternalServerError)
+			return
+		}
 	}
 
 	mustCompress := false
@@ -2086,35 +2106,6 @@ func ParseByteRange(byteRange []byte, contentLength int) (startPos, endPos int, 
 		return 0, 0, fmt.Errorf("the start position of byte range cannot exceed the end position. byte range %q", byteRange)
 	}
 	return startPos, endPos, nil
-}
-
-// validatePath checks the rewritten path before any cache or filesystem
-// lookup. On failure it sets the error response.
-func (h *fsHandler) validatePath(ctx *RequestCtx, path []byte) bool {
-	if n := bytes.IndexByte(path, 0); n >= 0 {
-		ctx.Logger().Printf("cannot serve path with nil byte at position %d: %q", n, path)
-		h.sendError(ctx, "Are you a hacker?", StatusBadRequest)
-		return false
-	}
-	// Custom filesystems define their own path syntax.
-	if _, ok := h.filesystem.(*osFS); ok && hasWindowsReservedPath(path, h.root == "") {
-		ctx.Logger().Printf("cannot serve Windows-reserved path: %q", path)
-		h.sendError(ctx, "Forbidden", StatusForbidden)
-		return false
-	}
-
-	// Rewritten paths bypass ctx.Path()'s normalization, so they must be
-	// checked for '..' segments here. On Windows also check normalized paths
-	// before handing them to a filesystem that accepts both separators.
-	// See https://github.com/valyala/fasthttp/issues/1691.
-	if h.pathRewrite != nil || filepath.Separator == '\\' {
-		if hasDotDotPathSegment(path) {
-			ctx.Logger().Printf("cannot serve path with '..' path segment due to security reasons: %q", path)
-			h.sendError(ctx, "Internal Server Error", StatusInternalServerError)
-			return false
-		}
-	}
-	return true
 }
 
 type fsOpenOptions struct {
