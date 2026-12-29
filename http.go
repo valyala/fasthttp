@@ -1365,7 +1365,7 @@ func (req *Request) resetBody() {
 // leaveBodyToStream leaves the body buffer to serverStream, if that still has
 // prefetched bytes to read there, for the next body not to overwrite them. The
 // handler can go on reading the stream, and the server drains it after the
-// handler returns. The buffer is pooled when the stream is released.
+// handler returns. The request gets the buffer back then, if it has no other.
 func (req *Request) leaveBodyToStream() {
 	// Not req.bodyStream: the handler may have closed the stream already,
 	// which takes it off the request while the server still drains it.

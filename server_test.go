@@ -12244,6 +12244,57 @@ func TestServerReusesBodyBufferWhileStreamIsRead(t *testing.T) {
 	}
 }
 
+// The stream needs the buffer until the server has drained it. The request has
+// it again then, unless it has got another one by that time. Through the pool
+// it could get lost, if most bodies are smaller.
+func TestServerRequestGetsBufferOfStreamBack(t *testing.T) {
+	t.Parallel()
+
+	for _, reduce := range []bool{false, true} {
+		for _, another := range []bool{false, true} {
+			t.Run(fmt.Sprintf("another body: %v, ReduceMemoryUsage=%v", another, reduce), func(t *testing.T) {
+				t.Parallel()
+
+				var ctx *RequestCtx
+				var want *bytebufferpool.ByteBuffer
+				s := &Server{
+					ReduceMemoryUsage: reduce,
+					StreamRequestBody: true,
+					Handler: func(c *RequestCtx) {
+						ctx = c
+						buf := ctx.Request.body
+						ctx.Request.ResetBody()
+						if buf == nil || ctx.Request.body != nil {
+							t.Error("the request hasn't left its buffer to the stream")
+						}
+						if want = buf; another {
+							ctx.Request.SetBodyString("another body")
+							want = ctx.Request.body
+						}
+						if reduce {
+							want = nil
+						}
+					},
+				}
+				waited := false
+				rw := &idleReadWriter{idle: func() {
+					waited = true
+					if ctx.Request.body != want {
+						t.Errorf("the request has the buffer %p between two requests. Expecting %p", ctx.Request.body, want)
+					}
+				}}
+				rw.r.WriteString("POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\nbody")
+				if err := s.ServeConn(rw); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if !waited {
+					t.Fatal("the server didn't wait for another request")
+				}
+			})
+		}
+	}
+}
+
 func TestServerReduceMemoryUsageKeepBodyBufferCleanup(t *testing.T) {
 	s := &Server{
 		ReduceMemoryUsage: true,

@@ -20,7 +20,8 @@ type requestStream struct {
 	prefetchedBytes bytes.Reader
 	// body is the request body buffer holding prefetchedBytes, once the
 	// request has let go of it while the server still has to drain the
-	// stream. It goes back to the pool when the stream is released.
+	// stream. It goes back to the pool when the stream is released, unless
+	// the server has given it back to the request.
 	body *bytebufferpool.ByteBuffer
 	// prefetchedRead is set once all of prefetchedBytes have been read: the
 	// stream doesn't need their buffer any more then. It is atomic because a
