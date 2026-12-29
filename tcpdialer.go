@@ -405,7 +405,8 @@ func (d *TCPDialer) dialContext(ctx context.Context, addr string, dualStack bool
 
 //nolint:contextcheck
 func (d *TCPDialer) tryDialContext(
-	ctx context.Context, network string, addr string, deadline time.Time, ctxDeadlineWon bool, addrsLeft uint32, concurrencyCh chan struct{},
+	ctx context.Context, network string, addr string, deadline time.Time,
+	ctxDeadlineWon bool, addrsLeft uint32, concurrencyCh chan struct{},
 ) (net.Conn, error) {
 	if ctx == nil {
 		ctx = context.Background()
