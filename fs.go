@@ -1618,36 +1618,13 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		ff = h.cacheManager.SetFileToCache(fileCacheKind, cacheKey, ff)
 	}
 
-	if !fsFileUnchanged(ctx, ff) {
+	switch h.checkPreconditions(ctx, ff) {
+	case StatusPreconditionFailed:
 		ff.decReadersCount()
 		h.resetResponse(ctx)
 		ctx.SetStatusCode(StatusPreconditionFailed)
 		return
-	}
-
-	var notModified bool
-	ifNoneMatch, ifModifiedSince := fsConditions(&ctx.Request.Header, strIfNoneMatch, strIfModifiedSince)
-	if h.generateETag && len(ifNoneMatch) > 0 {
-		// If-Modified-Since is ignored when If-None-Match is present.
-		// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3
-		if fsETagMatch(ifNoneMatch, ff.etag, false) {
-			// Only GET and HEAD get 304, other methods get 412.
-			// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.2
-			if !ctx.IsGet() && !ctx.IsHead() {
-				ff.decReadersCount()
-				h.resetResponse(ctx)
-				ctx.SetStatusCode(StatusPreconditionFailed)
-				return
-			}
-			notModified = true
-		}
-	} else if len(ifModifiedSince) > 0 && (ctx.IsGet() || ctx.IsHead()) && fsModTimeKnown(ff.lastModified) {
-		// If-Modified-Since only applies to GET and HEAD.
-		// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3
-		t, err := ParseHTTPDate(ifModifiedSince)
-		notModified = err == nil && !ff.lastModified.Truncate(time.Second).After(t)
-	}
-	if notModified {
+	case StatusNotModified:
 		ctx.NotModified()
 		// The 200 response sets its Vary and ETag below, so add them
 		// here as well.
@@ -1892,6 +1869,37 @@ func fsConditions(h *RequestHeader, tagKey, dateKey []byte) ([][]byte, []byte) {
 		return h.mulHeader, date.value
 	}
 	return h.mulHeader, nil
+}
+
+// checkPreconditions returns StatusOK to continue serving the file, including
+// any range request, or the status to send without opening a reader.
+// See https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2
+func (h *fsHandler) checkPreconditions(ctx *RequestCtx, ff *fsFile) int {
+	if !fsFileUnchanged(ctx, ff) {
+		return StatusPreconditionFailed
+	}
+
+	ifNoneMatch, ifModifiedSince := fsConditions(&ctx.Request.Header, strIfNoneMatch, strIfModifiedSince)
+	if h.generateETag && len(ifNoneMatch) > 0 {
+		// If-Modified-Since is ignored even when If-None-Match doesn't match.
+		// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3
+		if !fsETagMatch(ifNoneMatch, ff.etag, false) {
+			return StatusOK
+		}
+		// Only GET and HEAD get 304, other methods get 412.
+		// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.2
+		if !ctx.IsGet() && !ctx.IsHead() {
+			return StatusPreconditionFailed
+		}
+		return StatusNotModified
+	}
+	if len(ifModifiedSince) > 0 && (ctx.IsGet() || ctx.IsHead()) && fsModTimeKnown(ff.lastModified) {
+		t, err := ParseHTTPDate(ifModifiedSince)
+		if err == nil && !ff.lastModified.Truncate(time.Second).After(t) {
+			return StatusNotModified
+		}
+	}
+	return StatusOK
 }
 
 // fsFileUnchanged reports whether ff meets the If-Match and If-Unmodified-Since

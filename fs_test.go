@@ -1301,6 +1301,8 @@ func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
 		{"before If-Modified-Since", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older, HeaderIfModifiedSince: newer}, StatusPreconditionFailed},
 		{"If-Modified-Since after a met condition", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: same, HeaderIfModifiedSince: same}, StatusNotModified},
 		{"before If-None-Match", hETag, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older, HeaderIfNoneMatch: etag}, StatusPreconditionFailed},
+		{"failed If-Match before If-None-Match", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`, HeaderIfNoneMatch: "*"}, StatusPreconditionFailed},
+		{"If-None-Match after a met If-Match", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: "*", HeaderIfNoneMatch: etag}, StatusNotModified},
 
 		{"If-Match any", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: "*"}, StatusOK},
 		{"If-Match any, unknown modification time", hETag, "/notime.txt", MethodGet, headers{HeaderIfMatch: "*"}, StatusOK},
