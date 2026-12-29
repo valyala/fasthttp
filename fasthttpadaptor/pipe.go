@@ -55,6 +55,9 @@ func (p *pipeWriter) Write(b []byte) (int, error) {
 	if p.err != nil {
 		return 0, p.err
 	}
+	if len(b) == 0 {
+		return 0, nil
+	}
 	p.writes++
 	if p.buf != nil && len(p.buf.data)+len(b) > bufferSize {
 		if err := p.handOver(); err != nil {
