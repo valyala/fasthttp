@@ -1392,6 +1392,24 @@ func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("locally set validator in the trailer section", func(t *testing.T) {
+		var ctx RequestCtx
+		ctx.Init(&Request{}, nil, nil)
+		defer ctx.Response.Reset()
+		ctx.Request.SetRequestURI("/file.txt")
+		if err := ctx.Request.Header.SetTrailer(HeaderIfNoneMatch); err != nil {
+			t.Fatal(err)
+		}
+		ctx.Request.Header.Set(HeaderIfNoneMatch, etag)
+		if len(ctx.Request.Header.h) != 0 || len(ctx.Request.Header.trailerH) == 0 {
+			t.Fatal("expected the validator only in the trailer section")
+		}
+		hETag(&ctx)
+		if got := ctx.Response.StatusCode(); got != StatusNotModified {
+			t.Fatalf("status = %d, want 304", got)
+		}
+	})
 }
 
 func TestFSByteRangeWithCompression(t *testing.T) {

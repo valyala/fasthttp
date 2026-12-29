@@ -1844,6 +1844,9 @@ func redirectToDir(ctx *RequestCtx, uriSchemeHost, uriPath, uriQuery []byte) {
 // fsHeader returns the first matching request field in any spelling,
 // skipping received trailers as RequestHeader.Peek does.
 func fsHeader(h *RequestHeader, key []byte) []byte {
+	if len(h.h) == 0 && len(h.trailerH) == 0 {
+		return nil
+	}
 	for _, fields := range [2][]argsKV{h.h, h.trailerH} {
 		for i := range fields {
 			kv := &fields[i]
@@ -1859,6 +1862,9 @@ func fsHeader(h *RequestHeader, key []byte) []byte {
 // date field in one pass, regardless of header normalization.
 func fsConditions(h *RequestHeader, tagKey, dateKey []byte) ([][]byte, []byte) {
 	h.mulHeader = h.mulHeader[:0]
+	if len(h.h) == 0 && len(h.trailerH) == 0 {
+		return h.mulHeader, nil
+	}
 	var date *argsKV
 	for _, fields := range [2][]argsKV{h.h, h.trailerH} {
 		for i := range fields {
