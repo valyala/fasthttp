@@ -1589,7 +1589,13 @@ func SaveMultipartFile(fh *multipart.FileHeader, path string) (err error) {
 		if f, err = fh.Open(); err != nil {
 			return err
 		}
-		defer os.Remove(ff.Name())
+		// Keep the upload available for a retry if creating, writing or
+		// closing the destination fails. The form still owns it on error.
+		defer func(name string) {
+			if err == nil {
+				os.Remove(name)
+			}
+		}(ff.Name())
 	}
 
 	defer func() {

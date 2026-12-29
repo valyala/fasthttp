@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -378,6 +379,37 @@ func TestSaveMultipartFile(t *testing.T) {
 		t.Fatal(err)
 	} else if string(c) != fileb {
 		t.Fatalf("fileb changed expected %q got %q", fileb, c)
+	}
+}
+
+func TestSaveMultipartFileRetryAfterError(t *testing.T) {
+	t.Parallel()
+
+	const data = "upload to retry"
+	mr := multipart.NewReader(strings.NewReader("--foo\r\n"+
+		"Content-Disposition: form-data; name=\"file\"; filename=\"data.txt\"\r\n\r\n"+
+		data+"\r\n--foo--\r\n"), "foo")
+	form, err := mr.ReadForm(0) // Force the upload to disk.
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer form.RemoveAll()
+
+	fh := form.File["file"][0]
+	dir := t.TempDir()
+	if err := SaveMultipartFile(fh, filepath.Join(dir, "missing", "data.txt")); err == nil {
+		t.Fatal("expected saving into a missing directory to fail")
+	}
+	dst := filepath.Join(dir, "data.txt")
+	if err := SaveMultipartFile(fh, dst); err != nil {
+		t.Fatalf("retry failed: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != data {
+		t.Fatalf("got %q, want %q", got, data)
 	}
 }
 
