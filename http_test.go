@@ -4851,6 +4851,8 @@ func TestRequestPostArgsAfterBodyChange(t *testing.T) {
 		{"SwapBody", func(r *Request) { r.SwapBody([]byte("color=blue")) }, "color=blue"},
 		{"AppendBody", func(r *Request) { r.AppendBody([]byte("&size=M")) }, "color=red&size=M"},
 		{"AppendBodyString", func(r *Request) { r.AppendBodyString("&size=M") }, "color=red&size=M"},
+		{"BodyWriter.Write", func(r *Request) { _, _ = r.BodyWriter().Write([]byte("&size=M")) }, "color=red&size=M"},
+		{"BodyWriter.WriteString", func(r *Request) { _, _ = io.WriteString(r.BodyWriter(), "&size=M") }, "color=red&size=M"},
 		{"ResetBody", (*Request).ResetBody, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -5022,16 +5024,71 @@ func TestRequestPostArgsContentTypeAfterWriterPanic(t *testing.T) {
 	}
 }
 
-func TestRequestPostArgsAfterEmptyAppend(t *testing.T) {
+// With no body bytes, Write sends any arguments set through PostArgs.
+// An empty append keeps those arguments, an empty replacement drops them.
+func TestRequestPostArgsAfterEmptyWrite(t *testing.T) {
 	t.Parallel()
 
-	var req Request
-	defer req.Reset()
-	req.PostArgs().Set("color", "red")
-	req.AppendBody(nil)
-	req.AppendBodyString("")
-	if got := req.PostArgs().String(); got != "color=red" {
-		t.Fatalf("empty append changed post args to %q", got)
+	for _, tc := range []struct {
+		name   string
+		change func(*Request)
+		want   string
+	}{
+		{"AppendBody", func(r *Request) { r.AppendBody(nil) }, "color=red"},
+		{"AppendBodyString", func(r *Request) { r.AppendBodyString("") }, "color=red"},
+		{"SetBody", func(r *Request) { r.SetBody(nil) }, ""},
+		{"SetBodyString", func(r *Request) { r.SetBodyString("") }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req Request
+			defer req.Reset()
+			req.SetRequestURI("http://example.com/")
+			req.Header.SetMethod(MethodPost)
+			req.PostArgs().Set("color", "red")
+			tc.change(&req)
+			_, body, ok := strings.Cut(req.String(), "\r\n\r\n")
+			if !ok || body != tc.want {
+				t.Fatalf("sent body %q, want %q", body, tc.want)
+			}
+		})
+	}
+}
+
+func TestRequestMultipartFormAfterBodyChange(t *testing.T) {
+	t.Parallel()
+
+	const field = "--x\r\nContent-Disposition: form-data; name=\"color\"\r\n\r\n"
+	const end = "\r\n--x--\r\n"
+	for _, tc := range []struct {
+		name   string
+		change func(*Request)
+		want   string
+	}{
+		{"SetBody", func(r *Request) { r.SetBody([]byte(field + "blue" + end)) }, "blue"},
+		{"SetBodyString", func(r *Request) { r.SetBodyString(field + "blue" + end) }, "blue"},
+		{"AppendBody", func(r *Request) { r.AppendBody([]byte("epilogue")) }, "red"},
+		{"AppendBodyString", func(r *Request) { r.AppendBodyString("") }, "red"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req Request
+			defer req.Reset()
+			req.Header.SetMultipartFormBoundary("x")
+			req.SetBodyString(field + "red" + end)
+			form, err := req.MultipartForm()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Distinguish a fresh parse of the same bytes from the cached form.
+			form.Value["color"][0] = "cached"
+			tc.change(&req)
+			form, err = req.MultipartForm()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := form.Value["color"]; len(got) != 1 || got[0] != tc.want {
+				t.Fatalf("form color %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

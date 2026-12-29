@@ -1184,50 +1184,51 @@ func (req *Request) Body() []byte {
 	return body
 }
 
+// prepareBodyAppend preserves the raw bytes before writing into the buffer.
+// An empty append keeps manually supplied PostArgs, but still retires the
+// old multipart form and closes the stream.
+func (req *Request) prepareBodyAppend(n int) *bytebufferpool.ByteBuffer {
+	if n > 0 {
+		req.resetPostArgs()
+	}
+	req.RemoveMultipartFormFiles()
+	if req.bodyRaw != nil {
+		req.bufferBodyRaw(n)
+	}
+	req.closeBodyStream() //nolint:errcheck
+	return req.bodyBuffer()
+}
+
 // AppendBody appends p to request body.
 //
 // It is safe re-using p after the function returns.
 func (req *Request) AppendBody(p []byte) {
-	if len(p) > 0 {
-		req.resetPostArgs()
-	}
-	req.RemoveMultipartFormFiles()
-	if req.bodyRaw != nil {
-		req.bufferBodyRaw(len(p))
-	}
-	req.closeBodyStream()     //nolint:errcheck
-	req.bodyBuffer().Write(p) //nolint:errcheck
+	req.prepareBodyAppend(len(p)).Write(p) //nolint:errcheck
 }
 
 // AppendBodyString appends s to request body.
 func (req *Request) AppendBodyString(s string) {
-	if s != "" {
-		req.resetPostArgs()
-	}
+	req.prepareBodyAppend(len(s)).WriteString(s) //nolint:errcheck
+}
+
+// Replacing the body invalidates both forms even when the new body is empty.
+func (req *Request) prepareBodySet() *bytebufferpool.ByteBuffer {
+	req.resetPostArgs()
 	req.RemoveMultipartFormFiles()
-	if req.bodyRaw != nil {
-		req.bufferBodyRaw(len(s))
-	}
-	req.closeBodyStream()           //nolint:errcheck
-	req.bodyBuffer().WriteString(s) //nolint:errcheck
+	req.closeBodyStream() //nolint:errcheck
+	return req.bodyBuffer()
 }
 
 // SetBody sets request body.
 //
 // It is safe re-using body argument after the function returns.
 func (req *Request) SetBody(body []byte) {
-	req.resetPostArgs()
-	req.RemoveMultipartFormFiles()
-	req.closeBodyStream() //nolint:errcheck
-	req.bodyBuffer().Set(body)
+	req.prepareBodySet().Set(body)
 }
 
 // SetBodyString sets request body.
 func (req *Request) SetBodyString(body string) {
-	req.resetPostArgs()
-	req.RemoveMultipartFormFiles()
-	req.closeBodyStream() //nolint:errcheck
-	req.bodyBuffer().SetString(body)
+	req.prepareBodySet().SetString(body)
 }
 
 // ResetBody resets request body.
