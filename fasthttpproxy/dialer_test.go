@@ -891,7 +891,7 @@ func TestFasthttpHTTPDialerSendsDecodedCredentials(t *testing.T) {
 		credentials string
 	}{
 		{"user:pass", "user:pass"},
-		{"user", "user"},
+		{"user", "user:"},
 		{"admin:adminpass@123", "admin:adminpass@123"},
 		{"user:Passw0rd!", "user:Passw0rd!"},
 		{"user:p%40ss%3A%23", "user:p@ss:#"},

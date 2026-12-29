@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -405,11 +406,14 @@ func addrAndAuth(pu *url.URL, authCache *sync.Map) (proxyAddr, auth string) {
 	}
 	if pu.User != nil {
 		// Send the decoded credentials; User.String() would percent-encode them.
-		credentials := pu.User.Username()
-		if password, ok := pu.User.Password(); ok {
-			credentials += ":" + password
-		}
-		info.auth = base64.StdEncoding.EncodeToString([]byte(credentials))
+		// The colon is required even without a password (RFC 7617, section 2).
+		username := pu.User.Username()
+		password, _ := pu.User.Password()
+		credentials := slices.Grow(make([]byte, 0, 128), len(username)+1+len(password))
+		credentials = append(credentials, username...)
+		credentials = append(credentials, ':')
+		credentials = append(credentials, password...)
+		info.auth = base64.StdEncoding.EncodeToString(credentials)
 	}
 	if authCache != nil {
 		authCache.Store(pu, info)
