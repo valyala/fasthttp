@@ -112,7 +112,7 @@ func getPerIPKey(c net.Conn) (key perIPKey, ok bool) {
 // has no IP address.
 func getConnIP(c net.Conn) net.IP {
 	ipAddr, ok := c.RemoteAddr().(*net.TCPAddr)
-	if !ok {
+	if !ok || ipAddr == nil {
 		return nil
 	}
 	return ipAddr.IP
