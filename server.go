@@ -2974,7 +2974,12 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			}
 		}
 
-		releaseIdle := iw.prepare(s, c)
+		// Recheck the server load on each request. Only try to acquire
+		// the waiter when there are buffers worth releasing.
+		releaseIdle := !iw.disabled && (s.ReduceMemoryUsage || s.open.Load() >= idleReleaseMinConns)
+		if releaseIdle && iw.idleWaiter == nil {
+			releaseIdle = iw.acquire(s, c)
+		}
 
 		switch {
 		case releaseIdle && (br == nil || br.Buffered() == 0):
@@ -3813,17 +3818,11 @@ type connIdleWait struct {
 	disabled bool
 }
 
-// prepare reports whether wait can release the buffers and context while
-// waiting for this request. The server's connection count can change.
-func (w *connIdleWait) prepare(s *Server, c net.Conn) bool {
-	if w.disabled || (!s.ReduceMemoryUsage && s.open.Load() < idleReleaseMinConns) {
-		return false
-	}
-	if w.idleWaiter == nil {
-		w.idleWaiter = newIdleWaiter(s, c)
-		w.disabled = w.idleWaiter == nil
-	}
-	return w.idleWaiter != nil
+func (w *connIdleWait) acquire(s *Server, c net.Conn) bool {
+	w.idleWaiter = newIdleWaiter(s, c)
+	// Don't retry on an unsupported connection or platform.
+	w.disabled = w.idleWaiter == nil
+	return !w.disabled
 }
 
 // detach keeps the waiter out of the pool when the reader outlives the loop.
