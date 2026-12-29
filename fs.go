@@ -2603,11 +2603,11 @@ func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding 
 
 // isCompressedFileStale reports whether a compressed file is older than its original.
 //
-// Only re-create the compressed file if there was more than a second between the mod times.
-// On macOS the gzip seems to truncate the nanoseconds in the mod time causing the original file
-// to look newer than the gzipped file.
+// The compressed file gets the mod time of the original, but the filesystem
+// may drop the nanoseconds. A bigger difference means that the original changed
+// after it was compressed, for example since it was still being copied.
 func isCompressedFileStale(original, compressed time.Time) bool {
-	return original.Sub(compressed) >= time.Second
+	return original.Sub(compressed) >= time.Microsecond
 }
 
 func (h *fsHandler) newFSFile(f fs.File, fileInfo fs.FileInfo, compressed bool, filePath, fileEncoding string) (*fsFile, error) {
