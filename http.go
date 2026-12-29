@@ -2361,6 +2361,7 @@ func (resp *Response) ReadBody(r *bufio.Reader, maxBodySize int) (err error) {
 		// parser leaves this out for 'Connection: Upgrade', which may have no body.
 		resp.Header.SetConnectionClose()
 	}
+	resp.bodyRaw = nil
 	if resp.body != nil {
 		resp.body.Reset()
 	}

@@ -4871,6 +4871,33 @@ func TestRequestPostArgsAfterBodyChange(t *testing.T) {
 	}
 }
 
+// The response may be a reused one. Its old body goes even if ReadBody fails
+// before it has read any of the new one.
+func TestResponseReadBodyErrorDropsOldBody(t *testing.T) {
+	t.Parallel()
+
+	for name, set := range map[string]func(resp *Response){
+		"SetBody":    func(resp *Response) { resp.SetBody([]byte("old")) },
+		"SetBodyRaw": func(resp *Response) { resp.SetBodyRaw([]byte("old")) },
+	} {
+		for contentLength, body := range map[int]string{
+			3:  "new",
+			-1: "3\r\nnew\r\n0\r\n\r\n",
+		} {
+			var resp Response
+			set(&resp)
+			resp.Header.SetContentLength(contentLength)
+			err := resp.ReadBody(bufio.NewReader(strings.NewReader(body)), 2)
+			if !errors.Is(err, ErrBodyTooLarge) {
+				t.Errorf("%s, content length %d: unexpected error %v. Expecting %v", name, contentLength, err, ErrBodyTooLarge)
+			}
+			if got := resp.Body(); len(got) > 0 {
+				t.Errorf("%s, content length %d: unexpected body %q. Expecting none", name, contentLength, got)
+			}
+		}
+	}
+}
+
 func TestRequestPostArgsAfterReadBody(t *testing.T) {
 	t.Parallel()
 
