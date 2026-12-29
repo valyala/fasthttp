@@ -4401,6 +4401,7 @@ type contextWatcher struct {
 	closed      atomic.Bool
 }
 
+//go:noinline
 func (w *contextWatcher) stop() bool {
 	if w == nil {
 		return false
@@ -4428,6 +4429,156 @@ func startContextWatcher(ctx context.Context, conn net.Conn) *contextWatcher {
 		}
 	}()
 	return w
+}
+
+func prepareWriteAndTLS(
+	hc *HostClient, cc *clientConn, req *Request, deadline time.Time, watcher *contextWatcher,
+) (retry bool, err error) {
+	conn := cc.c
+	ctx := req.ctx
+	hasCallerCtx := ctx != nil
+	writeDeadline := deadline
+	writeTimeoutWon := false
+	if hc.WriteTimeout > 0 {
+		tmpWriteDeadline := time.Now().Add(hc.WriteTimeout)
+		if writeDeadline.IsZero() || tmpWriteDeadline.Before(writeDeadline) {
+			writeDeadline = tmpWriteDeadline
+			writeTimeoutWon = true
+		}
+	}
+	hasCertCallback := hc.TLSConfig != nil && hc.TLSConfig.GetClientCertificate != nil
+	needHandshake := false
+	if cc.firstRequest {
+		cc.firstRequest = false
+		if hc.IsTLS && (hasCallerCtx || hc.ReadTimeout > 0 || !writeDeadline.IsZero()) {
+			needHandshake = true
+			if hasCallerCtx || hasCertCallback {
+				needHandshake = !tlsHandshakeComplete(conn)
+			}
+		}
+	}
+	if needHandshake && !hasCallerCtx && !hasCertCallback && (hc.ReadTimeout > 0 || !writeDeadline.IsZero()) {
+		handshakeDeadline := writeDeadline
+		if hc.WriteTimeout == 0 {
+			handshakeDeadline = clientDeadline(deadline, hc.ReadTimeout)
+		}
+		if err = cc.handshake(handshakeDeadline); err != nil {
+			hc.CloseConn(cc)
+			return true, err
+		}
+		needHandshake = false
+	}
+
+	if !writeDeadline.IsZero() || cc.writeDeadlineSet {
+		if err = conn.SetWriteDeadline(writeDeadline); err != nil {
+			if watcher != nil {
+				watcher.stop()
+			}
+			hc.CloseConn(cc)
+			if hasCallerCtx {
+				if ctxErr := contextErr(ctx); ctxErr != nil {
+					return false, ctxErr
+				}
+			}
+			return true, err
+		}
+		cc.writeDeadlineSet = !writeDeadline.IsZero()
+	}
+	if needHandshake && (hasCallerCtx || (hasCertCallback && (hc.ReadTimeout > 0 || !writeDeadline.IsZero()))) {
+		handshakeDeadline := writeDeadline
+		if hc.WriteTimeout == 0 {
+			handshakeDeadline = clientDeadline(deadline, hc.ReadTimeout)
+		}
+		if !handshakeDeadline.IsZero() || cc.readDeadlineSet {
+			if err = conn.SetReadDeadline(handshakeDeadline); err != nil {
+				if watcher != nil {
+					watcher.stop()
+				}
+				hc.CloseConn(cc)
+				if hasCallerCtx {
+					if ctxErr := contextErr(ctx); ctxErr != nil {
+						return false, ctxErr
+					}
+				}
+				return true, err
+			}
+			cc.readDeadlineSet = !handshakeDeadline.IsZero()
+		}
+		if tlsConn, ok := conn.(interface{ HandshakeContext(context.Context) error }); ok {
+			handshakeCtx := ctx
+			if handshakeCtx == nil {
+				handshakeCtx = context.Background()
+			}
+			var cancel context.CancelFunc
+			if !handshakeDeadline.IsZero() {
+				if ctxDeadline, ok := handshakeCtx.Deadline(); !ok || handshakeDeadline.Before(ctxDeadline) {
+					handshakeCtx, cancel = context.WithDeadline(handshakeCtx, handshakeDeadline)
+				}
+			}
+			err = tlsConn.HandshakeContext(handshakeCtx)
+			handshakeExpired := !handshakeDeadline.IsZero() &&
+				(!time.Now().Before(handshakeDeadline) || errors.Is(handshakeCtx.Err(), context.DeadlineExceeded))
+			if cancel != nil {
+				cancel()
+			}
+			if err != nil {
+				if x, ok := err.(interface{ Timeout() bool }); ok && x.Timeout() {
+					if !errors.Is(err, context.DeadlineExceeded) || handshakeExpired {
+						if hasCallerCtx && writeTimeoutWon {
+							err = ErrTLSHandshakeTimeout
+						} else {
+							err = ErrTimeout
+						}
+					}
+				} else if errors.Is(err, context.DeadlineExceeded) && handshakeExpired {
+					if hasCallerCtx && writeTimeoutWon {
+						err = ErrTLSHandshakeTimeout
+					} else {
+						err = ErrTimeout
+					}
+				}
+				if watcher != nil {
+					watcher.stop()
+				}
+				hc.CloseConn(cc)
+				if hasCallerCtx {
+					if ctxErr := contextErr(ctx); ctxErr != nil {
+						return false, ctxErr
+					}
+				}
+				return true, err
+			}
+		} else if !handshakeDeadline.IsZero() {
+			if err = cc.handshake(handshakeDeadline); err != nil {
+				if watcher != nil {
+					watcher.stop()
+				}
+				hc.CloseConn(cc)
+				if hasCallerCtx {
+					if ctxErr := contextErr(ctx); ctxErr != nil {
+						return false, ctxErr
+					}
+				}
+				return true, err
+			}
+			if !writeDeadline.IsZero() || cc.writeDeadlineSet {
+				if err = conn.SetWriteDeadline(writeDeadline); err != nil {
+					if watcher != nil {
+						watcher.stop()
+					}
+					hc.CloseConn(cc)
+					if hasCallerCtx {
+						if ctxErr := contextErr(ctx); ctxErr != nil {
+							return false, ctxErr
+						}
+					}
+					return true, err
+				}
+				cc.writeDeadlineSet = !writeDeadline.IsZero()
+			}
+		}
+	}
+	return false, nil
 }
 
 //go:noinline
@@ -4477,146 +4628,8 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 
 	resp.ParseNetConn(conn)
 
-	writeDeadline := deadline
-	writeTimeoutWon := false
-	if hc.WriteTimeout > 0 {
-		tmpWriteDeadline := time.Now().Add(hc.WriteTimeout)
-		if writeDeadline.IsZero() || tmpWriteDeadline.Before(writeDeadline) {
-			writeDeadline = tmpWriteDeadline
-			writeTimeoutWon = true
-		}
-	}
-	hasCertCallback := hc.TLSConfig != nil && hc.TLSConfig.GetClientCertificate != nil
-	needHandshake := false
-	if cc.firstRequest {
-		cc.firstRequest = false
-		if hc.IsTLS && (hasCallerCtx || hc.ReadTimeout > 0 || !writeDeadline.IsZero()) {
-			needHandshake = true
-			if hasCallerCtx || hasCertCallback {
-				needHandshake = !tlsHandshakeComplete(conn)
-			}
-		}
-	}
-	if needHandshake && !hasCallerCtx && !hasCertCallback && (hc.ReadTimeout > 0 || !writeDeadline.IsZero()) {
-		handshakeDeadline := writeDeadline
-		if hc.WriteTimeout == 0 {
-			handshakeDeadline = clientDeadline(deadline, hc.ReadTimeout)
-		}
-		if err = cc.handshake(handshakeDeadline); err != nil {
-			hc.CloseConn(cc)
-			return true, err
-		}
-		needHandshake = false
-	}
-
-	if !writeDeadline.IsZero() || cc.writeDeadlineSet {
-		if err = conn.SetWriteDeadline(writeDeadline); err != nil {
-			if watcher != nil {
-				watcher.stop()
-			}
-			hc.CloseConn(cc)
-			if hasCallerCtx {
-				if ctxErr := contextErr(req.ctx); ctxErr != nil {
-					return false, ctxErr
-				}
-			}
-			return true, err
-		}
-		cc.writeDeadlineSet = !writeDeadline.IsZero()
-	}
-	if needHandshake && (hasCallerCtx || (hasCertCallback && (hc.ReadTimeout > 0 || !writeDeadline.IsZero()))) {
-		handshakeDeadline := writeDeadline
-		if hc.WriteTimeout == 0 {
-			handshakeDeadline = clientDeadline(deadline, hc.ReadTimeout)
-		}
-		if !handshakeDeadline.IsZero() || cc.readDeadlineSet {
-			if err = conn.SetReadDeadline(handshakeDeadline); err != nil {
-				if watcher != nil {
-					watcher.stop()
-				}
-				hc.CloseConn(cc)
-				if hasCallerCtx {
-					if ctxErr := contextErr(req.ctx); ctxErr != nil {
-						return false, ctxErr
-					}
-				}
-				return true, err
-			}
-			cc.readDeadlineSet = !handshakeDeadline.IsZero()
-		}
-		if tlsConn, ok := conn.(interface{ HandshakeContext(context.Context) error }); ok {
-			handshakeCtx := req.ctx
-			if handshakeCtx == nil {
-				handshakeCtx = context.Background()
-			}
-			var cancel context.CancelFunc
-			if !handshakeDeadline.IsZero() {
-				if ctxDeadline, ok := handshakeCtx.Deadline(); !ok || handshakeDeadline.Before(ctxDeadline) {
-					handshakeCtx, cancel = context.WithDeadline(handshakeCtx, handshakeDeadline)
-				}
-			}
-			err = tlsConn.HandshakeContext(handshakeCtx)
-			handshakeExpired := !handshakeDeadline.IsZero() &&
-				(!time.Now().Before(handshakeDeadline) || errors.Is(handshakeCtx.Err(), context.DeadlineExceeded))
-			if cancel != nil {
-				cancel()
-			}
-			if err != nil {
-				if x, ok := err.(interface{ Timeout() bool }); ok && x.Timeout() {
-					if !errors.Is(err, context.DeadlineExceeded) || handshakeExpired {
-						if hasCallerCtx && writeTimeoutWon {
-							err = ErrTLSHandshakeTimeout
-						} else {
-							err = ErrTimeout
-						}
-					}
-				} else if errors.Is(err, context.DeadlineExceeded) && handshakeExpired {
-					if hasCallerCtx && writeTimeoutWon {
-						err = ErrTLSHandshakeTimeout
-					} else {
-						err = ErrTimeout
-					}
-				}
-				if watcher != nil {
-					watcher.stop()
-				}
-				hc.CloseConn(cc)
-				if hasCallerCtx {
-					if ctxErr := contextErr(req.ctx); ctxErr != nil {
-						return false, ctxErr
-					}
-				}
-				return true, err
-			}
-		} else if !handshakeDeadline.IsZero() {
-			if err = cc.handshake(handshakeDeadline); err != nil {
-				if watcher != nil {
-					watcher.stop()
-				}
-				hc.CloseConn(cc)
-				if hasCallerCtx {
-					if ctxErr := contextErr(req.ctx); ctxErr != nil {
-						return false, ctxErr
-					}
-				}
-				return true, err
-			}
-			if !writeDeadline.IsZero() || cc.writeDeadlineSet {
-				if err = conn.SetWriteDeadline(writeDeadline); err != nil {
-					if watcher != nil {
-						watcher.stop()
-					}
-					hc.CloseConn(cc)
-					if hasCallerCtx {
-						if ctxErr := contextErr(req.ctx); ctxErr != nil {
-							return false, ctxErr
-						}
-					}
-					return true, err
-				}
-				cc.writeDeadlineSet = !writeDeadline.IsZero()
-			}
-		}
+	if retry, err = prepareWriteAndTLS(hc, cc, req, deadline, watcher); err != nil {
+		return retry, err
 	}
 
 	resetConnection := false
