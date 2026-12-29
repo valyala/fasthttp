@@ -4990,6 +4990,44 @@ func TestHostClientMaxConnDuration(t *testing.T) {
 	}
 }
 
+func TestHostClientMaxConnDurationStream(t *testing.T) {
+	t.Parallel()
+
+	var conn readWriter
+	conn.r.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+	c := &HostClient{
+		Addr:               "example.org",
+		Dial:               func(string) (net.Conn, error) { return &conn, nil },
+		MaxConnDuration:    time.Second,
+		StreamResponseBody: true,
+	}
+	defer c.CloseIdleConnections()
+	cc, err := c.AcquireConn(0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc.createdTime = time.Now().Add(-2 * c.MaxConnDuration)
+	c.ReleaseConn(cc)
+
+	var req Request
+	var resp Response
+	defer resp.Reset()
+	req.SetRequestURI("http://example.org/")
+	if err := c.Do(&req, &resp); err != nil {
+		t.Fatal(err)
+	}
+	// The caller should get the original request back once the header is on the wire.
+	if req.ConnectionClose() || !strings.Contains(conn.w.String(), "\r\nConnection: close\r\n") {
+		t.Fatalf("request close=%v, sent %q", req.ConnectionClose(), conn.w.Bytes())
+	}
+	if !resp.IsBodyStream() || c.ConnsCount() != 1 || c.IdleConnsCount() != 0 {
+		t.Fatal("the stream should still own the connection")
+	}
+	if got := string(resp.Body()); got != "ok" || c.ConnsCount() != 0 {
+		t.Fatalf("got body %q and %d connections after reading the stream", got, c.ConnsCount())
+	}
+}
+
 func TestHostClientMultipleAddrs(t *testing.T) {
 	t.Parallel()
 
