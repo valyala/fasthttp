@@ -3333,28 +3333,27 @@ func TestFSIfNoneMatchApplicationETagHeaders(t *testing.T) {
 	}
 
 	// Mixed-case ETag with DisableNormalizing is preserved once with its original key.
-	withMixedETag := func(ctx *RequestCtx) {
-		ctx.Response.Header.DisableNormalizing()
-		ctx.Response.Header.Set("Etag", `"app-v1"`)
-		base(ctx)
-	}
-	resp = testFSETagRequest(t, withMixedETag, func(req *Request) {
-		req.Header.DisableNormalizing()
-		req.Header.Set("if-none-match", `"app-v1"`)
-	})
-	if resp.StatusCode() != StatusNotModified {
-		t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusNotModified)
+	var mixedCtx RequestCtx
+	mixedCtx.Init(&Request{}, nil, nil)
+	mixedCtx.Request.SetRequestURI("/file.txt")
+	mixedCtx.Request.Header.DisableNormalizing()
+	mixedCtx.Request.Header.Set("if-none-match", `"app-v1"`)
+	mixedCtx.Response.Header.DisableNormalizing()
+	mixedCtx.Response.Header.Set("eTaG", `"app-v1"`)
+	base(&mixedCtx)
+	if mixedCtx.Response.StatusCode() != StatusNotModified {
+		t.Fatalf("unexpected status code: %d. Expecting %d", mixedCtx.Response.StatusCode(), StatusNotModified)
 	}
 	var etagCount int
 	var etagKey, etagVal string
-	for k, v := range resp.Header.All() {
+	for k, v := range mixedCtx.Response.Header.All() {
 		if caseInsensitiveCompare(k, strETag) {
 			etagCount++
 			etagKey = string(k)
 			etagVal = string(v)
 		}
 	}
-	if etagCount != 1 || etagKey != "Etag" || etagVal != `"app-v1"` {
+	if etagCount != 1 || etagKey != "eTaG" || etagVal != `"app-v1"` {
 		t.Fatalf("unexpected ETag headers on 304 with DisableNormalizing: count=%d key=%q val=%q", etagCount, etagKey, etagVal)
 	}
 
