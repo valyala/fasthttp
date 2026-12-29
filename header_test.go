@@ -4162,6 +4162,7 @@ func TestHeaderReplaceSpecialFields(t *testing.T) {
 	t.Parallel()
 
 	type fields interface {
+		DisableNormalizing() bool
 		Set(string, string)
 		Add(string, string)
 		Peek(string) []byte
@@ -4184,6 +4185,14 @@ func TestHeaderReplaceSpecialFields(t *testing.T) {
 			h.Set(HeaderConnection, "close")
 			if got := h.Peek(HeaderConnection); !h.ConnectionClose() || string(got) != "close" {
 				t.Fatalf("replacing keep-alive left Connection %q", got)
+			}
+
+			h.DisableNormalizing()
+			h.Set("cOnTeNt-LeNgTh", "7")
+			h.Add("cOnTeNt-LeNgTh", "8x")
+			h.Add("CoNnEcTiOn", "keep-alive")
+			if h.ContentLength() != 7 || h.ConnectionClose() {
+				t.Fatalf("mixed case: length = %d, close = %t", h.ContentLength(), h.ConnectionClose())
 			}
 		})
 	}

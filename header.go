@@ -2688,10 +2688,21 @@ func (h *RequestHeader) delBytesCaseInsensitive(key []byte) {
 	h.trailerH = delAllArgsCaseInsensitive(h.trailerH, key)
 }
 
+// Set and Add usually see canonical names. Still accept other spellings
+// when normalization is disabled or callers use SetCanonical directly.
+func isContentLengthKey(key []byte) bool {
+	return string(key) == HeaderContentLength || caseInsensitiveCompare(strContentLength, key)
+}
+
+func isConnectionKey(key []byte) bool {
+	return string(key) == HeaderConnection || caseInsensitiveCompare(strConnection, key)
+}
+
 // Set and Add keep the original spelling of a valid length and leave the
-// previous value alone when the new length is invalid.
+// previous value alone when the new length is invalid. Unlike wire parsing,
+// they can use ParseUint directly without formatting a discarded error.
 func (h *header) setContentLengthBytes(value []byte) {
-	if n, err := parseContentLength(value); err == nil {
+	if n, err := ParseUint(value); err == nil {
 		h.contentLength = n
 		h.contentLengthBytes = append(h.contentLengthBytes[:0], value...)
 	}
@@ -2727,13 +2738,13 @@ func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 		case caseInsensitiveCompare(strContentType, key):
 			h.SetContentTypeBytes(value)
 			return true
-		case caseInsensitiveCompare(strContentLength, key):
+		case isContentLengthKey(key):
 			h.setContentLengthBytes(value)
 			return true
 		case caseInsensitiveCompare(strContentEncoding, key):
 			h.SetContentEncodingBytes(value)
 			return true
-		case caseInsensitiveCompare(strConnection, key):
+		case isConnectionKey(key):
 			h.setConnection(key, value)
 			return true
 		}
@@ -2833,10 +2844,10 @@ func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
 		case caseInsensitiveCompare(strContentType, key):
 			h.SetContentTypeBytes(value)
 			return true
-		case caseInsensitiveCompare(strContentLength, key):
+		case isContentLengthKey(key):
 			h.setContentLengthBytes(value)
 			return true
-		case caseInsensitiveCompare(strConnection, key):
+		case isConnectionKey(key):
 			h.setConnection(key, value)
 			return true
 		case caseInsensitiveCompare(strCookie, key):
