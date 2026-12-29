@@ -3438,6 +3438,11 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 		}
 	} else {
 		resp.Header.SetContentLength(-1)
+		// Closing the connection ends the body for HTTP/1.0.
+		untilClose := !resp.Header.IsHTTP11() && resp.Header.ConnectionClose()
+		if untilClose {
+			resp.Header.h = delAllArgs(resp.Header.h, HeaderTransferEncoding)
+		}
 		// Decided with the header section: the stream may set a Date later.
 		dateTrailer := resp.Header.allowsDateTrailer()
 		if err = resp.Header.Write(w); err == nil {
@@ -3446,7 +3451,9 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 			}
 			// Trailers frame the body, so a response without one has none.
 			if err == nil && sendBody {
-				if err = writeBodyChunked(w, resp.bodyStream); err == nil {
+				if untilClose {
+					err = writeBodyUntilClose(w, resp.bodyStream)
+				} else if err = writeBodyChunked(w, resp.bodyStream); err == nil {
 					err = resp.Header.writeTrailer(w, dateTrailer)
 				}
 			}
@@ -3688,6 +3695,20 @@ func writeBodyChunked(w *bufio.Writer, r io.Reader) error {
 
 	copyBufPool.Put(vbuf)
 	return err
+}
+
+// writeBodyUntilClose writes the body without framing it, so the caller must
+// close the connection after it. As in writeBodyChunked, each read is flushed.
+func writeBodyUntilClose(w *bufio.Writer, r io.Reader) error {
+	vbuf := copyBufPool.Get()
+	_, err := copyBuffer(&flushWriter{wf: w, bw: w}, r, vbuf.([]byte)) //nolint:forcetypeassert
+	copyBufPool.Put(vbuf)
+	return err
+}
+
+// hasUnknownBodySize reports whether writeBodyStream can't send a Content-Length.
+func (resp *Response) hasUnknownBodySize() bool {
+	return resp.bodyStream != nil && resp.Header.ContentLength() < 0 && limitedReaderSize(resp.bodyStream) < 0
 }
 
 func limitedReaderSize(r io.Reader) int64 {

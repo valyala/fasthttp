@@ -3464,6 +3464,14 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			connectionClose = true
 		}
 
+		// HTTP/1.0 doesn't have chunked encoding, so only closing the
+		// connection can end a body of unknown size. The response itself is
+		// HTTP/1.0 if it was read from such a server.
+		if (!isHTTP11 || !ctx.Response.Header.IsHTTP11()) && hijackHandler == nil &&
+			ctx.Response.hasUnknownBodySize() {
+			connectionClose = true
+		}
+
 		if connectionClose {
 			ctx.Response.Header.SetConnectionClose()
 		} else if !isHTTP11 {
