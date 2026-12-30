@@ -1163,7 +1163,7 @@ func TestFSByteRangeIgnoreUnsupported(t *testing.T) {
 	}
 }
 
-func TestFSByteRangeZeroLengthSuffixRange(t *testing.T) {
+func TestFSByteRangeEmptyFile(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -1181,21 +1181,28 @@ func TestFSByteRangeZeroLengthSuffixRange(t *testing.T) {
 	}
 	h := fs.NewRequestHandler()
 
-	var ctx RequestCtx
-	ctx.Init(&Request{}, nil, nil)
-	ctx.Request.SetRequestURI("/empty.txt")
-	ctx.Request.Header.SetByteRange(-5, -1)
+	// No byte of an empty file can be named in a Content-Range, so the Range
+	// header must be ignored rather than answered with a 416.
+	for _, method := range []string{MethodGet, MethodHead} {
+		for _, byteRange := range []string{"bytes=0-", "bytes=0-1023", "bytes=-5"} {
+			var ctx RequestCtx
+			ctx.Init(&Request{}, nil, nil)
+			ctx.Request.Header.SetMethod(method)
+			ctx.Request.SetRequestURI("/empty.txt")
+			ctx.Request.Header.Set(HeaderRange, byteRange)
+			h(&ctx)
 
-	defer func() {
-		if r := recover(); r != nil {
-			t.Fatalf("unexpected panic for suffix range on empty file: %v", r)
+			resp := readResponseFromCtx(t, &ctx, method == MethodHead)
+			if resp.StatusCode() != StatusOK {
+				t.Fatalf("unexpected status code for %s %q: %d. Expecting %d", method, byteRange, resp.StatusCode(), StatusOK)
+			}
+			if cr := resp.Header.Peek(HeaderContentRange); len(cr) > 0 {
+				t.Fatalf("unexpected Content-Range for %s %q: %q", method, byteRange, cr)
+			}
+			if n := resp.Header.ContentLength(); n != 0 {
+				t.Fatalf("unexpected Content-Length for %s %q: %d. Expecting 0", method, byteRange, n)
+			}
 		}
-	}()
-	h(&ctx)
-
-	resp := readResponseFromCtx(t, &ctx, false)
-	if resp.StatusCode() != StatusRequestedRangeNotSatisfiable {
-		t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusRequestedRangeNotSatisfiable)
 	}
 }
 
