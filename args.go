@@ -2,6 +2,7 @@ package fasthttp
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"iter"
@@ -722,56 +723,90 @@ func decodeArgAppendSlow(dst, src []byte, idx int) []byte {
 			if rem := lim - w; rem < n-i {
 				stop = i + rem
 			}
+		decode:
 			for i < stop {
 				c := src[i]
-				if c == '%' {
-					for {
-						if i+2 >= n {
-							return append(out[:w], src[i:]...)
-						}
-						x2 := hex2intTable[src[i+2]]
-						x1 := hex2intTable[src[i+1]]
-						if x1|x2 >= 16 {
-							out[w] = '%'
-							w++
-							i++
-						} else {
-							out[w] = x1<<4 | x2
-							w++
-							i += 3
-						}
-						if i >= stop || src[i] != '%' {
-							break
-						}
+				// Consume consecutive escapes without entering the literal loop.
+				for c == '%' {
+					if i+2 >= n {
+						return append(out[:w], src[i:]...)
+					}
+					x2 := hex2intTable[src[i+2]]
+					x1 := hex2intTable[src[i+1]]
+					if x1|x2 >= 16 {
+						out[w] = '%'
+						w++
+						i++
+					} else {
+						out[w] = x1<<4 | x2
+						w++
+						i += 3
+					}
+
+					if i >= stop {
+						continue decode
+					}
+					c = src[i]
+				}
+				if i+8 > stop || src[i+1] == '%' {
+					out[w] = unquotePlus(c)
+					w++
+					i++
+					continue
+				}
+				// For short runs avoid the word scan. The first two bytes are literal.
+				if src[i+2] == '%' || src[i+3] == '%' {
+					out[w] = unquotePlus(c)
+					out[w+1] = unquotePlus(src[i+1])
+					w += 2
+					i += 2
+					if src[i] != '%' {
+						out[w] = unquotePlus(src[i])
+						w++
+						i++
 					}
 					continue
 				}
-				// Copy a short literal run scalar first so closely spaced escapes
-				// (< 8 bytes apart) never pay word-loop setup overhead.
-				start := i
-				for i < stop {
-					c = src[i]
-					if c == '%' {
-						break
+				if src[i+4] == '%' || src[i+5] == '%' {
+					out[w] = unquotePlus(c)
+					out[w+1] = unquotePlus(src[i+1])
+					out[w+2] = unquotePlus(src[i+2])
+					out[w+3] = unquotePlus(src[i+3])
+					i += 4
+					w += 4
+					if src[i] != '%' {
+						out[w] = unquotePlus(src[i])
+						w++
+						i++
 					}
-					if c == '+' {
-						c = ' '
-					}
-					out[w] = c
-					w++
-					i++
-					if i-start == 4 {
-						for i+8 <= stop {
-							word := loadWord(src[i:])
-							if matchByteMask(word, '%') != 0 {
-								break
+					continue
+				}
+				for i+8 <= stop {
+					word := loadWord(src[i:])
+					m := matchByteMask(word, '%')
+					if m != 0 {
+						// Copy only the prefix before the first '%'. In-place
+						// decoding must leave the rest of the input untouched.
+						size := uint(bits.TrailingZeros64(m) >> 3)
+						word = replacePlusWord(word)
+						if size >= 4 {
+							// Two overlapping stores cover exactly the 4–7 literal bytes.
+							shift := (size - 4) * 8
+							binary.LittleEndian.PutUint32(out[w:], uint32(word&0xffffffff))
+							binary.LittleEndian.PutUint32(out[w+size-4:], uint32(word>>shift&0xffffffff))
+						} else {
+							for j := range size {
+								out[w+j] = byte(word & 255)
+								word >>= 8
 							}
-							storeWord(out[w:], replacePlusWord(word))
-							w += 8
-							i += 8
 						}
+						i += size
+						w += size
 						break
 					}
+					storeWord(out[w:], replacePlusWord(word))
+					i += 8
+					w += 8
 				}
 			}
 		}
@@ -782,6 +817,13 @@ func decodeArgAppendSlow(dst, src []byte, idx int) []byte {
 		// At least ceil((n-i)/3) decoded bytes remain since every '%XX' yields 1 byte.
 		dst = slices.Grow(dst, int((n-i+2)/3))
 	}
+}
+
+func unquotePlus(c byte) byte {
+	if c == '+' {
+		return ' '
+	}
+	return c
 }
 
 // decodeArgAppendNoPlus is almost identical to decodeArgAppend, but it doesn't

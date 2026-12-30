@@ -2,6 +2,7 @@ package fasthttp
 
 import (
 	"bytes"
+	"strconv"
 	"testing"
 )
 
@@ -33,6 +34,30 @@ func BenchmarkArgsParseEncoded(b *testing.B) {
 			a.ParseBytes(s)
 		}
 	})
+}
+
+// Space-separated query terms exercise short literal runs between escapes.
+func BenchmarkArgShortWords(b *testing.B) {
+	for n := 1; n <= 16; n++ {
+		word := "abcdefghijklmnop"[:n]
+		src := bytes.Repeat([]byte(word+"%20"), 16)
+		b.Run("AppendUnquotedArg/bytes="+strconv.Itoa(n), func(b *testing.B) {
+			dst := make([]byte, 0, len(src))
+			b.ReportAllocs()
+			for b.Loop() {
+				dst = AppendUnquotedArg(dst[:0], src)
+			}
+		})
+		b.Run("ParseBytes/bytes="+strconv.Itoa(n), func(b *testing.B) {
+			query := append([]byte("q="), src...)
+			var a Args
+			a.ParseBytes(query)
+			b.ReportAllocs()
+			for b.Loop() {
+				a.ParseBytes(query)
+			}
+		})
+	}
 }
 
 func BenchmarkArgsPeek(b *testing.B) {

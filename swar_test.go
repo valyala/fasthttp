@@ -802,6 +802,18 @@ func TestDecodeArgMatchesReference(t *testing.T) {
 		}
 	}
 
+	// An in-place word store past the first '%' would turn the final '+' into a space.
+	for _, n := range []int{6, 14, 22} {
+		checkDecodeArgMatchesReference(t, []byte("+abcdefghijklmnopqrstu"[:n]+"%+"))
+	}
+
+	// Vary the escape position across word boundaries. Decode '+' in the
+	// literal prefix, but leave the trailing incomplete escape "%+" intact.
+	for n := range 24 {
+		src := []byte("%20" + "a+b+c+d+e+f+g+h+i+j+k+l+"[:n] + "%2Babcdefgh%+")
+		checkDecodeArgMatchesReference(t, src)
+	}
+
 	rnd := rand.New(rand.NewPCG(7, 8))
 	for length := range 48 {
 		for range 80 {
