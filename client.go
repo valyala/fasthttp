@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1051,7 +1052,7 @@ type HostClient struct {
 	_ cacheLinePad
 
 	connsLock       sync.Mutex
-	conns           []*clientConn
+	conns           idleConnQueue
 	connsWait       *wantConnQueue
 	connsCount      int
 	connsCleanerRun bool
@@ -2078,39 +2079,78 @@ func (c *HostClient) serveWaiterLocked() bool {
 	return false
 }
 
+// idleConnQueue holds connections in release order. Taking the oldest
+// connection on each FIFO request must not shift the rest under connsLock.
+type idleConnQueue struct {
+	buf  []*clientConn
+	head int
+	size int
+}
+
+func (q *idleConnQueue) index(offset int) int {
+	i := q.head + offset
+	if i >= len(q.buf) {
+		i -= len(q.buf)
+	}
+	return i
+}
+
+func (q *idleConnQueue) pushBack(cc *clientConn) {
+	if q.size == len(q.buf) {
+		// buf spans its full capacity, so Grow gives us a new backing array.
+		buf := slices.Grow(q.buf, 1)
+		if q.head != 0 {
+			n := copy(buf, q.buf[q.head:])
+			copy(buf[n:], q.buf[:q.head])
+			q.head = 0
+		}
+		q.buf = buf[:cap(buf)]
+	}
+	q.buf[q.index(q.size)] = cc
+	q.size++
+}
+
+func (q *idleConnQueue) front() *clientConn {
+	return q.buf[q.head]
+}
+
+func (q *idleConnQueue) popFront() *clientConn {
+	cc := q.front()
+	q.buf[q.head] = nil
+	q.head = q.index(1)
+	q.size--
+	return cc
+}
+
+// take removes a connection from a non-empty queue.
+func (q *idleConnQueue) take(strategy ConnPoolStrategyType) (*clientConn, error) {
+	switch strategy {
+	case FIFO:
+		return q.popFront(), nil
+	case LIFO:
+		q.size--
+		i := q.index(q.size)
+		cc := q.buf[i]
+		q.buf[i] = nil
+		return cc, nil
+	default:
+		return nil, ErrConnPoolStrategyNotImpl
+	}
+}
+
 func (c *HostClient) AcquireConn(reqTimeout time.Duration, connectionClose bool) (cc *clientConn, err error) {
 	createConn := false
-
-	var n int
 	c.connsLock.Lock()
-	n = len(c.conns)
-	if n == 0 {
-		if c.connsCount < c.maxConnsLocked() {
-			c.connsCount++
-			createConn = true
-		}
-	} else {
-		switch c.ConnPoolStrategy {
-		case LIFO:
-			n--
-			cc = c.conns[n]
-			c.conns[n] = nil
-			c.conns = c.conns[:n]
-		case FIFO:
-			cc = c.conns[0]
-			copy(c.conns, c.conns[1:])
-			c.conns[n-1] = nil
-			c.conns = c.conns[:n-1]
-		default:
-			c.connsLock.Unlock()
-			return nil, ErrConnPoolStrategyNotImpl
-		}
+	if c.conns.size > 0 {
+		cc, err = c.conns.take(c.ConnPoolStrategy)
+		c.connsLock.Unlock()
+		return cc, err
+	}
+	if c.connsCount < c.maxConnsLocked() {
+		c.connsCount++
+		createConn = true
 	}
 	c.connsLock.Unlock()
-
-	if cc != nil {
-		return cc, nil
-	}
 	if !createConn {
 		if c.MaxConnWaitTimeout <= 0 {
 			return nil, ErrNoFreeConns
@@ -2172,26 +2212,10 @@ func (c *HostClient) AcquireConn(reqTimeout time.Duration, connectionClose bool)
 
 func (c *HostClient) queueForIdle(w *wantConn, _ bool) {
 	c.connsLock.Lock()
-	if n := len(c.conns); n > 0 {
-		var cc *clientConn
-		switch c.ConnPoolStrategy {
-		case LIFO:
-			n--
-			cc = c.conns[n]
-			c.conns[n] = nil
-			c.conns = c.conns[:n]
-		case FIFO:
-			cc = c.conns[0]
-			copy(c.conns, c.conns[1:])
-			c.conns[n-1] = nil
-			c.conns = c.conns[:n-1]
-		default:
-			c.connsLock.Unlock()
-			w.tryDeliver(nil, ErrConnPoolStrategyNotImpl)
-			return
-		}
+	if c.conns.size > 0 {
+		cc, err := c.conns.take(c.ConnPoolStrategy)
 		c.connsLock.Unlock()
-		w.tryDeliver(cc, nil)
+		w.tryDeliver(cc, err)
 		return
 	}
 	// A connection may have been closed since AcquireConn checked the pool and
@@ -2245,15 +2269,12 @@ func (c *HostClient) dialConnFor(w *wantConn) {
 // in use.
 func (c *HostClient) CloseIdleConnections() {
 	c.connsLock.Lock()
-	scratch := append([]*clientConn{}, c.conns...)
-	for i := range c.conns {
-		c.conns[i] = nil
-	}
-	c.conns = c.conns[:0]
+	idle := c.conns
+	c.conns = idleConnQueue{}
 	c.connsLock.Unlock()
 
-	for _, cc := range scratch {
-		c.CloseConn(cc)
+	for idle.size > 0 {
+		c.CloseConn(idle.popFront())
 	}
 }
 
@@ -2270,25 +2291,16 @@ func (c *HostClient) connsCleaner() {
 
 		// Determine idle connections to be closed.
 		c.connsLock.Lock()
-		conns := c.conns
-		n := len(conns)
-		i := 0
-		for i < n && currentTime.Sub(conns[i].lastUseTime) > maxIdleConnDuration {
-			i++
-		}
+		scratch = scratch[:0]
 		sleepFor := maxIdleConnDuration
-		if i < n {
-			// + 1 so we actually sleep past the expiration time and not up to it.
-			// Otherwise the > check above would still fail.
-			sleepFor = maxIdleConnDuration - currentTime.Sub(conns[i].lastUseTime) + 1
-		}
-		scratch = append(scratch[:0], conns[:i]...)
-		if i > 0 {
-			m := copy(conns, conns[i:])
-			for i = m; i < n; i++ {
-				conns[i] = nil
+		for c.conns.size > 0 {
+			idle := currentTime.Sub(c.conns.front().lastUseTime)
+			if idle <= maxIdleConnDuration {
+				// Sleep past the expiration time, not up to it.
+				sleepFor = maxIdleConnDuration - idle + 1
+				break
 			}
-			c.conns = conns[:m]
+			scratch = append(scratch, c.conns.popFront())
 		}
 		c.connsLock.Unlock()
 
@@ -2353,7 +2365,7 @@ func (c *HostClient) IdleConnsCount() int {
 	c.connsLock.Lock()
 	defer c.connsLock.Unlock()
 
-	return len(c.conns)
+	return c.conns.size
 }
 
 func acquireClientConn(conn net.Conn) *clientConn {
@@ -2390,7 +2402,7 @@ func (c *HostClient) releaseConn(cc *clientConn) {
 	startCleaner := false
 	c.connsLock.Lock()
 	if c.MaxConnWaitTimeout <= 0 {
-		c.conns = append(c.conns, cc)
+		c.conns.pushBack(cc)
 	} else {
 		// try to deliver an idle connection to a *wantConn
 		delivered := false
@@ -2414,13 +2426,13 @@ func (c *HostClient) releaseConn(cc *clientConn) {
 			}
 		}
 		if !delivered {
-			c.conns = append(c.conns, cc)
+			c.conns.pushBack(cc)
 		}
 	}
 	// A connection may be pooled while the conns cleaner is not running, for
 	// example a replacement dialed for a waiter that timed out and cancelled.
 	// Keep the cleaner running so pooled connections are closed once idle.
-	if len(c.conns) > 0 && !c.connsCleanerRun {
+	if c.conns.size > 0 && !c.connsCleanerRun {
 		c.connsCleanerRun = true
 		startCleaner = true
 	}

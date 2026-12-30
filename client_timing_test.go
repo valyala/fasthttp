@@ -94,6 +94,37 @@ func acquireFakeServerConn(s []byte) *fakeClientConn {
 
 var fakeClientConnPool sync.Pool
 
+func BenchmarkHostClientIdleConnReuse(b *testing.B) {
+	for _, strategy := range []ConnPoolStrategyType{FIFO, LIFO} {
+		name := "FIFO"
+		if strategy == LIFO {
+			name = "LIFO"
+		}
+		for _, n := range []int{1, 32, DefaultMaxConnsPerHost, 4096} {
+			b.Run(fmt.Sprintf("%s/%d", name, n), func(b *testing.B) {
+				c := &HostClient{
+					ConnPoolStrategy: strategy,
+					MaxConns:         n,
+					connsCount:       n,
+					connsCleanerRun:  true, // Keep the idle population fixed.
+				}
+				for range n {
+					c.ReleaseConn(&clientConn{})
+				}
+
+				b.ReportAllocs()
+				for b.Loop() {
+					cc, err := c.AcquireConn(0, false)
+					if err != nil {
+						b.Fatal(err)
+					}
+					c.ReleaseConn(cc)
+				}
+			})
+		}
+	}
+}
+
 // BenchmarkClientDoDispatch measures what Client.Do costs on top of the
 // transport, for callers sharing one HostClient.
 func BenchmarkClientDoDispatch(b *testing.B) {

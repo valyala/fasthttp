@@ -66,7 +66,7 @@ func TestCloseIdleConnections(t *testing.T) {
 		c.m["google.com"].connsLock.Lock()
 		defer c.m["google.com"].connsLock.Unlock()
 
-		return len(c.m["google.com"].conns)
+		return c.m["google.com"].conns.size
 	}
 
 	if conns := connsLen(); conns > 1 {
@@ -9762,7 +9762,7 @@ func TestHostClientConcurrentDialFailureStillStartsConnsCleaner(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for {
 		c.connsLock.Lock()
-		idle, count, cleanerRun := len(c.conns), c.connsCount, c.connsCleanerRun
+		idle, count, cleanerRun := c.conns.size, c.connsCount, c.connsCleanerRun
 		c.connsLock.Unlock()
 		if idle == 0 && count == 0 && !cleanerRun {
 			break
@@ -9772,6 +9772,99 @@ func TestHostClientConcurrentDialFailureStillStartsConnsCleaner(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+func TestHostClientIdleConnOrder(t *testing.T) {
+	for _, strategy := range []ConnPoolStrategyType{FIFO, LIFO} {
+		c := &HostClient{
+			ConnPoolStrategy:   strategy,
+			MaxConns:           5,
+			connsCount:         5,
+			connsCleanerRun:    true,
+			MaxConnWaitTimeout: time.Second,
+		}
+		var conns [5]clientConn
+		for i := range 4 {
+			c.ReleaseConn(&conns[i])
+		}
+
+		// Use both paths that can take an idle connection. Return the two
+		// connections and grow a full FIFO after its head has advanced.
+		first, err := c.AcquireConn(0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := &wantConn{ready: make(chan struct{})}
+		c.queueForIdle(w, false)
+		if w.err != nil || w.conn == nil {
+			t.Fatalf("unexpected waiter result: conn=%p err=%v", w.conn, w.err)
+		}
+		c.ReleaseConn(first)
+		c.ReleaseConn(w.conn)
+		c.ReleaseConn(&conns[4])
+
+		want := []int{2, 3, 0, 1, 4}
+		if strategy == LIFO {
+			want = []int{4, 2, 3, 1, 0}
+		}
+		for i, index := range want {
+			cc, err := c.AcquireConn(0, false)
+			if err != nil || cc != &conns[index] {
+				t.Fatalf("strategy %d, acquire %d: got %p, %v, want %p", strategy, i, cc, err, &conns[index])
+			}
+		}
+		if n := c.IdleConnsCount(); n != 0 {
+			t.Fatalf("idle connections after draining: %d", n)
+		}
+	}
+}
+
+func TestHostClientIdleConnExpiryAfterReuse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &HostClient{
+			MaxConns:            4,
+			connsCount:          4,
+			MaxIdleConnDuration: 10 * time.Second,
+		}
+		t.Cleanup(func() {
+			c.CloseIdleConnections()
+			// Advance past the cleaner's next wake-up before leaving the bubble.
+			time.Sleep(2 * c.MaxIdleConnDuration)
+			synctest.Wait()
+		})
+		for range 4 {
+			conn, peer := net.Pipe()
+			t.Cleanup(func() { peer.Close() })
+			c.ReleaseConn(acquireClientConn(conn))
+		}
+		time.Sleep(5 * time.Second)
+		var reused [2]*clientConn
+		for i := range reused {
+			cc, err := c.AcquireConn(0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reused[i] = cc
+			c.ReleaseConn(cc)
+		}
+
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		if n := c.IdleConnsCount(); n != len(reused) {
+			t.Fatalf("idle connections after expiry: got %d, want %d", n, len(reused))
+		}
+		for _, want := range reused {
+			cc, err := c.AcquireConn(0, false)
+			if err != nil || cc != want {
+				t.Fatalf("after expiry: got %p, %v, want %p", cc, err, want)
+			}
+			c.ReleaseConn(cc)
+		}
+		c.CloseIdleConnections()
+		if n := c.ConnsCount(); n != 0 {
+			t.Fatalf("%d connections left after closing idle connections", n)
+		}
+	})
 }
 
 func TestHostClientQueueForIdleRechecksIdle(t *testing.T) {
@@ -9895,7 +9988,7 @@ func TestHostClientQueueForIdleCanceledConnectionClose(t *testing.T) {
 				deadline := time.Now().Add(3 * time.Second)
 				for {
 					c.connsLock.Lock()
-					idle, count, cleanerRun := len(c.conns), c.connsCount, c.connsCleanerRun
+					idle, count, cleanerRun := c.conns.size, c.connsCount, c.connsCleanerRun
 					c.connsLock.Unlock()
 					if idle == 0 && count == 0 && !cleanerRun {
 						break
@@ -9955,7 +10048,7 @@ func TestHostClientQueueForIdleRestartsCleaner(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		c.connsLock.Lock()
-		idle := len(c.conns)
+		idle := c.conns.size
 		count := c.connsCount
 		cleanerRun := c.connsCleanerRun
 		c.connsLock.Unlock()
@@ -10047,7 +10140,7 @@ func TestHostClientTransferDialRestartsCleaner(t *testing.T) {
 	deadline = time.Now().Add(3 * time.Second)
 	for {
 		c.connsLock.Lock()
-		idle, count, cleanerRun := len(c.conns), c.connsCount, c.connsCleanerRun
+		idle, count, cleanerRun := c.conns.size, c.connsCount, c.connsCleanerRun
 		c.connsLock.Unlock()
 		if idle == 0 && count == 0 && !cleanerRun {
 			break
