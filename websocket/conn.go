@@ -143,6 +143,8 @@ type Conn struct {
 	pongMu  sync.Mutex
 	closing sync.WaitGroup // The transport's Close, while it is in progress.
 
+	tlsClosed chan struct{} // Closed once a TLS transport is; nil before hangUp and without TLS. Set under closeMu.
+
 	ctrlBuf [maxFrameHeader + maxControlPayload]byte
 	ctrlIn  [maxControlPayload]byte
 	hdr     [8]byte
@@ -273,7 +275,8 @@ func (c *Conn) closeWith(err error) {
 	}
 }
 
-// hangUp closes the transport once.
+// hangUp closes the transport once, under TLS in the background: awaitClosed waits
+// for that.
 func (c *Conn) hangUp() {
 	c.closeMu.Lock()
 	if c.ncClosed {
@@ -282,13 +285,17 @@ func (c *Conn) hangUp() {
 	}
 	c.ncClosed = true
 	c.closing.Add(1)
+	if _, ok := unwrapHijacked(c.nc).(interface{ NetConn() net.Conn }); ok && !c.wrapped {
+		c.tlsClosed = make(chan struct{})
+	}
 	c.closeMu.Unlock()
 	c.rdWatch.close()
 	c.wrWatch.close()
 	_ = c.nc.SetDeadline(aLongTimeAgo) // Ends the calls in progress, should Close take its time.
-	if c.wrapped {
-		// A TLS connection hidden in there says goodbye for up to five seconds to
-		// a peer that does not read. Only shutdown waits for that.
+	if c.wrapped || c.tlsClosed != nil {
+		// Saying goodbye to a peer that does not read takes a TLS connection up to
+		// closeNotifyTimeout, and five seconds if it is hidden in a wrapped one. Only
+		// shutdown waits for the latter.
 		go c.closeNC()
 	} else {
 		c.closeNC()
@@ -298,13 +305,61 @@ func (c *Conn) hangUp() {
 func (c *Conn) closeNC() {
 	defer c.closing.Done()
 	closeTransport(c.nc)
+	if c.tlsClosed != nil {
+		close(c.tlsClosed)
+	}
 }
 
-// closeTransport closes the socket under a TLS connection before nc itself, so
-// close_notify cannot stall on a peer that no longer reads.
+// awaitClosed waits for a TLS transport that hangUp is closing: close_notify is
+// lost if the application exits before it is out. The wait ends when done is
+// closed or deadline, if any, has passed, and after closeNotifyTimeout.
+func (c *Conn) awaitClosed(done <-chan struct{}, deadline time.Time) {
+	c.closeMu.Lock()
+	closed := c.tlsClosed
+	c.closeMu.Unlock()
+	if closed == nil {
+		return
+	}
+	t := time.NewTimer(time.Until(earliest(deadline, time.Now().Add(closeNotifyTimeout))))
+	defer t.Stop()
+	select {
+	case <-closed:
+	case <-done:
+	case <-t.C:
+	}
+}
+
+// closeNotifyTimeout only matters to a peer that does not read: a socket with
+// room in its buffer takes the alert at once.
+const closeNotifyTimeout = 100 * time.Millisecond
+
+// closeTransport closes nc. Under TLS it sends close_notify, as RFC 8446 section
+// 6.1 requires, and closes the socket before nc itself: a hijacked nc may stay
+// open until the handler returns. tls.Conn gives the alert five seconds, whatever
+// deadline is set, so the socket is closed under it if a peer that no longer
+// reads holds it up.
 func closeTransport(nc net.Conn) {
-	if tc, ok := unwrapHijacked(nc).(interface{ NetConn() net.Conn }); ok {
-		_ = tc.NetConn().Close()
+	inner := unwrapHijacked(nc)
+	if tc, ok := inner.(interface{ NetConn() net.Conn }); ok {
+		raw := tc.NetConn()
+		if cw, ok := inner.(interface{ CloseWrite() error }); ok {
+			t := time.AfterFunc(closeNotifyTimeout, func() { _ = raw.Close() })
+			// A write that failed has used up a sequence number, so the alert would look
+			// forged. tls.Conn then refuses every write, also an empty one. The first
+			// one waits for a write the expired deadline cut off. A write that starts
+			// only now must not fail on that deadline after the check, so it is lifted
+			// and the check repeated; the timer still bounds such a write.
+			_, err := inner.Write(nil)
+			if err == nil {
+				_ = inner.SetWriteDeadline(time.Time{})
+				_, err = inner.Write(nil)
+			}
+			if err == nil {
+				_ = cw.CloseWrite()
+			}
+			t.Stop()
+		}
+		_ = raw.Close()
 	}
 	_ = nc.Close()
 }
@@ -376,6 +431,7 @@ func earliest(deadlines ...time.Time) time.Time {
 // closes it when the peer had time to read why; see the package documentation.
 func (c *Conn) CloseNow() error {
 	c.closeWith(net.ErrClosed)
+	c.awaitClosed(nil, time.Time{})
 	return nil
 }
 
@@ -397,10 +453,7 @@ func (c *Conn) Close(ctx context.Context, code StatusCode, reason string) error 
 		err := c.writeControl(sctx, opClose, appendClosePayload(buf[:0], code, reason))
 		cancel()
 		// Another Close may have sent the frame meanwhile.
-		if err != nil && !c.closeSent.Load() {
-			if c.isClosed() {
-				return nil
-			}
+		if err != nil && !c.closeSent.Load() && !c.isClosed() {
 			return err
 		}
 	}
@@ -414,6 +467,7 @@ func (c *Conn) Close(ctx context.Context, code StatusCode, reason string) error 
 		defer cancel()
 	}
 	c.readUntilClose(ctx, true)
+	c.awaitClosed(ctx.Done(), time.Time{})
 	return nil
 }
 

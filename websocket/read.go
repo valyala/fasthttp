@@ -482,6 +482,7 @@ func (c *Conn) handleClose(ctx context.Context, p []byte) error {
 	_ = c.reply(ctx, opClose, p)
 	c.cancel(ce)
 	c.hangUp()
+	c.awaitClosed(ctx.Done(), c.rd.deadline)
 	return c.closedErr()
 }
 
@@ -495,8 +496,11 @@ func (c *Conn) handleClose(ctx context.Context, p []byte) error {
 func (c *Conn) fail(ctx context.Context, code StatusCode, reason string) error {
 	ce := CloseError{Code: code, Reason: reason}
 	c.reason.Store(&ce)
-	defer c.hangUp()
 	end := earliest(c.rd.deadline, time.Now().Add(closeTimeout))
+	defer func() {
+		c.hangUp()
+		c.awaitClosed(nil, end)
+	}()
 	// Once the peer was told, nothing else closes the transport, which may not
 	// honor deadlines.
 	timer := time.AfterFunc(time.Until(end), c.hangUp)

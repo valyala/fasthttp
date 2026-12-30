@@ -208,8 +208,12 @@ func TestCloseNowClosesSocketBeforeHandlerReturns(t *testing.T) {
 				}
 			})
 			c := ts.dial(t, nil)
-			_ = c.nc.SetReadDeadline(time.Now().Add(5 * time.Second))
-			if _, err := c.nc.Read(make([]byte, 1)); err == nil || isTimeout(err) {
+			nc := c.nc
+			if tc, ok := nc.(*tls.Conn); ok {
+				nc = tc.NetConn() // close_notify alone ends the reads of a tls.Conn.
+			}
+			_ = nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if _, err := io.Copy(io.Discard, nc); isTimeout(err) {
 				t.Fatalf("the socket is still open: %v", err)
 			}
 			// The place is given back by the time CloseNow returns, which is

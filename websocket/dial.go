@@ -127,10 +127,16 @@ func Dial(ctx context.Context, u string, opts *DialOptions) (*Conn, error) {
 	}
 	c, err := handshake(ctx, nc, uri, auth, opts)
 	if err != nil {
-		closeTransport(nc)
+		// Look at ctx before closing: that can last until ctx ends, which would hide err.
 		if cerr := ctxErr(ctx); cerr != nil {
 			err = cerr
 		}
+		if tc, ok := nc.(interface{ NetConn() net.Conn }); ok {
+			// A server that does not read holds up close_notify, but not beyond ctx.
+			stop := context.AfterFunc(ctx, func() { _ = tc.NetConn().Close() })
+			defer stop()
+		}
+		closeTransport(nc)
 		return nil, err
 	}
 	return c, nil
