@@ -127,6 +127,64 @@ func TestServerCRNLAfterPost(t *testing.T) {
 	}
 }
 
+type pipelineEOFConn struct {
+	readWriter
+}
+
+func (c *pipelineEOFConn) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if c.r.Len() == 0 {
+		// The last read delivers both a pipelined request and EOF.
+		err = io.EOF
+	}
+	return n, err
+}
+
+func TestServerPipelinedRequestBeforeEOF(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		reduce bool
+	}{
+		{"reuse", false}, {"reduce memory", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &pipelineEOFConn{}
+			c.r.WriteString("GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHost: a\r\n\r\n")
+			var calls uint64
+			var active, idle int
+			s := &Server{
+				ReduceMemoryUsage: tc.reduce,
+				Handler: func(ctx *RequestCtx) {
+					calls++
+					if ctx.ConnRequestNum() != calls {
+						t.Errorf("request number %d, want %d", ctx.ConnRequestNum(), calls)
+					}
+					ctx.SetBody(ctx.Path())
+				},
+				ConnState: func(_ net.Conn, state ConnState) {
+					switch state {
+					case StateActive:
+						active++
+					case StateIdle:
+						idle++
+					}
+				},
+			}
+			if err := s.ServeConn(c); err != nil {
+				t.Fatal(err)
+			}
+			if calls != 2 || active != 2 || idle != 2 {
+				t.Fatalf("requests %d, active %d, idle %d, want 2 of each", calls, active, idle)
+			}
+			if got := c.w.String(); !strings.Contains(got, "\r\n\r\n/oneHTTP/1.1 200") || !strings.HasSuffix(got, "\r\n\r\n/two") {
+				t.Fatalf("unexpected responses %q", got)
+			}
+		})
+	}
+}
+
 func TestServerPipelineFlush(t *testing.T) {
 	t.Parallel()
 
