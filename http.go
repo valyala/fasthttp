@@ -2025,12 +2025,10 @@ func (req *Request) readBodyAfterHeader(
 	r *bufio.Reader, maxBodySize int, getOnly, preParseMultipartForm bool, mode requestBodyMode,
 ) error {
 	h := &req.Header
-	if h.ignoreBody() {
-		// Without framing a fresh GET or HEAD is ready to handle.
-		if !h.disableSpecialHeader && h.contentLength == -2 {
-			return nil
-		}
-	} else if getOnly {
+	if h.contentLength == -2 && !h.disableSpecialHeader && h.ignoreBody() {
+		return nil
+	}
+	if getOnly && !h.ignoreBody() {
 		return ErrGetOnly
 	}
 	if req.MayContinue() {
