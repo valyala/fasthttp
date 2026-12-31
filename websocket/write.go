@@ -12,9 +12,18 @@ import (
 	"time"
 )
 
-// vectorMin is the payload size from which a server sends a header and its
-// payload with one writev.
-const vectorMin = 4096
+const (
+	// vectorMin is the payload size from which a server sends a header and its
+	// payload with one writev.
+	vectorMin = 4096
+
+	// serverWriteBuf and clientWriteBuf bound the buffers data frames are
+	// assembled in for sockets and TLS. A server's holds what goes out with the
+	// header, one TLS record; a client masks its whole payload in one, piece by
+	// piece.
+	serverWriteBuf = 16 << 10
+	clientWriteBuf = 128 << 10
+)
 
 // Write sends p as a single-frame message of type typ. The wait for another
 // writer can end through ctx or WriteTimeout without closing the connection.
@@ -66,7 +75,7 @@ func (c *Conn) writeBuffered(ctx context.Context, op byte, fin bool, buf []byte,
 func (c *Conn) sendBuffered(ctx context.Context, op byte, fin bool, buf []byte, deadline time.Time) error {
 	payload := buf[maxFrameHeader:]
 	start := maxFrameHeader - frameHeaderLen(len(payload), c.client)
-	putFrameHeader(buf[start:maxFrameHeader], op, fin, c.client, payload)
+	putFrameHeader(buf[start:maxFrameHeader], op, fin, c.client, len(payload), payload)
 	return c.writeFrame(ctx, buf[start:], nil, deadline, false)
 }
 
@@ -74,12 +83,18 @@ func (c *Conn) sendBuffered(ctx context.Context, op byte, fin bool, buf []byte, 
 func (c *Conn) writeData(ctx context.Context, op byte, fin bool, p []byte, deadline time.Time) error {
 	if c.vw != nil && len(p) >= vectorMin {
 		h := c.wh[:frameHeaderLen(len(p), false)]
-		putFrameHeader(h, op, fin, false, p)
+		putFrameHeader(h, op, fin, false, len(p), nil)
 		return c.writeRaw(ctx, h, p, deadline)
 	}
-	buf := getBuf(frameHeaderLen(len(p), c.client) + len(p))
-	buf.b = appendFrame(buf.b, op, fin, c.client, p)
-	err := c.writeRaw(ctx, buf.b, nil, deadline)
+	hl := frameHeaderLen(len(p), c.client)
+	n := len(p)
+	if c.pieceSize > 0 {
+		n = min(n, c.pieceSize-hl)
+	}
+	buf := getBuf(hl + n)
+	buf.b = append(buf.b[:hl], p[:n]...)
+	putFrameHeader(buf.b[:hl], op, fin, c.client, len(p), buf.b[hl:])
+	err := c.writeRaw(ctx, buf.b, p[n:], deadline)
 	putBuf(buf)
 	return err
 }
@@ -231,8 +246,7 @@ func (c *Conn) reply(ctx context.Context, op byte, p []byte) error {
 	return c.writeFrame(ctx, appendFrame(c.ctrlBuf[:0], op, true, c.client, p), nil, deadline, true)
 }
 
-// writeRaw writes one data frame, given whole or as a header and a payload
-// for a vectored write.
+// writeRaw writes one data frame, given as for send.
 func (c *Conn) writeRaw(ctx context.Context, frame, payload []byte, deadline time.Time) error {
 	if err := c.acquire(ctx, c.frameMu, deadline); err != nil {
 		return err
@@ -251,7 +265,7 @@ func (c *Conn) writeFrame(ctx context.Context, frame, payload []byte, deadline t
 			return nil
 		}
 		if !reply {
-			return cmp.Or(c.closedErr(), net.ErrClosed)
+			return cmp.Or(c.closedErr(), c.reasonErr(), net.ErrClosed)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -262,14 +276,7 @@ func (c *Conn) writeFrame(ctx context.Context, frame, payload []byte, deadline t
 		if op == opClose {
 			c.closeStarted.Store(true)
 		}
-		if payload == nil {
-			_, err = c.nc.Write(frame)
-		} else {
-			c.iovBuf = [2][]byte{frame, payload}
-			c.iov = c.iovBuf[:]
-			_, err = c.iov.WriteTo(c.vw)
-			c.iovBuf = [2][]byte{}
-		}
+		err = c.send(frame, payload)
 	}
 	c.wrWatch.end()
 	switch {
@@ -283,6 +290,36 @@ func (c *Conn) writeFrame(ctx context.Context, frame, payload []byte, deadline t
 	default:
 		return c.fatal(ctx, err)
 	}
+}
+
+// send puts a frame on the transport: frame holds its header and the start of
+// its payload, and payload the rest, which a client has yet to mask.
+func (c *Conn) send(frame, payload []byte) error {
+	if len(payload) > 0 && c.vw != nil {
+		c.iovBuf = [2][]byte{frame, payload}
+		c.iov = c.iovBuf[:]
+		_, err := c.iov.WriteTo(c.vw)
+		c.iovBuf = [2][]byte{}
+		return err
+	}
+	_, err := c.nc.Write(frame)
+	if err != nil || len(payload) == 0 {
+		return err
+	}
+	if !c.client {
+		_, err = c.nc.Write(payload)
+		return err
+	}
+	// A frame in pieces has the longest header, which ends with the key. What
+	// was written makes room for the next piece.
+	key, pos := [4]byte(frame[maxFrameHeader-4:]), len(frame)-maxFrameHeader
+	for err == nil && len(payload) > 0 {
+		piece := frame[:copy(frame[:cap(frame)], payload)]
+		payload = payload[len(piece):]
+		pos = maskBytes(key, pos, piece)
+		_, err = c.nc.Write(piece)
+	}
+	return err
 }
 
 func frameHeaderLen(n int, mask bool) int {
@@ -299,14 +336,14 @@ func frameHeaderLen(n int, mask bool) int {
 	return l
 }
 
-// putFrameHeader writes the header for payload into h, which must be
-// frameHeaderLen bytes long, and masks payload in place when mask is set.
-func putFrameHeader(h []byte, op byte, fin, mask bool, payload []byte) {
+// putFrameHeader writes the header for a payload of n bytes into h, which must
+// be frameHeaderLen bytes long, and when mask is set masks start, the first
+// bytes of the payload, in place.
+func putFrameHeader(h []byte, op byte, fin, mask bool, n int, start []byte) {
 	h[0] = op
 	if fin {
 		h[0] |= 0x80
 	}
-	n := len(payload)
 	switch {
 	case n >= 1<<16:
 		h[1] = 127
@@ -315,14 +352,14 @@ func putFrameHeader(h []byte, op byte, fin, mask bool, payload []byte) {
 		h[1] = 126
 		binary.BigEndian.PutUint16(h[2:], uint16(n)) // #nosec G115
 	default:
-		h[1] = byte(n)
+		h[1] = byte(n) // #nosec G115
 	}
 	if mask {
 		h[1] |= 0x80
 		key := h[len(h)-4:]
 		// ChaCha8 seeded by the OS is unpredictable, as RFC 6455 requires.
 		binary.LittleEndian.PutUint32(key, rand.Uint32()) // #nosec G404
-		maskBytes([4]byte(key), 0, payload)
+		maskBytes([4]byte(key), 0, start)
 	}
 }
 
@@ -332,7 +369,7 @@ func appendFrame(dst []byte, op byte, fin, mask bool, payload []byte) []byte {
 	start := len(dst)
 	dst = slices.Grow(dst, hl+len(payload))[:start+hl+len(payload)]
 	copy(dst[start+hl:], payload)
-	putFrameHeader(dst[start:start+hl], op, fin, mask, dst[start+hl:])
+	putFrameHeader(dst[start:start+hl], op, fin, mask, len(payload), dst[start+hl:])
 	return dst
 }
 

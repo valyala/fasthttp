@@ -44,15 +44,22 @@ type header struct {
 	// trailer section.
 	localTrailers int
 
-	disableNormalizing    bool
+	headerOptions //nolint:embeddedstructfieldcheck // Keep the options with the other flags to avoid padding.
+
+	// Set by the server or client. Reset and CopyTo leave it in place.
 	secureErrorLogMessage bool
 	noHTTP11              bool
 	connectionClose       bool
-	noDefaultContentType  bool
 
 	// written is set while a streamed body is written: the header block is
 	// out, so announcing a name then no longer moves its values.
 	written bool
+}
+
+// Shared options survive a read, are cleared by Reset and follow CopyTo.
+type headerOptions struct {
+	disableNormalizing   bool
+	noDefaultContentType bool
 }
 
 // emptyHeaderBlock reports whether the block after the start line is the
@@ -86,9 +93,11 @@ func blockTerminated(b []byte, searched *int) bool {
 // goroutines.
 type ResponseHeader struct {
 	header
+	noCopy               noCopy
+	responseHeaderFields //nolint:embeddedstructfieldcheck // A trailing noCopy would increase the header size.
+}
 
-	noCopy noCopy
-
+type responseHeaderFields struct {
 	statusMessage   []byte
 	contentEncoding []byte
 	server          []byte
@@ -113,9 +122,11 @@ type ResponseHeader struct {
 // goroutines.
 type RequestHeader struct {
 	header
+	noCopy              noCopy
+	requestHeaderFields //nolint:embeddedstructfieldcheck // A trailing noCopy would increase the header size.
+}
 
-	noCopy noCopy
-
+type requestHeaderFields struct {
 	method     []byte
 	requestURI []byte
 	host       []byte
@@ -274,29 +285,33 @@ func (h *ResponseHeader) ContentLength() int {
 // -2 means Transfer-Encoding: identity.
 func (h *RequestHeader) ContentLength() int {
 	if h.disableSpecialHeader {
-		// Parse framing headers from raw headers when special headers are disabled.
-		// Transfer-Encoding takes precedence over Content-Length, matching
-		// the normal parser path.
-		var contentLength []byte
-		for i := range h.h {
-			kv := &h.h[i]
-			if caseInsensitiveCompare(kv.key, strTransferEncoding) && caseInsensitiveCompare(kv.value, strChunked) {
-				return -1 // chunked
-			}
-			if caseInsensitiveCompare(kv.key, strContentLength) && contentLength == nil {
-				contentLength = kv.value
-			}
-		}
-		if len(contentLength) == 0 {
-			return -2 // identity
-		}
-		n, err := parseContentLength(contentLength)
-		if err != nil {
-			return -2 // identity on parse error
-		}
-		return n
+		return h.rawContentLength()
 	}
 	return h.contentLength
+}
+
+func (h *RequestHeader) rawContentLength() int {
+	// Transfer-Encoding takes precedence over Content-Length, matching
+	// the normal parser path.
+	var contentLength []byte
+	for i := range h.h {
+		kv := &h.h[i]
+		if contentLength == nil && (string(kv.key) == HeaderContentLength || caseInsensitiveCompare(kv.key, strContentLength)) {
+			contentLength = kv.value
+			continue
+		}
+		if caseInsensitiveCompare(kv.key, strTransferEncoding) && caseInsensitiveCompare(kv.value, strChunked) {
+			return -1 // chunked
+		}
+	}
+	if len(contentLength) == 0 {
+		return -2 // identity
+	}
+	n, err := ParseUint(contentLength)
+	if err != nil {
+		return -2 // identity on parse error
+	}
+	return n
 }
 
 // SetContentLength sets Content-Length header value.
@@ -364,6 +379,20 @@ func (h *RequestHeader) SetContentLength(contentLength int) {
 		h.contentLengthBytes = h.contentLengthBytes[:0]
 		h.h = setArgBytes(h.h, strTransferEncoding, strChunked, argsHasValue)
 	}
+}
+
+// Raw fields need checking even for a bodyless request. A previous write
+// may also have left a length or transfer encoding to clear.
+func (h *RequestHeader) needsEmptyBodyFraming() bool {
+	return h.disableSpecialHeader || h.contentLength > 0 || len(peekArgBytes(h.h, strTransferEncoding)) > 0
+}
+
+func (h *RequestHeader) setBufferedBodyFraming(contentLength int, hasBody bool) error {
+	if h.disableSpecialHeader {
+		return h.setRawBodyFraming(contentLength, hasBody)
+	}
+	h.SetContentLength(contentLength)
+	return nil
 }
 
 var errConflictingRequestFraming = errors.New("fasthttp: request content-length and transfer-encoding conflict")
@@ -584,16 +613,9 @@ func (h *RequestHeader) SetMultipartFormBoundary(boundary string) {
 // where ... is substituted by the given boundary, in quotes if it holds
 // a character that a token can't, such as ':' or '='.
 func (h *RequestHeader) SetMultipartFormBoundaryBytes(boundary []byte) {
-	// The boundary may be a part of bufV, when it is taken from what Header
-	// returned, so it is copied before bufV is written: on the stack when it
-	// fits, and a header whose bufV has room allocates nothing for it.
+	// The boundary may be part of the buffer we build the Content-Type in.
 	var buf [setterStackCopySize]byte
-	if len(boundary) <= len(buf) {
-		boundary = buf[:copy(buf[:], boundary)]
-	} else {
-		h.bufK = append(h.bufK[:0], boundary...)
-		boundary = h.bufK
-	}
+	boundary = h.copySetterArg(boundary, &buf)
 	b := h.bufV[:0]
 	b = append(b, strMultipartFormData...)
 	b = append(b, ';', ' ')
@@ -935,11 +957,8 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 		// longer one is copied to bufK, see addTrailersIndexed, and only
 		// if it is in room that is taken.
 		var buf [setterStackCopySize]byte
-		if len(trailer) <= len(buf) {
-			trailer = buf[:copy(buf[:], trailer)]
-		} else if h.returnsOver(trailer, kept, d) {
-			h.bufK = append(h.bufK[:0], trailer...)
-			trailer = h.bufK
+		if len(trailer) <= len(buf) || h.returnsOver(trailer, kept, d) {
+			trailer = h.copySetterArg(trailer, &buf)
 		}
 	}
 	for _, name := range h.trailer[kept:] {
@@ -2036,80 +2055,64 @@ func (h *header) SetNoDefaultContentType(noDefaultContentType bool) {
 	h.noDefaultContentType = noDefaultContentType
 }
 
-// Reset clears response header.
-func (h *ResponseHeader) Reset() {
-	h.disableNormalizing = false
-	h.SetNoDefaultContentType(false)
-	h.noDefaultDate = false
-	h.resetSkipNormalize()
-}
-
-func (h *ResponseHeader) resetSkipNormalize() {
+// resetForRead clears the previous message but keeps the caller's options
+// and scratch buffers, including when a partial header is read again.
+func (h *header) resetForRead() {
 	h.noHTTP11 = false
 	h.connectionClose = false
-
-	h.statusCode = 0
-	h.statusMessage = h.statusMessage[:0]
-	h.protocol = h.protocol[:0]
+	h.written = false
 	h.contentLength = 0
 	h.contentLengthBytes = h.contentLengthBytes[:0]
-
 	h.contentType = h.contentType[:0]
+	h.protocol = h.protocol[:0]
+	h.h = h.h[:0]
+	h.trailerH = h.trailerH[:0]
+	h.cookies = h.cookies[:0]
+	h.trailer = h.trailer[:0]
+	h.localTrailers = 0
+	h.mulHeader = h.mulHeader[:0]
+}
+
+// Reset clears response header.
+func (h *ResponseHeader) Reset() {
+	h.headerOptions = headerOptions{}
+	h.noDefaultDate = false
+	h.resetForRead()
+}
+
+func (h *ResponseHeader) resetForRead() {
+	h.header.resetForRead()
+	h.statusCode = 0
+	h.statusMessage = h.statusMessage[:0]
 	h.contentEncoding = h.contentEncoding[:0]
 	h.server = h.server[:0]
 	h.serverSet = false
 	h.serverDefaultLine = nil
-
-	h.h = h.h[:0]
-	h.trailerH = h.trailerH[:0]
-	h.cookies = h.cookies[:0]
-	h.trailer = h.trailer[:0]
-	h.localTrailers = 0
-	h.mulHeader = h.mulHeader[:0]
-	h.written = false
 }
 
 // Reset clears request header.
 func (h *RequestHeader) Reset() {
+	h.headerOptions = headerOptions{}
 	h.disableSpecialHeader = false
-	h.disableNormalizing = false
-	h.SetNoDefaultContentType(false)
-	h.resetSkipNormalize()
+	h.resetForRead()
 }
 
-func (h *RequestHeader) resetSkipNormalize() {
-	h.noHTTP11 = false
-	h.connectionClose = false
-
-	h.contentLength = 0
-	h.contentLengthBytes = h.contentLengthBytes[:0]
-
+func (h *RequestHeader) resetForRead() {
+	h.header.resetForRead()
 	h.method = h.method[:0]
-	h.protocol = h.protocol[:0]
 	h.requestURI = h.requestURI[:0]
 	h.host = h.host[:0]
-	h.contentType = h.contentType[:0]
 	h.userAgent = h.userAgent[:0]
 	h.userAgentSet = false
-	h.trailer = h.trailer[:0]
-	h.localTrailers = 0
-	h.mulHeader = h.mulHeader[:0]
-
-	h.h = h.h[:0]
-	h.trailerH = h.trailerH[:0]
-	h.cookies = h.cookies[:0]
 	h.cookiesParsed = false
 	h.cookiesCollected = false
-	h.written = false
-
 	h.rawHeaders = h.rawHeaders[:0]
 }
 
 func (h *header) copyTo(dst *header) {
-	dst.disableNormalizing = h.disableNormalizing
+	dst.headerOptions = h.headerOptions
 	dst.noHTTP11 = h.noHTTP11
 	dst.connectionClose = h.connectionClose
-	dst.noDefaultContentType = h.noDefaultContentType
 	dst.contentLength = h.contentLength
 	dst.contentLengthBytes = append(dst.contentLengthBytes, h.contentLengthBytes...)
 
@@ -2143,15 +2146,9 @@ func (h *ResponseHeader) CopyTo(dst *ResponseHeader) {
 // Values obtained from h before the call keep pointing to the buffers
 // that other owns after it, and vice versa.
 func (h *ResponseHeader) Swap(other *ResponseHeader) {
-	// Field by field: assigning the whole value would copy noCopy.
+	// Swap both groups of fields without copying noCopy.
+	h.responseHeaderFields, other.responseHeaderFields = other.responseHeaderFields, h.responseHeaderFields
 	h.header, other.header = other.header, h.header
-	h.statusMessage, other.statusMessage = other.statusMessage, h.statusMessage
-	h.contentEncoding, other.contentEncoding = other.contentEncoding, h.contentEncoding
-	h.server, other.server = other.server, h.server
-	h.serverDefaultLine, other.serverDefaultLine = other.serverDefaultLine, h.serverDefaultLine
-	h.statusCode, other.statusCode = other.statusCode, h.statusCode
-	h.noDefaultDate, other.noDefaultDate = other.noDefaultDate, h.noDefaultDate
-	h.serverSet, other.serverSet = other.serverSet, h.serverSet
 }
 
 // CopyTo copies all the headers to dst.
@@ -2181,17 +2178,9 @@ func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 // Values obtained from h before the call keep pointing to the buffers
 // that other owns after it, and vice versa.
 func (h *RequestHeader) Swap(other *RequestHeader) {
-	// Field by field: assigning the whole value would copy noCopy.
+	// Swap both groups of fields without copying noCopy.
+	h.requestHeaderFields, other.requestHeaderFields = other.requestHeaderFields, h.requestHeaderFields
 	h.header, other.header = other.header, h.header
-	h.method, other.method = other.method, h.method
-	h.requestURI, other.requestURI = other.requestURI, h.requestURI
-	h.host, other.host = other.host, h.host
-	h.userAgent, other.userAgent = other.userAgent, h.userAgent
-	h.rawHeaders, other.rawHeaders = other.rawHeaders, h.rawHeaders
-	h.disableSpecialHeader, other.disableSpecialHeader = other.disableSpecialHeader, h.disableSpecialHeader
-	h.cookiesParsed, other.cookiesParsed = other.cookiesParsed, h.cookiesParsed
-	h.cookiesCollected, other.cookiesCollected = other.cookiesCollected, h.cookiesCollected
-	h.userAgentSet, other.userAgentSet = other.userAgentSet, h.userAgentSet
 }
 
 // All returns an iterator over key-value pairs in h.
@@ -3009,16 +2998,9 @@ func (h *ResponseHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked response body.
 func (h *ResponseHeader) SetCanonical(key, value []byte) {
-	// The key is copied before the value is, like SetBytesK's: on the stack
-	// when it fits, so that a new header doesn't allocate bufK for it.
+	// Sanitize our own copy before setCanonical writes the value to bufV.
 	var buf [setterStackCopySize]byte
-	if len(key) <= len(buf) {
-		key = buf[:copy(buf[:], key)]
-	} else {
-		h.bufK = append(h.bufK[:0], key...)
-		key = h.bufK
-	}
-	// The copy is this call's own: it is sanitized in place.
+	key = h.copySetterArg(key, &buf)
 	normalizeHeaderKey(key, true)
 	h.setCanonical(key, value)
 }
@@ -3293,16 +3275,9 @@ func (h *RequestHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked request body.
 func (h *RequestHeader) SetCanonical(key, value []byte) {
-	// The key is copied before the value is, like SetBytesK's: on the stack
-	// when it fits, so that a new header doesn't allocate bufK for it.
+	// Sanitize our own copy before setCanonical writes the value to bufV.
 	var buf [setterStackCopySize]byte
-	if len(key) <= len(buf) {
-		key = buf[:copy(buf[:], key)]
-	} else {
-		h.bufK = append(h.bufK[:0], key...)
-		key = h.bufK
-	}
-	// The copy is this call's own: it is sanitized in place.
+	key = h.copySetterArg(key, &buf)
 	normalizeHeaderKey(key, true)
 	h.setCanonical(key, value)
 }
@@ -3673,7 +3648,7 @@ func (h *ResponseHeader) Read(r *bufio.Reader) error {
 			return nil
 		}
 		if err != ErrNeedMore {
-			h.resetSkipNormalize()
+			h.resetForRead()
 			return err
 		}
 		n = r.Buffered() + 1
@@ -3681,7 +3656,7 @@ func (h *ResponseHeader) Read(r *bufio.Reader) error {
 }
 
 func (h *ResponseHeader) tryRead(r *bufio.Reader, n int, searched *int) error {
-	h.resetSkipNormalize()
+	h.resetForRead()
 	b, err := r.Peek(n)
 	if len(b) == 0 {
 		// Return ErrTimeout on any timeout.
@@ -3854,7 +3829,7 @@ func (h *RequestHeader) readLoop(r *bufio.Reader, waitForMore bool) error {
 			return nil
 		}
 		if !waitForMore || err != ErrNeedMore {
-			h.resetSkipNormalize()
+			h.resetForRead()
 			return err
 		}
 		n = r.Buffered() + 1
@@ -3862,7 +3837,7 @@ func (h *RequestHeader) readLoop(r *bufio.Reader, waitForMore bool) error {
 }
 
 func (h *RequestHeader) tryRead(r *bufio.Reader, n int, searched *int) error {
-	h.resetSkipNormalize()
+	h.resetForRead()
 	if r.Buffered() >= n {
 		headersLen, errParse := h.parse(mustPeekBuffered(r))
 		if errParse != nil {
@@ -4419,7 +4394,8 @@ func (h *ResponseHeader) parse(buf []byte) (int, error) {
 }
 
 func (h *RequestHeader) ignoreBody() bool {
-	return h.IsGet() || h.IsHead()
+	method := h.Method()
+	return string(method) == MethodGet || string(method) == MethodHead
 }
 
 func (h *RequestHeader) parse(buf []byte) (int, error) {
@@ -4723,6 +4699,90 @@ func validateRequestURI(method, requestURI []byte) error {
 	return ErrorInvalidURI
 }
 
+// headerFraming belongs to one header block. Even a request that stores
+// special headers as ordinary fields must check for duplicate framing.
+type headerFraming struct {
+	request              bool
+	raw                  bool // DisableSpecialHeader leaves the fields in h.h.
+	contentLengthSeen    bool
+	transferEncodingSeen bool
+}
+
+func (f *headerFraming) readContentLength(h *header, value []byte) error {
+	if f.contentLengthSeen {
+		h.connectionClose = true
+		return ErrDuplicateContentLength
+	}
+	f.contentLengthSeen = true
+	n, err := parseContentLength(value)
+	if err != nil {
+		h.contentLength = -2
+		h.connectionClose = true
+		return err
+	}
+	// Chunked takes precedence, but the length must still be valid.
+	if !f.raw && h.contentLength != -1 {
+		h.contentLength = n
+		h.contentLengthBytes = append(h.contentLengthBytes[:0], value...)
+	}
+	return nil
+}
+
+func (f *headerFraming) readTransferEncoding(h *header, value []byte) error {
+	if h.noHTTP11 {
+		// Reject an HTTP/1.0 request with Transfer-Encoding. Ignore the
+		// field on a response and close the connection in either case.
+		// See https://www.rfc-editor.org/rfc/rfc9112#section-6.1
+		h.connectionClose = true
+		if f.request {
+			return ErrUnsupportedTransferEncoding
+		}
+		return nil
+	}
+	if f.transferEncodingSeen {
+		h.connectionClose = true
+		if h.secureErrorLogMessage {
+			return ErrUnsupportedTransferEncoding
+		}
+		return classifiedErrorf(ErrUnsupportedTransferEncoding, "too many transfer-encoding headers")
+	}
+	f.transferEncodingSeen = true
+	if f.raw || (f.request && caseInsensitiveCompare(value, strIdentity)) {
+		return nil
+	}
+	if !caseInsensitiveCompare(value, strChunked) {
+		h.connectionClose = true
+		if h.secureErrorLogMessage {
+			return ErrUnsupportedTransferEncoding
+		}
+		return classifiedErrorf(ErrUnsupportedTransferEncoding, "unsupported transfer-encoding: %q", value)
+	}
+	h.contentLength = -1
+	h.h = setArgBytes(h.h, strTransferEncoding, strChunked, argsHasValue)
+	return nil
+}
+
+func (f *headerFraming) finish(h *header) {
+	if h.contentLength < 0 {
+		h.contentLengthBytes = h.contentLengthBytes[:0]
+	}
+	if f.contentLengthSeen && f.transferEncodingSeen {
+		// Never reuse the connection after a message with both fields.
+		// See https://www.rfc-editor.org/rfc/rfc9112#section-6.3
+		h.connectionClose = true
+	}
+}
+
+func (h *header) parseConnection(key, value []byte, disableNormalizing bool) {
+	if hasHeaderValue(value, strClose) {
+		h.connectionClose = true
+		if !hasOtherHeaderValue(value, strClose) {
+			return
+		}
+	}
+	h.h = appendArgNormalized(h.h, key, value, disableNormalizing)
+}
+
 func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 	// 'identity' content-length by default
 	h.contentLength = -2
@@ -4732,8 +4792,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 	s.secure = h.secureErrorLogMessage
 	var kv *argsKV
 	var trailers trailerSet
-	transferEncodingSeen := false
-	contentLengthSeen := false
+	var framing headerFraming
 
 	for s.next() {
 		// Trim trailing whitespace before the colon to normalize headers
@@ -4773,33 +4832,13 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 				continue
 			}
 			if caseInsensitiveCompare(s.key, strContentLength) {
-				if contentLengthSeen {
-					h.connectionClose = true
-					return 0, ErrDuplicateContentLength
-				}
-				contentLengthSeen = true
-				var err error
-				contentLength, err := parseContentLength(s.value)
-				if err != nil {
-					h.contentLength = -2
-					h.connectionClose = true
+				if err := framing.readContentLength(&h.header, s.value); err != nil {
 					return 0, err
-				}
-				if h.contentLength != -1 {
-					h.contentLength = contentLength
-					h.contentLengthBytes = append(h.contentLengthBytes[:0], s.value...)
 				}
 				continue
 			}
 			if caseInsensitiveCompare(s.key, strConnection) {
-				if hasHeaderValue(s.value, strClose) {
-					h.connectionClose = true
-					if hasOtherHeaderValue(s.value, strClose) {
-						h.h = appendArgNormalized(h.h, s.key, s.value, disableNormalizing)
-					}
-				} else {
-					h.h = appendArgNormalized(h.h, s.key, s.value, disableNormalizing)
-				}
+				h.parseConnection(s.key, s.value, disableNormalizing)
 				continue
 			}
 		case 's':
@@ -4816,30 +4855,9 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 			}
 		case 't':
 			if caseInsensitiveCompare(s.key, strTransferEncoding) {
-				if h.noHTTP11 {
-					// The framing of such a response is faulty, so the
-					// connection must be closed after reading it.
-					// See https://www.rfc-editor.org/rfc/rfc9112#section-6.1
-					h.connectionClose = true
-					continue
+				if err := framing.readTransferEncoding(&h.header, s.value); err != nil {
+					return 0, err
 				}
-				if transferEncodingSeen {
-					h.connectionClose = true
-					if h.secureErrorLogMessage {
-						return 0, ErrUnsupportedTransferEncoding
-					}
-					return 0, classifiedErrorf(ErrUnsupportedTransferEncoding, "too many transfer-encoding headers")
-				}
-				transferEncodingSeen = true
-				if !caseInsensitiveCompare(s.value, strChunked) {
-					h.connectionClose = true
-					if h.secureErrorLogMessage {
-						return 0, ErrUnsupportedTransferEncoding
-					}
-					return 0, classifiedErrorf(ErrUnsupportedTransferEncoding, "unsupported transfer-encoding: %q", s.value)
-				}
-				h.contentLength = -1
-				h.h = setArgBytes(h.h, strTransferEncoding, strChunked, argsHasValue)
 				continue
 			}
 			if caseInsensitiveCompare(s.key, strTrailer) {
@@ -4859,15 +4877,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 		return 0, s.err
 	}
 
-	if h.contentLength < 0 {
-		h.contentLengthBytes = h.contentLengthBytes[:0]
-	}
-	if contentLengthSeen && transferEncodingSeen {
-		// A response with both Content-Length and Transfer-Encoding might be
-		// an attempt at response splitting, so the connection isn't reused.
-		// See https://www.rfc-editor.org/rfc/rfc9112#section-6.3
-		h.connectionClose = true
-	}
+	framing.finish(&h.header)
 	if h.contentLength == -2 && !h.ConnectionUpgrade() && !h.mustSkipContentLength() {
 		// According to modern HTTP/1.1 specifications (RFC 7230):
 		// `identity` as a value for `Transfer-Encoding` was removed
@@ -4888,8 +4898,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err error) {
 	h.contentLength = -2
 
-	contentLengthSeen := false
-	transferEncodingSeen := false
+	framing := headerFraming{request: true, raw: h.disableSpecialHeader}
 	hostSeen := false
 	contentTypeSeen := false
 
@@ -4925,49 +4934,28 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 		}
 
 		disableNormalizing := h.disableNormalizing || s.keyHasSpace
-		isContentLength := false
-		isTransferEncoding := false
-		contentLength := 0
 		switch s.key[0] | 0x20 {
 		case 'c':
 			if caseInsensitiveCompare(s.key, strContentLength) {
-				isContentLength = true
-				if contentLengthSeen {
-					h.connectionClose = true
-					return 0, 0, ErrDuplicateContentLength
-				}
-				contentLengthSeen = true
-				var err error
-				contentLength, err = parseContentLength(s.value)
-				if err != nil {
-					h.contentLength = -2
-					h.connectionClose = true
+				if err := framing.readContentLength(&h.header, s.value); err != nil {
 					return 0, 0, err
+				}
+				if !framing.raw {
+					continue
 				}
 			}
 		case 't':
 			if caseInsensitiveCompare(s.key, strTransferEncoding) {
-				isTransferEncoding = true
-				// RFC 9112 section 6.1 requires an HTTP/1.0 message carrying
-				// Transfer-Encoding to be treated as having faulty framing,
-				// even if Content-Length is present, and the connection to be
-				// closed afterwards.
-				if h.noHTTP11 {
-					h.connectionClose = true
-					return 0, 0, ErrUnsupportedTransferEncoding
+				if err := framing.readTransferEncoding(&h.header, s.value); err != nil {
+					return 0, 0, err
 				}
-				if transferEncodingSeen {
-					h.connectionClose = true
-					if h.secureErrorLogMessage {
-						return 0, 0, ErrUnsupportedTransferEncoding
-					}
-					return 0, 0, classifiedErrorf(ErrUnsupportedTransferEncoding, "too many transfer-encoding headers")
+				if !framing.raw {
+					continue
 				}
-				transferEncodingSeen = true
 			}
 		}
 
-		if h.disableSpecialHeader {
+		if framing.raw {
 			h.h = appendArgNormalized(h.h, s.key, s.value, disableNormalizing)
 			continue
 		}
@@ -5002,43 +4990,11 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 				h.contentType = append(h.contentType[:0], s.value...)
 				continue
 			}
-			if isContentLength {
-				if h.contentLength != -1 {
-					h.contentLength = contentLength
-					h.contentLengthBytes = append(h.contentLengthBytes[:0], s.value...)
-				}
-				continue
-			}
 			if caseInsensitiveCompare(s.key, strConnection) {
-				if hasHeaderValue(s.value, strClose) {
-					h.connectionClose = true
-					if hasOtherHeaderValue(s.value, strClose) {
-						h.h = appendArgNormalized(h.h, s.key, s.value, disableNormalizing)
-					}
-				} else {
-					h.h = appendArgNormalized(h.h, s.key, s.value, disableNormalizing)
-				}
+				h.parseConnection(s.key, s.value, disableNormalizing)
 				continue
 			}
 		case 't':
-			if isTransferEncoding {
-				isIdentity := caseInsensitiveCompare(s.value, strIdentity)
-				isChunked := caseInsensitiveCompare(s.value, strChunked)
-
-				if !isIdentity && !isChunked {
-					h.connectionClose = true
-					if h.secureErrorLogMessage {
-						return 0, 0, ErrUnsupportedTransferEncoding
-					}
-					return 0, 0, classifiedErrorf(ErrUnsupportedTransferEncoding, "unsupported transfer-encoding: %q", s.value)
-				}
-
-				if isChunked {
-					h.contentLength = -1
-					h.h = setArgBytes(h.h, strTransferEncoding, strChunked, argsHasValue)
-				}
-				continue
-			}
 			if caseInsensitiveCompare(s.key, strTrailer) {
 				err := h.addParsedTrailers(s.value, &trailers)
 				if err != nil {
@@ -5056,16 +5012,7 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 		return 0, 0, s.err
 	}
 
-	if h.contentLength < 0 {
-		h.contentLengthBytes = h.contentLengthBytes[:0]
-	}
-	if contentLengthSeen && transferEncodingSeen {
-		// A request with both Content-Length and Transfer-Encoding might be
-		// an attempt at request smuggling, so the connection must be closed
-		// after responding to it.
-		// See https://www.rfc-editor.org/rfc/rfc9112#section-6.3
-		h.connectionClose = true
-	}
+	framing.finish(&h.header)
 	if h.noHTTP11 && !h.connectionClose {
 		// close connection for non-http/1.1 request unless 'Connection: keep-alive' is set.
 		v := peekArgBytes(h.h, strConnection)
@@ -5282,21 +5229,38 @@ func getHeaderKeyBytes(bufK []byte, key string, disableNormalizing bool) []byte 
 }
 
 func normalizeHeaderKey(b []byte, disableNormalizing bool) {
-	// If the header isn't valid, we don't normalize it.
-	for _, c := range b {
+	// Check the whole key before changing its case. Invalid names are
+	// sanitized without normalizing their otherwise valid bytes.
+	rest := b
+	for len(rest) >= 4 {
+		if !validHeaderFieldByte(rest[0]) || !validHeaderFieldByte(rest[1]) ||
+			!validHeaderFieldByte(rest[2]) || !validHeaderFieldByte(rest[3]) {
+			sanitizeInvalidHeaderKey(b)
+			return
+		}
+		rest = rest[4:]
+	}
+	for _, c := range rest {
 		if !validHeaderFieldByte(c) {
 			sanitizeInvalidHeaderKey(b)
 			return
 		}
 	}
-
 	normalizeHeaderKeyValidated(b, disableNormalizing)
 }
 
-// setterStackCopySize is the longest argument that SetCanonical,
-// SetMultipartFormBoundaryBytes and SetTrailerBytes copy on the stack, and
-// not into a buffer of the header.
 const setterStackCopySize = 64
+
+// copySetterArg saves an argument before a setter reuses its storage.
+// Use the caller's stack buffer when it fits to avoid allocating bufK on
+// a new header. Leave bufV alone since Header and TrailerHeader return it.
+func (h *header) copySetterArg(arg []byte, buf *[setterStackCopySize]byte) []byte {
+	if len(arg) <= len(buf) {
+		return buf[:copy(buf[:], arg)]
+	}
+	h.bufK = append(h.bufK[:0], arg...)
+	return h.bufK
+}
 
 // sanitizeInvalidHeaderKey keeps delimiters in a name from changing where
 // peers see the header name or line end. Only edge whitespace is structural.

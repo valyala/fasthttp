@@ -360,21 +360,13 @@ func TestDialerGetDialFuncForTLSNoProxy(t *testing.T) {
 	}
 
 	d := getDialer(proxyURL, proxyURL, "*")
-	d.Timeout = time.Millisecond
-
+	d.Resolver = directResolver{}
 	dial, err := d.GetDialFuncForTLS(false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := dial("192.0.2.1:8443")
-	if conn != nil {
-		conn.Close()
-	}
-	if err == nil {
-		t.Fatal("expected direct dial error")
-	}
-	if strings.Contains(err.Error(), "unknown scheme") {
-		t.Fatalf("NO_PROXY was not applied: %v", err)
+	if _, err := dial("example.com:8443"); !errors.Is(err, errDirectDial) {
+		t.Fatalf("expected a direct dial with NO_PROXY=*, got %v", err)
 	}
 }
 
