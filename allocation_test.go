@@ -293,3 +293,27 @@ func TestAllocationPathToFilePathDriveRoot(t *testing.T) {
 		t.Fatalf("expected 1 allocation, got %f", n)
 	}
 }
+
+func TestAllocationDiscardRequestStream(t *testing.T) {
+	s := Server{
+		StreamRequestBody: true,
+		Handler:           func(*RequestCtx) {},
+	}
+	for _, body := range []string{
+		"Content-Length: 4\r\n\r\ndata",
+		"Transfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n0\r\n\r\n",
+	} {
+		var rw readWriter
+		request := "POST / HTTP/1.1\r\nHost: example.org\r\n" + body
+		allocs := testing.AllocsPerRun(100, func() {
+			rw.r.WriteString(request)
+			if err := s.ServeConn(&rw); err != nil {
+				t.Fatal(err)
+			}
+			rw.w.Reset()
+		})
+		if allocs != 0 {
+			t.Fatalf("discarding %q took %v allocations", body, allocs)
+		}
+	}
+}

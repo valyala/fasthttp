@@ -6269,6 +6269,40 @@ func TestRequestCtxHijackNoResponse(t *testing.T) {
 	}
 }
 
+type hijackDeadlineErrorConn struct {
+	readWriter
+
+	flushed bool
+}
+
+func (c *hijackDeadlineErrorConn) SetDeadline(time.Time) error {
+	c.flushed = strings.HasSuffix(c.w.String(), "\r\n\r\nok")
+	return net.ErrClosed
+}
+
+func TestRequestCtxHijackDeadlineError(t *testing.T) {
+	t.Parallel()
+
+	// Buffered input would normally allow batching the response. It must
+	// reach the peer before clearing the deadlines for the hijack.
+	c := &hijackDeadlineErrorConn{}
+	c.r.WriteString("GET / HTTP/1.1\r\nHost: example.org\r\n\r\nearly bytes")
+	var state ConnState
+	s := &Server{
+		ConnState: func(_ net.Conn, st ConnState) { state = st },
+		Handler: func(ctx *RequestCtx) {
+			ctx.SetBodyString("ok")
+			ctx.Hijack(func(net.Conn) {})
+		},
+	}
+	if err := s.ServeConn(c); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("ServeConn returned %v, want net.ErrClosed", err)
+	}
+	if !c.flushed || state != StateClosed {
+		t.Fatalf("response flushed=%t, final state %v, want true and StateClosed", c.flushed, state)
+	}
+}
+
 func TestRequestCtxHijackClearsDeadlines(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, server := net.Pipe()
@@ -8470,6 +8504,57 @@ func TestServerNewConnectionThatSendsNothing(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type readErrorAfterInput struct {
+	readWriter
+}
+
+func (c *readErrorAfterInput) Read(p []byte) (int, error) {
+	if c.r.Len() == 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	return c.r.Read(p)
+}
+
+func TestServerErrorBeforeRequestByte(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		input  string
+		want   error
+		reduce bool
+	}{
+		{name: "first request", want: io.ErrUnexpectedEOF},
+		{name: "byte reader", reduce: true},
+		{name: "keep-alive", input: "GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reported error
+			s := &Server{
+				ReduceMemoryUsage: tc.reduce,
+				Handler:           func(ctx *RequestCtx) { ctx.SetBodyString("ok") },
+				ErrorHandler: func(ctx *RequestCtx, err error) {
+					reported = err
+					ctx.Error("bad request", StatusBadRequest)
+				},
+			}
+			c := &readErrorAfterInput{}
+			c.r.WriteString(tc.input)
+			if err := s.ServeConn(c); err != tc.want || reported != tc.want {
+				t.Fatalf("ServeConn returned %v, ErrorHandler got %v, want %v", err, reported, tc.want)
+			}
+			switch {
+			case tc.want != nil:
+				verifyResponse(t, bufio.NewReader(&c.w), StatusBadRequest, string(defaultContentType), "bad request")
+			case tc.input != "":
+				verifyResponse(t, bufio.NewReader(&c.w), StatusOK, string(defaultContentType), "ok")
+			case c.w.Len() != 0:
+				t.Fatalf("unexpected response: %q", c.w.Bytes())
+			}
+		})
 	}
 }
 
