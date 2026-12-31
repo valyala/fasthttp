@@ -40,6 +40,38 @@ connections per physical server.
 
 [FAQ](#faq)
 
+## HTTP/2
+
+The opt-in `github.com/valyala/fasthttp/http2` package adds native HTTP/2
+server and client support; programs that don't configure it stay on the
+HTTP/1 path.
+
+```go
+server := &fasthttp.Server{Handler: handler}
+if err := http2.ConfigureServer(server, http2.ServerConfig{}); err != nil {
+    log.Fatal(err)
+}
+log.Fatal(server.ListenAndServeTLS(":8443", "cert.pem", "key.pem"))
+```
+
+```go
+client := &fasthttp.HostClient{Addr: "example.com:443", IsTLS: true}
+if err := http2.ConfigureHostClient(client, http2.ClientConfig{}); err != nil {
+    log.Fatal(err)
+}
+```
+
+On TLS connections the server selects HTTP/2 through ALPN. If you create
+your own TLS listener, call `ConfigureServer` first and use the resulting
+`server.TLSConfig`. On a cleartext listener the server recognizes the HTTP/2
+preface (prior knowledge) and, with `ServerConfig.EnableUpgrade`, the `h2c`
+Upgrade request. Either listener also serves HTTP/1.
+
+TLS clients prefer HTTP/2 by default. A connection on which the server
+chose HTTP/1.1 goes to the built-in HTTP/1 transport's idle connections.
+Cleartext HTTP/2 requires `PriorKnowledge`.
+[`http2/DESIGN.md`](http2/DESIGN.md) has the details.
+
 ## HTTP server performance comparison with [net/http](https://pkg.go.dev/net/http)
 
 In short, fasthttp server is up to 6 times faster than net/http.
@@ -655,10 +687,12 @@ This is an **unsafe** way, the result string and `[]byte` buffer share the same 
 
 - _Does fasthttp support HTTP/2.0 and WebSockets?_
 
-  [HTTP/2.0 support](https://github.com/fasthttp/http2) is in progress. WebSockets are provided by the
+  HTTP/2 is available in the opt-in
+  [`http2`](https://pkg.go.dev/github.com/valyala/fasthttp/http2) package. WebSockets are provided by the
   [websocket](https://pkg.go.dev/github.com/valyala/fasthttp/websocket) package in this repository.
-  Third parties also may use [RequestCtx.Hijack](https://pkg.go.dev/github.com/valyala/fasthttp#RequestCtx.Hijack)
-  for implementing these goodies.
+  [RequestCtx.Hijack](https://pkg.go.dev/github.com/valyala/fasthttp#RequestCtx.Hijack)
+  is available on HTTP/1 connections. For an HTTP/2 tunnel, see
+  [RequestCtx.AcceptStream](https://pkg.go.dev/github.com/valyala/fasthttp#RequestCtx.AcceptStream).
 
 - _Does fasthttp support the PROXY protocol?_
 
@@ -697,7 +731,6 @@ This is an **unsafe** way, the result string and `[]byte` buffer share the same 
 
   Yes:
 
-  - net/http supports [HTTP/2.0 starting from go1.6](https://pkg.go.dev/golang.org/x/net/http2).
   - net/http API is stable, while fasthttp API constantly evolves.
   - net/http handles more HTTP corner cases.
   - net/http can stream both request and response bodies

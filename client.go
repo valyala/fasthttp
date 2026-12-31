@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/valyala/fasthttp/internal/protocol"
 )
 
 // Do performs the given http request and fills the given http response.
@@ -230,10 +232,12 @@ type Client struct {
 
 	// RetryIf controls whether a retry should be attempted after an error.
 	//
-	// By default will use isIdempotent function.
+	// By default the client retries eligible failures of GET, HEAD, PUT
+	// and QUERY. HTTP/2 also allows a retry of any method when the peer
+	// could not have processed the request. A body stream is never replayed.
 	//
 	// Deprecated: Use RetryIfErr instead.
-	// This field is only effective when the `RetryIfErr` field is not set.
+	// This field is only effective when both RetryIfErrUpstream and RetryIfErr are nil.
 	RetryIf RetryIfFunc
 
 	// When the client encounters an error during a request, the behavior—whether to retry
@@ -273,7 +277,7 @@ type Client struct {
 	// By default connection duration is unlimited.
 	MaxConnDuration time.Duration
 
-	// Maximum number of attempts for idempotent calls.
+	// Maximum number of attempts for a retryable request.
 	//
 	// DefaultMaxIdemponentCallAttempts is used if not set.
 	MaxIdemponentCallAttempts int
@@ -555,31 +559,40 @@ func (c *Client) DoRedirects(req *Request, resp *Response, maxRedirectsCount int
 // It is recommended obtaining req and resp via AcquireRequest
 // and AcquireResponse in performance-critical code.
 func (c *Client) Do(req *Request, resp *Response) error {
+	_, err := c.do(req, resp, false)
+	return err
+}
+
+// do selects and holds the HostClient for Do and OpenStream alike.
+func (c *Client) do(req *Request, resp *Response, openStream bool) (StreamConn, error) {
 	if err := req.parseURI(); err != nil {
-		return err
+		return nil, err
 	}
 	uri := &req.uri
 
 	host := uri.Host()
 
 	if bytes.ContainsRune(host, ',') {
-		return fmt.Errorf("invalid host %q: use a host client for multiple hosts", host)
+		return nil, fmt.Errorf("invalid host %q: use a host client for multiple hosts", host)
 	}
 
 	isTLS := false
 	if uri.isHTTPS() {
 		isTLS = true
 	} else if !uri.isHTTP() {
-		return fmt.Errorf("unsupported protocol %q. http and https are supported", uri.Scheme())
+		return nil, fmt.Errorf("unsupported protocol %q. http and https are supported", uri.Scheme())
 	}
 
 	hc, err := c.hostClient(host, isTLS)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	defer atomic.AddInt32(&hc.pendingClientRequests, -1)
-	return hc.Do(req, resp)
+	if openStream {
+		return hc.OpenStream(req, resp)
+	}
+	return nil, hc.Do(req, resp)
 }
 
 // hostClient returns the HostClient for host and increments its
@@ -705,8 +718,6 @@ func (c *Client) IdleConnsCount() int {
 }
 
 func (c *Client) mCleaner(m map[string]*HostClient) {
-	mustStop := false
-
 	sleep := c.MaxIdleConnDuration
 	if sleep < time.Second {
 		sleep = time.Second
@@ -716,23 +727,35 @@ func (c *Client) mCleaner(m map[string]*HostClient) {
 
 	for {
 		time.Sleep(sleep)
-		c.mLock.Lock()
-		for k, v := range m {
-			v.connsLock.Lock()
-			if v.connsCount == 0 && atomic.LoadInt32(&v.pendingClientRequests) == 0 {
-				delete(m, k)
-			}
-			v.connsLock.Unlock()
-		}
-		if len(m) == 0 {
-			mustStop = true
-		}
-		c.mLock.Unlock()
-
-		if mustStop {
+		if c.cleanHostClients(m) {
 			break
 		}
 	}
+}
+
+// cleanHostClients drops the HostClients without connections or requests and
+// reports whether m is empty.
+func (c *Client) cleanHostClients(m map[string]*HostClient) bool {
+	var dropped []*HostClient
+	c.mLock.Lock()
+	for k, v := range m {
+		v.connsLock.Lock()
+		if v.connsCount == 0 && atomic.LoadInt32(&v.pendingClientRequests) == 0 {
+			delete(m, k)
+			if v.protocolTransport != nil {
+				dropped = append(dropped, v)
+			}
+		}
+		v.connsLock.Unlock()
+	}
+	empty := len(m) == 0
+	c.mLock.Unlock()
+
+	// A protocol transport keyed by the HostClient releases its state.
+	for _, hc := range dropped {
+		hc.CloseIdleConnections()
+	}
+	return empty
 }
 
 // DefaultMaxConnsPerHost is the maximum number of concurrent connections
@@ -744,7 +767,7 @@ const DefaultMaxConnsPerHost = 512
 // connection is closed.
 const DefaultMaxIdleConnDuration = 10 * time.Second
 
-// DefaultMaxIdemponentCallAttempts is the default idempotent calls attempts count.
+// DefaultMaxIdemponentCallAttempts is the default attempt limit for a retryable request.
 const DefaultMaxIdemponentCallAttempts = 5
 
 // DialFunc must establish connection to addr.
@@ -853,10 +876,12 @@ type HostClient struct {
 	TLSConfig *tls.Config
 
 	// RetryIf controls whether a retry should be attempted after an error.
-	// By default, it uses the isIdempotent function.
+	// By default the client retries eligible failures of GET, HEAD, PUT
+	// and QUERY. HTTP/2 also allows a retry of any method when the peer
+	// could not have processed the request. A body stream is never replayed.
 	//
 	// Deprecated: Use RetryIfErr instead.
-	// This field is only effective when the `RetryIfErr` field is not set.
+	// This field is only effective when both RetryIfErrUpstream and RetryIfErr are nil.
 	RetryIf RetryIfFunc
 
 	// When the client encounters an error during a request, the behavior—whether to retry
@@ -910,12 +935,13 @@ type HostClient struct {
 	// after DefaultMaxIdleConnDuration.
 	MaxIdleConnDuration time.Duration
 
-	// Maximum number of attempts for idempotent calls.
+	// Maximum number of attempts for a retryable request.
 	//
 	// A value of 0 or a negative value represents using DefaultMaxIdemponentCallAttempts.
 	// For example, a value of 1 means the request will be executed only once,
 	// while 2 means the request will be executed at most twice.
-	// The RetryIfErr and RetryIf fields can invalidate remaining attempts.
+	// The first non-nil callback among RetryIfErrUpstream, RetryIfErr and RetryIf
+	// can stop retries before this limit is reached.
 	MaxIdemponentCallAttempts int
 
 	// Per-connection buffer size for responses' reading.
@@ -1044,6 +1070,8 @@ type HostClient struct {
 	// known-length bodies for connection reuse and closes other body streams.
 	StreamResponseBody bool
 
+	protocolTransport *protocolTransport
+
 	// The fields below change while requests run, many of them on every
 	// request. The padding keeps them off the cache lines of the fields above,
 	// which every request reads, so that requests running on other CPUs don't
@@ -1055,6 +1083,10 @@ type HostClient struct {
 	connsWait       *wantConnQueue
 	connsCount      int
 	connsCleanerRun bool
+	// maxConnsGrown is closed, and forgotten, when SetMaxConns raises the
+	// limit: what a protocol transport's waiting requests are woken with.
+	// It is made when the first of them asks for it.
+	maxConnsGrown chan struct{}
 
 	addrsLock        sync.Mutex
 	tlsConfigMapLock sync.Mutex
@@ -1827,7 +1859,7 @@ func (c *HostClient) DoRedirects(req *Request, resp *Response, maxRedirectsCount
 func (c *HostClient) Do(req *Request, resp *Response) error {
 	var (
 		err          error
-		retry        bool
+		class        protocol.Retry
 		resetTimeout bool
 	)
 	maxAttempts := c.MaxIdemponentCallAttempts
@@ -1846,9 +1878,6 @@ func (c *HostClient) Do(req *Request, resp *Response) error {
 		deadline = time.Now().Add(timeout)
 	}
 	retryFunc := c.RetryIf
-	if retryFunc == nil {
-		retryFunc = isIdempotent
-	}
 
 	atomic.AddInt32(&c.pendingRequests, 1)
 	for {
@@ -1862,8 +1891,8 @@ func (c *HostClient) Do(req *Request, resp *Response) error {
 			}
 		}
 
-		retry, err = c.do(req, resp)
-		if err == nil || !retry {
+		class, err = c.do(req, resp)
+		if err == nil || class == protocol.NoRetry {
 			break
 		}
 
@@ -1876,6 +1905,7 @@ func (c *HostClient) Do(req *Request, resp *Response) error {
 		if attempts >= maxAttempts {
 			break
 		}
+		var retry bool
 		switch {
 		case c.RetryIfErrUpstream != nil:
 			upstream := ""
@@ -1885,8 +1915,10 @@ func (c *HostClient) Do(req *Request, resp *Response) error {
 			resetTimeout, retry = c.RetryIfErrUpstream(req, attempts, err, upstream)
 		case c.RetryIfErr != nil:
 			resetTimeout, retry = c.RetryIfErr(req, attempts, err)
-		default:
+		case retryFunc != nil:
 			retry = retryFunc(req)
+		default:
+			retry = class == protocol.RetryUnprocessed || isIdempotent(req)
 		}
 		if !retry {
 			break
@@ -1919,7 +1951,7 @@ func isIdempotent(req *Request) bool {
 	return req.Header.IsGet() || req.Header.IsHead() || req.Header.IsPut() || req.Header.IsQuery()
 }
 
-func (c *HostClient) do(req *Request, resp *Response) (bool, error) {
+func (c *HostClient) do(req *Request, resp *Response) (protocol.Retry, error) {
 	if resp == nil {
 		resp = AcquireResponse()
 		defer ReleaseResponse(resp)
@@ -1929,7 +1961,7 @@ func (c *HostClient) do(req *Request, resp *Response) (bool, error) {
 			return retry, err
 		}
 		if err = closeOrDrainResponseBody(resp, responseBodyDrainSize(c.MaxResponseBodySize)); err != nil {
-			return true, err
+			return protocol.RetryByPolicy, err
 		}
 		return retry, nil
 	}
@@ -1937,7 +1969,14 @@ func (c *HostClient) do(req *Request, resp *Response) (bool, error) {
 	return c.doNonNilReqResp(req, resp)
 }
 
-func (c *HostClient) doNonNilReqResp(req *Request, resp *Response) (bool, error) {
+func (c *HostClient) doNonNilReqResp(req *Request, resp *Response) (protocol.Retry, error) {
+	retry, _, err := c.roundTrip(req, resp, false)
+	return retry, err
+}
+
+// roundTrip prepares an exchange for Do or OpenStream. Only Do gets a
+// retry decision, and only OpenStream gets a stream.
+func (c *HostClient) roundTrip(req *Request, resp *Response, openStream bool) (protocol.Retry, StreamConn, error) {
 	if req == nil {
 		// for debugging purposes
 		panic("BUG: req cannot be nil")
@@ -1954,10 +1993,10 @@ func (c *HostClient) doNonNilReqResp(req *Request, resp *Response) (bool, error)
 	req.Header.secureErrorLogMessage = c.SecureErrorLogMessage
 
 	if err := req.parseURI(); err != nil {
-		return false, err
+		return protocol.NoRetry, nil, err
 	}
 	if c.IsTLS != req.uri.isHTTPS() {
-		return false, ErrHostClientRedirectToDifferentScheme
+		return protocol.NoRetry, nil, ErrHostClientRedirectToDifferentScheme
 	}
 
 	// The time only changes once a second, and storing it unchanged would
@@ -1993,11 +2032,21 @@ func (c *HostClient) doNonNilReqResp(req *Request, resp *Response) (bool, error)
 		}
 	}
 
-	retry, err := c.transport().RoundTrip(c, req, resp)
+	if openStream {
+		stream, err := c.openProtocolStream(req, resp, customStreamBody)
+		return protocol.NoRetry, stream, err
+	}
+	var retry protocol.Retry
+	var err error
+	if c.protocolTransport != nil {
+		retry, err = c.roundTripProtocol(req, resp)
+	} else {
+		retry, err = protocol.HTTP1(c.transport().RoundTrip(c, req, resp))
+	}
 	// Restore the caller's setting so this client's StreamResponseBody doesn't
 	// bypass the next client's MaxResponseBodySize when resp is reused.
 	resp.StreamBody = customStreamBody
-	return retry, err
+	return retry, nil, err
 }
 
 func (c *HostClient) transport() RoundTripper {
@@ -2051,10 +2100,16 @@ var ErrTimeout = &timeoutError{}
 func (c *HostClient) SetMaxConns(newMaxConns int) {
 	c.connsLock.Lock()
 	defer c.connsLock.Unlock()
+	limit := c.maxConnsLocked()
 	c.MaxConns = newMaxConns
 	// Grown capacity must reach requests already parked in the wait queue.
 	for c.connsCount < c.maxConnsLocked() && c.serveWaiterLocked() {
 		c.connsCount++
+	}
+	// And the requests a protocol transport has waiting in a queue of its own.
+	if c.maxConnsGrown != nil && c.maxConnsLocked() > limit {
+		close(c.maxConnsGrown)
+		c.maxConnsGrown = nil
 	}
 }
 
@@ -2255,6 +2310,9 @@ func (c *HostClient) CloseIdleConnections() {
 	for _, cc := range scratch {
 		c.CloseConn(cc)
 	}
+	if p := c.protocolTransport; p != nil && p.CloseIdleConnections != nil {
+		p.CloseIdleConnections(c)
+	}
 }
 
 func (c *HostClient) connsCleaner() {
@@ -2348,8 +2406,12 @@ func (c *HostClient) ConnsCount() int {
 	return c.connsCount
 }
 
-// IdleConnsCount returns idle connection count of HostClient.
+// IdleConnsCount returns idle connection count of HostClient, the
+// protocol transport's idle connections included.
 func (c *HostClient) IdleConnsCount() int {
+	if c.protocolTransport != nil {
+		return c.protocolIdleConnsCount()
+	}
 	c.connsLock.Lock()
 	defer c.connsLock.Unlock()
 
@@ -2532,7 +2594,27 @@ func (c *HostClient) dialHostHard(dialTimeout time.Duration) (conn net.Conn, err
 	// use dialTimeout to control the timeout of each dial. It does not work if dialTimeout is 0 or if
 	// c.DialTimeout has not been set and c.Dial has been set.
 	// attempt to dial all the available hosts before giving up.
+	return c.dialEachAddr(dialTimeout, func(
+		addr string, tlsConfig *tls.Config, dialTimeout time.Duration, _ time.Time,
+	) (net.Conn, error) {
+		return dialAddr(addr, c.Dial, c.DialTimeout, c.DialDualStack, c.IsTLS, tlsConfig, dialTimeout, c.WriteTimeout)
+	})
+}
 
+// dialEachAddr makes attempt for the client's addresses in turn, once each,
+// until one succeeds. It keeps the time of every dial the client makes:
+// a positive dialTimeout is what all the attempts have together, so each
+// gets what is left of it and none starts once it is used up, and no other
+// address is tried after ReadTimeout+WriteTimeout, DefaultDialTimeout
+// without them, whatever dialTimeout is.
+//
+// attempt gets the address, its TLS configuration (nil without TLS), the
+// time left of dialTimeout (zero without one) and deadline, the earlier end
+// of the two bounds, for what it does with the connection once it is dialed.
+func (c *HostClient) dialEachAddr(
+	dialTimeout time.Duration,
+	attempt func(addr string, tlsConfig *tls.Config, dialTimeout time.Duration, deadline time.Time) (net.Conn, error),
+) (conn net.Conn, err error) {
 	c.addrsLock.Lock()
 	if c.addrs == nil {
 		c.addrs = strings.Split(c.Addr, ",")
@@ -2546,9 +2628,13 @@ func (c *HostClient) dialHostHard(dialTimeout time.Duration) (conn net.Conn, err
 	}
 	now := time.Now()
 	deadline := now.Add(timeout)
+	attemptDeadline := deadline
 	var requestDeadline time.Time
 	if dialTimeout > 0 {
 		requestDeadline = now.Add(dialTimeout)
+		if requestDeadline.Before(attemptDeadline) {
+			attemptDeadline = requestDeadline
+		}
 	}
 	for n > 0 {
 		addr := c.nextAddr()
@@ -2566,7 +2652,7 @@ func (c *HostClient) dialHostHard(dialTimeout time.Duration) (conn net.Conn, err
 				return nil, ErrTimeout
 			}
 		}
-		conn, err = dialAddr(addr, c.Dial, c.DialTimeout, c.DialDualStack, c.IsTLS, tlsConfig, dialTimeout, c.WriteTimeout)
+		conn, err = attempt(addr, tlsConfig, dialTimeout, attemptDeadline)
 		if err == nil {
 			return conn, nil
 		}
@@ -2591,6 +2677,7 @@ func (c *HostClient) cachedTLSConfig(addr string) (*tls.Config, error) {
 			c.tlsConfigMapLock.Unlock()
 			return nil, err
 		}
+		c.withoutProtocolALPN(cfg)
 		c.tlsConfigMap[addr] = cfg
 	}
 	c.tlsConfigMapLock.Unlock()

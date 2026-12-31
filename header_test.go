@@ -2260,7 +2260,7 @@ func TestHeaderSwapAllFields(t *testing.T) {
 		return &RequestHeader{
 			header: header{contentLength: 1}, method: []byte("a"), requestURI: []byte("b"), host: []byte("c"),
 			userAgent: []byte("d"), rawHeaders: []byte("e"), disableSpecialHeader: true, cookiesParsed: true, cookiesCollected: true,
-			userAgentSet: true,
+			userAgentSet: true, connectProtocol: &[]byte{'f'},
 		}
 	})
 	testHeaderSwapAllFields(t, (*ResponseHeader).Swap, func() *ResponseHeader {
@@ -8553,4 +8553,29 @@ func TestRequestHeaderContentEncodingDisableNormalizing(t *testing.T) {
 			t.Fatalf("serialized header has %d Content-Encoding lines, want 1:\n%s", n, h.String())
 		}
 	})
+}
+
+// A protocol name set by the application goes out as set.
+func TestHeaderProtocolSerializesAsSet(t *testing.T) {
+	t.Parallel()
+	for _, version := range []string{"HTTP/1.0", "HTTP/1.1", "HTTP/2", "HTTP/3", "HTTP/3.3"} {
+		var req RequestHeader
+		req.SetHost("example.com")
+		req.SetRequestURI("/x")
+		req.SetProtocol(version)
+		if got := req.String(); !strings.HasPrefix(got, "GET /x "+version+"\r\n") {
+			t.Fatalf("SetProtocol(%q) wrote %q", version, got)
+		}
+		req.Reset()
+		req.SetHost("example.com")
+		req.SetProtocolBytes([]byte(version))
+		if got := req.String(); !strings.HasPrefix(got, "GET / "+version+"\r\n") {
+			t.Fatalf("SetProtocolBytes(%q) wrote %q", version, got)
+		}
+		var resp ResponseHeader
+		resp.SetProtocol([]byte(version))
+		if got := resp.String(); !strings.HasPrefix(got, version+" 200 OK\r\n") {
+			t.Fatalf("SetProtocol(%q) wrote %q", version, got)
+		}
+	}
 }

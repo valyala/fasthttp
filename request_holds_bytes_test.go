@@ -37,7 +37,7 @@ func TestRequestHoldsBytesOfEveryBuffer(t *testing.T) {
 			fill(path+"[0]", v.Index(0))
 			fill(path+"[1], removed", v.Index(1))
 			v.SetLen(1)
-		case v.Kind() == reflect.Pointer && v.Type().Elem().Name() == "cookieHeader":
+		case v.Kind() == reflect.Pointer && v.Type().Elem() == bytesType:
 			v.Set(reflect.New(v.Type().Elem()))
 			fill(path, v.Elem())
 		}

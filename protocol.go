@@ -1,0 +1,1544 @@
+package fasthttp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/valyala/fasthttp/fasthttputil"
+	"github.com/valyala/fasthttp/internal/protocol"
+)
+
+var (
+	// ErrProtocolNotSupported is returned when the protocol serving a request
+	// doesn't implement an optional operation such as server push or a
+	// bidirectional request stream.
+	ErrProtocolNotSupported = errors.New("fasthttp: protocol operation not supported")
+	// ErrHijackNotSupported is returned when connection hijacking is attempted
+	// from a multiplexed protocol request.
+	ErrHijackNotSupported = errors.New("fasthttp: connection hijacking isn't supported by this protocol")
+	// ErrPushDisabled is returned when either endpoint disabled server push.
+	ErrPushDisabled = errors.New("fasthttp: server push is disabled")
+	// ErrPushLimit is returned when a protocol's promised-stream limit is full.
+	ErrPushLimit = errors.New("fasthttp: server push limit reached")
+	// ErrPushNotAllowed is returned when Push is called after the parent stream
+	// can no longer initiate a promised request.
+	ErrPushNotAllowed = errors.New("fasthttp: server push isn't allowed in this stream state")
+)
+
+type (
+	protocolServerConn   = protocol.ServerConn[Server, RequestCtx]
+	protocolRegistration = protocol.Registration[protocolServerConn, Request, RequestConfig]
+	protocolStream       = protocol.Stream
+)
+
+func init() { //nolint:gochecknoinits // the protocol packages take the table at initialization
+	protocol.Server = protocol.ServerHooks[Server, RequestCtx, Request, RequestConfig]{
+		Register:  (*Server).registerProtocol,
+		ServeConn: (*Server).serveDirectProtocolConn,
+	}
+}
+
+// serverProtocols is made at the first registration or for the first
+// connection served directly. Registration and TLS preparation are over
+// before serving starts. Server.idleConnsMu protects conns and done.
+type serverProtocols struct {
+	registered             protocolList
+	protocolTLS            protocolTLSTable
+	protocolTLSCallback    func(*tls.ClientHelloInfo) (*tls.Config, error)
+	protocolTLSCallbackSet bool
+
+	conns map[net.Conn]struct{}
+	// A connection acts on done at once. After a shutdown, even one
+	// that timed out, a new connection needs a fresh channel.
+	done chan struct{}
+}
+
+type protocolList []*registeredProtocol
+
+type registeredProtocol struct {
+	alpn             []string
+	cleartextPreface []byte
+	upgradeToken     []byte
+	serve            func(protocolServerConn, net.Conn) error
+	upgrade          func(protocolServerConn, net.Conn, *Request, RequestConfig) (bool, error)
+}
+
+// PushOptions configures a server push request. Method defaults to GET. Header
+// is copied before Push returns.
+type PushOptions struct {
+	Method string
+	Header *RequestHeader
+}
+
+// StreamConn is a request-scoped, bidirectional stream. Closing or applying a
+// deadline to a StreamConn must not affect other streams on the same physical
+// connection.
+type StreamConn interface {
+	net.Conn
+	CloseRead() error
+	CloseWrite() error
+}
+
+// StreamHandler processes a bidirectional request stream.
+type StreamHandler func(StreamConn)
+
+// protocolEarlyHints is EarlyHints for a request a protocol stream serves.
+// The hints are the Link fields of the header section: one that is announced
+// as a trailer and filed there goes out with the trailers, not ahead of the
+// response.
+func (ctx *RequestCtx) protocolEarlyHints() error {
+	// The Link fields of the header section, in whichever case their names
+	// are spelled when names aren't normalized.
+	var links [][]byte
+	for i := range ctx.Response.Header.h {
+		if field := &ctx.Response.Header.h[i]; caseInsensitiveCompare(field.key, strLink) {
+			links = append(links, field.value)
+		}
+	}
+	if len(links) == 0 {
+		return nil
+	}
+	return ctx.protocolStream.EarlyHints(links)
+}
+
+// Push starts a server push of target associated with ctx's request. It
+// returns ErrProtocolNotSupported when the protocol serving ctx has no server
+// push, as HTTP/1, and ErrPushDisabled, ErrPushLimit or ErrPushNotAllowed
+// when the push can't start.
+func (ctx *RequestCtx) Push(target string, opts *PushOptions) error {
+	if ctx.protocolStream == nil {
+		return ErrProtocolNotSupported
+	}
+	return ctx.protocolStream.Push(target, opts)
+}
+
+// AcceptStream accepts a bidirectional request stream. The request handler
+// returns before handler runs; the stream is closed when handler returns. It
+// does not change the connection-oriented semantics of Hijack. It returns
+// ErrProtocolNotSupported when the protocol serving ctx has no request
+// streams, as HTTP/1.
+func (ctx *RequestCtx) AcceptStream(handler StreamHandler) error {
+	if handler == nil {
+		return errors.New("fasthttp: stream handler is nil")
+	}
+	if ctx.protocolStream == nil {
+		return ErrProtocolNotSupported
+	}
+	return ctx.protocolStream.AcceptStream(handler)
+}
+
+// protocolServerContext holds the server's state for one connection.
+type protocolServerContext struct {
+	server       *Server
+	conn         net.Conn
+	done         <-chan struct{}
+	idleConnTime *atomic.Int64
+	connTime     time.Time
+	connID       uint64
+	requestCount atomic.Uint64
+	isTLS        bool
+	prefaceRead  bool
+	// stateMu orders the active count with the idle time and ConnState it
+	// implies; a protocol may acquire and release from several goroutines.
+	stateMu        sync.Mutex
+	active         int32
+	activeReported bool
+	// finished is set once ServeConn returned: the connection's idle time
+	// and state belong to nobody then, but a late release still balances.
+	finished bool
+}
+
+// protocolSharedConn is a connection as one of the requests it carries sees
+// it, which is what RequestCtx.Conn returns for them: the protocol's context
+// under another type, for no request to allocate one. A request may ask
+// where the connection comes from. Reading, writing, closing or timing it
+// would do that to every request on it, and isn't one request's to do.
+type protocolSharedConn protocolServerContext
+
+func (c *protocolSharedConn) LocalAddr() net.Addr  { return c.conn.LocalAddr() }
+func (c *protocolSharedConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
+
+func (*protocolSharedConn) Read([]byte) (int, error)         { return 0, ErrProtocolNotSupported }
+func (*protocolSharedConn) Write([]byte) (int, error)        { return 0, ErrProtocolNotSupported }
+func (*protocolSharedConn) Close() error                     { return ErrProtocolNotSupported }
+func (*protocolSharedConn) SetDeadline(time.Time) error      { return ErrProtocolNotSupported }
+func (*protocolSharedConn) SetReadDeadline(time.Time) error  { return ErrProtocolNotSupported }
+func (*protocolSharedConn) SetWriteDeadline(time.Time) error { return ErrProtocolNotSupported }
+
+// serveDirectProtocolConn applies the server's connection limits, accounting
+// and ConnState callbacks to a connection handed directly to a protocol.
+// It closes c before returning.
+func (s *Server) serveDirectProtocolConn(c net.Conn, serve func(protocolServerConn, net.Conn) error) error {
+	if serve == nil {
+		_ = c.Close()
+		return errors.New("fasthttp: protocol handler is nil")
+	}
+	if s.MaxConnsPerIP > 0 {
+		pic := wrapPerIPConn(s, c)
+		if pic == nil {
+			return ErrPerIPConnLimit
+		}
+		c = pic
+	}
+	if !s.tryAcquireConcurrency() {
+		s.rejectConn(c, StatusServiceUnavailable, "The connection cannot be served because Server.Concurrency limit exceeded")
+		return ErrConcurrencyLimit
+	}
+	defer s.releaseConcurrency()
+
+	s.open.Add(1)
+	defer s.open.Add(-1)
+	err := s.serveProtocolConn(c, &registeredProtocol{serve: serve}, protocolConnStart{})
+	closeErr := c.Close()
+	s.setState(c, StateClosed)
+	if err != nil {
+		return err
+	}
+	if errors.Is(closeErr, net.ErrClosed) {
+		return nil
+	}
+	return closeErr
+}
+
+// HijackRejected reports a call to Hijack on a shared connection. Check it
+// after the handler returns, when HijackNoResponse has its final value.
+// TryHijack reports the error to its caller and leaves the response alone.
+func (*protocolServerContext) HijackRejected(ctx *RequestCtx) bool {
+	return ctx.hijackRejected
+}
+
+// Server returns the Server that dispatched this protocol connection.
+func (ctx *protocolServerContext) Server() *Server {
+	return ctx.server
+}
+
+// Done is closed when the Server starts shutting down.
+func (ctx *protocolServerContext) Done() <-chan struct{} {
+	return ctx.done
+}
+
+// StartUserValueCleanup lets user values unblock a response body the
+// protocol has stopped reading. Call it after the handler has returned,
+// before waiting for a pump, writer or Close of a discarded body. Never
+// call it on the original context of a timeout, whose handler may still
+// be running. ReleaseRequestCtx waits for the cleanup before pooling the
+// context, after starting any deferred body writers it might depend on.
+func (ctx *protocolServerContext) StartUserValueCleanup(requestCtx *RequestCtx) {
+	if requestCtx.userValuesDone != nil || !requestCtx.Request.userValues.hasCloser() {
+		return
+	}
+	done := make(chan struct{})
+	requestCtx.userValuesDone = done
+	go func() {
+		requestCtx.ResetUserValues()
+		close(done)
+	}()
+}
+
+// closesDuringRead reports whether bodyStream's Close may be called while a
+// Read of it is in progress to interrupt that Read. A net.Conn, as
+// SetBodyStreamWriter's pipe is, an io.PipeReader, and the reader
+// NewBoundedStreamReader returns allow this. It says nothing about WriteTo
+// or how long Close itself takes. For other readers io.Closer alone gives
+// no such guarantee.
+func closesDuringRead(bodyStream io.Reader) bool {
+	switch bodyStream.(type) {
+	case net.Conn, *io.PipeReader, *streamPipe:
+		return true
+	}
+	return false
+}
+
+// PreParseMultipartForm parses the multipart form of requestCtx's request
+// before its handler runs, as the server's HTTP/1 body read does: unless
+// Server.DisablePreParseMultipartForm is set, for a body of known positive
+// length with a boundary mime/multipart can write again and without a
+// Content-Encoding. Any other body is left as it is, and the handler parses
+// it when it asks for the form. The form's size is recorded, so that
+// MultipartFormWithLimit applies its limit to a form that was parsed here.
+//
+// The protocol calls it with the request's header in place and its body in
+// the request or on its body stream, and not for a body larger than the
+// request's limit, which HTTP/1 doesn't parse ahead either. On an error the
+// request's body is reset and its header kept, as after a body read that
+// failed, and the request is to be answered as one.
+func (ctx *protocolServerContext) PreParseMultipartForm(requestCtx *RequestCtx) error {
+	if ctx.server.DisablePreParseMultipartForm {
+		return nil
+	}
+	return requestCtx.Request.preParseReceivedMultipartForm()
+}
+
+// CleartextPrefaceConsumed reports whether Server selected this protocol by
+// consuming its registered cleartext preface. When true, ServeConn must start
+// reading immediately after the preface. ALPN and direct dispatches
+// leave the preface for the protocol handler to read.
+func (ctx *protocolServerContext) CleartextPrefaceConsumed() bool {
+	return ctx.prefaceRead
+}
+
+// AcquireRequestCtx obtains a RequestCtx owned by the Server and binds it to a
+// protocol stream. The caller must pair every call with ReleaseRequestCtx
+// once all response and stream work is complete.
+func (ctx *protocolServerContext) AcquireRequestCtx(stream protocolStream) *RequestCtx {
+	return ctx.acquireStreamRequestCtx(stream, ctx.requestCount.Add(1))
+}
+
+// StartHandler sets the time RequestCtx.Time reports to now. Call it right
+// before requestCtx's handler: a context is acquired when a request's header
+// arrives, and a body read into memory or a wait for a free worker can put
+// any amount of time between that and the handler. With
+// Server.LazyRequestTime the clock is read on the handler's first Time call
+// instead, as it is for HTTP/1.
+func (ctx *protocolServerContext) StartHandler(requestCtx *RequestCtx) {
+	requestCtx.time = time.Time{}
+	if !ctx.server.LazyRequestTime {
+		requestCtx.time = time.Now()
+	}
+}
+
+// AcquireReplacementRequestCtx obtains a RequestCtx that stands in for
+// replaced on stream, as the Server does for a timed-out handler: the same
+// connection and request number, counted as the same request. replaced stays
+// with whoever still uses it; it is released on its own.
+func (ctx *protocolServerContext) AcquireReplacementRequestCtx(stream protocolStream, replaced *RequestCtx) *RequestCtx {
+	return ctx.acquireStreamRequestCtx(stream, replaced.connRequestNum)
+}
+
+func (ctx *protocolServerContext) acquireStreamRequestCtx(stream protocolStream, connRequestNum uint64) *RequestCtx {
+	requestCtx := ctx.server.acquireCtx(ctx.conn)
+	ctx.applyRequestDefaults(requestCtx)
+	requestCtx.connTime = ctx.connTime
+	requestCtx.time = time.Time{}
+	if !ctx.server.LazyRequestTime {
+		requestCtx.time = time.Now()
+	}
+	requestCtx.connID = ctx.connID
+	requestCtx.connRequestNum = connRequestNum
+	requestCtx.protocolStream = stream
+	requestCtx.protocolOwner = ctx
+	requestCtx.protocolConn = (*protocolSharedConn)(ctx)
+	requestCtx.Response.protocolCtx = requestCtx
+
+	ctx.stateMu.Lock()
+	ctx.active++
+	if ctx.active == 1 && !ctx.finished {
+		ctx.idleConnTime.Store(0)
+		if !ctx.activeReported {
+			ctx.activeReported = true
+			ctx.server.setState(ctx.conn, StateActive)
+		}
+	}
+	ctx.stateMu.Unlock()
+
+	return requestCtx
+}
+
+// ReleaseRequestCtx gives a context acquired with AcquireRequestCtx back to
+// the Server, once its handler has returned, and reports what became of it.
+// A context that isn't pooled keeps referring to its stream.
+//
+// A timed-out handler can still be changing its response. The caller
+// must leave it alone. The last of the handler and the server starts
+// cleanup unless the application kept the context with TimeoutErrorWithResponse.
+//
+// The server closes each deferred writer's pipe and starts unread writers
+// with failing writes. Writers and compressors can outlive user values.
+// Cleanup waits for them off the caller's goroutine before reporting
+// release or resetting a reusable context and running its callback.
+// A producer must not wait for that callback or its own release.
+//
+// The caller first removes its own request body stream with
+// Request.CloseBodyStream. Any stream left on the request or response is
+// closed off the connection loop, as are the request's user values.
+//
+// released, if not nil, is called with the context's stream when a context
+// reported as protocol.Releasing has been released, on the goroutine that
+// did it, which may be before ReleaseRequestCtx returns. A caller that
+// bounds what runs for its streams counts the request until then.
+func (ctx *protocolServerContext) ReleaseRequestCtx(requestCtx *RequestCtx, released func(protocolStream)) protocol.Release {
+	ctx.detachRequestCtx(requestCtx)
+	defer ctx.releaseActive()
+	switch {
+	case requestCtx.timeoutResponse.Load() != nil:
+		// Published before the reference goes: the handler may find itself
+		// the last one at once.
+		requestCtx.protocolReleased = released
+		if requestCtx.timeoutHandlers.Add(-1) != -1 {
+			// The handler drops the last reference, and releases the
+			// context then.
+			return protocol.Releasing
+		}
+		if requestCtx.timeoutRetained.Load() {
+			requestCtx.protocolReleased = nil
+			return protocol.Retained
+		}
+		// User value closers may be slow, and the caller serves a
+		// connection.
+		go requestCtx.releaseTimeoutResources()
+		return protocol.Releasing
+	case len(requestCtx.bodyProducers) != 0 && requestCtx.releaseStreamWriters(),
+		requestCtx.resetRunsApplicationCode():
+		go ctx.recycleAndReport(requestCtx, requestCtx.protocolStream, released)
+		return protocol.Releasing
+	}
+	ctx.recycleRequestCtx(requestCtx)
+	return protocol.Pooled
+}
+
+// recycleAndReport releases the resources a producer can be waiting for
+// before waiting for it. Reset (including the completion callback) and the
+// release notification must still follow the last use of the response.
+func (ctx *protocolServerContext) recycleAndReport(requestCtx *RequestCtx, stream protocolStream, released func(protocolStream)) {
+	requestCtx.releaseProtocolResources()
+	ctx.recycleRequestCtx(requestCtx)
+	if released != nil {
+		released(stream)
+	}
+}
+
+// releaseProtocolResources runs off the connection loop after every
+// deferred writer has been signalled. A user value can unblock the body
+// stream, or need that stream closed itself. Start both before waiting for
+// either. The context and its charges stay with this goroutine throughout.
+func (ctx *RequestCtx) releaseProtocolResources() {
+	if ctx.Response.bodyStream != nil {
+		ctx.discardResponseBodyAsync()
+	}
+	if ctx.userValuesDone != nil {
+		<-ctx.userValuesDone
+		ctx.userValuesDone = nil
+	} else {
+		ctx.Request.ResetUserValues()
+	}
+	ctx.Request.RemoveMultipartFormFiles()
+	_ = ctx.Request.CloseBodyStream()
+	for _, p := range ctx.bodyProducers {
+		if p.writer != nil {
+			p.writer.wait()
+		} else {
+			ctx.logBodyStreamPanic(<-p.closed)
+		}
+	}
+	ctx.bodyProducers = nil
+}
+
+// resetRunsApplicationCode reports whether resetting ctx calls into the
+// application: the Close of a user value, the completion callback of the
+// response, or the Close of a body stream that a message still has. A
+// protocol takes the request body stream of its own off the request before
+// it releases the context: one that is left is the handler's. The reader of
+// a body writer is fasthttp's own, and its Close is the closing of a pipe.
+func (ctx *RequestCtx) resetRunsApplicationCode() bool {
+	if ctx.userValuesDone != nil || ctx.Request.userValues.hasCloser() || ctx.Response.completionCallback != nil {
+		return true
+	}
+	if bodyStream := ctx.Response.bodyStream; bodyStream != nil {
+		if _, own := bodyStream.(*lazyStreamReader); !own {
+			return true
+		}
+	}
+	_, closes := ctx.Request.bodyStream.(io.Closer)
+	return closes
+}
+
+func (ctx *protocolServerContext) detachRequestCtx(requestCtx *RequestCtx) {
+	if requestCtx == nil || requestCtx.s != ctx.server || requestCtx.protocolOwner != ctx {
+		panic("BUG: releasing a request context to the wrong protocol server")
+	}
+	requestCtx.protocolOwner = nil
+}
+
+// recycleRequestCtx gives requestCtx back to the server's pool, reset, as
+// an HTTP/1 connection does with the context it is done with: for whichever
+// connection takes it next, with the body buffers a context keeps there,
+// none with Server.ReduceMemoryUsage. A connection keeps no contexts of its
+// own, which it would hold for as long as it stays open.
+func (ctx *protocolServerContext) recycleRequestCtx(requestCtx *RequestCtx) {
+	requestCtx.reset()
+	requestCtx.Response.protocolCtx = nil
+	ctx.server.ctxPool.Put(requestCtx)
+}
+
+func (ctx *protocolServerContext) releaseActive() {
+	ctx.stateMu.Lock()
+	defer ctx.stateMu.Unlock()
+	ctx.active--
+	if ctx.active < 0 {
+		panic("BUG: protocol request context released more than once")
+	}
+	if ctx.active == 0 && !ctx.finished {
+		ctx.idleConnTime.Store(time.Now().Unix())
+		ctx.activeReported = false
+		ctx.server.setState(ctx.conn, StateIdle)
+	}
+}
+
+// finish marks ServeConn's return; the connection's state and idle time are
+// off limits afterwards.
+func (ctx *protocolServerContext) finish() {
+	ctx.stateMu.Lock()
+	ctx.finished = true
+	ctx.stateMu.Unlock()
+}
+
+// applyRequestDefaults mirrors the per-request setup of the HTTP/1 serve loop.
+func (ctx *protocolServerContext) applyRequestDefaults(requestCtx *RequestCtx) {
+	server := ctx.server
+	requestCtx.Request.isTLS = ctx.isTLS
+	requestCtx.Request.logger = server.logger()
+	requestCtx.Response.Header.noDefaultContentType = server.NoDefaultContentType
+	requestCtx.Response.Header.noDefaultDate = server.NoDefaultDate
+	if line := server.getServerNameLine(server.getServerName()); line != nil {
+		requestCtx.Response.Header.setServerDefault(line)
+	}
+	requestCtx.Request.Header.secureErrorLogMessage = server.SecureErrorLogMessage
+	requestCtx.Response.Header.secureErrorLogMessage = server.SecureErrorLogMessage
+	requestCtx.Request.secureErrorLogMessage = server.SecureErrorLogMessage
+	requestCtx.Response.secureErrorLogMessage = server.SecureErrorLogMessage
+	if server.DisableHeaderNamesNormalizing {
+		requestCtx.Request.Header.DisableNormalizing()
+		requestCtx.Response.Header.DisableNormalizing()
+	}
+}
+
+// registerProtocol registers a connection-oriented HTTP protocol. It must be
+// called before the Server starts serving.
+//
+// A registration with ALPN names replaces Server.TLSConfig with a copy that
+// offers them, in its NextProtos and in the configs its GetConfigForClient
+// returns. The config that was set, which another server may have too, isn't
+// changed, and neither is one that GetConfigForClient returns. Set TLSConfig
+// before registering, and make a TLS listener from Server.TLSConfig
+// afterwards. An existing listener keeps its original ALPN settings.
+func (s *Server) registerProtocol(registration *protocolRegistration) error {
+	if registration.Serve == nil {
+		return errors.New("fasthttp: protocol handler is nil")
+	}
+	if len(registration.ALPN) == 0 && len(registration.CleartextPreface) == 0 {
+		return errors.New("fasthttp: protocol registration has no selector")
+	}
+
+	if err := validateProtocolALPN(registration.ALPN, registration.FallbackALPN); err != nil {
+		return err
+	}
+	alpn := append([]string(nil), registration.ALPN...)
+	fallbackALPN := append([]string(nil), registration.FallbackALPN...)
+	preface := bytes.Clone(registration.CleartextPreface)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.ln) != 0 || s.open.Load() != 0 {
+		return errors.New("fasthttp: cannot register a protocol after serving starts")
+	}
+
+	if registration.CleartextUpgradeToken != "" && registration.Upgrade == nil {
+		return errors.New("fasthttp: protocol upgrade token requires an upgrade handler")
+	}
+
+	// The shared nextProtos table covers ALPN clashes with both NextProto
+	// handlers and previously registered protocols.
+	for _, name := range alpn {
+		if _, ok := s.nextProtos[name]; ok {
+			return fmt.Errorf("fasthttp: protocol ALPN %q is already registered", name)
+		}
+	}
+	s.idleConnsMu.Lock()
+	defer s.idleConnsMu.Unlock()
+	state := s.protocols
+	if state == nil {
+		state = &serverProtocols{}
+	}
+	for _, existing := range state.registered {
+		if prefacesConflict(existing.cleartextPreface, preface) {
+			return errors.New("fasthttp: protocol cleartext prefaces conflict")
+		}
+		if registration.CleartextUpgradeToken != "" &&
+			upgradeTokenMatches([]byte(registration.CleartextUpgradeToken), existing.upgradeToken) {
+			return fmt.Errorf("fasthttp: protocol upgrade token %q is already registered", registration.CleartextUpgradeToken)
+		}
+	}
+
+	var tlsConfig *tls.Config
+	tlsTable := state.protocolTLS
+	if len(alpn) != 0 {
+		tlsTable = append(slices.Clone(tlsTable), protocolTLSNames{
+			alpn:       alpn,
+			fallback:   fallbackALPN,
+			minVersion: registration.MinTLSVersion,
+		})
+		// With every registration's names, as prepareReturned orders them.
+		tlsConfig = tlsTable.prepare(s.TLSConfig)
+	}
+
+	protocol := &registeredProtocol{
+		alpn:             alpn,
+		cleartextPreface: preface,
+		upgradeToken:     []byte(registration.CleartextUpgradeToken),
+		serve:            registration.Serve,
+		upgrade:          registration.Upgrade,
+	}
+	state.registered = append(state.registered, protocol)
+	s.protocols = state
+	// ALPN dispatch goes through the same table as NextProto handlers; the
+	// order of the TLS NextProtos is tlsTable.prepare's above.
+	if len(alpn) != 0 && s.nextProtos == nil {
+		s.nextProtos = make(map[string]ServeHandler)
+	}
+	for _, name := range alpn {
+		s.nextProtos[name] = func(conn net.Conn) error {
+			return s.serveProtocolConn(conn, protocol, protocolConnStart{})
+		}
+	}
+	if tlsConfig != nil {
+		// Configs GetConfigForClient returns get the same preparation; the
+		// wrapper is rebuilt around the user's callback for every registration.
+		if !state.protocolTLSCallbackSet {
+			state.protocolTLSCallback = tlsConfig.GetConfigForClient
+			state.protocolTLSCallbackSet = true
+		}
+		if state.protocolTLSCallback != nil {
+			tlsConfig.GetConfigForClient = tlsTable.wrap(state.protocolTLSCallback)
+		}
+		state.protocolTLS = tlsTable
+		s.TLSConfig = tlsConfig
+	}
+
+	return nil
+}
+
+// validateProtocolALPN rejects empty, duplicated, or cross-listed names.
+func validateProtocolALPN(alpn, fallbackALPN []string) error {
+	seenALPN := make(map[string]struct{}, len(alpn))
+	for _, protocol := range alpn {
+		if protocol == "" {
+			return errors.New("fasthttp: protocol ALPN is empty")
+		}
+		if _, ok := seenALPN[protocol]; ok {
+			return fmt.Errorf("fasthttp: protocol ALPN %q is duplicated", protocol)
+		}
+		seenALPN[protocol] = struct{}{}
+	}
+	seenFallback := make(map[string]struct{}, len(fallbackALPN))
+	for _, protocol := range fallbackALPN {
+		if protocol == "" {
+			return errors.New("fasthttp: protocol fallback ALPN is empty")
+		}
+		if _, ok := seenALPN[protocol]; ok {
+			return fmt.Errorf("fasthttp: protocol fallback ALPN %q is also registered", protocol)
+		}
+		if _, ok := seenFallback[protocol]; ok {
+			return fmt.Errorf("fasthttp: protocol fallback ALPN %q is duplicated", protocol)
+		}
+		seenFallback[protocol] = struct{}{}
+	}
+	return nil
+}
+
+func prefacesConflict(a, b []byte) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	return bytes.HasPrefix(a, b) || bytes.HasPrefix(b, a)
+}
+
+// orderNextProtos places the registered ALPN names before the first
+// registered or fallback entry of existing (at the end when there is none),
+// drops duplicates of the registered names and appends missing fallbacks.
+func orderNextProtos(existing, alpn, fallback []string) []string {
+	registered := make(map[string]struct{}, len(alpn))
+	for _, protocol := range alpn {
+		registered[protocol] = struct{}{}
+	}
+	fallbackSet := make(map[string]struct{}, len(fallback))
+	for _, protocol := range fallback {
+		fallbackSet[protocol] = struct{}{}
+	}
+	ordered := make([]string, 0, len(existing)+len(alpn)+len(fallback))
+	inserted := false
+	for _, protocol := range existing {
+		_, isRegistered := registered[protocol]
+		_, isFallback := fallbackSet[protocol]
+		if !inserted && (isRegistered || isFallback) {
+			ordered = append(ordered, alpn...)
+			inserted = true
+		}
+		if !isRegistered {
+			ordered = append(ordered, protocol)
+		}
+	}
+	if !inserted {
+		ordered = append(ordered, alpn...)
+	}
+	for _, protocol := range fallback {
+		if !slices.Contains(ordered, protocol) {
+			ordered = append(ordered, protocol)
+		}
+	}
+	return ordered
+}
+
+// protocolTLSTable is what the registered protocols require of a TLS config,
+// one entry for each registration with ALPN names.
+type protocolTLSTable []protocolTLSNames
+
+type protocolTLSNames struct {
+	alpn     []string
+	fallback []string
+	// minVersion is the lowest TLS version the protocol runs on. A config
+	// keeps its own MinVersion, for the clients of other protocols; one
+	// that can't negotiate minVersion doesn't offer the protocol.
+	minVersion uint16
+}
+
+// nextProtos returns the ALPN names config offers with the registered
+// protocols: theirs ahead of its own, with their fallbacks. A protocol whose
+// TLS version config's MaxVersion rules out is left out, and loses the names
+// config had of it.
+func (t protocolTLSTable) nextProtos(config *tls.Config) []string {
+	existing := config.NextProtos
+	var alpn, fallback, excluded []string
+	for _, names := range t {
+		if names.minVersion != 0 && config.MaxVersion != 0 && config.MaxVersion < names.minVersion {
+			excluded = append(excluded, names.alpn...)
+			continue
+		}
+		alpn = append(alpn, names.alpn...)
+		for _, name := range names.fallback {
+			if !slices.Contains(fallback, name) {
+				fallback = append(fallback, name)
+			}
+		}
+	}
+	if len(excluded) != 0 {
+		// Neither as config had them nor as another protocol's fallback.
+		isExcluded := func(name string) bool { return slices.Contains(excluded, name) }
+		existing = slices.DeleteFunc(slices.Clone(existing), isExcluded)
+		fallback = slices.DeleteFunc(fallback, isExcluded)
+	}
+	if len(alpn) == 0 {
+		// No protocol is added, and no fallback for one.
+		return existing
+	}
+	return orderNextProtos(existing, alpn, fallback)
+}
+
+// prepare returns a copy of config, an empty one for nil, that offers the
+// registered protocols. config itself is left as it is: it may be another
+// server's too.
+func (t protocolTLSTable) prepare(config *tls.Config) *tls.Config {
+	if config == nil {
+		config = &tls.Config{}
+	} else {
+		config = config.Clone()
+		// The server appends the certificates it is given to its config,
+		// and the copy has the array of the caller's.
+		config.Certificates = slices.Clip(config.Certificates)
+	}
+	config.NextProtos = t.nextProtos(config)
+	return config
+}
+
+// prepareReturned readies a config GetConfigForClient returned the way
+// registerProtocol readies Server.TLSConfig: one that offers the protocols
+// already is used as is, any other is cloned, never mutated.
+func (t protocolTLSTable) prepareReturned(returned *tls.Config) *tls.Config {
+	nextProtos := t.nextProtos(returned)
+	if slices.Equal(returned.NextProtos, nextProtos) {
+		return returned
+	}
+	config := returned.Clone()
+	config.GetConfigForClient = nil
+	config.NextProtos = nextProtos
+	return config
+}
+
+func (t protocolTLSTable) wrap(
+	original func(*tls.ClientHelloInfo) (*tls.Config, error),
+) func(*tls.ClientHelloInfo) (*tls.Config, error) {
+	return func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		returned, err := original(hello)
+		if err != nil || returned == nil {
+			return returned, err
+		}
+		return t.prepareReturned(returned), nil
+	}
+}
+
+// protocolConnStart carries what the dispatcher already did for a
+// connection: its idle registration and, after cleartext detection, the first
+// byte's StateActive report.
+type protocolConnStart struct {
+	connTime     time.Time
+	idleConnTime *atomic.Int64
+	prefaceRead  bool
+	active       bool
+}
+
+func (s *Server) serveProtocolConn(c net.Conn, protocol *registeredProtocol, start protocolConnStart) error {
+	connTime := start.connTime
+	if connTime.IsZero() {
+		connTime = time.Now()
+	}
+	idleConnTime := start.idleConnTime
+	if idleConnTime == nil {
+		idleConnTime = s.registerIdleConn(c, connTime.Add(5*time.Second).Unix())
+	}
+	defer s.unregisterIdleConn(c, idleConnTime)
+	done := s.registerProtocolConn(c)
+	defer s.unregisterProtocolConn(c)
+
+	ctx := &protocolServerContext{
+		server:         s,
+		conn:           c,
+		done:           done,
+		idleConnTime:   idleConnTime,
+		connTime:       connTime,
+		connID:         nextConnID(),
+		isTLS:          isTLSConn(c),
+		prefaceRead:    start.prefaceRead,
+		activeReported: start.active,
+	}
+	defer ctx.finish()
+	return protocolServeError(protocol.serve(ctx, c))
+}
+
+// protocolServeError maps the error of a connection the server closed itself,
+// as Shutdown's deadline does, to nil, as the HTTP/1 path does.
+func protocolServeError(err error) error {
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
+// forALPN is the registered protocol serving the negotiated ALPN
+// protocol; nil for a NextProto handler.
+func (protocols protocolList) forALPN(proto string) *registeredProtocol {
+	for _, candidate := range protocols {
+		if slices.Contains(candidate.alpn, proto) {
+			return candidate
+		}
+	}
+	return nil
+}
+
+func (protocols protocolList) matchUpgrade(ctx *RequestCtx, br *bufio.Reader, bw *bufio.Writer) *registeredProtocol {
+	// RFC 9110, Section 7.8: an Upgrade field in an HTTP/1.0 request must be
+	// ignored.
+	if !ctx.Request.Header.IsHTTP11() {
+		return nil
+	}
+	if ctx.IsTLS() || ctx.Request.IsBodyStream() {
+		return nil
+	}
+	// Buffered bytes would be invisible to the protocol, which reads the
+	// connection directly.
+	if (br != nil && br.Buffered() != 0) || (bw != nil && bw.Buffered() != 0) {
+		return nil
+	}
+	if !ctx.Request.Header.ConnectionUpgrade() {
+		return nil
+	}
+	token := ctx.Request.Header.Peek(HeaderUpgrade)
+	if len(token) == 0 {
+		return nil
+	}
+	return protocols.forUpgradeToken(token)
+}
+
+// forUpgradeToken matches the Upgrade field's protocol list.
+func (protocols protocolList) forUpgradeToken(upgrade []byte) *registeredProtocol {
+	var values headerValueScanner
+	values.b = upgrade
+	for values.next() {
+		for _, candidate := range protocols {
+			if len(candidate.upgradeToken) != 0 && upgradeTokenMatches(values.value, candidate.upgradeToken) {
+				return candidate
+			}
+		}
+	}
+	return nil
+}
+
+// upgradeTokenMatches compares protocol names case-insensitively and
+// versions, when present, exactly (RFC 9110, Sections 7.8 and 16.7).
+func upgradeTokenMatches(token, registered []byte) bool {
+	tokenName, tokenVersion, _ := bytes.Cut(token, []byte{'/'})
+	registeredName, registeredVersion, _ := bytes.Cut(registered, []byte{'/'})
+	return caseInsensitiveCompare(tokenName, registeredName) && bytes.Equal(tokenVersion, registeredVersion)
+}
+
+func (s *Server) serveUpgradedProtocolConn(
+	c net.Conn,
+	protocol *registeredProtocol,
+	requestCtx *RequestCtx,
+	idleConnTime *atomic.Int64,
+	config RequestConfig,
+) (bool, error) {
+	done := s.registerProtocolConn(c)
+	defer s.unregisterProtocolConn(c)
+	ctx := &protocolServerContext{
+		server:         s,
+		conn:           c,
+		done:           done,
+		idleConnTime:   idleConnTime,
+		connTime:       requestCtx.connTime,
+		connID:         requestCtx.connID,
+		isTLS:          isTLSConn(c),
+		activeReported: true,
+	}
+	// The Upgrade request becomes the protocol's first stream and keeps its
+	// number; later streams continue the connection's numbering.
+	ctx.requestCount.Store(requestCtx.connRequestNum - 1)
+	defer ctx.finish()
+	handled, err := protocol.upgrade(ctx, c, &requestCtx.Request, config)
+	return handled, protocolServeError(err)
+}
+
+// registerProtocolConn records c and takes its shutdown signal under the
+// same lock. Shutdown holds s.mu while it waits for connections to finish,
+// so a connection that starts meanwhile mustn't take it.
+func (s *Server) registerProtocolConn(c net.Conn) <-chan struct{} {
+	s.idleConnsMu.Lock()
+	defer s.idleConnsMu.Unlock()
+	if s.protocols == nil {
+		s.protocols = &serverProtocols{}
+	}
+	p := s.protocols
+	if p.conns == nil {
+		p.conns = make(map[net.Conn]struct{})
+	}
+	p.conns[c] = struct{}{}
+	// A listener can already be shutting down when the first direct
+	// connection arrives, before there was a done channel to close.
+	if s.stop.Load() != 0 {
+		return closedProtocolDone
+	}
+	if p.done == nil {
+		p.done = make(chan struct{})
+	}
+	return p.done
+}
+
+var closedProtocolDone = func() chan struct{} {
+	done := make(chan struct{})
+	close(done)
+	return done
+}()
+
+// stopProtocolConns reports whether the server has protocol state.
+// Until resumeProtocolConns a new connection gets a closed channel.
+func (s *Server) stopProtocolConns() bool {
+	s.idleConnsMu.Lock()
+	defer s.idleConnsMu.Unlock()
+	p := s.protocols
+	if p == nil {
+		return false
+	}
+	if p.done != nil {
+		close(p.done)
+	}
+	p.done = closedProtocolDone
+	return true
+}
+
+func (s *Server) resumeProtocolConns() {
+	s.idleConnsMu.Lock()
+	if s.protocols != nil {
+		s.protocols.done = nil
+	}
+	s.idleConnsMu.Unlock()
+}
+
+func (s *Server) protocolConnCount() int {
+	s.idleConnsMu.Lock()
+	defer s.idleConnsMu.Unlock()
+	if s.protocols == nil {
+		return 0
+	}
+	return len(s.protocols.conns)
+}
+
+func (s *Server) unregisterProtocolConn(c net.Conn) {
+	s.idleConnsMu.Lock()
+	delete(s.protocols.conns, c)
+	s.idleConnsMu.Unlock()
+}
+
+func (s *Server) closeProtocolConns() {
+	s.idleConnsMu.Lock()
+	var conns []net.Conn
+	if p := s.protocols; p != nil {
+		conns = make([]net.Conn, 0, len(p.conns))
+		for conn := range p.conns {
+			conns = append(conns, conn)
+		}
+	}
+	s.idleConnsMu.Unlock()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+}
+
+// shutdownProtocolConns is ShutdownWithContext for a Server without a
+// listener: it waits for the protocol connections only. s.mu must be held.
+func (s *Server) shutdownProtocolConns(ctx context.Context) error {
+	if !s.stopProtocolConns() {
+		return nil
+	}
+	defer s.resumeProtocolConns()
+
+	ticker := time.NewTicker(time.Millisecond * 100)
+	defer ticker.Stop()
+
+	for s.protocolConnCount() != 0 {
+		select {
+		case <-ctx.Done():
+			s.closeProtocolConns()
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+	return nil
+}
+
+func (s *Server) registerIdleConn(c net.Conn, idleAt int64) *atomic.Int64 {
+	s.idleConnsMu.Lock()
+	defer s.idleConnsMu.Unlock()
+	if s.idleConns == nil {
+		s.idleConns = make(map[net.Conn]*atomic.Int64)
+	}
+	if idleConnTime := s.idleConns[c]; idleConnTime != nil {
+		idleConnTime.Store(idleAt)
+		return idleConnTime
+	}
+
+	value := idleConnTimePool.Get()
+	if value == nil {
+		value = &atomic.Int64{}
+	}
+	idleConnTime := value.(*atomic.Int64) //nolint:forcetypeassert
+	idleConnTime.Store(idleAt)
+	s.idleConns[c] = idleConnTime
+	return idleConnTime
+}
+
+func (s *Server) unregisterIdleConn(c net.Conn, idleConnTime *atomic.Int64) {
+	s.idleConnsMu.Lock()
+	delete(s.idleConns, c)
+	s.idleConnsMu.Unlock()
+	idleConnTimePool.Put(idleConnTime)
+}
+
+// isTLSConn answers RequestCtx.IsTLS for a connection without a RequestCtx.
+func isTLSConn(c net.Conn) bool {
+	if pic, ok := c.(*perIPConn); ok {
+		c = pic.Conn
+	}
+	_, ok := c.(tlsConn)
+	return ok
+}
+
+// protocolPrefaceReader reads the bytes that protocol detection took off a
+// connection, and then the connection: what the HTTP/1 parser reads the
+// first request from.
+type protocolPrefaceReader struct {
+	conn   net.Conn
+	prefix []byte
+	// readPast records a read that went to conn: the parser has had more
+	// than the prefix from then on.
+	readPast bool
+	// buf is what detection reads a prefix of up to its length into: the
+	// prefix and its reader are one object, which connections take from a
+	// pool.
+	buf [32]byte
+}
+
+var protocolPrefaceReaderPool sync.Pool
+
+func acquireProtocolPrefaceReader(c net.Conn) *protocolPrefaceReader {
+	r, _ := protocolPrefaceReaderPool.Get().(*protocolPrefaceReader)
+	if r == nil {
+		r = &protocolPrefaceReader{}
+	}
+	r.conn = c
+	return r
+}
+
+// releaseProtocolPrefaceReader gives r, which may be nil, to the next
+// connection. Nothing may read through r from then on: the bufio.Reader that
+// read it is back in its pool, where it is reset before it is read again, or
+// reads something else by now. A reader that was handed on with the
+// connection, to a hijack handler or to a handler that timed out, may still
+// be read, and r is left to the garbage collector.
+func releaseProtocolPrefaceReader(r *protocolPrefaceReader) {
+	if r == nil {
+		return
+	}
+	*r = protocolPrefaceReader{}
+	protocolPrefaceReaderPool.Put(r)
+}
+
+func (r *protocolPrefaceReader) Read(p []byte) (int, error) {
+	if len(r.prefix) != 0 {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		return n, nil
+	}
+	r.readPast = true
+	return r.conn.Read(p)
+}
+
+const (
+	replayDrainTimeout = 100 * time.Millisecond
+	replayDrainLimit   = 64 << 10
+)
+
+// drainReplayedInput reads, bounded, what followed a replayed cleartext
+// prefix that didn't parse as a request, so the close doesn't discard unread
+// input (a reset instead of a clean close). Without a registered protocol
+// the reader has the whole segment before it parses.
+func drainReplayedInput(c net.Conn) {
+	if closer, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = closer.CloseWrite()
+	}
+	if err := c.SetReadDeadline(time.Now().Add(replayDrainTimeout)); err != nil {
+		return
+	}
+	_, _ = io.CopyN(io.Discard, c, replayDrainLimit)
+}
+
+// cleartextDetection is what reading a connection's first bytes found: the
+// protocol they matched, or the reader that replays them to the HTTP/1
+// parser, nil if none were read.
+type cleartextDetection struct {
+	protocol *registeredProtocol
+	replay   *protocolPrefaceReader
+	// deadline is the read deadline left armed on the connection.
+	deadline time.Time
+	// active reports whether the first byte was reported: idle time cleared
+	// and StateActive delivered, as the HTTP/1 loop does for a new connection.
+	active bool
+	// deadlineFailed marks an error from SetReadDeadline, which ends the
+	// connection as it does without protocols.
+	deadlineFailed bool
+	// claimed reports that Shutdown closed the connection, idle or still
+	// sending its preface past the accept-time grace; nothing on it is served.
+	claimed bool
+}
+
+// detectCleartextProtocol reads a new connection's first bytes. It takes
+// idleConnTime through the HTTP/1 loop's first-request steps: zero and
+// StateActive at the first byte, then -firstRequestDeadline, which leaves the
+// connection closable by Shutdown past its grace while it still sends. A
+// matched protocol gets it back at zero; the HTTP/1 loop takes it over as is,
+// reading the first request's headers.
+func (s *Server) detectCleartextProtocol(
+	protocols protocolList,
+	c net.Conn,
+	idleConnTime *atomic.Int64,
+	firstRequestDeadline int64,
+) (result cleartextDetection, err error) {
+	if isTLSConn(c) {
+		return result, nil
+	}
+
+	candidates := make([]*registeredProtocol, 0, len(protocols))
+	maxPrefaceLen := 0
+	for _, protocol := range protocols {
+		preface := protocol.cleartextPreface
+		if len(preface) == 0 {
+			continue
+		}
+		candidates = append(candidates, protocol)
+		if len(preface) > maxPrefaceLen {
+			maxPrefaceLen = len(preface)
+		}
+	}
+	if len(candidates) == 0 {
+		return result, nil
+	}
+
+	if s.ReadTimeout > 0 {
+		result.deadline = time.Now().Add(s.ReadTimeout)
+		if err := c.SetReadDeadline(result.deadline); err != nil {
+			result.deadlineFailed = true
+			return result, err
+		}
+	}
+
+	// Never read past the next candidate boundary: a mismatch must replay only
+	// the compared prefix to the HTTP/1 parser.
+	replay := acquireProtocolPrefaceReader(c)
+	defer func() {
+		// Only the HTTP/1 parser has a prefix replayed.
+		if result.replay == nil || result.protocol != nil || result.claimed || result.deadlineFailed {
+			result.replay = nil
+			releaseProtocolPrefaceReader(replay)
+		}
+	}()
+	prefix := replay.buf[:0]
+	if maxPrefaceLen > len(replay.buf) {
+		prefix = make([]byte, 0, maxPrefaceLen)
+	}
+	emptyReads := 0
+	for {
+		nextLen := maxPrefaceLen
+		for _, candidate := range candidates {
+			if length := len(candidate.cleartextPreface); length < nextLen {
+				nextLen = length
+			}
+		}
+		oldLen := len(prefix)
+		n, err := c.Read(prefix[oldLen:nextLen])
+		prefix = prefix[:oldLen+n]
+		if n > 0 {
+			replay.prefix = prefix
+			result.replay = replay
+		}
+		if n == 0 && err == nil {
+			emptyReads++
+			if emptyReads >= 100 {
+				return result, io.ErrNoProgress
+			}
+			continue
+		}
+		if n > 0 {
+			emptyReads = 0
+			if !result.active {
+				if !idleConnTime.CompareAndSwap(firstRequestDeadline, 0) {
+					result.claimed = true
+					return result, nil
+				}
+				result.active = true
+				s.setState(c, StateActive)
+				idleConnTime.Store(-firstRequestDeadline)
+				// ReadTimeout restarts at the first byte, as the byte
+				// reader's read does without protocols.
+				if s.ReduceMemoryUsage && s.ReadTimeout > 0 {
+					result.deadline = time.Now().Add(s.ReadTimeout)
+					if err := c.SetReadDeadline(result.deadline); err != nil {
+						result.deadlineFailed = true
+						return result, err
+					}
+				}
+			}
+			matched, remaining := narrowPrefaceCandidates(candidates, prefix)
+			if matched != nil {
+				if !idleConnTime.CompareAndSwap(-firstRequestDeadline, 0) {
+					result.claimed = true
+					return result, nil
+				}
+				result.protocol = matched
+				return result, nil
+			}
+			candidates = remaining
+			if len(candidates) == 0 {
+				return result, nil
+			}
+		}
+		if err != nil {
+			return result, err
+		}
+	}
+}
+
+// narrowPrefaceCandidates drops the candidates prefix has ruled out and
+// returns the one it matched exactly, if any. It reuses candidates' storage.
+func narrowPrefaceCandidates(
+	candidates []*registeredProtocol,
+	prefix []byte,
+) (*registeredProtocol, []*registeredProtocol) {
+	remaining := candidates[:0]
+	for _, candidate := range candidates {
+		preface := candidate.cleartextPreface
+		if bytes.Equal(prefix, preface) {
+			return candidate, remaining
+		}
+		if len(prefix) < len(preface) && bytes.Equal(prefix, preface[:len(prefix)]) {
+			remaining = append(remaining, candidate)
+		}
+	}
+	return nil, remaining
+}
+
+// ConnectProtocol returns the extended CONNECT protocol, the :protocol
+// pseudo-header of RFC 8441. It is empty for a regular request; HTTP/1
+// doesn't carry it.
+func (h *RequestHeader) ConnectProtocol() []byte {
+	if h.connectProtocol == nil {
+		return nil
+	}
+	return *h.connectProtocol
+}
+
+// SetConnectProtocol sets the extended CONNECT protocol.
+func (h *RequestHeader) SetConnectProtocol(protocol string) {
+	h.setConnectProtocol(s2b(protocol))
+}
+
+func (h *RequestHeader) setConnectProtocol(protocol []byte) {
+	if h.connectProtocol == nil {
+		if len(protocol) == 0 {
+			return
+		}
+		h.connectProtocol = new([]byte)
+	}
+	*h.connectProtocol = initHeaderValueBytes(*h.connectProtocol, protocol)
+}
+
+// isMultiplexedProtocol reports whether p names a protocol with no HTTP/1
+// wire form: what the http2 package stores, and HTTP/3.
+func isMultiplexedProtocol(p []byte) bool {
+	return bytes.Equal(p, strHTTP2) || bytes.Equal(p, strHTTP3)
+}
+
+// wireProtocol is the version an HTTP/1 serialization writes: a message a
+// multiplexed protocol filled in serializes as HTTP/1.1; any other stored
+// value is written as set.
+func (h *header) wireProtocol() []byte {
+	if len(h.protocol) == 0 || h.multiplexed {
+		return strHTTP11
+	}
+	return h.protocol
+}
+
+// wireIsHTTP11 reports whether an HTTP/1 serialization may use HTTP/1.1
+// framing; a multiplexed protocol's message may, a stored HTTP/1.0 may not.
+func (h *header) wireIsHTTP11() bool {
+	return !h.noHTTP11 || h.multiplexed
+}
+
+// chunksStreamForTrailers reports whether an HTTP/1 serialization chunks the
+// message's body stream although its length is known. A message of a
+// multiplexed protocol can have a declared length and trailers both, and
+// HTTP/1 has a trailer section after a chunked body only: written with its
+// length, the message would announce trailers and leave them out. A message
+// that HTTP/1 read or the application made is written with its length.
+func (h *header) chunksStreamForTrailers() bool {
+	return len(h.trailer) > 0 && h.multiplexed
+}
+
+// lazyStreamReader is NewStreamReader for a protocol stream's response body:
+// sw starts on the first Read, or at release if the body is never read.
+// A handler that reads its own response starts sw itself. The server
+// starts it only after the handler and header encoding are done.
+// It stays a net.Conn so Close can end a blocked Read.
+type lazyStreamReader struct {
+	net.Conn
+
+	pw   net.Conn
+	sw   StreamWriter
+	once sync.Once
+	// Published by start, closed before the reader sees EOF.
+	done chan struct{}
+}
+
+func newLazyStreamReader(sw StreamWriter) *lazyStreamReader {
+	pc := fasthttputil.NewPipeConns()
+	return &lazyStreamReader{Conn: pc.Conn2(), pw: pc.Conn1(), sw: sw}
+}
+
+func (r *lazyStreamReader) Read(p []byte) (int, error) {
+	r.once.Do(r.start)
+	return r.Conn.Read(p)
+}
+
+func (r *lazyStreamReader) start() {
+	r.done = make(chan struct{})
+	go func() {
+		var bw *bufio.Writer
+		v := streamWriterBufPool.Get()
+		if v == nil {
+			bw = bufio.NewWriter(r.pw)
+		} else {
+			bw = v.(*bufio.Writer) //nolint:forcetypeassert
+			bw.Reset(r.pw)
+		}
+
+		r.sw(bw)
+		bw.Flush()
+		close(r.done)
+		r.pw.Close()
+		streamWriterBufPool.Put(bw)
+	}()
+}
+
+// stop closes the reader and waits for sw to return if it runs: it finds
+// its writes failing, and may still use the response until it has returned,
+// to set a trailer for one. A writer that hasn't started isn't started; it
+// runs when its context is released.
+func (r *lazyStreamReader) stop() error {
+	err := r.Close()
+	r.wait()
+	return err
+}
+
+// wait is called when nothing can start a Read any more. A writer that
+// hasn't started yet runs only when the context is released.
+func (r *lazyStreamReader) wait() {
+	if r.done != nil {
+		<-r.done
+	}
+}
+
+// A protocol response can have several producers if the handler replaces
+// its body. Each entry is either a writer that may still need starting
+// or the result of an asynchronous body close. The request owns them, also
+// the ones of a response that the handler replaces before it returns: its
+// RequestCtx has them, which the response has a pointer to.
+type bodyProducer struct {
+	writer *lazyStreamReader
+	closed <-chan error
+}
+
+// interruptActiveCompressor hands off the close of a compressed body the
+// handler started reading. Even acquiring the original stream's lock can
+// wait for CloseWithError, which may need the handler to return or its
+// user values to be closed. Keep the result until the request is released.
+func (resp *Response) interruptActiveCompressor() bool {
+	s := asCompressedBodyStream(resp.bodyStream)
+	if s == nil || s.r == nil {
+		return false
+	}
+	select {
+	case <-s.done:
+		return false
+	default:
+	}
+	resp.protocolCtx.discardResponseBodyAsync()
+	return true
+}
+
+// discardResponseBodyAsync detaches the stream before calling application
+// code. The buffered result lets the closer finish even if cleanup hasn't
+// begun.
+func (ctx *RequestCtx) discardResponseBodyAsync() {
+	resp := &ctx.Response
+	body := resp.bodyStream
+	resp.bodyStream = nil
+	result := make(chan error, 1)
+	ctx.bodyProducers = append(ctx.bodyProducers, bodyProducer{closed: result})
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				result <- newBodyStreamWritePanic(r)
+			}
+		}()
+		result <- discardBodyStream(body)
+	}()
+}
+
+// releaseStreamWriters closes every pipe and starts even the writers whose
+// bodies were never read. Don't wait here. A writer can need another pipe
+// closed, a user value released, or the response body itself closed.
+func (ctx *RequestCtx) releaseStreamWriters() (running bool) {
+	for _, p := range ctx.bodyProducers {
+		r := p.writer
+		if r == nil {
+			running = true
+			continue
+		}
+		r.Close()
+		r.once.Do(r.start)
+		select {
+		case <-r.done:
+		default:
+			running = true
+		}
+	}
+	if !running {
+		ctx.bodyProducers = nil
+	}
+	return running
+}
+
+// sizedBodyStream bounds r to its declared length with writeBodyFixedSize's
+// rules; without a declared length r is returned as is.
+func sizedBodyStream(r io.Reader, contentLength int) io.Reader {
+	if r == nil || contentLength < 0 {
+		return r
+	}
+	return &sizedBodyReader{r: r, remaining: int64(contentLength), size: int64(contentLength)}
+}
+
+// sizedBodyReader yields exactly size bytes of r with writeBodyFixedSize's
+// rules: a shorter stream fails, bytes left over fail (a bare *os.File may
+// have grown and stops at size), an error returned with the last bytes is
+// reported on the next Read, and empty reads are bounded.
+type sizedBodyReader struct {
+	r          io.Reader
+	remaining  int64
+	size       int64
+	pending    error
+	emptyReads int
+	probe      [1]byte
+}
+
+func (s *sizedBodyReader) Read(p []byte) (int, error) {
+	if s.pending != nil {
+		err := s.pending
+		s.pending = nil
+		return 0, err
+	}
+	if s.remaining == 0 {
+		if _, ok := s.r.(*os.File); ok {
+			return 0, io.EOF
+		}
+		// One probe a call: a Read that returns nothing goes back to the
+		// caller, which looks at its stream and its deadline before it
+		// asks again.
+		n, err := s.r.Read(s.probe[:])
+		if n > 0 {
+			return 0, errBodyStreamTooLong
+		}
+		if err != nil {
+			return 0, err
+		}
+		s.emptyReads++
+		if s.emptyReads >= 100 {
+			return 0, io.ErrNoProgress
+		}
+		return 0, nil
+	}
+	if int64(len(p)) > s.remaining {
+		p = p[:s.remaining]
+	}
+	n, err := s.r.Read(p)
+	s.remaining -= int64(n)
+	if n == 0 && err == nil {
+		s.emptyReads++
+		if s.emptyReads >= 100 {
+			return 0, io.ErrNoProgress
+		}
+		return 0, nil
+	}
+	s.emptyReads = 0
+	switch {
+	case err == io.EOF:
+		if s.remaining > 0 {
+			err = fmt.Errorf("copied %d bytes from body stream instead of %d bytes", s.size-s.remaining, s.size)
+			if n > 0 {
+				s.pending, err = err, nil
+			}
+		} else {
+			err = nil
+		}
+	case err != nil && n > 0:
+		// The chunked writer drops an error returned with data.
+		s.pending, err = err, nil
+	}
+	return n, err
+}

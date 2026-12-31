@@ -19,6 +19,7 @@ import (
 	"unsafe"
 
 	"github.com/valyala/bytebufferpool"
+	"github.com/valyala/fasthttp/fasthttputil"
 )
 
 var (
@@ -55,7 +56,7 @@ type Request struct {
 
 	multipartForm         *multipart.Form
 	multipartFormBoundary string
-	preParsedFormSize     int // Original body size when preReadMultipartForm parsed the form.
+	preParsedFormSize     int // Original body size when the form was parsed before the handler asked for it.
 
 	postArgs     Args
 	postArgsUsed int // Bytes parsed, copied or written since the postArgs buffers were last checked.
@@ -134,6 +135,11 @@ type Response struct {
 
 	bodyStream       io.Reader
 	bodyStreamWriter *fixedSizeBodyWriter
+
+	// protocolCtx is the RequestCtx of a response on a multiplexed protocol's
+	// stream, which keeps what runs behind the response's body. It is nil
+	// for any other response, a copy of such a response included.
+	protocolCtx *RequestCtx
 
 	// Remote TCPAddr from concurrently net.Conn.
 	raddr net.Addr
@@ -449,6 +455,12 @@ func (req *Request) SetBodyStreamWriter(sw StreamWriter) {
 //
 // See also SetBodyStream.
 func (resp *Response) SetBodyStreamWriter(sw StreamWriter) {
+	if ctx := resp.protocolCtx; ctx != nil {
+		sr := newLazyStreamReader(sw)
+		resp.SetBodyStream(sr, -1)
+		ctx.bodyProducers = append(ctx.bodyProducers, bodyProducer{writer: sr})
+		return
+	}
 	sr := NewStreamReader(sw)
 	resp.SetBodyStream(sr, -1)
 }
@@ -487,6 +499,9 @@ func (resp *Response) BodyStream() io.Reader {
 	return resp.bodyStream
 }
 
+// CloseBodyStream closes the response stream. If a protocol handler
+// abandons a compressed body it has started reading, the server finishes
+// closing it asynchronously. Errors from that close cannot be returned here.
 func (resp *Response) CloseBodyStream() error {
 	return resp.closeBodyStream(nil)
 }
@@ -1695,19 +1710,10 @@ func multipartFormBoundaryWritable(boundary string) bool {
 // for large file uploads, since their contents is streamed into temporary files
 // if file size exceeds defaultMaxInMemoryFileSize.
 //
-// The body is left unread, to be kept as it is, when the request has no
-// boundary, has a Content-Encoding, or has a boundary that mime/multipart can't
-// write again, since the form is marshaled again with it when the request is
-// written.
-//
-// The boundary is copied, since Write replaces the Content-Type it is read from.
+// The body is left unread, to be kept as it is, when preParsableMultipartForm
+// says so.
 func (req *Request) preReadMultipartForm(r *bufio.Reader, contentLength int) (read bool, err error) {
-	req.multipartFormBoundary = string(req.Header.MultipartFormBoundary())
-
-	// The cheap conditions come first: asking SetBoundary about the empty
-	// boundary of a body that isn't multipart allocates an error each time.
-	if req.multipartFormBoundary == "" || len(req.Header.ContentEncoding()) != 0 ||
-		!multipartFormBoundaryWritable(req.multipartFormBoundary) {
+	if !req.preParsableMultipartForm() {
 		return false, nil
 	}
 
@@ -1718,6 +1724,40 @@ func (req *Request) preReadMultipartForm(r *bufio.Reader, contentLength int) (re
 		req.preParsedFormSize = contentLength
 	}
 	return true, err
+}
+
+// preParsableMultipartForm stores the boundary of the request's Content-Type
+// and reports whether a body of known length is parsed as a form before the
+// handler asks for it. It isn't when the request has no boundary, has a
+// Content-Encoding, or has a boundary that mime/multipart can't write again,
+// since the form is marshaled again with it when the request is written.
+//
+// The boundary is copied, since Write replaces the Content-Type it is read from.
+func (req *Request) preParsableMultipartForm() bool {
+	req.multipartFormBoundary = string(req.Header.MultipartFormBoundary())
+
+	// The cheap conditions come first: asking SetBoundary about the empty
+	// boundary of a body that isn't multipart allocates an error each time.
+	return req.multipartFormBoundary != "" && len(req.Header.ContentEncoding()) == 0 &&
+		multipartFormBoundaryWritable(req.multipartFormBoundary)
+}
+
+// preParseReceivedMultipartForm is preReadMultipartForm for a request that a
+// protocol received by itself, whose body is in the request or on its body
+// stream instead of on the connection: under the same conditions the form is
+// parsed from there, and its declared size recorded for
+// MultipartFormWithLimit. A body that doesn't meet them stays where it is.
+func (req *Request) preParseReceivedMultipartForm() error {
+	contentLength := req.Header.ContentLength()
+	if contentLength <= 0 || !req.preParsableMultipartForm() {
+		return nil
+	}
+	if _, err := req.MultipartFormWithLimit(0); err != nil {
+		req.resetFailedBody()
+		return err
+	}
+	req.preParsedFormSize = contentLength
+	return nil
 }
 
 // WriteMultipartForm writes the given multipart form f with the given
@@ -2517,20 +2557,19 @@ func (req *Request) onlyMultipartForm() bool {
 	return req.multipartForm != nil && req.bodyRaw == nil && (req.body == nil || len(req.body.B) == 0)
 }
 
-// Write writes request to w.
-//
-// Write doesn't flush request to w for performance reasons.
-//
-// See also WriteTo.
-func (req *Request) Write(w *bufio.Writer) error {
+// prepareForWrite settles the Host header, request URI and Authorization
+// from the URI and selects the buffered body, as Write sends it. A body stream
+// is left in place and nil is returned for it. postArgs reports that the body
+// is the encoded PostArgs, which writePostArgs sends.
+func (req *Request) prepareForWrite() (body []byte, postArgs bool, err error) {
 	if len(req.Header.Host()) == 0 || req.parsedURI {
 		if err := req.parseURI(); err != nil {
-			return err
+			return nil, false, err
 		}
 		host := req.uri.Host()
 		if len(req.Header.Host()) == 0 {
 			if len(host) == 0 {
-				return errRequestHostRequired
+				return nil, false, errRequestHostRequired
 			}
 			req.Header.SetHostBytes(host)
 		} else if !req.UseHostHeader {
@@ -2540,27 +2579,45 @@ func (req *Request) Write(w *bufio.Writer) error {
 	}
 
 	if req.bodyStream != nil {
-		return req.writeBodyStream(w)
+		return nil, false, nil
 	}
 
-	body := req.bodyBytes()
-	var err error
+	body = req.bodyBytes()
 	if req.onlyMultipartForm() {
 		body, err = marshalMultipartForm(req.multipartForm, req.multipartFormBoundary)
 		if err != nil {
-			return fmt.Errorf("error when marshaling multipart form: %w", err)
+			return nil, false, fmt.Errorf("error when marshaling multipart form: %w", err)
 		}
 		req.Header.SetMultipartFormBoundary(req.multipartFormBoundary)
 	}
 
 	if len(body) == 0 && req.postArgs.Len() > 0 {
 		body = req.postArgs.QueryString()
-		if len(body) > 0 {
-			return req.writePostArgs(w, body)
-		}
+		postArgs = len(body) > 0
 	}
+	return body, postArgs, nil
+}
+
+// Write writes request to w.
+//
+// Write doesn't flush request to w for performance reasons.
+//
+// See also WriteTo.
+func (req *Request) Write(w *bufio.Writer) error {
+	body, postArgs, err := req.prepareForWrite()
+	if err != nil {
+		return err
+	}
+
+	if req.bodyStream != nil {
+		return req.writeBodyStream(w)
+	}
+	if postArgs {
+		return req.writePostArgs(w, body)
+	}
+
 	hasBody := len(body) != 0 || !req.Header.ignoreBody()
-	chunked := hasBody && len(req.Header.trailer) > 0 && req.Header.IsHTTP11()
+	chunked := hasBody && len(req.Header.trailer) > 0 && req.Header.wireIsHTTP11()
 	contentLength := len(body)
 	if chunked {
 		contentLength = -1
@@ -2801,7 +2858,7 @@ func (resp *Response) brotliBodyInline(level int, inline bool) {
 
 		// Do not care about memory allocations here, since brotli is slow
 		// and allocates a lot of memory by itself.
-		resp.bodyStream = newCompressedBodyStream(resp.bodyStream, level, compressBrotliBodyStream)
+		resp.compressStream(level, compressBrotliBodyStream)
 	} else {
 		bodyBytes := resp.bodyBytes()
 		if len(bodyBytes) < minCompressLen {
@@ -2859,7 +2916,7 @@ func (resp *Response) gzipBodyInline(level int, inline bool) {
 
 		// Do not care about memory allocations here, since gzip is slow
 		// and allocates a lot of memory by itself.
-		resp.bodyStream = newCompressedBodyStream(resp.bodyStream, level, compressGzipBodyStream)
+		resp.compressStream(level, compressGzipBodyStream)
 	} else {
 		bodyBytes := resp.bodyBytes()
 		if len(bodyBytes) < minCompressLen {
@@ -2916,7 +2973,7 @@ func (resp *Response) deflateBodyInline(level int, inline bool) {
 
 		// Do not care about memory allocations here, since flate is slow
 		// and allocates a lot of memory by itself.
-		resp.bodyStream = newCompressedBodyStream(resp.bodyStream, level, compressDeflateBodyStream)
+		resp.compressStream(level, compressDeflateBodyStream)
 	} else {
 		bodyBytes := resp.bodyBytes()
 		if len(bodyBytes) < minCompressLen {
@@ -2961,7 +3018,7 @@ func (resp *Response) zstdBody(level int) {
 
 		// Do not care about memory allocations here, since flate is slow
 		// and allocates a lot of memory by itself.
-		resp.bodyStream = newCompressedBodyStream(resp.bodyStream, level, compressZstdBodyStream)
+		resp.compressStream(level, compressZstdBodyStream)
 	} else {
 		bodyBytes := resp.bodyBytes()
 		if len(bodyBytes) < minCompressLen {
@@ -2980,6 +3037,11 @@ func (resp *Response) zstdBody(level int) {
 	resp.Header.addVaryBytes(strAcceptEncoding)
 }
 
+func (resp *Response) compressStream(level int, compress compressBodyStream) {
+	resp.bodyStream = newCompressedBodyStream(resp.bodyStream, level, compress)
+	asCompressedBodyStream(resp.bodyStream).protocolStream = resp.protocolCtx != nil
+}
+
 type compressedBodyStream struct {
 	r io.ReadCloser // compressed output, started by the first Read
 
@@ -2987,8 +3049,13 @@ type compressedBodyStream struct {
 	level      int
 	compress   compressBodyStream
 
-	done        chan struct{}
-	compressErr error
+	// done is closed when the compressor has let go of bodyStream, or when
+	// it is settled that none will run. Only a protocol pump needs to see
+	// a failure before the original stream's Close has returned.
+	done           chan struct{}
+	protocolStream bool
+	failed         atomic.Bool
+	compressErr    error
 
 	startOnce     sync.Once
 	closeReadOnce sync.Once
@@ -3004,8 +3071,26 @@ type compressedBodyStream struct {
 // Read starts compressing on the first call, so the body stream is read only
 // once the server writes the body, after the headers.
 func (s *compressedBodyStream) Read(p []byte) (int, error) {
-	s.startOnce.Do(func() { s.r = NewStreamReader(s.write) })
+	s.startOnce.Do(s.start)
 	return s.read(p)
+}
+
+// start runs the compressor as NewStreamReader runs a StreamWriter, with the
+// end of the output left to the compressor.
+func (s *compressedBodyStream) start() {
+	pc := fasthttputil.NewPipeConns()
+	pw := pc.Conn1()
+	s.r = pc.Conn2()
+	bw, ok := streamWriterBufPool.Get().(*bufio.Writer)
+	if ok {
+		bw.Reset(pw)
+	} else {
+		bw = bufio.NewWriter(pw)
+	}
+	go func() {
+		s.write(bw, pw)
+		streamWriterBufPool.Put(bw)
+	}()
 }
 
 func (s *compressedBodyStream) read(p []byte) (int, error) {
@@ -3021,6 +3106,9 @@ func (s *compressedBodyStream) read(p []byte) (int, error) {
 
 // A concurrent Close can end the pipe before compression finishes.
 func (s *compressedBodyStream) terminalError(err error) error {
+	if s.failed.Load() {
+		return s.compressErr
+	}
 	select {
 	case <-s.done:
 		if s.compressErr != nil {
@@ -3033,12 +3121,7 @@ func (s *compressedBodyStream) terminalError(err error) error {
 
 func (s *compressedBodyStream) Close() error {
 	s.closeReadOnce.Do(func() {
-		started := true
-		s.startOnce.Do(func() { started = false })
-		if !started {
-			// A body discarded unread, as for HEAD, is closed like an
-			// uncompressed one.
-			s.closeReadErr = s.closeOriginal(nil)
+		if s.closeUnread() {
 			return
 		}
 		s.closeReadErr = s.r.Close()
@@ -3057,14 +3140,120 @@ func (s *compressedBodyStream) Close() error {
 	return err
 }
 
-func (s *compressedBodyStream) write(sw *bufio.Writer) {
-	// done is closed however the compressor ends. A Read or a Close of the
-	// body stream that panics is the stream's failure, as it is for a body
-	// that isn't compressed: on this goroutine nothing else would recover
-	// it.
+// closeUnread closes the original stream of a body nothing read, as for
+// HEAD, like one that isn't compressed, and reports whether that was the
+// case. No compressor runs then or later, which done says however the Close
+// of the application's stream ends.
+func (s *compressedBodyStream) closeUnread() bool {
+	started := true
+	s.startOnce.Do(func() { started = false })
+	if started {
+		return false
+	}
 	defer close(s.done)
-	s.compressErr = s.recoverCompress(sw)
+	s.closeReadErr = s.closeOriginal(nil)
+	return true
+}
+
+// interrupt is the protocol's close, off the connection loop. Stop the
+// output and, where safe, interrupt the original Read. Only the compressor
+// can say when it has really finished, including WriteTo and CloseWithError.
+// Its caller must let request cleanup proceed independently of this wait.
+func (s *compressedBodyStream) interrupt() error {
+	s.closeReadOnce.Do(func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				s.closeReadErr = newBodyStreamWritePanic(recovered)
+			}
+		}()
+		if s.closeUnread() {
+			return
+		}
+		s.closeReadErr = s.r.Close()
+		if closesDuringRead(s.bodyStream) {
+			err := s.closeOriginalForDiscard()
+			if s.closeReadErr == nil {
+				s.closeReadErr = err
+			}
+		}
+	})
+	<-s.done
+	// In the order they happen in: a Read fails, the interrupter closes the
+	// stream, or else the compressor does.
+	var panics error
+	for _, err := range [...]error{s.compressErr, s.closeReadErr, s.closeErr} {
+		recovered, ok := errors.AsType[*ErrBodyStreamWritePanic](err)
+		switch {
+		case !ok:
+		case panics == nil:
+			panics = recovered
+		default:
+			panics = &ErrBodyStreamWritePanic{error: fmt.Errorf("%w; %w", panics, recovered)}
+		}
+	}
+	switch {
+	case panics != nil:
+		return panics
+	case s.closeReadErr != nil:
+		return s.closeReadErr
+	}
+	return s.closeErr
+}
+
+// discardBodyStream closes a body stream for a caller that isn't in a Read
+// of it and reads no more of it, at its end or before. Closing it doesn't
+// say that what fasthttp runs behind it is done: the stream a body is
+// compressed with may have its compressor in the application's stream,
+// whoever read from it first, and a protocol stream's body writer that was
+// started runs until its writes fail. Both are waited for, so that the
+// caller has the response to itself afterwards.
+func discardBodyStream(bodyStream io.Reader) error {
+	switch bodyStream := bodyStream.(type) {
+	case *compressedBodyStream:
+		return bodyStream.discard()
+	case *boundedCompressedBodyStream:
+		return bodyStream.discard()
+	case *lazyStreamReader:
+		return bodyStream.stop()
+	}
+	return closeBodyStreamReader(bodyStream, nil)
+}
+
+// discard is interrupt for a caller that goes on with the response: a body
+// writer the compressor read from has returned as well when it returns.
+func (s *compressedBodyStream) discard() error {
+	err := s.interrupt()
+	if writer, ok := s.bodyStream.(*lazyStreamReader); ok {
+		writer.wait()
+	}
+	return err
+}
+
+// write compresses the original stream into bw and ends the output, which
+// out closes. A body that compressed to its end is complete only with the
+// Close of the original stream: the output ends after it, and after done, so
+// that whoever reads the end finds the result of that Close. A protocol
+// pump needs a failure at once to reset the stream and start user-value
+// cleanup, which that Close may need. HTTP/1 keeps the same order on error
+// as on success.
+//
+// A Read or a Close of the application's stream that panics is the body
+// stream's failure, as it is for a body that isn't compressed: on this
+// goroutine nothing else would recover it.
+func (s *compressedBodyStream) write(bw *bufio.Writer, out io.Closer) {
+	s.compressErr = s.recoverCompress(bw)
+	earlyFailure := s.protocolStream && s.compressErr != nil
+	if earlyFailure {
+		s.failed.Store(true)
+		_ = bw.Flush()
+		_ = out.Close()
+	}
 	s.closeErr = s.recoverCloseOriginal(s.compressErr)
+	close(s.done)
+	if !earlyFailure {
+		_ = bw.Flush()
+		_ = out.Close()
+	}
 }
 
 func (s *compressedBodyStream) recoverCompress(sw *bufio.Writer) (err error) {
@@ -3283,7 +3472,7 @@ func (resp *Response) write(conn net.Conn, w *bufio.Writer) error {
 	if sendBody || bodyLen > 0 {
 		resp.Header.SetContentLength(bodyLen)
 	}
-	if sendBody && len(resp.Header.trailer) > 0 && resp.Header.IsHTTP11() {
+	if sendBody && len(resp.Header.trailer) > 0 && resp.Header.wireIsHTTP11() {
 		resp.Header.SetContentLength(-1)
 		dateTrailer := resp.Header.allowsDateTrailer()
 		if err := resp.Header.Write(w); err != nil {
@@ -3348,9 +3537,9 @@ func vectorWriter(c net.Conn) io.Writer {
 	return nil
 }
 
-func (req *Request) writeBodyStream(w *bufio.Writer) error {
-	var err error
-
+// bodyStreamLength settles the body stream's framing in the header and
+// returns the length to write, -1 for chunked.
+func (req *Request) bodyStreamLength() (int, error) {
 	contentLength := req.Header.ContentLength()
 	if req.Header.disableSpecialHeader && req.Header.contentLength != -2 {
 		// SetBodyStream's size is authoritative for outgoing raw headers.
@@ -3371,18 +3560,35 @@ func (req *Request) writeBodyStream(w *bufio.Writer) error {
 		}
 	}
 	if req.Header.disableSpecialHeader {
-		if err = req.Header.setRawBodyFraming(contentLength, true); err != nil {
-			_ = req.closeBodyStream()
-			return err
+		if err := req.Header.setRawBodyFraming(contentLength, true); err != nil {
+			return contentLength, err
 		}
-	} else if contentLength < 0 {
+	}
+	return contentLength, nil
+}
+
+func (req *Request) writeBodyStream(w *bufio.Writer) error {
+	contentLength, err := req.bodyStreamLength()
+	if err != nil {
+		_ = req.closeBodyStream()
+		return err
+	}
+	bodyStream := req.bodyStream
+	if contentLength >= 0 && !req.Header.disableSpecialHeader && req.Header.chunksStreamForTrailers() {
+		// Chunked for the trailers, and still the declared length: a
+		// stream that ends short of it or goes on past it fails the write
+		// as it does the one with a Content-Length.
+		bodyStream = sizedBodyStream(bodyStream, contentLength)
+		contentLength = -1
+	}
+	if contentLength < 0 && !req.Header.disableSpecialHeader {
 		req.Header.SetContentLength(-1)
 	}
 	req.Header.written = true
 	if err = req.writeHeader(w); err == nil {
 		if contentLength >= 0 {
 			err = writeBodyFixedSize(w, req.bodyStream, int64(contentLength), &req.bodyStreamWriter)
-		} else if err = writeBodyChunked(w, req.bodyStream); err == nil {
+		} else if err = writeBodyChunked(w, bodyStream); err == nil {
 			err = req.Header.writeTrailer(w)
 		}
 	}
@@ -3427,6 +3633,14 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 			}
 		}
 	}
+	bodyStream := resp.bodyStream
+	if contentLength >= 0 && sendBody && resp.Header.chunksStreamForTrailers() {
+		// Chunked for the trailers, and still the declared length: a
+		// stream that ends short of it or goes on past it fails the write
+		// as it does the one with a Content-Length.
+		bodyStream = sizedBodyStream(bodyStream, contentLength)
+		contentLength = -1
+	}
 	if contentLength >= 0 {
 		if err = resp.Header.Write(w); err == nil {
 			if resp.ImmediateHeaderFlush {
@@ -3446,7 +3660,7 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 			}
 			// Trailers frame the body, so a response without one has none.
 			if err == nil && sendBody {
-				if err = writeBodyChunked(w, resp.bodyStream); err == nil {
+				if err = writeBodyChunked(w, bodyStream); err == nil {
 					err = resp.Header.writeTrailer(w, dateTrailer)
 				}
 			}
@@ -3478,6 +3692,9 @@ func (req *Request) closeBodyStream() error {
 
 func (resp *Response) closeBodyStream(wErr error) error {
 	if resp.bodyStream == nil {
+		return nil
+	}
+	if resp.protocolCtx != nil && resp.interruptActiveCompressor() {
 		return nil
 	}
 	err := closeBodyStreamReader(resp.bodyStream, wErr)

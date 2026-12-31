@@ -47,6 +47,7 @@ type header struct {
 	disableNormalizing    bool
 	secureErrorLogMessage bool
 	noHTTP11              bool
+	multiplexed           bool // received on a stream and relayed over HTTP/1 as HTTP/1.1
 	connectionClose       bool
 	noDefaultContentType  bool
 
@@ -120,6 +121,10 @@ type RequestHeader struct {
 	requestURI []byte
 	host       []byte
 	userAgent  []byte
+
+	// connectProtocol is the :protocol of an extended CONNECT. It is behind
+	// a pointer for the size of the header: few requests have one.
+	connectProtocol *[]byte
 
 	// stores an immutable copy of headers as they were received from the
 	// wire.
@@ -199,6 +204,7 @@ func (h *ResponseHeader) SetStatusMessage(statusMessage []byte) {
 
 // SetProtocol sets response protocol bytes.
 func (h *ResponseHeader) SetProtocol(protocol []byte) {
+	h.multiplexed = false
 	h.protocol = initHeaderValueBytes(h.protocol, protocol)
 }
 
@@ -1756,12 +1762,14 @@ func (h *header) Protocol() []byte {
 
 // SetProtocol sets HTTP request protocol.
 func (h *RequestHeader) SetProtocol(protocol string) {
+	h.multiplexed = false
 	h.protocol = initHeaderValueString(h.protocol, protocol)
 	h.noHTTP11 = !bytes.Equal(h.protocol, strHTTP11)
 }
 
 // SetProtocolBytes sets HTTP request protocol.
 func (h *RequestHeader) SetProtocolBytes(protocol []byte) {
+	h.multiplexed = false
 	h.protocol = initHeaderValueBytes(h.protocol, protocol)
 	h.noHTTP11 = !bytes.Equal(h.protocol, strHTTP11)
 }
@@ -2044,6 +2052,7 @@ func (h *ResponseHeader) Reset() {
 
 func (h *ResponseHeader) resetSkipNormalize() {
 	h.noHTTP11 = false
+	h.multiplexed = false
 	h.connectionClose = false
 
 	h.statusCode = 0
@@ -2077,6 +2086,7 @@ func (h *RequestHeader) Reset() {
 
 func (h *RequestHeader) resetSkipNormalize() {
 	h.noHTTP11 = false
+	h.multiplexed = false
 	h.connectionClose = false
 
 	h.contentLength = 0
@@ -2089,6 +2099,9 @@ func (h *RequestHeader) resetSkipNormalize() {
 	h.contentType = h.contentType[:0]
 	h.userAgent = h.userAgent[:0]
 	h.userAgentSet = false
+	if h.connectProtocol != nil {
+		*h.connectProtocol = (*h.connectProtocol)[:0]
+	}
 	h.trailer = h.trailer[:0]
 	h.localTrailers = 0
 	h.mulHeader = h.mulHeader[:0]
@@ -2106,6 +2119,7 @@ func (h *RequestHeader) resetSkipNormalize() {
 func (h *header) copyTo(dst *header) {
 	dst.disableNormalizing = h.disableNormalizing
 	dst.noHTTP11 = h.noHTTP11
+	dst.multiplexed = h.multiplexed
 	dst.connectionClose = h.connectionClose
 	dst.noDefaultContentType = h.noDefaultContentType
 	dst.contentLength = h.contentLength
@@ -2164,6 +2178,9 @@ func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 	dst.userAgent = append(dst.userAgent, h.userAgent...)
 	dst.userAgentSet = h.userAgentSet
 	dst.disableSpecialHeader = h.disableSpecialHeader
+	if protocol := h.ConnectProtocol(); len(protocol) != 0 {
+		dst.setConnectProtocol(protocol)
+	}
 	dst.cookiesCollected = h.cookiesCollected
 	if h.cookiesCollected {
 		// Otherwise dst parses its Cookie fields on the first lookup.
@@ -2185,6 +2202,7 @@ func (h *RequestHeader) Swap(other *RequestHeader) {
 	h.requestURI, other.requestURI = other.requestURI, h.requestURI
 	h.host, other.host = other.host, h.host
 	h.userAgent, other.userAgent = other.userAgent, h.userAgent
+	h.connectProtocol, other.connectProtocol = other.connectProtocol, h.connectProtocol
 	h.rawHeaders, other.rawHeaders = other.rawHeaders, h.rawHeaders
 	h.disableSpecialHeader, other.disableSpecialHeader = other.disableSpecialHeader, h.disableSpecialHeader
 	h.cookiesParsed, other.cookiesParsed = other.cookiesParsed, h.cookiesParsed
@@ -4157,7 +4175,7 @@ func (h *ResponseHeader) appendStatusLine(dst []byte) []byte {
 			return append(dst, line...)
 		}
 	}
-	return formatStatusLine(dst, h.Protocol(), statusCode, h.StatusMessage())
+	return formatStatusLine(dst, h.wireProtocol(), statusCode, h.StatusMessage())
 }
 
 // AppendBytes appends response header representation to dst and returns
@@ -4323,7 +4341,7 @@ func (h *RequestHeader) AppendBytes(dst []byte) []byte {
 	dst = append(dst, ' ')
 	dst = append(dst, h.RequestURI()...)
 	dst = append(dst, ' ')
-	dst = append(dst, h.Protocol()...)
+	dst = append(dst, h.wireProtocol()...)
 	dst = append(dst, '\r', '\n')
 
 	if len(h.userAgent) > 0 && !h.disableSpecialHeader {

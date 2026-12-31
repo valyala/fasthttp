@@ -94,6 +94,32 @@ func acquireFakeServerConn(s []byte) *fakeClientConn {
 
 var fakeClientConnPool sync.Pool
 
+// A single connection keeps the callers queued. Measure acquisition and
+// handoff without reading or writing on the connection.
+func BenchmarkHostClientAcquireConnContended(b *testing.B) {
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	hc := &HostClient{
+		Addr:               "example.com:80",
+		MaxConns:           1,
+		MaxConnWaitTimeout: time.Minute,
+		Dial:               func(string) (net.Conn, error) { return conn, nil },
+	}
+	defer hc.CloseIdleConnections()
+
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			cc, err := hc.AcquireConn(0, false)
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			hc.ReleaseConn(cc)
+		}
+	})
+}
+
 // BenchmarkClientDoDispatch measures what Client.Do costs on top of the
 // transport, for callers sharing one HostClient.
 func BenchmarkClientDoDispatch(b *testing.B) {

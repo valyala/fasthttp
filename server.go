@@ -214,6 +214,8 @@ type Server struct {
 	// StatusContinue (100) to accept the request and proceed to read the body,
 	// or any other status code to reject it and close the connection since the
 	// client may have already started sending the request body.
+	// A multiplexed protocol resets the request's stream instead of closing the
+	// connection.
 	//
 	// The ctx provides access to request headers and connection metadata (e.g.
 	// RemoteAddr for IP-based filtering). The response must not be modified.
@@ -252,15 +254,17 @@ type Server struct {
 	FormValueFunc FormValueFunc
 
 	nextProtos map[string]ServeHandler
+	protocols  *serverProtocols // published under idleConnsMu
 
-	concurrencyCh     chan struct{}
-	concurrencyChOnce sync.Once
+	concurrencyCh chan struct{}
 
 	idleConns map[net.Conn]*atomic.Int64
 
 	// done is written under mu, but RequestCtx.Done() reads it without mu,
 	// possibly after the handler has returned, so it must be atomic.
 	done atomic.Pointer[chan struct{}]
+
+	concurrencyChOnce sync.Once
 
 	// Whether done was already closed. A ShutdownWithContext that gives up on
 	// its context leaves it closed but in place, and it must not be closed twice.
@@ -280,6 +284,9 @@ type Server struct {
 	//
 	// Concurrency only works if you either call Serve once, or only ServeConn multiple times.
 	// It works with ListenAndServe as well.
+	//
+	// A multiplexed protocol bounds its concurrent handlers per connection by
+	// its own stream limit instead.
 	Concurrency int
 
 	// Per-connection buffer size for requests' reading.
@@ -331,6 +338,8 @@ type Server struct {
 	// 'Connection: close' header is added to the last response.
 	//
 	// By default unlimited number of requests may be served per connection.
+	//
+	// HTTP/1 only: it doesn't apply to a registered protocol's connections.
 	MaxRequestsPerConn int
 
 	// MaxKeepaliveDuration is a no-op and only left here for backwards compatibility.
@@ -381,6 +390,7 @@ type Server struct {
 	//
 	// The server will close all the incoming connections after sending
 	// the first response to client if this option is set to true.
+	// A multiplexed protocol connection is drained instead.
 	//
 	// By default keep-alive connections are enabled.
 	DisableKeepalive bool
@@ -599,7 +609,12 @@ func TimeoutWithCodeHandler(h RequestHandler, timeout time.Duration, msg string,
 		go func() {
 			h(ctx)
 			if ctx.dropTimeoutHandlerRef() {
-				ctx.releaseTimeoutResources()
+				if ctx.protocolStream != nil {
+					// Protocol accounting can outlive this handler's place.
+					go ctx.releaseTimeoutResources()
+				} else {
+					ctx.releaseTimeoutResources()
+				}
 			}
 			ch <- struct{}{}
 			<-concurrencyCh
@@ -634,7 +649,9 @@ func TimeoutWithCodeHandler(h RequestHandler, timeout time.Duration, msg string,
 	}
 }
 
-// RequestConfig configure the per request deadline and body limits.
+// RequestConfig configures the per-request timeouts and body limit that
+// HeaderReceived returns. Over a multiplexed protocol they apply to the
+// request's stream.
 type RequestConfig struct {
 	// ReadTimeout is the maximum duration for reading the entire
 	// request body.
@@ -779,6 +796,7 @@ type RequestCtx struct {
 	connID                  uint64
 	connRequestNum          uint64
 	hijackNoResponse        bool
+	hijackRejected          bool
 	hijackTookDeadlines     bool        // reset by Hijack
 	hijackOwnsConn          atomic.Bool // set by takeDeadlines, reset by Hijack
 	deadlineMu              sync.Mutex
@@ -786,6 +804,21 @@ type RequestCtx struct {
 	handlerDeadlineSet      atomic.Bool
 	handlerReadDeadlineSet  bool
 	handlerWriteDeadlineSet atomic.Bool
+	protocolStream          protocolStream
+	// protocolReleased is what ReleaseRequestCtx was given for a context
+	// that is released later.
+	protocolReleased func(protocolStream)
+	protocolOwner    *protocolServerContext
+	// protocolConn is what Conn returns for a protocol stream's request, for
+	// as long as the context is the request's: also once the protocol has
+	// released it, to a handler that timed out and still runs.
+	protocolConn *protocolSharedConn
+	// Set by StartUserValueCleanup when a protocol abandons a response
+	// before its pump or body stream has returned.
+	userValuesDone <-chan struct{}
+	// What runs behind the response's body for a protocol stream, see
+	// bodyProducer.
+	bodyProducers []bodyProducer
 
 	earlyHintsErr error // protected by deadlineMu while the handler runs
 
@@ -834,6 +867,9 @@ type RequestCtx struct {
 //	   ctx.SetBody([]byte("<html><head></head><body><h1>Hello from Fasthttp</h1></body></html>"))
 //	}
 func (ctx *RequestCtx) EarlyHints() error {
+	if ctx.protocolStream != nil {
+		return ctx.protocolEarlyHints()
+	}
 	if !ctx.Request.Header.IsHTTP11() {
 		return nil
 	}
@@ -927,6 +963,10 @@ type HijackHandler func(c net.Conn)
 
 // Hijack registers the given handler for connection hijacking.
 //
+// A multiplexed connection cannot be hijacked. On HTTP/2 the server
+// answers with 501, or resets the stream if HijackSetNoResponse(true)
+// was set. Use TryHijack to handle the refusal yourself.
+//
 // The handler is called after returning from RequestHandler
 // and sending http response. The current connection is passed
 // to the handler. The connection is automatically closed after
@@ -958,11 +998,24 @@ type HijackHandler func(c net.Conn)
 //   - WebSocket ( https://en.wikipedia.org/wiki/WebSocket )
 //   - HTTP/2.0 ( https://en.wikipedia.org/wiki/HTTP/2 )
 func (ctx *RequestCtx) Hijack(handler HijackHandler) {
+	if ctx.TryHijack(handler) != nil {
+		ctx.hijackRejected = true
+	}
+}
+
+// TryHijack registers handler for connection hijacking when the current
+// request owns the physical connection. Multiplexed protocols return
+// ErrHijackNotSupported without changing the response.
+func (ctx *RequestCtx) TryHijack(handler HijackHandler) error {
+	if ctx.protocolStream != nil {
+		return ErrHijackNotSupported
+	}
 	ctx.hijackHandler = handler
 	ctx.hijackTookDeadlines = false
 	if ctx.hijackOwnsConn.Load() {
 		ctx.hijackOwnsConn.Store(false)
 	}
+	return nil
 }
 
 func init() { //nolint:gochecknoinits // fasthttpadaptor needs the hooks
@@ -1041,7 +1094,7 @@ func (ctx *RequestCtx) HijackNoResponse() bool {
 	return ctx.hijackNoResponse
 }
 
-// Hijacked returns true after Hijack is called.
+// Hijacked reports whether a hijack handler is registered.
 func (ctx *RequestCtx) Hijacked() bool {
 	return ctx.hijackHandler != nil
 }
@@ -1180,12 +1233,25 @@ func (ctx *RequestCtx) TLSConnectionState() *tls.ConnectionState {
 // WARNING: Only use this method if you know what you are doing!
 //
 // Reading from or writing to the returned connection will end badly!
+//
+// A request that a multiplexed protocol serves shares its connection with
+// the other requests on it. Conn returns a net.Conn with the connection's
+// addresses for it, whose other methods return ErrProtocolNotSupported. Its
+// TLS state is TLSConnectionState's.
 func (ctx *RequestCtx) Conn() net.Conn {
+	if conn := ctx.protocolConn; conn != nil {
+		return conn
+	}
 	return ctx.c
 }
 
 // SetReadDeadline sets the read deadline on the underlying connection.
+//
+// It returns ErrProtocolNotSupported for a request a multiplexed protocol serves.
 func (ctx *RequestCtx) SetReadDeadline(deadline time.Time) error {
+	if ctx.protocolStream != nil {
+		return ErrProtocolNotSupported
+	}
 	ctx.deadlineMu.Lock()
 	defer ctx.deadlineMu.Unlock()
 	if ctx.c == nil {
@@ -1203,7 +1269,12 @@ func (ctx *RequestCtx) SetReadDeadline(deadline time.Time) error {
 }
 
 // SetWriteDeadline sets the write deadline on the underlying connection.
+//
+// It returns ErrProtocolNotSupported for a request a multiplexed protocol serves.
 func (ctx *RequestCtx) SetWriteDeadline(deadline time.Time) error {
+	if ctx.protocolStream != nil {
+		return ErrProtocolNotSupported
+	}
 	ctx.deadlineMu.Lock()
 	defer ctx.deadlineMu.Unlock()
 	if ctx.c == nil {
@@ -1279,11 +1350,18 @@ func (ctx *RequestCtx) resetConn() {
 
 	ctx.hijackHandler = nil
 	ctx.hijackNoResponse = false
+	ctx.hijackRejected = false
 	if ctx.hijackOwnsConn.Load() {
 		ctx.hijackOwnsConn.Store(false)
 	}
 	if ctx.bw != nil {
 		ctx.bw = nil
+	}
+	// Only a protocol stream sets these; HTTP/1 skips the store.
+	if ctx.protocolStream != nil {
+		ctx.protocolStream = nil
+		ctx.protocolOwner = nil
+		ctx.protocolConn = nil
 	}
 }
 
@@ -2200,12 +2278,30 @@ func (ctx *RequestCtx) TimeoutErrorWithResponse(resp *Response) {
 // dropTimeoutHandlerRef reports whether the caller dropped the last reference
 // to a context that must now be released with releaseTimeoutResources.
 func (ctx *RequestCtx) dropTimeoutHandlerRef() bool {
-	return ctx.timeoutHandlers.Add(-1) == -1 && !ctx.timeoutRetained.Load()
+	if ctx.timeoutHandlers.Add(-1) != -1 {
+		return false
+	}
+	if ctx.timeoutRetained.Load() {
+		// The application keeps the context, maybe since after a protocol
+		// was told to expect its release: that one still hears that the
+		// handler is done with it.
+		ctx.reportProtocolRelease()
+		return false
+	}
+	return true
 }
 
 // releaseTimeoutResources releases what the context of a handler that timed
 // out holds, once nothing uses it. Its response is never written.
 func (ctx *RequestCtx) releaseTimeoutResources() {
+	if ctx.protocolStream != nil {
+		ctx.releaseStreamWriters()
+		ctx.releaseProtocolResources()
+		ctx.reportProtocolRelease()
+		return
+	}
+	// Keep HTTP/1's order. Even a net.Conn that unblocks Read on Close
+	// can wait for a user value in Close, CloseWithError or WriteTo.
 	ctx.Request.ResetUserValues()
 	ctx.Request.RemoveMultipartFormFiles()
 	_ = ctx.Request.CloseBodyStream()
@@ -2229,11 +2325,30 @@ func (ctx *RequestCtx) closeUnsentResponseBody() {
 	_ = ctx.Response.CloseBodyStream()
 }
 
+func (ctx *RequestCtx) logBodyStreamPanic(err error) {
+	if _, ok := errors.AsType[*ErrBodyStreamWritePanic](err); ok {
+		ctx.s.logger().Printf("error when releasing a response that wasn't sent: %v", err)
+	}
+}
+
+// reportProtocolRelease calls the function a protocol gave ReleaseRequestCtx
+// for a context it was told to wait for, once. Its caller holds the last
+// reference to the context.
+func (ctx *RequestCtx) reportProtocolRelease() {
+	if released := ctx.protocolReleased; released != nil {
+		ctx.protocolReleased = nil
+		released(ctx.protocolStream)
+	}
+}
+
 // NextProto adds nph to be processed when key is negotiated when TLS
 // connection is established.
 //
 // This function can only be called before the server is started.
+// Don't reuse a key a protocol has already registered.
 func (s *Server) NextProto(key string, nph ServeHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.nextProtos == nil {
 		s.nextProtos = make(map[string]ServeHandler)
 	}
@@ -2582,18 +2697,21 @@ func (s *Server) Shutdown() error {
 //
 // If ctx expires before all connections have closed, ShutdownWithContext returns ctx.Err().
 // The remaining connections are left running, and the stop flag is reset.
+// Connections a registered protocol serves are closed instead.
 // The Done channel stays closed so requests that are still running keep observing the same channel.
 // The Server can be reused by calling Serve with a new listener.
 func (s *Server) ShutdownWithContext(ctx context.Context) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// Without a listener only protocol connections are stopped: HTTP/1
+	// connections served directly keep running, as they always have.
+	if s.ln == nil {
+		return s.shutdownProtocolConns(ctx)
+	}
+
 	s.stop.Store(1)
 	defer s.stop.Store(0)
-
-	if s.ln == nil {
-		return nil
-	}
 
 	lnerr := s.closeListenersLocked()
 
@@ -2601,6 +2719,8 @@ func (s *Server) ShutdownWithContext(ctx context.Context) (err error) {
 		close(*done)
 		s.doneClosed = true
 	}
+	s.stopProtocolConns()
+	defer s.resumeProtocolConns()
 
 	// Closing the listener will make Serve() call Stop on the worker pool.
 	// Setting .stop to 1 will make serveConn() break out of its loop.
@@ -2622,6 +2742,7 @@ func (s *Server) ShutdownWithContext(ctx context.Context) (err error) {
 		// while Wait() is waiting.
 		select {
 		case <-ctx.Done():
+			s.closeProtocolConns()
 			return ctx.Err()
 		case <-ticker.C:
 			continue
@@ -2756,12 +2877,13 @@ func (s *Server) ServeConn(c net.Conn) error {
 
 	s.open.Add(1)
 
-	err := s.serveConnCounted(c, false)
+	protocolServed, err := s.serveConnCounted(c, false)
 
 	if err != errHijacked {
 		errc := c.Close()
 		s.setState(c, StateClosed)
-		if err == nil {
+		// A protocol closes its connection itself.
+		if err == nil && (!protocolServed || !errors.Is(errc, net.ErrClosed)) {
 			err = errc
 		}
 	} else {
@@ -2866,10 +2988,13 @@ func (s *Server) serveConnCleanup(countConcurrency bool) {
 }
 
 func (s *Server) serveConn(c net.Conn) error {
-	return s.serveConnCounted(c, true)
+	_, err := s.serveConnCounted(c, true)
+	return err
 }
 
-func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
+// serveConnCounted reports whether a registered protocol served c, which then
+// closed it itself.
+func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) (protocolServed bool, err error) {
 	defer s.serveConnCleanup(countConcurrency)
 	if countConcurrency {
 		s.concurrency.Add(1)
@@ -2890,6 +3015,13 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		s.idleConns[c] = idleConnTime
 	}
 
+	// Registration finishes before serving. A direct protocol connection
+	// may still be the first to give this server its protocol state.
+	var protocols protocolList
+	if s.protocols != nil {
+		protocols = s.protocols.registered
+	}
+
 	// The grace period covers the TLS handshake and first request headers.
 	// Like net/http.Server, track new connections in whole seconds.
 	// https://github.com/golang/go/blob/85d7bab91d9a3ed1f76842e4328973ea75efef54/src/net/http/server.go#L2834-L2836
@@ -2900,22 +3032,53 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 	proto, err := s.getNextProto(c)
 	if err != nil {
 		s.removeIdleConn(c)
-		return err
+		return false, err
 	}
 	if handler, ok := s.nextProtos[proto]; ok {
 		// Hand the connection over only if Shutdown hasn't already closed it.
 		if !s.removeIdleConn(c) {
-			return nil
+			return false, nil
 		}
 		// Remove read or write deadlines that might have previously been set.
 		// The next handler is responsible for setting its own deadlines.
 		if s.ReadTimeout > 0 || s.WriteTimeout > 0 {
 			if err := c.SetDeadline(zeroTime); err != nil {
-				return err
+				return false, err
 			}
 		}
 
-		return handler(c)
+		return protocols.forALPN(proto) != nil, handler(c)
+	}
+
+	firstByteReported := false
+	var prefixReader *protocolPrefaceReader
+	drainReplay := false
+	var cleartextReadDeadline time.Time
+	if len(protocols) != 0 && proto == "" {
+		detection, detectErr := s.detectCleartextProtocol(protocols, c, idleConnTime, firstRequestDeadline)
+		if detection.deadlineFailed || detection.claimed {
+			s.removeIdleConn(c)
+			return false, detectErr
+		}
+		// A failed read is left to the HTTP/1 loop, which handles it as it
+		// would without protocols.
+		if detectErr == nil && detection.protocol != nil {
+			if s.ReadTimeout > 0 {
+				if err := c.SetReadDeadline(zeroTime); err != nil {
+					s.removeIdleConn(c)
+					return false, err
+				}
+			}
+			return true, s.serveProtocolConn(c, detection.protocol, protocolConnStart{
+				connTime:     connTime,
+				idleConnTime: idleConnTime,
+				prefaceRead:  true,
+				active:       detection.active,
+			})
+		}
+		prefixReader = detection.replay
+		cleartextReadDeadline = detection.deadline
+		firstByteReported = detection.active
 	}
 
 	if s.LazyRequestTime {
@@ -2966,6 +3129,10 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		iw           *idleWaiter
 		noIdleWaiter bool
 	)
+	if prefixReader != nil {
+		br = acquireReader(ctx)
+		br.Reset(prefixReader)
+	}
 	for {
 		connRequestNum++
 		// The write timeout that HeaderReceived returns holds for one request.
@@ -2973,7 +3140,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 
 		if connRequestNum == 1 {
 			// Apply ReadTimeout to the first request byte.
-			if s.ReadTimeout > 0 {
+			if s.ReadTimeout > 0 && cleartextReadDeadline.IsZero() {
 				if err = c.SetReadDeadline(time.Now().Add(s.ReadTimeout)); err != nil {
 					// Shutdown may have closed the connection during the TLS handshake.
 					if idleConnTime.Load() == idleConnClaimedByShutdown {
@@ -3000,12 +3167,20 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			releaseIdle = iw != nil
 		}
 
+		// A cleartext prefix that is replayed isn't on the connection any
+		// more: br has to read it from prefixReader before anything waits
+		// for the connection.
+		replaying := prefixReader != nil && len(prefixReader.prefix) != 0
 		switch {
-		case releaseIdle && (br == nil || br.Buffered() == 0):
+		case releaseIdle && !replaying && (br == nil || br.Buffered() == 0):
 			// The same wait as in the cases below, except that br, bw and
 			// ctx go back to their pools for as long as the connection has
 			// nothing to read. wait may return different ones.
 			ctx, br, bw, err = iw.wait(ctx, br, bw)
+			// br reads the connection through iw from here on, as the
+			// reader of the default case does.
+			releaseProtocolPrefaceReader(prefixReader)
+			prefixReader = nil
 			if err != nil && err != io.EOF {
 				if s.ReduceMemoryUsage {
 					// Behave like acquireByteReader, which this wait
@@ -3038,6 +3213,11 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			// On keep-alive connections acquireByteReader will read the first byte
 			// while the idle timeout is active.
 			br, err = acquireByteReader(&ctx)
+			// The reader that replayed the prefix was released with all of
+			// it read. This one reads the connection: a request that fails
+			// on it has nothing left behind a prefix.
+			releaseProtocolPrefaceReader(prefixReader)
+			prefixReader = nil
 		}
 
 		// ctx may not be the one that served the previous request.
@@ -3055,6 +3235,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		ctx.Request.secureErrorLogMessage = s.SecureErrorLogMessage
 		ctx.Response.secureErrorLogMessage = s.SecureErrorLogMessage
 
+		var reqConf RequestConfig
 		if err == nil {
 			if connRequestNum == 1 {
 				// The connection went active. A CAS is used so that a
@@ -3063,7 +3244,9 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				// Shutdown has claimed and closed the connection
 				// already, so the StateActive hook must not run for a
 				// request that will never be answered.
-				if !idleConnTime.CompareAndSwap(firstRequestDeadline, 0) {
+				// Cleartext detection has taken the first byte through
+				// these steps already.
+				if !firstByteReported && !idleConnTime.CompareAndSwap(firstRequestDeadline, 0) {
 					break
 				}
 			} else if idleConnTime.Swap(0) == idleConnClaimedByShutdown {
@@ -3071,12 +3254,14 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				// request that just arrived can't be answered: drop it silently.
 				break
 			}
-			s.setState(c, StateActive)
+			if connRequestNum > 1 || !firstByteReported {
+				s.setState(c, StateActive)
+			}
 
 			// ReadTimeout restarts at the first byte after an idle wait or a
 			// byte-reader read; a new connection's peek keeps the deadline
-			// armed when it opened.
-			if s.ReadTimeout > 0 && (connRequestNum > 1 || s.ReduceMemoryUsage) {
+			// armed when it opened, as does cleartext protocol detection.
+			if s.ReadTimeout > 0 && (connRequestNum > 1 || (s.ReduceMemoryUsage && cleartextReadDeadline.IsZero())) {
 				if err = c.SetReadDeadline(time.Now().Add(s.ReadTimeout)); err != nil {
 					break
 				}
@@ -3092,7 +3277,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				ctx.Response.Header.DisableNormalizing()
 			}
 
-			if connRequestNum == 1 {
+			if connRequestNum == 1 && !firstByteReported {
 				// While the first request's headers are being read the
 				// connection stays closable by Shutdown once the
 				// accept-time grace has passed, even though it is
@@ -3152,7 +3337,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			}
 			if err == nil {
 				if onHdrRecv := s.HeaderReceived; onHdrRecv != nil {
-					reqConf := onHdrRecv(&ctx.Request.Header)
+					reqConf = onHdrRecv(&ctx.Request.Header)
 					if reqConf.ReadTimeout > 0 {
 						deadline := time.Now().Add(reqConf.ReadTimeout)
 						if err = c.SetReadDeadline(deadline); err != nil {
@@ -3225,6 +3410,14 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 
 			if err != nil {
 				bw = s.writeErrorResponse(bw, ctx, serverName, err, writeTimeout, previousWriteTimeout)
+				// The parser stopped on the replayed cleartext prefix alone:
+				// what the peer sent with it is still unread, where a server
+				// without protocols has read it. Once the parser has read on,
+				// a failure leaves unread what it does without protocols.
+				if prefixReader != nil && !prefixReader.readPast {
+					var netErr net.Error
+					drainReplay = !errors.As(err, &netErr) || !netErr.Timeout()
+				}
 			}
 			break
 		}
@@ -3356,6 +3549,20 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 
 		// If a client denies a request the handler should not be called
 		if continueReadingRequest {
+			if len(protocols) != 0 {
+				if protocol := protocols.matchUpgrade(ctx, br, bw); protocol != nil {
+					// The protocol sets its own deadlines; the HTTP/1 request
+					// deadline would kill an otherwise active connection.
+					if err = c.SetDeadline(zeroTime); err != nil {
+						break
+					}
+					if handled, upgradeErr := s.serveUpgradedProtocolConn(c, protocol, ctx, idleConnTime, reqConf); handled {
+						protocolServed = true
+						err = upgradeErr
+						break
+					}
+				}
+			}
 			// Reading a streamed body can still put such bytes in br.
 			if br != nil && (reqStream != nil || br.Buffered() > 0) {
 				ctx.br = br
@@ -3474,8 +3681,15 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		}
 		if !isHTTP11 {
 			// HTTP/1.0 clients can't read chunked encoding, so let
-			// Response.Write keep Content-Length framing for them.
+			// Response.Write keep Content-Length framing for them. A
+			// response relayed from a multiplexed protocol is no longer
+			// that protocol's here, which would have it written with
+			// HTTP/1.1's framing.
 			ctx.Response.Header.noHTTP11 = true
+			if ctx.Response.Header.multiplexed {
+				ctx.Response.Header.multiplexed = false
+				ctx.Response.Header.protocol = ctx.Response.Header.protocol[:0]
+			}
 		}
 
 		if serverNameLine != nil && !ctx.Response.Header.hasServer() {
@@ -3633,6 +3847,9 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		}
 	}
 
+	if drainReplay {
+		drainReplayedInput(c)
+	}
 	if bw != nil {
 		releaseWriter(s, bw)
 	}
@@ -3648,6 +3865,8 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 	// Request cleanup may still use the reader.
 	if br != nil {
 		releaseReader(s, br)
+		// And the reader is what may still have read a replayed prefix.
+		releaseProtocolPrefaceReader(prefixReader)
 	}
 	// And the reader reads through iw.
 	if iw != nil {
@@ -3655,7 +3874,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 	}
 
 	s.removeIdleConn(c)
-	return err
+	return protocolServed, err
 }
 
 // removeIdleConn stops tracking c and reports whether Shutdown left it open.
@@ -3957,6 +4176,10 @@ func (s *Server) acquireCtx(c net.Conn) (ctx *RequestCtx) {
 func (ctx *RequestCtx) Init2(conn net.Conn, logger Logger, reduceMemoryUsage bool) {
 	ctx.c = conn
 	ctx.remoteAddr = nil
+	ctx.protocolStream = nil
+	ctx.protocolOwner = nil
+	ctx.protocolConn = nil
+	ctx.Response.protocolCtx = nil
 	ctx.logger.logger = logger
 	ctx.Request.logger = logger
 	ctx.connID = nextConnID()
@@ -4273,6 +4496,12 @@ func (s *Server) closeIdleConns() {
 	s.idleConnsMu.Lock()
 	now := time.Now().Unix()
 	for c, ict := range s.idleConns {
+		// A protocol connection winds itself down once Done closes.
+		if s.protocols != nil {
+			if _, ok := s.protocols.conns[c]; ok {
+				continue
+			}
+		}
 		t := ict.Load()
 		switch {
 		case t == 0 || t == idleConnClaimedByShutdown:

@@ -45,6 +45,11 @@ const smallBufferSize = 4 << 10
 //   - Request bodies are fully buffered via ctx.PostBody() before invoking the
 //     adapted handler, even when StreamRequestBody is enabled. As a result,
 //     http.ResponseController.SetReadDeadline cannot control upload read timeouts.
+//   - Over a multiplexed protocol such as HTTP/2 a request has no connection
+//     of its own: http.ResponseController's SetReadDeadline and
+//     SetWriteDeadline return http.ErrNotSupported, until the server is
+//     done with the response; after that they fail as they do on any
+//     response the server has finished.
 //   - Hijack after Flush returns http.ErrNotSupported because the server
 //     has already taken over the response stream.
 //
@@ -70,6 +75,11 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 //   - Request bodies are fully buffered via ctx.PostBody() before invoking the
 //     adapted handler, even when StreamRequestBody is enabled. As a result,
 //     http.ResponseController.SetReadDeadline cannot control upload read timeouts.
+//   - Over a multiplexed protocol such as HTTP/2 a request has no connection
+//     of its own: http.ResponseController's SetReadDeadline and
+//     SetWriteDeadline return http.ErrNotSupported, until the server is
+//     done with the response; after that they fail as they do on any
+//     response the server has finished.
 //   - Hijack after Flush returns http.ErrNotSupported because the server
 //     has already taken over the response stream.
 //
@@ -1341,14 +1351,18 @@ func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return nil, nil, http.ErrHijacked
 	}
 
-	// Tell fasthttp not to send any HTTP response before hijacking.
-	w.ctx.HijackSetNoResponse(true)
-
 	conn := &wrappedConn{Conn: w.ctx.Conn()}
 	conn.wg.Add(1)
-	w.ctx.Hijack(func(net.Conn) {
+	if err := w.ctx.TryHijack(func(net.Conn) {
 		conn.wg.Wait()
-	})
+	}); err != nil {
+		// A multiplexed protocol doesn't hand out its connection.
+		w.hijacked.Store(false)
+		return nil, nil, http.ErrNotSupported
+	}
+
+	// Tell fasthttp not to send any HTTP response before hijacking.
+	w.ctx.HijackSetNoResponse(true)
 
 	// As in net/http, the deadlines are the handler's from here on. The server
 	// must not clear them later, when the handler may have set its own.
@@ -1653,29 +1667,45 @@ func writeTrailers(ctx *fasthttp.RequestCtx, h http.Header, announced map[string
 // SetReadDeadline allows handlers to satisfy http.ResponseController calls
 // without returning an unsupported method error, but it cannot be used to
 // control the upload timeout of the incoming request body.
+//
+// A request that a multiplexed protocol serves, as HTTP/2 does, has no
+// connection of its own to set a deadline on: SetReadDeadline returns
+// http.ErrNotSupported for it.
 func (w *writer) SetReadDeadline(deadline time.Time) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.ctx == nil {
 		return fasthttp.ErrNilConnection
 	}
-	err := w.ctx.SetReadDeadline(deadline)
-	if err == fasthttp.ErrNilConnection {
-		return http.ErrNotSupported
-	}
-	return err
+	return deadlineError(w.ctx.SetReadDeadline(deadline))
 }
 
 // SetWriteDeadline sets the write deadline on the underlying connection.
 // This enables support for http.ResponseController.SetWriteDeadline.
+//
+// It returns http.ErrNotSupported for a request that a multiplexed protocol
+// serves, as SetReadDeadline does.
 func (w *writer) SetWriteDeadline(deadline time.Time) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.ctx == nil {
 		return fasthttp.ErrNilConnection
 	}
-	err := w.ctx.SetWriteDeadline(deadline)
-	if err == fasthttp.ErrNilConnection {
+	return deadlineError(w.ctx.SetWriteDeadline(deadline))
+}
+
+// deadlineError is what http.ResponseController reports for err: the
+// RequestCtx's ways of saying that there is no connection to set a deadline
+// on are net/http's http.ErrNotSupported.
+//
+// A writer the server has released is another case, and keeps its error:
+// once the server is done with a response, also with one whose handler
+// still runs after Flush (a response without a body, a stream that was
+// reset), the deadline methods return fasthttp.ErrNilConnection whatever the
+// protocol. There is no response left that a deadline could apply to, which
+// isn't the same as a connection that takes none.
+func deadlineError(err error) error {
+	if err == fasthttp.ErrNilConnection || err == fasthttp.ErrProtocolNotSupported {
 		return http.ErrNotSupported
 	}
 	return err

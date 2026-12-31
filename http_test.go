@@ -9,6 +9,7 @@ import (
 	"math"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
@@ -7214,6 +7215,64 @@ func inChildProcess(t *testing.T) bool {
 	return false
 }
 
+// A protocol pump needs the Read failure before a potentially blocking
+// Close so it can reset the stream. HTTP/1 keeps the original order.
+func TestResponseCompressedBodyStreamReadFailureOrder(t *testing.T) {
+	for _, protocol := range []bool{false, true} {
+		t.Run(fmt.Sprintf("protocol=%v", protocol), func(t *testing.T) {
+			t.Parallel()
+			readErr := errors.New("read failed")
+			closing, release := make(chan struct{}), make(chan struct{})
+			freeClose := sync.OnceFunc(func() { close(release) })
+			defer freeClose()
+			// A protocol's response is the one of a RequestCtx.
+			var ctx RequestCtx
+			resp := &ctx.Response
+			if protocol {
+				resp.protocolCtx = &ctx
+			}
+			resp.Header.SetContentType("text/plain")
+			resp.SetBodyStream(newCloseReaderWithError(iotest.ErrReader(readErr), func(error) error {
+				close(closing)
+				<-release
+				return nil
+			}), -1)
+			resp.gzipBody(CompressDefaultCompression)
+			compressed := resp.BodyStream()
+			read := make(chan error, 1)
+			go func() {
+				_, err := io.Copy(io.Discard, compressed)
+				read <- err
+			}()
+			select {
+			case <-closing:
+			case <-time.After(testTimeout(time.Second)):
+				t.Fatal("the compressor didn't close the stream that failed")
+			}
+			if !protocol {
+				select {
+				case err := <-read:
+					t.Fatalf("HTTP/1 returned %v before the stream was closed", err)
+				case <-time.After(50 * time.Millisecond):
+				}
+				freeClose()
+			}
+			select {
+			case err := <-read:
+				if !errors.Is(err, readErr) {
+					t.Fatalf("the reader of the compressed body got %v, want %v", err, readErr)
+				}
+			case <-time.After(testTimeout(time.Second)):
+				t.Fatal("the compressed stream didn't report the Read failure")
+			}
+			freeClose()
+			if err := resp.CloseBodyStream(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestResponseCompressedBodyStreamCloseDoesNotReleaseRequestStreamBeforeReadDone(t *testing.T) {
 	t.Parallel()
 
@@ -8151,5 +8210,148 @@ func TestRequestBodyStreamWarning(t *testing.T) {
 		"Use Request.BodyStream() or Request.BodyWriteTo() instead to avoid out-of-memory errors.\n"
 	if out != expectedWarning {
 		t.Fatalf("unexpected log message: got %q, want %q", out, expectedWarning)
+	}
+}
+
+// Trailers of a message a protocol populated are framed chunked over HTTP/1.
+func TestProtocolPopulatedMessageWritesTrailersChunked(t *testing.T) {
+	var req Request
+	req.SetRequestURI("http://example.com/x")
+	req.Header.SetMethod(MethodPost)
+	setRequestProtocol(&req.Header, "HTTP/2")
+	_ = req.Header.AddTrailer("X-T")
+	req.Header.Set("X-T", "v")
+	req.SetBodyString("abc")
+	var buf bytes.Buffer
+	bw := bufio.NewWriter(&buf)
+	if err := req.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	_ = bw.Flush()
+	wire := buf.String()
+	if !strings.Contains(wire, "Transfer-Encoding: chunked") || !strings.Contains(wire, "\r\nX-T: v\r\n\r\n") || !strings.HasPrefix(wire, "POST /x HTTP/1.1\r\n") {
+		t.Fatalf("request on the wire = %q", wire)
+	}
+	var resp Response
+	setResponseProtocol(&resp.Header, "HTTP/2")
+	_ = resp.Header.AddTrailer("X-T")
+	resp.Header.Set("X-T", "v")
+	resp.SetBodyString("abc")
+	buf.Reset()
+	bw = bufio.NewWriter(&buf)
+	if err := resp.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	_ = bw.Flush()
+	wire = buf.String()
+	if !strings.Contains(wire, "Transfer-Encoding: chunked") || !strings.Contains(wire, "\r\nX-T: v\r\n\r\n") || !strings.HasPrefix(wire, "HTTP/1.1 200 OK\r\n") {
+		t.Fatalf("response on the wire = %q", wire)
+	}
+}
+
+type lastBytesErrReader struct {
+	data []byte
+	err  error
+}
+
+func (r *lastBytesErrReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) == 0 {
+		return n, r.err
+	}
+	return n, nil
+}
+
+type emptyReads struct{}
+
+func (emptyReads) Read([]byte) (int, error) { return 0, nil }
+
+func TestSizedBodyReaderFollowsFixedSizeRules(t *testing.T) {
+	chunked := func(r io.Reader, size int) (string, error) {
+		var buf bytes.Buffer
+		bw := bufio.NewWriter(&buf)
+		err := writeBodyChunked(bw, sizedBodyStream(r, size))
+		_ = bw.Flush()
+		return buf.String(), err
+	}
+	readErr := errors.New("reader failed")
+	if _, err := chunked(&lastBytesErrReader{data: []byte("abc"), err: readErr}, 3); !errors.Is(err, readErr) {
+		t.Fatalf("error returned with the last bytes: got %v", err)
+	}
+	// An error returned with intermediate bytes, then more bytes and EOF.
+	if _, err := chunked(io.MultiReader(&lastBytesErrReader{data: []byte("a"), err: readErr}, strings.NewReader("bc")), 3); !errors.Is(err, readErr) {
+		t.Fatalf("error returned with intermediate bytes: got %v", err)
+	}
+	// EOF returned together with the last bytes of a short stream.
+	if _, err := chunked(&lastBytesErrReader{data: []byte("ab"), err: io.EOF}, 3); err == nil || !strings.Contains(err.Error(), "instead of 3 bytes") {
+		t.Fatalf("short EOF with bytes: got %v", err)
+	}
+	if _, err := chunked(emptyReads{}, 3); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("endless empty reads: got %v", err)
+	}
+	f, err := os.CreateTemp(t.TempDir(), "body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString("abcdef"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := chunked(f, 3)
+	if err != nil || wire != "3\r\nabc\r\n0\r\n" {
+		t.Fatalf("grown file: wire %q err %v", wire, err)
+	}
+}
+
+// lingeringConn is a body stream that ends a Read with its Close, as a
+// net.Conn does, and takes its time to return from that Read: it says when
+// the Close has reached it, and returns when it is let go.
+type lingeringConn struct {
+	net.Conn
+
+	reading     chan struct{}
+	closed      chan struct{}
+	interrupted chan struct{}
+	resume      chan struct{}
+	closeOnce   sync.Once
+}
+
+func (c *lingeringConn) Read([]byte) (int, error) {
+	close(c.reading)
+	<-c.closed
+	close(c.interrupted)
+	<-c.resume
+	return 0, io.ErrClosedPipe
+}
+
+func (c *lingeringConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return nil
+}
+
+// An application can close or replace its own response before it returns.
+// The compressor can still be returning from a Read which waits for that
+// handler to return. Close must not join it.
+func TestResponseCompressedBodyCloseDoesNotWaitForCompressor(t *testing.T) {
+	t.Parallel()
+	body := &lingeringConn{
+		reading: make(chan struct{}), closed: make(chan struct{}),
+		interrupted: make(chan struct{}), resume: make(chan struct{}),
+	}
+	defer close(body.resume)
+	resp := gzippedResponse(body)
+	_, _ = resp.BodyStream().Read(nil)
+	streamAwait(t, body.reading, "compressor Read")
+	closed := closing(resp.CloseBodyStream)
+	streamAwait(t, body.interrupted, "Close under the compressor's Read")
+	if err := awaitClose(t, closed); err != nil {
+		t.Fatal(err)
 	}
 }
