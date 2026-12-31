@@ -163,11 +163,13 @@ func bodyPoolLimit(limit *int64) int {
 }
 
 // putBodyBuffer puts b back into pool, or into largeBodies if it is a large
-// one.
-func putBodyBuffer(pool *bytebufferpool.Pool, b *bytebufferpool.ByteBuffer) {
-	if isLargeBody(b) {
+// one. It leaves a buffer over limit to the garbage collector.
+func putBodyBuffer(pool *bytebufferpool.Pool, limit int, b *bytebufferpool.ByteBuffer) {
+	switch {
+	case cap(b.B) > limit:
+	case isLargeBody(b):
 		largeBodies.put(b)
-	} else {
+	default:
 		pool.Put(b)
 	}
 }
@@ -464,7 +466,7 @@ func (resp *Response) acquireBody(size int) *bytebufferpool.ByteBuffer {
 // replaceBody makes b, which acquireBody has returned, the body.
 func (resp *Response) replaceBody(b *bytebufferpool.ByteBuffer) {
 	if resp.body != nil {
-		putBodyBuffer(&responseBodyPool, resp.body)
+		putBodyBuffer(&responseBodyPool, responseBodyPoolLimit(), resp.body)
 	}
 	resp.body = b
 	resp.bodyRaw = nil

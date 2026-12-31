@@ -591,6 +591,110 @@ func TestResponseResetBodyPoolLimit(t *testing.T) {
 	}
 }
 
+// Only a server keeps the buffer of a request. Others put it back into the pool
+// when the body is reset.
+//
+// Not parallel: SetBodySizePoolLimit is global.
+func TestRequestResetBodyPoolLimit(t *testing.T) {
+	defer SetBodySizePoolLimit(-1, -1)
+
+	for name, reset := range map[string]func(req *Request){
+		"ResetBody":     (*Request).ResetBody,
+		"SetBodyRaw":    func(req *Request) { req.SetBodyRaw([]byte("ok")) },
+		"SetBodyStream": func(req *Request) { req.SetBodyStream(strings.NewReader("ok"), 2) },
+		"Read": func(req *Request) {
+			if err := req.Read(bufio.NewReader(bytes.NewReader(idleTestRequest("/", []byte("ok"))))); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		for _, limit := range []int{4096, largeBodyTestSize - 1, 2 * largeBodyTestSize, -1} {
+			SetBodySizePoolLimit(limit, -1)
+			largeBodyTestPooled() // Empty the pool.
+
+			var req Request
+			req.SetBody(make([]byte, largeBodyTestSize))
+			body := req.body.B
+			reset(&req)
+			want := limit < 0 || limit > largeBodyTestSize
+			if got := largeBodyTestPooled(body); got != want {
+				t.Errorf("%s, limit %d: a buffer of %d bytes went to the pool: %v. Expecting %v", name, limit, cap(body), got, want)
+			}
+		}
+	}
+}
+
+// The stream of a request puts back the buffer that the request has left to it.
+//
+// Not parallel: SetBodySizePoolLimit is global.
+func TestRequestStreamPoolLimit(t *testing.T) {
+	// A pool keeps a buffer where only the P that has put it back finds it.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	defer SetBodySizePoolLimit(-1, -1)
+
+	const size = 4096
+	takes := largeBodyTestPoolTakes(&requestBodyPool, 2*size)
+	for _, limit := range []int{size / 4, 1 << 20} {
+		SetBodySizePoolLimit(limit, -1)
+		pooled := false
+		// The race detector makes a pool drop some of the buffers.
+		for range 20 {
+			var b *bytebufferpool.ByteBuffer
+			s := &Server{
+				ReduceMemoryUsage: true,
+				StreamRequestBody: true,
+				Handler: func(ctx *RequestCtx) {
+					b = ctx.Request.body
+					ctx.Request.ResetBody()
+				},
+			}
+			rw := &readWriter{}
+			rw.r.Write(idleTestRequest("/", make([]byte, size)))
+			if err := s.ServeConn(rw); err != nil {
+				t.Fatal(err)
+			}
+			for range 10 {
+				pooled = pooled || requestBodyPool.Get() == b
+			}
+		}
+		if want := takes && limit > size; pooled != want {
+			t.Errorf("limit %d: the buffer of a stream went to the pool: %v. Expecting %v", limit, pooled, want)
+		}
+	}
+}
+
+// The limit holds for the buffer of the uncompressed body, too. The response
+// gives it up for the one of the compressed body, even with KeepBodyBuffer.
+//
+// Not parallel: SetBodySizePoolLimit is global.
+func TestCompressedBodyPoolLimit(t *testing.T) {
+	defer SetBodySizePoolLimit(-1, -1)
+
+	for _, encoding := range []string{"br", "deflate", "gzip", "zstd"} {
+		for _, keep := range []bool{false, true} {
+			for _, limit := range []int{4096, largeBodyTestSize - 1, 2 * largeBodyTestSize, -1} {
+				SetBodySizePoolLimit(-1, limit)
+				largeBodyTestPooled() // Empty the pool.
+
+				ctx := (&Server{}).acquireCtx(nil)
+				ctx.Request.Header.Set(HeaderAcceptEncoding, encoding)
+				ctx.Response.KeepBodyBuffer = keep
+				ctx.Response.SetBody(make([]byte, largeBodyTestSize))
+				body := ctx.Response.body.B
+				CompressHandlerBrotliLevel(func(*RequestCtx) {}, CompressBrotliBestSpeed, CompressBestSpeed)(ctx)
+				if got := string(ctx.Response.Header.ContentEncoding()); got != encoding {
+					t.Fatalf("unexpected content encoding %q. Expecting %q", got, encoding)
+				}
+				want := limit < 0 || limit > largeBodyTestSize
+				if got := largeBodyTestPooled(body); got != want {
+					t.Errorf("%s, KeepBodyBuffer %v, limit %d: the uncompressed body's buffer of %d bytes went to the pool: %v. Expecting %v",
+						encoding, keep, limit, cap(body), got, want)
+				}
+			}
+		}
+	}
+}
+
 // The buffers that a response has are the same after it was compressed and
 // sent, or come from the pools that have got the others.
 //

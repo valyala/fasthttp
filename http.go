@@ -1090,9 +1090,9 @@ func (resp *Response) ResetBody() {
 				releaseLargeBody(&resp.body, &resp.spareBody)
 			}
 		} else {
-			putBodyBuffer(&responseBodyPool, resp.body)
+			putBodyBuffer(&responseBodyPool, responseBodyPoolLimit(), resp.body)
 			if resp.spareBody != nil {
-				responseBodyPool.Put(resp.spareBody)
+				putBodyBuffer(&responseBodyPool, responseBodyPoolLimit(), resp.spareBody)
 			}
 			resp.body, resp.spareBody = nil, nil
 			resp.setBodyExposed(false)
@@ -1322,9 +1322,9 @@ func (req *Request) resetBody() {
 			rs.body = req.body
 			req.body, req.spareBody, req.bodyExposed = nil, nil, false
 		default:
-			putBodyBuffer(&requestBodyPool, req.body)
+			putBodyBuffer(&requestBodyPool, requestBodyPoolLimit(), req.body)
 			if req.spareBody != nil {
-				requestBodyPool.Put(req.spareBody)
+				putBodyBuffer(&requestBodyPool, requestBodyPoolLimit(), req.spareBody)
 			}
 			req.body, req.spareBody, req.bodyExposed = nil, nil, false
 		}

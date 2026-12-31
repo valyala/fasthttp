@@ -222,7 +222,7 @@ func acquireResponseStream(b *bytebufferpool.ByteBuffer, r *bufio.Reader, h body
 func releaseRequestStream(rs *requestStream) {
 	rs.prefetchedBytes.Reset(nil)
 	if rs.body != nil {
-		putBodyBuffer(&requestBodyPool, rs.body)
+		putBodyBuffer(&requestBodyPool, requestBodyPoolLimit(), rs.body)
 		rs.body = nil
 	}
 	rs.totalBytesRead = 0
