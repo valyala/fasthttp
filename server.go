@@ -2663,7 +2663,12 @@ func acceptConn(s *Server, ln net.Listener, lastPerIPErrorTime *time.Time) (net.
 			return nil, io.EOF
 		}
 
-		if tc, ok := c.(keepAliveConn); ok && s.TCPKeepalive {
+		nc := c
+		if tc, ok := c.(*tls.Conn); ok {
+			// tls.Conn doesn't expose the keep-alive methods of the connection under it.
+			nc = tc.NetConn()
+		}
+		if tc, ok := nc.(keepAliveConn); ok && s.TCPKeepalive {
 			err := tc.SetKeepAlive(true)
 			if err == nil && s.TCPKeepalivePeriod > 0 {
 				err = tc.SetKeepAlivePeriod(s.TCPKeepalivePeriod)

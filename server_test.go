@@ -1712,6 +1712,52 @@ func TestServerTCPKeepaliveErrorKeepsServing(t *testing.T) {
 	}
 }
 
+type keepAliveConnRecorder struct {
+	readWriter
+
+	keepAlive bool
+	period    time.Duration
+}
+
+func (c *keepAliveConnRecorder) SetKeepAlive(keepalive bool) error {
+	c.keepAlive = keepalive
+	return nil
+}
+
+func (c *keepAliveConnRecorder) SetKeepAlivePeriod(d time.Duration) error {
+	c.period = d
+	return nil
+}
+
+func TestServerTCPKeepaliveTLS(t *testing.T) {
+	t.Parallel()
+
+	certData, keyData, err := GenerateTestCertificate("localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, enabled := range []bool{false, true} {
+		c := &keepAliveConnRecorder{}
+		s := &Server{
+			Handler:            func(*RequestCtx) {},
+			TCPKeepalive:       enabled,
+			TCPKeepalivePeriod: time.Minute,
+			Logger:             &testLogger{},
+		}
+		if err := s.ServeTLSEmbed(&connsListener{conns: []net.Conn{c}}, certData, keyData); err != nil {
+			t.Fatal(err)
+		}
+		var period time.Duration
+		if enabled {
+			period = time.Minute
+		}
+		if c.keepAlive != enabled || c.period != period {
+			t.Fatalf("TCPKeepalive=%v: got keep-alive %v with period %v; want %v with period %v",
+				enabled, c.keepAlive, c.period, enabled, period)
+		}
+	}
+}
+
 type fakeIPListener struct {
 	net.Listener
 }
