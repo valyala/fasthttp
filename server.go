@@ -803,6 +803,9 @@ type RequestCtx struct {
 	// Set by NewVHostPathRewriter when it ends the path with a slash that the
 	// client didn't send, so that FS redirects instead of serving the index.
 	pathRewriteAddedSlash bool
+	// Set by NewVHostPathRewriter when it puts the host in front of the path of
+	// the URI, so that FS leaves it out of the links on an index page.
+	pathRewriteAddedHost bool
 }
 
 // EarlyHints allows the server to hint to the browser what resources a page would need

@@ -304,6 +304,7 @@ func NewVHostPathRewriter(slashesCount int) PathRewriteFunc {
 		b.B = appendQuotedPath(b.B, path)
 		ctx.URI().SetPathBytes(b.B)
 		bytebufferpool.Put(b)
+		ctx.pathRewriteAddedHost = true
 
 		return ctx.Path()
 	}
@@ -1467,6 +1468,7 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		b.B = u.appendQueryString(b.B)
 		uriSchemeHost, uriPath, uriQuery = b.B[:n], b.B[n:m], b.B[m:]
 		ctx.pathRewriteAddedSlash = false
+		ctx.pathRewriteAddedHost = false
 		path = h.pathRewrite(ctx)
 		addedSlash = ctx.pathRewriteAddedSlash
 	}
@@ -1604,7 +1606,13 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 				redirectToDir(ctx, uriSchemeHost, uriPath, uriQuery)
 				return
 			}
-			ff, err = h.openIndexFile(ctx, filePath, mustCompress, fileEncoding)
+			// The client doesn't send the host NewVHostPathRewriter adds, so
+			// the links on the page must not have it.
+			indexPath := ctx.Path()
+			if uriPath != nil && ctx.pathRewriteAddedHost {
+				indexPath = uriPath
+			}
+			ff, err = h.openIndexFile(ctx, indexPath, filePath, mustCompress, fileEncoding)
 			if err != nil {
 				ctx.Logger().Printf("cannot open dir index %q: %v", filePath, err)
 				h.sendError(ctx, "Directory index is forbidden", StatusForbidden)
@@ -2145,7 +2153,9 @@ func ParseByteRange(byteRange []byte, contentLength int) (startPos, endPos int, 
 	return startPos, endPos, nil
 }
 
-func (h *fsHandler) openIndexFile(ctx *RequestCtx, dirPath string, mustCompress bool, fileEncoding string) (*fsFile, error) {
+func (h *fsHandler) openIndexFile(
+	ctx *RequestCtx, uriPath []byte, dirPath string, mustCompress bool, fileEncoding string,
+) (*fsFile, error) {
 	indexDir := dirPath
 	if _, ok := h.filesystem.(*osFS); ok {
 		// A root directory, such as "/" or `C:\`, ends in a separator.
@@ -2176,7 +2186,7 @@ func (h *fsHandler) openIndexFile(ctx *RequestCtx, dirPath string, mustCompress 
 		return nil, fmt.Errorf("cannot access directory without index page: directory %q", dirPath)
 	}
 
-	return h.createDirIndex(ctx, dirPath, mustCompress, fileEncoding)
+	return h.createDirIndex(ctx, uriPath, dirPath, mustCompress, fileEncoding)
 }
 
 var (
@@ -2184,17 +2194,19 @@ var (
 	errNoCreatePermission = errors.New("no 'create file' permissions")
 )
 
-func (h *fsHandler) createDirIndex(ctx *RequestCtx, dirPath string, mustCompress bool, fileEncoding string) (*fsFile, error) {
+// createDirIndex generates the index page of the directory dirPath. The links
+// on it start with uriPath.
+func (h *fsHandler) createDirIndex(
+	ctx *RequestCtx, uriPath []byte, dirPath string, mustCompress bool, fileEncoding string,
+) (*fsFile, error) {
 	w := &bytebufferpool.ByteBuffer{}
-
-	base := ctx.URI()
 
 	// io/fs doesn't support ReadDir with empty path.
 	if dirPath == "" {
 		dirPath = "."
 	}
 
-	basePathEscaped := html.EscapeString(string(base.Path()))
+	basePathEscaped := html.EscapeString(string(uriPath))
 	_, _ = fmt.Fprintf(w, "<html><head><title>%s</title><style>.dir { font-weight: bold }</style></head><body>", basePathEscaped)
 	_, _ = fmt.Fprintf(w, "<h1>%s</h1>", basePathEscaped)
 	_, _ = fmt.Fprintf(w, "<ul>")
@@ -2202,7 +2214,7 @@ func (h *fsHandler) createDirIndex(ctx *RequestCtx, dirPath string, mustCompress
 	// The links are percent-encoded paths. A file name is no URI reference:
 	// '?', '#' and '%' in it start no query, fragment or escape.
 	if len(basePathEscaped) > 1 {
-		parentPath := bytes.TrimSuffix(base.Path(), strSlash)
+		parentPath := bytes.TrimSuffix(uriPath, strSlash)
 		parentPath = parentPath[:bytes.LastIndexByte(parentPath, '/')+1]
 		parentPathEscaped := html.EscapeString(string(appendQuotedPath(nil, parentPath)))
 		_, _ = fmt.Fprintf(w, `<li><a href="%s" class="dir">..</a></li>`, parentPathEscaped)
@@ -2235,7 +2247,7 @@ nestedContinue:
 		filenames = append(filenames, name)
 	}
 
-	dirURI := appendQuotedPath(nil, base.Path())
+	dirURI := appendQuotedPath(nil, uriPath)
 	if dirURI[len(dirURI)-1] != '/' {
 		dirURI = append(dirURI, '/')
 	}
