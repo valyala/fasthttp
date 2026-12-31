@@ -112,12 +112,7 @@ func (rs *requestStream) read(p []byte) (int, error) {
 		rs.eof = true
 		return 0, io.EOF
 	}
-	prefetchedSize := int(rs.prefetchedBytes.Size())
-	if prefetchedSize > rs.totalBytesRead {
-		left := prefetchedSize - rs.totalBytesRead
-		if len(p) > left {
-			p = p[:left]
-		}
+	if rs.prefetchedBytes.Len() != 0 {
 		n, err := rs.prefetchedBytes.Read(p)
 		rs.totalBytesRead += n
 		if rs.totalBytesRead == contentLength {
@@ -173,31 +168,33 @@ func (rs *requestStream) discard() bool {
 			rs.totalBytesRead += n
 			rs.prefetchedBytes.Reset(nil)
 		}
-		if rs.totalBytesRead == rs.contentLength {
-			rs.eof = true
-			return true
+		if left := rs.contentLength - rs.totalBytesRead; left > 0 {
+			if left > rs.reader.Buffered() {
+				// Read stops at the declared length and observes pending errors.
+				_, err := io.Copy(io.Discard, rs)
+				return err == nil
+			}
+			// The whole tail is buffered. Leave pipelined bytes in the reader.
+			mustDiscard(rs.reader, left)
+			rs.totalBytesRead = rs.contentLength
 		}
-		// Read already stops at the declared length.
-		_, err := io.Copy(io.Discard, rs)
-		return err == nil
+		rs.eof = true
+		return true
 	}
 	// A chunked body needs the extra byte to distinguish an exact fit.
 	_, err := copyZeroAllocWithLimit(io.Discard, rs, maxUnreadStreamBodySize)
 	return err == nil
 }
 
-// clonePrefetchedBytes gives the requestStream its own independent copy of prefetchedBytes
-// so that caller-retained request body buffers are not shared or aliased with the worker.
+// clonePrefetchedBytes detaches the unread part of the prefix from the
+// caller's body buffer. The total byte count stays relative to the body.
 func (rs *requestStream) clonePrefetchedBytes() {
-	if size := rs.prefetchedBytes.Size(); size > 0 {
-		prefetched := make([]byte, size)
-		_, _ = rs.prefetchedBytes.ReadAt(prefetched, 0)
-		currOff, _ := rs.prefetchedBytes.Seek(0, io.SeekCurrent)
-		rs.prefetchedBytes.Reset(prefetched)
-		if currOff > 0 {
-			_, _ = rs.prefetchedBytes.Seek(currOff, io.SeekStart)
-		}
+	var unread []byte
+	if n := rs.prefetchedBytes.Len(); n != 0 {
+		unread = make([]byte, n)
+		_, _ = rs.prefetchedBytes.Read(unread)
 	}
+	rs.prefetchedBytes.Reset(unread)
 }
 
 func acquireRequestStream(b *bytebufferpool.ByteBuffer, r *bufio.Reader, h bodyStreamHeader) *requestStream {
