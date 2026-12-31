@@ -103,17 +103,9 @@ func acquireRealGzipWriter(w io.Writer, level int) *gzip.Writer {
 	p := realGzipWriterPoolMap[nLevel]
 	v := p.Get()
 	if v == nil {
-		zw, err := gzip.NewWriterLevel(w, level)
-		if err != nil {
-			// gzip.NewWriterLevel only errors for invalid
-			// compression levels. Clamp it to be min or max.
-			if level < gzip.HuffmanOnly {
-				level = gzip.HuffmanOnly
-			} else {
-				level = gzip.BestCompression
-			}
-			zw, _ = gzip.NewWriterLevel(w, level)
-		}
+		// normalizeCompressLevel maps invalid levels to CompressDefaultCompression,
+		// so nLevel-2 is always a valid level in [-2..9] matching pool slot nLevel.
+		zw, _ := gzip.NewWriterLevel(w, nLevel-2)
 		return zw
 	}
 	zw := v.(*gzip.Writer) //nolint:forcetypeassert
@@ -596,17 +588,9 @@ func acquireRealDeflateWriter(w io.Writer, level int) *zlib.Writer {
 	p := realDeflateWriterPoolMap[nLevel]
 	v := p.Get()
 	if v == nil {
-		zw, err := zlib.NewWriterLevel(w, level)
-		if err != nil {
-			// zlib.NewWriterLevel only errors for invalid
-			// compression levels. Clamp it to be min or max.
-			if level < zlib.HuffmanOnly {
-				level = zlib.HuffmanOnly
-			} else {
-				level = zlib.BestCompression
-			}
-			zw, _ = zlib.NewWriterLevel(w, level)
-		}
+		// normalizeCompressLevel maps invalid levels to CompressDefaultCompression,
+		// so nLevel-2 is always a valid level in [-2..9] matching pool slot nLevel.
+		zw, _ := zlib.NewWriterLevel(w, nLevel-2)
 		return zw
 	}
 	zw := v.(*zlib.Writer) //nolint:forcetypeassert
