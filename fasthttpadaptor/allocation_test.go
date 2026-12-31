@@ -177,6 +177,81 @@ func TestHandlerReusesLargeBodyBuffer(t *testing.T) {
 	}
 }
 
+// The buffer of the second body has outgrown the adaptor's, and is a little too
+// large to stay with the connection. The response would trade it for the buffer
+// of the first body, and the adaptor has no use for that. It would only do so
+// on a connection that hasn't had such a body yet.
+func TestHandlerLeavesLargeBodyBuffer(t *testing.T) {
+	const (
+		rounds = 8
+		size   = 1 << 20
+	)
+	body := make([]byte, size)
+	c := serveAdapted(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/large" {
+			_, _ = w.Write(body)
+			return
+		}
+		_, _ = w.Write(body[:50_000])
+		_, _ = w.Write(body[:8000])
+	}, 2+rounds)
+	round := func(conn int) {
+		for _, req := range []struct {
+			conn, size int
+			path       string
+		}{{0, size, "/large"}, {conn, 58_000, "/"}} {
+			if got := c.roundTrip(req.conn, fmt.Appendf(nil, "GET %s HTTP/1.1\r\nHost: example.com\r\n\r\n", req.path)); len(got) != req.size {
+				t.Fatalf("unexpected body of %d bytes. Expecting %d", len(got), req.size)
+			}
+		}
+	}
+	round(1)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := range rounds {
+		round(2 + i)
+	}
+	runtime.ReadMemStats(&after)
+	if got := (after.TotalAlloc - before.TotalAlloc) / rounds; got > size/2 {
+		t.Errorf("allocated %d bytes in each round with a body of %d", got, size)
+	}
+}
+
+// Blocks are joined in a buffer that has room for all of them. No pool takes it
+// back if it is over the limit, so every such body needs a new one, but no more
+// than that.
+//
+// Not parallel: SetBodySizePoolLimit is global.
+func TestHandlerJoinsBodyOverPoolLimit(t *testing.T) {
+	defer fasthttp.SetBodySizePoolLimit(-1, -1)
+	fasthttp.SetBodySizePoolLimit(-1, 4096)
+
+	const (
+		size   = 1_200_000
+		rounds = 8
+	)
+	c := serveAdapted(t, func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(struct{ io.Writer }{w}, r.Body); err != nil {
+			t.Error(err)
+		}
+	}, 1)
+	req := append(fmt.Appendf(nil, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n\r\n", size), make([]byte, size)...)
+	c.roundTrip(0, req)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range rounds {
+		if got := c.roundTrip(0, req); len(got) != size {
+			t.Fatalf("unexpected body of %d bytes. Expecting %d", len(got), size)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	if got := (after.TotalAlloc - before.TotalAlloc) / rounds; got > size*3/2 {
+		t.Errorf("allocated %d bytes for a body of %d", got, size)
+	}
+}
+
 // A stream may be open for long, so it must not hold a buffer that it doesn't
 // need, however large those are that others have left.
 //

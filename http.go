@@ -1179,7 +1179,7 @@ func (resp *Response) SwapBody(body []byte) []byte {
 	}
 
 	if swapsForLargeBody(resp.body, body, resp.largeBody) && !resp.KeepBodyBuffer {
-		resp.moveBody(largeBodies.get(unknownBodySize))
+		resp.moveBody(largeBodies.get(unknownBodySize, responseBodyPoolLimit()))
 	}
 	bb := resp.bodyBuffer()
 	resp.bodyRaw = nil
@@ -1214,7 +1214,7 @@ func (req *Request) SwapBody(body []byte) []byte {
 	req.RemoveMultipartFormFiles()
 
 	if swapsForLargeBody(req.body, body, req.largeBody) && !req.KeepBodyBuffer {
-		req.moveBody(largeBodies.get(unknownBodySize))
+		req.moveBody(largeBodies.get(unknownBodySize, requestBodyPoolLimit()))
 	}
 	bb := req.bodyBuffer()
 	oldBody := bb.B
@@ -3991,9 +3991,7 @@ func readBodyIdentity(r *bufio.Reader, maxBodySize int, o bodyOwner) error {
 			if maxBodySize > 0 && n > maxBodySize {
 				n = maxBodySize + 1
 			}
-			if b = o.reserveBody(n); cap(b.B) < n {
-				b.B = append(make([]byte, 0, n), b.B...)
-			}
+			b = growBody(o, n)
 		}
 		nn, err := r.Read(b.B[len(b.B):cap(b.B)])
 		if nn <= 0 {

@@ -2,12 +2,14 @@ package fasthttp
 
 import (
 	"io"
+	"math"
 	"math/bits"
-	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/valyala/bytebufferpool"
+	"github.com/valyala/fasthttp/internal/bodybuffer"
 )
 
 const (
@@ -60,8 +62,9 @@ type freeBody struct {
 
 // get returns an empty buffer with room for size bytes, the smallest there is
 // by powers of two. For unknownBodySize that is the one used last, as it likely
-// has the right size and is in the CPU caches. It returns nil if there is none.
-func (p *largeBodyPool) get(size int) *bytebufferpool.ByteBuffer {
+// has the right size and is in the CPU caches. It returns nil if there is none,
+// and also if that buffer is over limit, as whoever asks couldn't put it back.
+func (p *largeBodyPool) get(size, limit int) *bytebufferpool.ByteBuffer {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -76,12 +79,17 @@ func (p *largeBodyPool) get(size int) *bytebufferpool.ByteBuffer {
 		i = 0
 	}
 	for ; i < len(p.free); i++ {
-		if last := len(p.free[i]) - 1; last >= 0 {
-			b := p.free[i][last].b
-			p.free[i][last] = freeBody{}
-			p.free[i] = p.free[i][:last]
-			return b
+		last := len(p.free[i]) - 1
+		if last < 0 {
+			continue
 		}
+		b := p.free[i][last].b
+		if cap(b.B) > limit {
+			return nil
+		}
+		p.free[i][last] = freeBody{}
+		p.free[i] = p.free[i][:last]
+		return b
 	}
 	return nil
 }
@@ -136,6 +144,24 @@ func isLargeBody(b *bytebufferpool.ByteBuffer) bool {
 	return b != nil && cap(b.B) > maxKeptBodySize
 }
 
+// requestBodyPoolLimit returns the size of the largest body buffer of a request
+// that goes back into a pool, as set by SetBodySizePoolLimit.
+func requestBodyPoolLimit() int {
+	return bodyPoolLimit(&requestBodyPoolSizeLimit)
+}
+
+// responseBodyPoolLimit is requestBodyPoolLimit for a response.
+func responseBodyPoolLimit() int {
+	return bodyPoolLimit(&responseBodyPoolSizeLimit)
+}
+
+func bodyPoolLimit(limit *int64) int {
+	if n := atomic.LoadInt64(limit); n >= 0 {
+		return int(n)
+	}
+	return math.MaxInt
+}
+
 // putBodyBuffer puts b back into pool, or into largeBodies if it is a large
 // one.
 func putBodyBuffer(pool *bytebufferpool.Pool, b *bytebufferpool.ByteBuffer) {
@@ -153,16 +179,20 @@ type bodyOwner interface {
 }
 
 // reserveBody returns the body buffer, whose contents stay, with room for a
-// body of size bytes. Only one that comes near maxKeptBodySize needs it: append
-// makes the room for the others.
+// body of size bytes. It leaves it to append to make the room for a body that
+// doesn't come near maxKeptBodySize, and for one over the limit of
+// SetBodySizePoolLimit: nothing uses that buffer again, so it only has to be
+// large enough.
 //
 // A request with KeepBodyBuffer set keeps its own buffer, however large.
 func (req *Request) reserveBody(size int) *bytebufferpool.ByteBuffer {
 	if size > maxKeptBodySize/2 && !req.KeepBodyBuffer && (req.body == nil || size > cap(req.body.B)) {
-		if size <= maxKeptBodySize {
-			growKeptBody(req.bodyBuffer())
-		} else {
-			req.moveBody(largeBodyBuffer(req.body, size))
+		switch limit := requestBodyPoolLimit(); {
+		case size > limit:
+		case size <= maxKeptBodySize:
+			growKeptBody(req.bodyBuffer(), size, limit)
+		default:
+			req.moveBody(largeBodyBuffer(req.body, size, limit))
 			req.largeBody = true
 		}
 	}
@@ -172,14 +202,32 @@ func (req *Request) reserveBody(size int) *bytebufferpool.ByteBuffer {
 // reserveBody is Request.reserveBody for a response.
 func (resp *Response) reserveBody(size int) *bytebufferpool.ByteBuffer {
 	if size > maxKeptBodySize/2 && !resp.KeepBodyBuffer && (resp.body == nil || size > cap(resp.body.B)) {
-		if size <= maxKeptBodySize {
-			growKeptBody(resp.bodyBuffer())
-		} else {
-			resp.moveBody(largeBodyBuffer(resp.body, size))
+		switch limit := responseBodyPoolLimit(); {
+		case size > limit:
+		case size <= maxKeptBodySize:
+			growKeptBody(resp.bodyBuffer(), size, limit)
+		default:
+			resp.moveBody(largeBodyBuffer(resp.body, size, limit))
 			resp.largeBody = true
 		}
 	}
 	return resp.bodyBuffer()
+}
+
+// growBody is reserveBody for a caller that needs the room at once, where
+// append wouldn't make it later.
+func growBody(o bodyOwner, size int) *bytebufferpool.ByteBuffer {
+	b := o.reserveBody(size)
+	if cap(b.B) < size {
+		b.B = append(make([]byte, 0, size), b.B...)
+	}
+	return b
+}
+
+func init() { //nolint:gochecknoinits // fasthttpadaptor needs the hook
+	bodybuffer.Reserve = func(resp any, size int) {
+		growBody(resp.(*Response), size) //nolint:forcetypeassert
+	}
 }
 
 // emptyBodyBuffer returns the body buffer for a new body of size bytes.
@@ -206,7 +254,7 @@ func (req *Request) expectBody(size int) {
 		req.body.Reset()
 	}
 	if size > maxKeptBodySize && !req.KeepBodyBuffer && (req.body == nil || size > cap(req.body.B)) {
-		req.moveBody(largeBodies.get(size))
+		req.moveBody(largeBodies.get(size, requestBodyPoolLimit()))
 	}
 }
 
@@ -216,20 +264,34 @@ func (resp *Response) expectBody(size int) {
 		resp.body.Reset()
 	}
 	if size > maxKeptBodySize && !resp.KeepBodyBuffer && (resp.body == nil || size > cap(resp.body.B)) {
-		resp.moveBody(largeBodies.get(size))
+		resp.moveBody(largeBodies.get(size, responseBodyPoolLimit()))
 	}
 }
 
-// growKeptBody gives b the largest size that a context keeps. append may make
-// it larger, and its context or pool would lose it after the request.
-func growKeptBody(b *bytebufferpool.ByteBuffer) {
-	b.B = append(make([]byte, 0, maxKeptBodySize), b.B...)
+// growKeptBody makes room for size bytes in b if append could give it more than
+// a context keeps or than limit, as b would be lost after the request then. It
+// gets as much as both allow.
+func growKeptBody(b *bytebufferpool.ByteBuffer, size, limit int) {
+	if size <= cap(b.B) {
+		return
+	}
+	// append takes the size as it is if that is over twice the capacity, and up
+	// to a quarter and 192 bytes more otherwise. The allocator rounds it up to
+	// 8 KiB.
+	grown := size
+	if size <= 2*cap(b.B) {
+		grown += size/4 + 192
+	}
+	grown = (grown + 8<<10 - 1) &^ (8<<10 - 1)
+	if grown > maxKeptBodySize || limit < maxKeptBodySize {
+		b.B = append(make([]byte, 0, min(maxKeptBodySize, limit)), b.B...)
+	}
 }
 
-// largeBodyBuffer returns a large buffer that has room for size bytes, to
-// replace b.
-func largeBodyBuffer(b *bytebufferpool.ByteBuffer, size int) *bytebufferpool.ByteBuffer {
-	if large := largeBodies.get(size); large != nil {
+// largeBodyBuffer returns a large buffer that has room for size bytes and no
+// more than limit, to replace b.
+func largeBodyBuffer(b *bytebufferpool.ByteBuffer, size, limit int) *bytebufferpool.ByteBuffer {
+	if large := largeBodies.get(size, limit); large != nil {
 		return large
 	}
 	if b != nil {
@@ -237,7 +299,7 @@ func largeBodyBuffer(b *bytebufferpool.ByteBuffer, size int) *bytebufferpool.Byt
 		// a quarter at least, as append does.
 		size = max(size, cap(b.B)+cap(b.B)/4)
 	}
-	return &bytebufferpool.ByteBuffer{B: make([]byte, 0, roundUpForSliceCap(size))}
+	return &bytebufferpool.ByteBuffer{B: make([]byte, 0, min(roundUpForSliceCap(size), limit))}
 }
 
 // moveBody moves the body to large, unless that is nil because the pool has no
@@ -313,8 +375,7 @@ func appendBodyFrom(o bodyOwner, r io.Reader) (int64, error) {
 	for {
 		b := o.bodyBuffer()
 		if len(b.B) == cap(b.B) {
-			b = o.reserveBody(2 * len(b.B))
-			b.B = slices.Grow(b.B, max(len(b.B), 512))
+			b = growBody(o, max(2*len(b.B), 512))
 		}
 		n, err := r.Read(b.B[len(b.B):cap(b.B)])
 		b.B = b.B[:len(b.B)+n]
@@ -388,7 +449,7 @@ func restoreSpareBody(body, spare **bytebufferpool.ByteBuffer) {
 // going to be compressed into.
 func (resp *Response) acquireBody(size int) *bytebufferpool.ByteBuffer {
 	if size > maxKeptBodySize {
-		if b := largeBodies.get(unknownBodySize); b != nil {
+		if b := largeBodies.get(unknownBodySize, responseBodyPoolLimit()); b != nil {
 			return b
 		}
 	}

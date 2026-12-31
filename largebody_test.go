@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"net"
 	"runtime"
@@ -435,7 +436,7 @@ func TestServerContextBodyGrows(t *testing.T) {
 func largeBodyTestPooled(bodies ...[]byte) bool {
 	found := false
 	for {
-		b := largeBodies.get(unknownBodySize)
+		b := largeBodies.get(unknownBodySize, math.MaxInt)
 		if b == nil {
 			return found
 		}
@@ -443,6 +444,21 @@ func largeBodyTestPooled(bodies ...[]byte) bool {
 			found = found || &b.B[:1][0] == &body[0]
 		}
 	}
+}
+
+// largeBodyTestPoolTakes reports whether pool, one of those for small buffers,
+// takes one of size bytes. After 42,000 bodies that were mostly smaller it
+// doesn't any more, which happens if the tests run several times.
+func largeBodyTestPoolTakes(pool *bytebufferpool.Pool, size int) bool {
+	// The race detector makes a pool drop some of the buffers.
+	for range 20 {
+		b := &bytebufferpool.ByteBuffer{B: make([]byte, 0, size)}
+		pool.Put(b)
+		if pool.Get() == b {
+			return true
+		}
+	}
+	return false
 }
 
 // Body stays valid until the handler returns, so a buffer that Body has
@@ -509,8 +525,9 @@ func TestServerLargeBodiesPoolLimit(t *testing.T) {
 		t.Errorf("a body buffer within the limit of SetBodySizePoolLimit didn't go back to the pool")
 	}
 
-	// The limit is for the buffer that a large body has replaced as well.
-	SetBodySizePoolLimit(4096, 4096)
+	// The limit is for the buffer that a large body has replaced as well. That
+	// one can only be over the limit if the application has lowered it since.
+	SetBodySizePoolLimit(-1, -1)
 	ctx := s.acquireCtx(nil)
 	ctx.Request.body, ctx.Response.body = &bytebufferpool.ByteBuffer{}, &bytebufferpool.ByteBuffer{}
 	for _, size := range []int{50 << 10, largeBodyTestSize} {
@@ -520,6 +537,7 @@ func TestServerLargeBodiesPoolLimit(t *testing.T) {
 	if ctx.Request.spareBody == nil || ctx.Response.spareBody == nil {
 		t.Fatal("the large body has replaced no buffer")
 	}
+	SetBodySizePoolLimit(4096, 4096)
 	ctx.reset()
 	for _, b := range []*bytebufferpool.ByteBuffer{
 		ctx.Request.body, ctx.Response.body, ctx.Request.spareBody, ctx.Response.spareBody,
@@ -905,6 +923,30 @@ func TestSmallBodiesTakeNoLargeBuffer(t *testing.T) {
 	}
 }
 
+// If neither the message nor a pool has a buffer with enough room, a body gets
+// one of its own size, as append makes it. But append also makes a buffer larger
+// than a context keeps if the old one was only a little too small.
+func TestNewBodyBufferSize(t *testing.T) {
+	t.Parallel()
+
+	for _, had := range []int{0, 1 << 10, 40 << 10, 56 << 10} {
+		for size := maxKeptBodySize / 2; size <= maxKeptBodySize; size += 1 << 10 {
+			req := Request{body: &bytebufferpool.ByteBuffer{B: make([]byte, 0, had)}}
+			resp := Response{body: &bytebufferpool.ByteBuffer{B: make([]byte, 0, had)}}
+			req.SetBody(make([]byte, size))
+			resp.SetBody(make([]byte, size))
+			want := maxKeptBodySize
+			if size > 2*had {
+				// The allocator rounds it up to 8 KiB.
+				want = (size + 8<<10 - 1) &^ (8<<10 - 1)
+			}
+			if got := max(cap(req.body.B), cap(resp.body.B)); got > want {
+				t.Errorf("a body of %d bytes got a buffer of %d in place of one of %d. Expecting up to %d", size, got, had, want)
+			}
+		}
+	}
+}
+
 // A context keeps the small buffers it had before a large body came along.
 func TestServerContextKeepsSmallBodyBuffers(t *testing.T) {
 	t.Parallel()
@@ -1022,7 +1064,7 @@ func TestLargeBodyPool(t *testing.T) {
 	get := func(t *testing.T, p *largeBodyPool, size int, want *bytebufferpool.ByteBuffer) {
 		t.Helper()
 
-		got := p.get(size)
+		got := p.get(size, math.MaxInt)
 		if got != want {
 			capacity := func(b *bytebufferpool.ByteBuffer) int {
 				if b == nil {
@@ -1065,6 +1107,19 @@ func TestLargeBodyPool(t *testing.T) {
 		get(t, p, 200001, nil)
 		get(t, p, 100001, bs[1])
 		get(t, p, 100000, bs[0])
+	})
+	t.Run("none over the limit", func(t *testing.T) {
+		t.Parallel()
+
+		p, bs := newPool(1 << 20)
+		for _, size := range []int{100 << 10, 1 << 20, unknownBodySize} {
+			if b := p.get(size, 1<<20-1); b != nil {
+				t.Fatalf("got a buffer of %d bytes for a body of %d. Expecting none", cap(b.B), size)
+			}
+		}
+		if b := p.get(100<<10, 1<<20); b != bs[0] {
+			t.Fatal("the buffer isn't in the pool any more")
+		}
 	})
 	t.Run("the last used for an unknown size", func(t *testing.T) {
 		t.Parallel()
