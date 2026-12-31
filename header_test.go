@@ -868,6 +868,45 @@ func TestRequestDisableSpecialHeaders(t *testing.T) {
 	}
 }
 
+// A request with special headers disabled keeps the original lines, but
+// still has to check the framing fields and decide whether to reuse the conn.
+func TestRequestHeaderRawFraming(t *testing.T) {
+	t.Parallel()
+
+	const length = "content-length: 3\r\n"
+	const chunked = "transfer-encoding: chunked\r\n"
+	for _, tc := range []struct {
+		name, fields string
+		wantErr      error
+	}{
+		{"length first", length + chunked, nil},
+		{"encoding first", chunked + length, nil},
+		{"duplicate length", length + length, ErrDuplicateContentLength},
+		{"duplicate encoding", chunked + chunked, ErrUnsupportedTransferEncoding},
+		{"invalid length after encoding", chunked + "content-length: 3x\r\n", ErrNonNumericChars},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var h RequestHeader
+			h.DisableSpecialHeader()
+			h.DisableNormalizing()
+			fields := "Host: example.org\r\n" + tc.fields + "\r\n"
+			err := h.Read(bufio.NewReader(strings.NewReader("POST / HTTP/1.1\r\n" + fields)))
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("got %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h.ContentLength() != -1 || !h.ConnectionClose() || string(h.RawHeaders()) != fields {
+				t.Fatalf("length %d, close %t, fields %q", h.ContentLength(), h.ConnectionClose(), h.RawHeaders())
+			}
+		})
+	}
+}
+
 func TestRequestDisableSpecialHeadersChunked(t *testing.T) {
 	t.Parallel()
 

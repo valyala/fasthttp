@@ -283,29 +283,33 @@ func (h *ResponseHeader) ContentLength() int {
 // -2 means Transfer-Encoding: identity.
 func (h *RequestHeader) ContentLength() int {
 	if h.disableSpecialHeader {
-		// Parse framing headers from raw headers when special headers are disabled.
-		// Transfer-Encoding takes precedence over Content-Length, matching
-		// the normal parser path.
-		var contentLength []byte
-		for i := range h.h {
-			kv := &h.h[i]
-			if caseInsensitiveCompare(kv.key, strTransferEncoding) && caseInsensitiveCompare(kv.value, strChunked) {
-				return -1 // chunked
-			}
-			if caseInsensitiveCompare(kv.key, strContentLength) && contentLength == nil {
-				contentLength = kv.value
-			}
-		}
-		if len(contentLength) == 0 {
-			return -2 // identity
-		}
-		n, err := parseContentLength(contentLength)
-		if err != nil {
-			return -2 // identity on parse error
-		}
-		return n
+		return h.rawContentLength()
 	}
 	return h.contentLength
+}
+
+func (h *RequestHeader) rawContentLength() int {
+	// Transfer-Encoding takes precedence over Content-Length, matching
+	// the normal parser path.
+	var contentLength []byte
+	for i := range h.h {
+		kv := &h.h[i]
+		if contentLength == nil && (string(kv.key) == HeaderContentLength || caseInsensitiveCompare(kv.key, strContentLength)) {
+			contentLength = kv.value
+			continue
+		}
+		if caseInsensitiveCompare(kv.key, strTransferEncoding) && caseInsensitiveCompare(kv.value, strChunked) {
+			return -1 // chunked
+		}
+	}
+	if len(contentLength) == 0 {
+		return -2 // identity
+	}
+	n, err := ParseUint(contentLength)
+	if err != nil {
+		return -2 // identity on parse error
+	}
+	return n
 }
 
 // SetContentLength sets Content-Length header value.
@@ -4693,6 +4697,90 @@ func validateRequestURI(method, requestURI []byte) error {
 	return ErrorInvalidURI
 }
 
+// headerFraming belongs to one header block. Even a request that stores
+// special headers as ordinary fields must check for duplicate framing.
+type headerFraming struct {
+	request              bool
+	raw                  bool // DisableSpecialHeader leaves the fields in h.h.
+	contentLengthSeen    bool
+	transferEncodingSeen bool
+}
+
+func (f *headerFraming) readContentLength(h *header, value []byte) error {
+	if f.contentLengthSeen {
+		h.connectionClose = true
+		return ErrDuplicateContentLength
+	}
+	f.contentLengthSeen = true
+	n, err := parseContentLength(value)
+	if err != nil {
+		h.contentLength = -2
+		h.connectionClose = true
+		return err
+	}
+	// Chunked takes precedence, but the length must still be valid.
+	if !f.raw && h.contentLength != -1 {
+		h.contentLength = n
+		h.contentLengthBytes = append(h.contentLengthBytes[:0], value...)
+	}
+	return nil
+}
+
+func (f *headerFraming) readTransferEncoding(h *header, value []byte) error {
+	if h.noHTTP11 {
+		// Reject an HTTP/1.0 request with Transfer-Encoding. Ignore the
+		// field on a response and close the connection in either case.
+		// See https://www.rfc-editor.org/rfc/rfc9112#section-6.1
+		h.connectionClose = true
+		if f.request {
+			return ErrUnsupportedTransferEncoding
+		}
+		return nil
+	}
+	if f.transferEncodingSeen {
+		h.connectionClose = true
+		if h.secureErrorLogMessage {
+			return ErrUnsupportedTransferEncoding
+		}
+		return classifiedErrorf(ErrUnsupportedTransferEncoding, "too many transfer-encoding headers")
+	}
+	f.transferEncodingSeen = true
+	if f.raw || (f.request && caseInsensitiveCompare(value, strIdentity)) {
+		return nil
+	}
+	if !caseInsensitiveCompare(value, strChunked) {
+		h.connectionClose = true
+		if h.secureErrorLogMessage {
+			return ErrUnsupportedTransferEncoding
+		}
+		return classifiedErrorf(ErrUnsupportedTransferEncoding, "unsupported transfer-encoding: %q", value)
+	}
+	h.contentLength = -1
+	h.h = setArgBytes(h.h, strTransferEncoding, strChunked, argsHasValue)
+	return nil
+}
+
+func (f *headerFraming) finish(h *header) {
+	if h.contentLength < 0 {
+		h.contentLengthBytes = h.contentLengthBytes[:0]
+	}
+	if f.contentLengthSeen && f.transferEncodingSeen {
+		// Never reuse the connection after a message with both fields.
+		// See https://www.rfc-editor.org/rfc/rfc9112#section-6.3
+		h.connectionClose = true
+	}
+}
+
+func (h *header) parseConnection(key, value []byte, disableNormalizing bool) {
+	if hasHeaderValue(value, strClose) {
+		h.connectionClose = true
+		if !hasOtherHeaderValue(value, strClose) {
+			return
+		}
+	}
+	h.h = appendArgNormalized(h.h, key, value, disableNormalizing)
+}
+
 func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 	// 'identity' content-length by default
 	h.contentLength = -2
@@ -4702,8 +4790,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 	s.secure = h.secureErrorLogMessage
 	var kv *argsKV
 	var trailers trailerSet
-	transferEncodingSeen := false
-	contentLengthSeen := false
+	var framing headerFraming
 
 	for s.next() {
 		// Trim trailing whitespace before the colon to normalize headers
@@ -4743,33 +4830,13 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 				continue
 			}
 			if caseInsensitiveCompare(s.key, strContentLength) {
-				if contentLengthSeen {
-					h.connectionClose = true
-					return 0, ErrDuplicateContentLength
-				}
-				contentLengthSeen = true
-				var err error
-				contentLength, err := parseContentLength(s.value)
-				if err != nil {
-					h.contentLength = -2
-					h.connectionClose = true
+				if err := framing.readContentLength(&h.header, s.value); err != nil {
 					return 0, err
-				}
-				if h.contentLength != -1 {
-					h.contentLength = contentLength
-					h.contentLengthBytes = append(h.contentLengthBytes[:0], s.value...)
 				}
 				continue
 			}
 			if caseInsensitiveCompare(s.key, strConnection) {
-				if hasHeaderValue(s.value, strClose) {
-					h.connectionClose = true
-					if hasOtherHeaderValue(s.value, strClose) {
-						h.h = appendArgNormalized(h.h, s.key, s.value, disableNormalizing)
-					}
-				} else {
-					h.h = appendArgNormalized(h.h, s.key, s.value, disableNormalizing)
-				}
+				h.parseConnection(s.key, s.value, disableNormalizing)
 				continue
 			}
 		case 's':
@@ -4786,30 +4853,9 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 			}
 		case 't':
 			if caseInsensitiveCompare(s.key, strTransferEncoding) {
-				if h.noHTTP11 {
-					// The framing of such a response is faulty, so the
-					// connection must be closed after reading it.
-					// See https://www.rfc-editor.org/rfc/rfc9112#section-6.1
-					h.connectionClose = true
-					continue
+				if err := framing.readTransferEncoding(&h.header, s.value); err != nil {
+					return 0, err
 				}
-				if transferEncodingSeen {
-					h.connectionClose = true
-					if h.secureErrorLogMessage {
-						return 0, ErrUnsupportedTransferEncoding
-					}
-					return 0, classifiedErrorf(ErrUnsupportedTransferEncoding, "too many transfer-encoding headers")
-				}
-				transferEncodingSeen = true
-				if !caseInsensitiveCompare(s.value, strChunked) {
-					h.connectionClose = true
-					if h.secureErrorLogMessage {
-						return 0, ErrUnsupportedTransferEncoding
-					}
-					return 0, classifiedErrorf(ErrUnsupportedTransferEncoding, "unsupported transfer-encoding: %q", s.value)
-				}
-				h.contentLength = -1
-				h.h = setArgBytes(h.h, strTransferEncoding, strChunked, argsHasValue)
 				continue
 			}
 			if caseInsensitiveCompare(s.key, strTrailer) {
@@ -4829,15 +4875,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 		return 0, s.err
 	}
 
-	if h.contentLength < 0 {
-		h.contentLengthBytes = h.contentLengthBytes[:0]
-	}
-	if contentLengthSeen && transferEncodingSeen {
-		// A response with both Content-Length and Transfer-Encoding might be
-		// an attempt at response splitting, so the connection isn't reused.
-		// See https://www.rfc-editor.org/rfc/rfc9112#section-6.3
-		h.connectionClose = true
-	}
+	framing.finish(&h.header)
 	if h.contentLength == -2 && !h.ConnectionUpgrade() && !h.mustSkipContentLength() {
 		// According to modern HTTP/1.1 specifications (RFC 7230):
 		// `identity` as a value for `Transfer-Encoding` was removed
@@ -4858,8 +4896,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err error) {
 	h.contentLength = -2
 
-	contentLengthSeen := false
-	transferEncodingSeen := false
+	framing := headerFraming{request: true, raw: h.disableSpecialHeader}
 	hostSeen := false
 	contentTypeSeen := false
 
@@ -4895,49 +4932,28 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 		}
 
 		disableNormalizing := h.disableNormalizing || s.keyHasSpace
-		isContentLength := false
-		isTransferEncoding := false
-		contentLength := 0
 		switch s.key[0] | 0x20 {
 		case 'c':
 			if caseInsensitiveCompare(s.key, strContentLength) {
-				isContentLength = true
-				if contentLengthSeen {
-					h.connectionClose = true
-					return 0, 0, ErrDuplicateContentLength
-				}
-				contentLengthSeen = true
-				var err error
-				contentLength, err = parseContentLength(s.value)
-				if err != nil {
-					h.contentLength = -2
-					h.connectionClose = true
+				if err := framing.readContentLength(&h.header, s.value); err != nil {
 					return 0, 0, err
+				}
+				if !framing.raw {
+					continue
 				}
 			}
 		case 't':
 			if caseInsensitiveCompare(s.key, strTransferEncoding) {
-				isTransferEncoding = true
-				// RFC 9112 section 6.1 requires an HTTP/1.0 message carrying
-				// Transfer-Encoding to be treated as having faulty framing,
-				// even if Content-Length is present, and the connection to be
-				// closed afterwards.
-				if h.noHTTP11 {
-					h.connectionClose = true
-					return 0, 0, ErrUnsupportedTransferEncoding
+				if err := framing.readTransferEncoding(&h.header, s.value); err != nil {
+					return 0, 0, err
 				}
-				if transferEncodingSeen {
-					h.connectionClose = true
-					if h.secureErrorLogMessage {
-						return 0, 0, ErrUnsupportedTransferEncoding
-					}
-					return 0, 0, classifiedErrorf(ErrUnsupportedTransferEncoding, "too many transfer-encoding headers")
+				if !framing.raw {
+					continue
 				}
-				transferEncodingSeen = true
 			}
 		}
 
-		if h.disableSpecialHeader {
+		if framing.raw {
 			h.h = appendArgNormalized(h.h, s.key, s.value, disableNormalizing)
 			continue
 		}
@@ -4972,43 +4988,11 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 				h.contentType = append(h.contentType[:0], s.value...)
 				continue
 			}
-			if isContentLength {
-				if h.contentLength != -1 {
-					h.contentLength = contentLength
-					h.contentLengthBytes = append(h.contentLengthBytes[:0], s.value...)
-				}
-				continue
-			}
 			if caseInsensitiveCompare(s.key, strConnection) {
-				if hasHeaderValue(s.value, strClose) {
-					h.connectionClose = true
-					if hasOtherHeaderValue(s.value, strClose) {
-						h.h = appendArgNormalized(h.h, s.key, s.value, disableNormalizing)
-					}
-				} else {
-					h.h = appendArgNormalized(h.h, s.key, s.value, disableNormalizing)
-				}
+				h.parseConnection(s.key, s.value, disableNormalizing)
 				continue
 			}
 		case 't':
-			if isTransferEncoding {
-				isIdentity := caseInsensitiveCompare(s.value, strIdentity)
-				isChunked := caseInsensitiveCompare(s.value, strChunked)
-
-				if !isIdentity && !isChunked {
-					h.connectionClose = true
-					if h.secureErrorLogMessage {
-						return 0, 0, ErrUnsupportedTransferEncoding
-					}
-					return 0, 0, classifiedErrorf(ErrUnsupportedTransferEncoding, "unsupported transfer-encoding: %q", s.value)
-				}
-
-				if isChunked {
-					h.contentLength = -1
-					h.h = setArgBytes(h.h, strTransferEncoding, strChunked, argsHasValue)
-				}
-				continue
-			}
 			if caseInsensitiveCompare(s.key, strTrailer) {
 				err := h.addParsedTrailers(s.value, &trailers)
 				if err != nil {
@@ -5026,16 +5010,7 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 		return 0, 0, s.err
 	}
 
-	if h.contentLength < 0 {
-		h.contentLengthBytes = h.contentLengthBytes[:0]
-	}
-	if contentLengthSeen && transferEncodingSeen {
-		// A request with both Content-Length and Transfer-Encoding might be
-		// an attempt at request smuggling, so the connection must be closed
-		// after responding to it.
-		// See https://www.rfc-editor.org/rfc/rfc9112#section-6.3
-		h.connectionClose = true
-	}
+	framing.finish(&h.header)
 	if h.noHTTP11 && !h.connectionClose {
 		// close connection for non-http/1.1 request unless 'Connection: keep-alive' is set.
 		v := peekArgBytes(h.h, strConnection)
