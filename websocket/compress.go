@@ -1,6 +1,7 @@
 package websocket
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -26,9 +27,9 @@ const (
 	// CompressionContextTakeover lets messages refer back to earlier ones,
 	// which compresses streams of similar small messages well. A connection
 	// keeps the last 4 KiB it compressed and the last 32 KiB it decompressed
-	// as dictionaries, in buffers of twice that size; the compressors
-	// themselves stay pooled. The peer may still decline context takeover for
-	// either direction.
+	// as dictionaries, in buffers that grow with the traffic to twice that
+	// size; the compressors themselves stay pooled. The peer may still decline
+	// context takeover for either direction.
 	CompressionContextTakeover
 )
 
@@ -216,9 +217,7 @@ func acceptDeflate(mode CompressionMode, threshold int, values [][]byte) (deflat
 
 var (
 	flateWriters [8]sync.Pool // *flate.Writer by window bits 8 to 14; the last pool holds the default window.
-	flateReaders sync.Pool    // io.ReadCloser from flate.NewReader.
-
-	noSource = bytes.NewReader(nil)
+	decoders     sync.Pool    // *decoder.
 )
 
 // deflater compresses outgoing messages; it is the compressor's destination.
@@ -336,44 +335,51 @@ func lastN(b []byte, n int) []byte {
 	return b[max(0, len(b)-n):]
 }
 
+// decoder is a decompressor and the buffer it reads through: flate decodes from
+// a *bufio.Reader without a call for each byte.
+type decoder struct {
+	fr io.ReadCloser
+	br *bufio.Reader
+}
+
 // inflater decompresses incoming messages. It is the decompressor's source,
 // serving the frames of the current message and then inflateTail.
 type inflater struct {
 	c    *Conn
 	ctx  context.Context //nolint:containedctx // Of the read call feeding the decompressor.
-	err  error           // The transport error that ended fill, if any.
-	fr   io.ReadCloser   // Pooled; nil between messages.
-	buf  *buffer         // Payload read ahead within the current frame.
-	win  *buffer         // The peer's context: the last deflateWindow bytes inflated, with room to slide.
-	pos  int
-	tail int
-	one  [1]byte // Where readInflated probes for the end of a message.
+	err  error           // The transport error that ended a Read, if any.
+	dec  *decoder        // Pooled; nil between messages.
+	win  *buffer         // The peer's context: the last deflateWindow bytes inflated, with room to slide. Nil when empty.
+	tail int             // How much of inflateTail is left to serve.
+	one  [1]byte         // Where readInflated probes for the end of a message.
+
+	remembered int // How much of a message that Read gathers is in win.
 }
 
-func (s *inflater) fill() error {
+// Read reads from one frame at a time.
+func (s *inflater) Read(p []byte) (int, error) {
 	c := s.c
 	rd := &c.rd
-	s.buf.b, s.pos = s.buf.b[:0], 0
 	for rd.left == 0 {
 		if rd.fin {
 			if s.tail == 0 {
-				return io.EOF
+				return 0, io.EOF
 			}
-			s.buf.b = append(s.buf.b, inflateTail[len(inflateTail)-s.tail:]...)
-			s.tail = 0
-			return nil
+			n := copy(p, inflateTail[len(inflateTail)-s.tail:])
+			s.tail -= n
+			return n, nil
 		}
 		if err := c.nextFrame(s.ctx); err != nil {
 			s.err = err
-			return err
+			return 0, err
 		}
 	}
-	s.buf.b = s.buf.b[:min(int(rd.left), cap(s.buf.b))] // #nosec G115
-	if err := c.readFrameInto(s.ctx, s.buf.b); err != nil {
+	p = p[:min(int(rd.left), len(p))] // #nosec G115
+	if err := c.readFrameInto(s.ctx, p); err != nil {
 		s.err = err
-		return err
+		return 0, err
 	}
-	return nil
+	return len(p), nil
 }
 
 // more reports whether the message has bytes the decompressor has not read.
@@ -382,36 +388,32 @@ func (s *inflater) fill() error {
 // with a final block.
 func (s *inflater) more() bool {
 	rd := &s.c.rd
-	return s.pos < len(s.buf.b) || rd.left > 0 || !rd.fin
+	return s.dec.br.Buffered() > 0 || rd.left > 0 || !rd.fin
 }
 
-func (s *inflater) Read(p []byte) (int, error) {
-	if s.pos == len(s.buf.b) {
-		if err := s.fill(); err != nil {
-			return 0, err
-		}
+// remember adds p, output of the current message, to the peer's context. The
+// buffer grows as the context does, to the two windows that slide needs.
+func (s *inflater) remember(p []byte) {
+	if len(p) == 0 {
+		return
 	}
-	n := copy(p, s.buf.b[s.pos:])
-	s.pos += n
-	return n, nil
-}
-
-func (s *inflater) ReadByte() (byte, error) {
-	if s.pos == len(s.buf.b) {
-		if err := s.fill(); err != nil {
-			return 0, err
-		}
+	if s.win == nil {
+		s.win = getBuf(min(len(p), 2*deflateWindow))
 	}
-	b := s.buf.b[s.pos]
-	s.pos++
-	return b, nil
+	if n := len(s.win.b) + len(p); n > cap(s.win.b) && cap(s.win.b) < 2*deflateWindow {
+		g := getBuf(min(n, 2*deflateWindow))
+		g.b = append(g.b, s.win.b...)
+		putBuf(s.win)
+		s.win = g
+	}
+	s.win.b = slide(s.win.b, p, deflateWindow)
 }
 
 // inflatedSize extrapolates what the message comes to from the n bytes its
 // compressed data has yielded so far, as far as the current frame announces.
 func (c *Conn) inflatedSize(n int) int {
 	s, rd := &c.inf, &c.rd
-	used := rd.msgLen - (len(s.buf.b) - s.pos)
+	used := rd.msgLen - s.dec.br.Buffered()
 	if used <= 0 {
 		return c.cfg.maxMessageSize
 	}
@@ -424,44 +426,63 @@ func (c *Conn) inflatedSize(n int) int {
 // with context takeover.
 func (c *Conn) beginInflate(ctx context.Context) {
 	s := &c.inf
-	s.c, s.ctx, s.err, s.tail = c, ctx, nil, len(inflateTail)
-	s.buf = getBuf(deflateReadAhead)
-	s.pos = 0
-	if s.win == nil {
-		s.win = getBuf(2 * deflateWindow)
-	}
-	if fr, ok := flateReaders.Get().(io.ReadCloser); ok {
-		s.fr = fr
-		s.reset()
+	s.c, s.ctx, s.err, s.tail, s.remembered = c, ctx, nil, len(inflateTail), 0
+	if dec, ok := decoders.Get().(*decoder); ok {
+		s.dec = dec
 	} else {
-		s.fr = flate.NewReaderDict(s, lastN(s.win.b, deflateWindow))
+		br := bufio.NewReaderSize(nil, deflateReadAhead)
+		s.dec = &decoder{fr: flate.NewReader(br), br: br}
 	}
+	s.dec.br.Reset(s)
+	s.reset()
 	c.rd.inflated = 0
 }
 
 // reset starts the decompressor over on the same source with the context so
 // far, as after a final block inside a message.
 func (s *inflater) reset() {
-	_ = s.fr.(flate.Resetter).Reset(s, lastN(s.win.b, deflateWindow)) //nolint:forcetypeassert // flate readers implement Resetter.
+	var dict []byte
+	if s.win != nil {
+		dict = lastN(s.win.b, deflateWindow)
+	}
+	_ = s.dec.fr.(flate.Resetter).Reset(s.dec.br, dict) //nolint:forcetypeassert // flate readers implement Resetter.
 }
 
 func (c *Conn) endInflate() {
-	s := &c.inf
-	_ = s.fr.(flate.Resetter).Reset(noSource, nil) //nolint:forcetypeassert // flate readers implement Resetter.
-	flateReaders.Put(s.fr)
-	s.fr, s.ctx = nil, nil
-	putBuf(s.buf)
-	s.buf = nil
+	c.inf.releaseDecoder()
 	if !c.cfg.deflate.readContext {
+		c.inf.releaseWindow()
+	}
+}
+
+func (s *inflater) releaseDecoder() {
+	if s.dec != nil {
+		s.dec.br.Reset(nil)
+		decoders.Put(s.dec)
+		s.dec, s.ctx = nil, nil
+	}
+}
+
+func (s *inflater) releaseWindow() {
+	if s.win != nil {
 		putBuf(s.win)
 		s.win = nil
 	}
 }
 
+// inflateNext is inflate for a caller that does not gather the message: what it
+// reads is remembered at once.
+func (c *Conn) inflateNext(ctx context.Context, p []byte) (int, error) {
+	n, err := c.inflate(ctx, p, nil)
+	c.inf.remember(p[:n])
+	return n, err
+}
+
 // inflate reads decompressed bytes of the current message into p, checking
-// them as consumed does. io.EOF ends the message; any other error has closed
-// the connection.
-func (c *Conn) inflate(ctx context.Context, p []byte) (int, error) {
+// them as consumed does. The caller remembers them once the message is
+// complete; msg is what it has so far. io.EOF ends the message; any other
+// error has closed the connection.
+func (c *Conn) inflate(ctx context.Context, p, msg []byte) (int, error) {
 	s := &c.inf
 	rd := &c.rd
 	s.ctx = ctx
@@ -469,7 +490,7 @@ func (c *Conn) inflate(ctx context.Context, p []byte) (int, error) {
 		return 0, nil
 	}
 	for {
-		n, err := s.fr.Read(p)
+		n, err := s.dec.fr.Read(p)
 		// The decompressor flushes its output when the source fails; the read has failed all the same.
 		if s.err != nil {
 			return 0, c.fatal(ctx, s.err)
@@ -479,7 +500,6 @@ func (c *Conn) inflate(ctx context.Context, p []byte) (int, error) {
 			if rd.inflated > c.cfg.maxMessageSize {
 				return 0, c.fail(ctx, StatusMessageTooBig, "message too big")
 			}
-			s.win.b = slide(s.win.b, p[:n], deflateWindow)
 			if rd.msgType == MessageText && !rd.utf8.feed(p[:n]) {
 				return 0, c.fail(ctx, StatusInvalidFramePayloadData, "invalid UTF-8")
 			}
@@ -491,6 +511,10 @@ func (c *Conn) inflate(ctx context.Context, p []byte) (int, error) {
 		case c.isClosed():
 			return 0, c.closedErr()
 		case err == io.EOF && s.more(): // A final block inside the message.
+			if len(msg) > s.remembered {
+				s.remember(msg[s.remembered:])
+				s.remembered = len(msg)
+			}
 			s.reset()
 		case err == io.EOF:
 			c.endInflate()

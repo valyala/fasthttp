@@ -61,6 +61,20 @@ func startServerWith(t testing.TB, opts *AcceptOptions, h func(*Conn), configure
 	return &testServer{addr: ln.Addr().String(), reads: make(chan struct{}, 64), tls: s.TLSConfig != nil}
 }
 
+// serverTLSConfig returns a configuration with a certificate for example.com.
+func serverTLSConfig(t testing.TB) *tls.Config {
+	t.Helper()
+	certPEM, keyPEM, err := fasthttp.GenerateTestCertificate("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &tls.Config{Certificates: []tls.Certificate{cert}}
+}
+
 // signal sends on ch without blocking; a nil ch is ignored.
 func signal(ch chan struct{}) {
 	select {
@@ -276,10 +290,16 @@ type rawPeer struct {
 	t *testing.T
 }
 
+// hastyConn fails to end one direction, so that it is closed as soon as a peer
+// was told of a violation: a raw peer stays open and would be waited for.
+type hastyConn struct{ net.Conn }
+
+func (hastyConn) CloseWrite() error { return net.ErrClosed }
+
 func newRawServer(t *testing.T, cfg connConfig) (*Conn, *rawPeer) {
 	t.Helper()
 	pc := fasthttputil.NewPipeConns()
-	c := newConn(pc.Conn1(), pc.Conn1(), false, "", cfg)
+	c := newConn(hastyConn{pc.Conn1()}, pc.Conn1(), false, "", cfg)
 	t.Cleanup(func() { _ = c.CloseNow(); pc.Conn2().Close() })
 	return c, &rawPeer{Conn: pc.Conn2(), t: t}
 }
