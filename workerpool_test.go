@@ -324,3 +324,17 @@ func TestWorkerPoolCleanIdleWorkers(t *testing.T) {
 		t.Fatalf("cleaner goroutine did not exit before Stop returned")
 	}
 }
+
+func BenchmarkWorkerPoolStartStop(b *testing.B) {
+	wp := &workerPool{
+		WorkerFunc:      func(conn net.Conn) error { return nil },
+		MaxWorkersCount: 10,
+		Logger:          defaultLogger,
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		wp.Start()
+		wp.Stop()
+	}
+}
