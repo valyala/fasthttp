@@ -2,6 +2,7 @@ package fasthttp
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -102,5 +103,52 @@ func TestStreamReaderClose(t *testing.T) {
 		}
 	case <-time.After(testTimeout(time.Second)):
 		t.Fatalf("timeout when reading tail data")
+	}
+}
+
+// A panic in a StreamWriter runs on NewStreamReader's goroutine, where nothing
+// recovers it unless the stream recovers it itself. Each scenario runs in a
+// child process so a crash shows up as a test failure instead of killing the
+// test binary.
+func TestStreamWriterPanicIsReportedAsStreamError(t *testing.T) {
+	for _, mode := range []string{"NewStreamReader", "ResponseWrite", "ResponseCompressed"} {
+		t.Run(mode, func(t *testing.T) {
+			if !inChildProcess(t) {
+				return
+			}
+			sw := func(w *bufio.Writer) {
+				_, _ = w.WriteString("partial")
+				panic("stream writer boom")
+			}
+			switch mode {
+			case "NewStreamReader":
+				r := NewStreamReader(sw)
+				defer r.Close()
+				_, err := io.ReadAll(r)
+				if _, ok := err.(*ErrBodyStreamWritePanic); !ok {
+					t.Fatalf("NewStreamReader read returned %v, want *ErrBodyStreamWritePanic", err)
+				}
+			case "ResponseWrite":
+				var resp Response
+				resp.SetBodyStreamWriter(sw)
+				var buf bytes.Buffer
+				err := resp.Write(bufio.NewWriter(&buf))
+				if _, ok := err.(*ErrBodyStreamWritePanic); !ok {
+					t.Fatalf("Response.Write returned %v, want *ErrBodyStreamWritePanic", err)
+				}
+			case "ResponseCompressed":
+				var resp Response
+				resp.SetBodyStreamWriter(func(w *bufio.Writer) {
+					_, _ = w.Write(bytes.Repeat([]byte("compress me "), 64))
+					panic("stream writer boom")
+				})
+				resp.gzipBody(CompressDefaultCompression)
+				var buf bytes.Buffer
+				err := resp.Write(bufio.NewWriter(&buf))
+				if _, ok := err.(*ErrBodyStreamWritePanic); !ok {
+					t.Fatalf("compressed Response.Write returned %v, want *ErrBodyStreamWritePanic", err)
+				}
+			}
+		})
 	}
 }
