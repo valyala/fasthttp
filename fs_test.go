@@ -231,6 +231,48 @@ func TestPathNotFoundFunc(t *testing.T) {
 	})
 }
 
+// A missing file and a directory without an index have separate error paths.
+// Only the former goes through PathNotFound.
+func TestFSPathNotFoundForDirectories(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		path      string
+		status    int
+		wantCalls int
+	}{
+		{"/missing", StatusNotFound, 1},
+		{"/file.txt/", StatusNotFound, 1},
+		{"/docs", StatusFound, 0},
+		{"/docs/", StatusForbidden, 0},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			var calls int
+			h := (&FS{
+				FS: fstest.MapFS{
+					"file.txt":   {Data: []byte("file")},
+					"docs/a.txt": {Data: []byte("a")},
+				},
+				SkipCache: true,
+				PathNotFound: func(ctx *RequestCtx) {
+					calls++
+					if got := ctx.Response.StatusCode(); got != StatusNotFound {
+						t.Errorf("status in PathNotFound = %d", got)
+					}
+					ctx.SetBodyString("custom")
+				},
+			}).NewRequestHandler()
+			resp := fsRootTestGet(t, h, tc.path, "", "")
+			if resp.status != tc.status || calls != tc.wantCalls {
+				t.Fatalf("status %d, PathNotFound called %d times", resp.status, calls)
+			}
+			if tc.wantCalls != 0 && resp.body != "custom" {
+				t.Fatalf("PathNotFound body replaced by %q", resp.body)
+			}
+		})
+	}
+}
+
 func TestServeFileHead(t *testing.T) {
 	// This test can't run parallel as files in / might be changed by other tests.
 

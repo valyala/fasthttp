@@ -1570,55 +1570,18 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	if !ok {
 		filePath := h.pathToFilePath(path, hasTrailingSlash)
 
-		var err error
-		if hasTrailingSlash && len(path) > 1 {
-			// A slash after a name requires a directory, even if a compressed
-			// copy of a regular file exists. FS.Root itself may be a file.
-			var info fs.FileInfo
-			info, err = fs.Stat(h.filesystem, filePath)
-			if err == nil {
-				if info.IsDir() {
-					err = errDirIndexRequired
-				} else {
-					err = fs.ErrNotExist
-				}
-			}
-		} else {
-			ff, err = h.openFSFile(filePath, mustCompress, fileEncoding)
-			if mustCompress && err == errNoCreatePermission {
-				ctx.Logger().Printf("insufficient permissions for saving compressed file for %q. Serving uncompressed file. "+
-					"Allow write access to the directory with this file in order to improve fasthttp performance", filePath)
-				mustCompress = false
-				ff, err = h.openFSFile(filePath, mustCompress, fileEncoding)
-			}
-			// A directory Open refuses is still one: ask Stat like the slash branch.
-			if err != nil && !errors.Is(err, errDirIndexRequired) && !errors.Is(err, fs.ErrNotExist) {
-				if info, statErr := fs.Stat(h.filesystem, filePath); statErr == nil && info.IsDir() {
-					err = errDirIndexRequired
-				}
-			}
+		var redirect bool
+		ff, redirect = h.openForRequest(ctx, filePath, fsOpenOptions{
+			compress:    mustCompress,
+			encoding:    fileEncoding,
+			requireDir:  hasTrailingSlash && len(path) > 1,
+			clientSlash: clientSlash,
+		})
+		if redirect {
+			redirectToDir(ctx, uriSchemeHost, uriPath, uriQuery)
+			return
 		}
-
-		if errors.Is(err, errDirIndexRequired) {
-			if !clientSlash {
-				redirectToDir(ctx, uriSchemeHost, uriPath, uriQuery)
-				return
-			}
-			ff, err = h.openIndexFile(ctx, filePath, mustCompress, fileEncoding)
-			if err != nil {
-				ctx.Logger().Printf("cannot open dir index %q: %v", filePath, err)
-				h.sendError(ctx, "Directory index is forbidden", StatusForbidden)
-				return
-			}
-			ff.servesDir = true
-		} else if err != nil {
-			ctx.Logger().Printf("cannot open file %q: %v", filePath, err)
-			if h.pathNotFound == nil {
-				h.sendError(ctx, "Cannot open requested path", StatusNotFound)
-			} else {
-				ctx.SetStatusCode(StatusNotFound)
-				h.pathNotFound(ctx)
-			}
+		if ff == nil {
 			return
 		}
 
@@ -2134,6 +2097,81 @@ func ParseByteRange(byteRange []byte, contentLength int) (startPos, endPos int, 
 	return startPos, endPos, nil
 }
 
+type fsOpenOptions struct {
+	encoding string
+	compress bool
+
+	// A rewrite can add or remove a slash. The rewritten path determines
+	// what we may open, and the original path determines whether to redirect.
+	requireDir  bool
+	clientSlash bool
+}
+
+// openForRequest opens a file or directory index on a cache miss. A directory
+// requested without a slash needs a redirect to the original public URI.
+// On other failures the error response has already been written to ctx.
+func (h *fsHandler) openForRequest(ctx *RequestCtx, filePath string, opts fsOpenOptions) (ff *fsFile, redirect bool) {
+	var err error
+	if opts.requireDir {
+		// A slash after a name requires a directory even when a compressed
+		// copy of a regular file exists. FS.Root itself may be a file.
+		var info fs.FileInfo
+		info, err = fs.Stat(h.filesystem, filePath)
+		if err == nil {
+			if info.IsDir() {
+				err = errDirIndexRequired
+			} else {
+				err = fs.ErrNotExist
+			}
+		}
+	} else {
+		ff, err = h.openFSFile(filePath, opts.compress, opts.encoding)
+		if opts.compress && err == errNoCreatePermission {
+			opts.compress = false
+			ff, err = h.openUncompressed(ctx, filePath, opts.encoding)
+		}
+		// A directory Open refuses is still one: ask Stat like the slash branch.
+		if err != nil && !errors.Is(err, errDirIndexRequired) && !errors.Is(err, fs.ErrNotExist) {
+			if info, statErr := fs.Stat(h.filesystem, filePath); statErr == nil && info.IsDir() {
+				err = errDirIndexRequired
+			}
+		}
+	}
+
+	if err == nil {
+		return ff, false
+	}
+	if errors.Is(err, errDirIndexRequired) {
+		if !opts.clientSlash {
+			return nil, true
+		}
+		ff, err = h.openIndexFile(ctx, filePath, opts.compress, opts.encoding)
+		if err != nil {
+			ctx.Logger().Printf("cannot open dir index %q: %v", filePath, err)
+			h.sendError(ctx, "Directory index is forbidden", StatusForbidden)
+			return nil, false
+		}
+		ff.servesDir = true
+		return ff, false
+	}
+
+	ctx.Logger().Printf("cannot open file %q: %v", filePath, err)
+	if h.pathNotFound == nil {
+		h.sendError(ctx, "Cannot open requested path", StatusNotFound)
+	} else {
+		ctx.SetStatusCode(StatusNotFound)
+		h.pathNotFound(ctx)
+	}
+	return nil, false
+}
+
+// Retry without compression when the compressed copy can't be created.
+func (h *fsHandler) openUncompressed(ctx *RequestCtx, filePath, fileEncoding string) (*fsFile, error) {
+	ctx.Logger().Printf("insufficient permissions for saving compressed file for %q. Serving uncompressed file. "+
+		"Allow write access to the directory with this file in order to improve fasthttp performance", filePath)
+	return h.openFSFile(filePath, false, fileEncoding)
+}
+
 func (h *fsHandler) openIndexFile(ctx *RequestCtx, dirPath string, mustCompress bool, fileEncoding string) (*fsFile, error) {
 	indexDir := dirPath
 	if _, ok := h.filesystem.(*osFS); ok {
@@ -2151,10 +2189,7 @@ func (h *fsHandler) openIndexFile(ctx *RequestCtx, dirPath string, mustCompress 
 			return ff, nil
 		}
 		if mustCompress && err == errNoCreatePermission {
-			ctx.Logger().Printf("insufficient permissions for saving compressed file for %q. Serving uncompressed file. "+
-				"Allow write access to the directory with this file in order to improve fasthttp performance", indexFilePath)
-			mustCompress = false
-			return h.openFSFile(indexFilePath, mustCompress, fileEncoding)
+			return h.openUncompressed(ctx, indexFilePath, fileEncoding)
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("cannot open file %q: %w", indexFilePath, err)
