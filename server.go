@@ -3480,10 +3480,6 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		// closeBodyStream no longer releases a *requestStream, so release the one
 		// we captured before the handler ran (even if it cleared bodyStream).
 		if reqStream != nil {
-			if ctx.Request.body == nil {
-				// See leaveBodyToStream.
-				ctx.Request.body, reqStream.body = reqStream.body, nil
-			}
 			releaseRequestStream(reqStream)
 			reqStream = nil
 		}

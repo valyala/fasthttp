@@ -410,6 +410,36 @@ func TestBodyStreamTruncatedChunkFraming(t *testing.T) {
 	}
 }
 
+func TestRequestStreamClonePrefetchedBytes(t *testing.T) {
+	t.Parallel()
+
+	buf := []byte("prefetched")
+	rs := &requestStream{contentLength: len(buf), reader: bufio.NewReader(strings.NewReader(""))}
+	rs.prefetchedBytes.Reset(buf)
+	read := func(want string) {
+		t.Helper()
+		b := make([]byte, len(want))
+		if n, err := rs.Read(b); string(b[:n]) != want || err != nil && err != io.EOF {
+			t.Fatalf("read %q, error %v. Expecting %q", b[:n], err, want)
+		}
+	}
+	read("")
+	read("pre")
+	rs.clonePrefetchedBytes()
+	clear(buf)
+	read("")
+	read("fet")
+	// It has a copy already.
+	rs.clonePrefetchedBytes()
+	if n := rs.prefetchedBytes.Size(); n != int64(len("fetched")) {
+		t.Fatalf("the copy has %d bytes. Expecting %d", n, len("fetched"))
+	}
+	read("ched")
+	if !rs.eof {
+		t.Fatal("the stream hasn't ended")
+	}
+}
+
 func TestRequestStreamDiscard(t *testing.T) {
 	t.Parallel()
 

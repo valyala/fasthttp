@@ -4,8 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"slices"
 	"sync"
-	"sync/atomic"
 
 	"github.com/valyala/bytebufferpool"
 )
@@ -16,17 +16,23 @@ type bodyStreamHeader interface {
 }
 
 type requestStream struct {
-	header          bodyStreamHeader
+	header bodyStreamHeader
+	// prefetchedMu guards prefetchedBytes: a handler may replace the request
+	// body, which moves them (see clonePrefetchedBytes), while another goroutine
+	// reads the stream.
+	prefetchedMu    sync.Mutex
 	prefetchedBytes bytes.Reader
+	// prefetchedRead is set once nothing is left of prefetchedBytes, for the
+	// goroutine that reads the stream to go on without the lock.
+	prefetchedRead bool
+	// prefetchedCloned is set once clonePrefetchedBytes has moved them to
+	// prefetchedCopy, which is kept for the next request that the stream serves.
+	prefetchedCloned bool
+	prefetchedCopy   []byte
 	// body is the request body buffer holding prefetchedBytes, once the
 	// request has let go of it while the server still has to drain the
-	// stream. It goes back to the pool when the stream is released, unless
-	// the server has given it back to the request.
-	body *bytebufferpool.ByteBuffer
-	// prefetchedRead is set once all of prefetchedBytes have been read: the
-	// stream doesn't need their buffer any more then. It is atomic because a
-	// handler may reset the body while another goroutine reads the stream.
-	prefetchedRead atomic.Bool
+	// stream. It goes back to the pool when the stream is released.
+	body           *bytebufferpool.ByteBuffer
 	reader         *bufio.Reader
 	contentLength  int
 	totalBytesRead int
@@ -118,22 +124,13 @@ func (rs *requestStream) read(p []byte) (int, error) {
 		rs.eof = true
 		return 0, io.EOF
 	}
-	prefetchedSize := int(rs.prefetchedBytes.Size())
-	if prefetchedSize > rs.totalBytesRead {
-		left := prefetchedSize - rs.totalBytesRead
-		if len(p) > left {
-			p = p[:left]
-		}
-		n, err := rs.prefetchedBytes.Read(p)
+	if n := rs.readPrefetched(p); n > 0 {
 		rs.totalBytesRead += n
-		if rs.totalBytesRead == prefetchedSize {
-			rs.prefetchedRead.Store(true)
-		}
 		if rs.totalBytesRead == contentLength {
 			rs.eof = true
 			return n, io.EOF
 		}
-		return n, err
+		return n, nil
 	}
 	left := contentLength - rs.totalBytesRead
 	if left > 0 && len(p) > left {
@@ -153,6 +150,18 @@ func (rs *requestStream) read(p []byte) (int, error) {
 		err = io.EOF
 	}
 	return n, err
+}
+
+// readPrefetched reads from prefetchedBytes, and returns 0 if nothing is left.
+func (rs *requestStream) readPrefetched(p []byte) int {
+	if rs.prefetchedRead {
+		return 0
+	}
+	rs.prefetchedMu.Lock()
+	n, _ := rs.prefetchedBytes.Read(p)
+	rs.prefetchedRead = rs.prefetchedBytes.Len() == 0
+	rs.prefetchedMu.Unlock()
+	return n
 }
 
 // truncated reports whether a fixed-length body ended before Content-Length
@@ -195,17 +204,20 @@ func (rs *requestStream) discard() bool {
 	return err == nil
 }
 
-// clonePrefetchedBytes gives the requestStream its own independent copy of prefetchedBytes
-// so that caller-retained request body buffers are not shared or aliased with the worker.
+// clonePrefetchedBytes gives the requestStream its own independent copy of what is
+// left of prefetchedBytes, so that the request body buffer they are in can be used
+// for other bytes, or by another goroutine than the one that reads the stream.
 func (rs *requestStream) clonePrefetchedBytes() {
-	if size := rs.prefetchedBytes.Size(); size > 0 {
-		prefetched := make([]byte, size)
-		_, _ = rs.prefetchedBytes.ReadAt(prefetched, 0)
-		currOff, _ := rs.prefetchedBytes.Seek(0, io.SeekCurrent)
-		rs.prefetchedBytes.Reset(prefetched)
-		if currOff > 0 {
-			_, _ = rs.prefetchedBytes.Seek(currOff, io.SeekStart)
-		}
+	if rs.prefetchedCloned {
+		return
+	}
+	rs.prefetchedCloned = true
+	rs.prefetchedMu.Lock()
+	defer rs.prefetchedMu.Unlock()
+	if n := rs.prefetchedBytes.Len(); n > 0 {
+		rs.prefetchedCopy = slices.Grow(rs.prefetchedCopy[:0], n)[:n]
+		_, _ = rs.prefetchedBytes.Read(rs.prefetchedCopy)
+		rs.prefetchedBytes.Reset(rs.prefetchedCopy)
 	}
 }
 
@@ -217,7 +229,6 @@ func acquireRequestStream(b *bytebufferpool.ByteBuffer, r *bufio.Reader, h bodyS
 
 func (rs *requestStream) init(b *bytebufferpool.ByteBuffer, r *bufio.Reader, h bodyStreamHeader, length int) {
 	rs.prefetchedBytes.Reset(b.B)
-	rs.prefetchedRead.Store(len(b.B) == 0)
 	rs.reader = r
 	rs.header = h
 	rs.contentLength = length
@@ -231,10 +242,10 @@ func acquireResponseStream(b *bytebufferpool.ByteBuffer, r *bufio.Reader, h body
 
 func releaseRequestStream(rs *requestStream) {
 	rs.prefetchedBytes.Reset(nil)
+	rs.prefetchedRead = false
+	rs.prefetchedCloned = false
 	if rs.body != nil {
-		if limit := int(atomic.LoadInt64(&requestBodyPoolSizeLimit)); limit < 0 || cap(rs.body.B) <= limit {
-			requestBodyPool.Put(rs.body)
-		}
+		requestBodyPool.Put(rs.body)
 		rs.body = nil
 	}
 	rs.totalBytesRead = 0

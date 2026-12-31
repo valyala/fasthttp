@@ -50,7 +50,8 @@ type Request struct {
 	// serverStream is the request stream the server drains and releases
 	// after the handler returns. Its prefetched bytes live in body, so body
 	// must stay out of the pool until then, whether or not the stream is
-	// still installed as bodyStream. See leaveBodyToStream.
+	// still installed as bodyStream. bodyBuffer gives the stream a copy of
+	// them before anything else is written to body.
 	serverStream *requestStream
 
 	multipartForm         *multipart.Form
@@ -113,8 +114,6 @@ type Request struct {
 	//   - Server contexts clear the public setting between requests.
 	//   - PipelineClient.DoTimeout and DoDeadline may copy the body to keep
 	//     the buffer attached to the request across timeouts.
-	//   - With Server.StreamRequestBody, a reset leaves the buffer to the stream
-	//     if the handler hasn't read yet what the server has read ahead into it.
 	KeepBodyBuffer bool
 	keepBodyBuffer bool
 
@@ -668,12 +667,28 @@ func (resp *Response) bodyBuffer() *bytebufferpool.ByteBuffer {
 	return resp.body
 }
 
+// bodyBuffer returns the buffer for the body, to write to it.
 func (req *Request) bodyBuffer() *bytebufferpool.ByteBuffer {
+	if req.serverStream != nil {
+		req.detachServerStream()
+	}
 	if req.body == nil {
 		req.body = requestBodyPool.Get()
 	}
 	req.bodyRaw = nil
 	return req.body
+}
+
+// detachServerStream makes room for another body in the buffer that serverStream
+// reads its prefetched bytes from. The handler can go on reading the stream after
+// it has replaced the body, for example through a reader that wraps it.
+func (req *Request) detachServerStream() {
+	if rs, ok := req.bodyStream.(*requestStream); ok && rs == req.serverStream {
+		// The stream itself is still the body. Reading it into the buffer
+		// doesn't overwrite anything that is yet to be read.
+		return
+	}
+	req.serverStream.clonePrefetchedBytes()
 }
 
 // bufferBodyRaw copies the body set with SetBodyRaw into the body buffer,
@@ -1328,7 +1343,6 @@ func (req *Request) prepareBodySet() *bytebufferpool.ByteBuffer {
 	req.resetPostArgs()
 	req.RemoveMultipartFormFiles()
 	req.closeBodyStream() //nolint:errcheck
-	req.leaveBodyToStream()
 	return req.bodyBuffer()
 }
 
@@ -1355,33 +1369,29 @@ func (req *Request) resetBody() {
 	req.bodyRaw = nil
 	req.RemoveMultipartFormFiles()
 	req.closeBodyStream() //nolint:errcheck
-	req.leaveBodyToStream()
-	if req.body != nil {
-		if req.KeepBodyBuffer || req.keepBodyBuffer {
+	if req.KeepBodyBuffer || req.keepBodyBuffer {
+		if req.body != nil {
 			if size := len(req.body.B); size > req.resetBodySize {
 				req.resetBodySize = size
 			}
 			req.body.Reset()
-		} else {
-			restoreBodySize(req.body, req.resetBodySize)
-			req.resetBodySize = 0
-			requestBodyPool.Put(req.body)
-			req.body = nil
-			req.bodyExposed = false
 		}
+		return
 	}
-}
-
-// leaveBodyToStream leaves the body buffer to serverStream, if that still has
-// prefetched bytes to read there, for the next body not to overwrite them. The
-// handler can go on reading the stream, and the server drains it after the
-// handler returns. The request gets the buffer back then, if it has no other.
-func (req *Request) leaveBodyToStream() {
 	// Not req.bodyStream: the handler may have closed the stream already,
 	// which takes it off the request while the server still drains it.
 	rs := req.serverStream
-	if rs != nil && rs.body == nil && !rs.prefetchedRead.Load() {
-		rs.body = req.body
+	req.serverStream = nil
+	if req.body != nil {
+		restoreBodySize(req.body, req.resetBodySize)
+		if rs != nil {
+			// The server still drains rs after the handler returns, and it
+			// reads its prefetched bytes from this buffer, so leave the buffer
+			// to be pooled when the stream is released rather than now.
+			rs.body = req.body
+		} else {
+			requestBodyPool.Put(req.body)
+		}
 		req.body = nil
 		req.resetBodySize = 0
 		req.bodyExposed = false

@@ -3138,6 +3138,70 @@ func TestPipelineClientExposedRequestBodyReplaced(t *testing.T) {
 	}
 }
 
+// Body has returned a slice of the first body, but the reset gives its buffer
+// away. So the client can take the next one.
+func TestPipelineClientTakesRequestBodyAfterReset(t *testing.T) {
+	t.Parallel()
+
+	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
+	go (&Server{Handler: func(ctx *RequestCtx) { ctx.SetBody(ctx.PostBody()) }}).Serve(ln) //nolint:errcheck
+	client := PipelineClient{Dial: func(string) (net.Conn, error) { return ln.Dial() }}
+
+	var req Request
+	req.SetRequestURI("http://test/")
+	req.Header.SetMethod(MethodPost)
+	req.SetBodyString("first")
+	req.Body()
+	req.ResetBody()
+	req.SetBodyString("second")
+	var resp Response
+	if err := client.DoTimeout(&req, &resp, testTimeout(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(resp.Body()); got != "second" {
+		t.Errorf("got body %q, want %q", got, "second")
+	}
+	if req.body != nil {
+		t.Error("expected the client to take the request body")
+	}
+}
+
+// The handler of a streamed request can send another body on more than once, for
+// example to try again.
+func TestPipelineClientKeepsReplacedBodyOfStreamedRequest(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, r.Body)
+	}))
+	defer backend.Close()
+	client := PipelineClient{Addr: backend.Listener.Addr().String()}
+
+	handled := false
+	s := Server{StreamRequestBody: true, Handler: func(ctx *RequestCtx) {
+		handled = true
+		ctx.Request.SetBodyString("replaced")
+		for range 2 {
+			var resp Response
+			if err := client.DoTimeout(&ctx.Request, &resp, testTimeout(5*time.Second)); err != nil {
+				t.Error(err)
+			}
+			if got := string(resp.Body()); got != "replaced" {
+				t.Errorf("forwarded body = %q, want %q", got, "replaced")
+			}
+		}
+	}}
+	rw := &readWriter{}
+	rw.r.WriteString("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r\nbody")
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatal(err)
+	}
+	if !handled {
+		t.Fatal("the handler didn't run")
+	}
+}
+
 func TestPipelineClientServerRequestStream(t *testing.T) {
 	t.Parallel()
 
