@@ -19,12 +19,19 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/internal/bodybuffer"
 	"github.com/valyala/fasthttp/internal/hijack"
 	"github.com/valyala/fasthttp/internal/trailer"
 )
 
-// bufferSize is the size of the buffers of bufferPool.
-const bufferSize = 32 << 10
+const (
+	// bufferSize is the size of the buffers of bufferPool.
+	bufferSize = 32 << 10
+
+	// largeBodySize is the size of a body above which a response takes a
+	// buffer from a pool of large ones.
+	largeBodySize = 64 << 10
+)
 
 // smallBufferSize is the size of those of smallBufferPool, with which the
 // server reads a stream.
@@ -252,11 +259,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			}
 			switch {
 			case w.tail != nil:
-				// SwapBody would read a previous stream. Discard it first,
-				// keeping the response buffer to join the blocks in.
-				ctx.Response.SetBody(nil)
-				dst := ctx.Response.SwapBody(nil)
-				ctx.Response.SwapBody(w.joinBody(dst))
+				w.joinInResponse()
 			case len(w.responseBody) == 0:
 				// The body the response has, if any, stays.
 			case w.bufPool != nil && cap(w.responseBody) <= bufferSize:
@@ -265,7 +268,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 				// The buffer is the response's own, or the body has outgrown
 				// one of the pool and its buffer replaces the response's.
 				ctx.Response.SetBody(nil)
-				ctx.Response.SwapBody(w.responseBody)
+				w.giveBuffer()
 			}
 			releaseWriter(w)
 
@@ -422,9 +425,9 @@ func (b *streamBody) Read(p []byte) (int, error) {
 // SupportsBodyWriteTo has the server use WriteTo, which sends what Read reads.
 func (b *streamBody) SupportsBodyWriteTo() bool { return true }
 
-// WriteTo reads up to bufferSize at once, where the server reads 4 KiB. It has
-// a buffer that large only while there is more to read than fits into one of
-// 4 KiB: a stream of events would otherwise keep it while it idles.
+// WriteTo reads up to bufferSize at once. The server would do that only once a
+// read has filled 4 KiB, and could keep a buffer that large while the stream
+// idles, as it doesn't know how much there is to read.
 func (b *streamBody) WriteTo(dst io.Writer) (int64, error) {
 	var written int64
 	pool := &smallBufferPool
@@ -1158,6 +1161,11 @@ func (w *writer) Write(p []byte) (int, error) {
 		}
 		w.startBody()
 	}
+	// A large body goes on in the response.
+	if w.tail == nil && len(p) > cap(w.responseBody)-len(w.responseBody) &&
+		len(w.responseBody)+len(p) > largeBodySize && !w.body.copying.Load() && w.growInResponse(p) {
+		return len(p), nil
+	}
 	// If the buffer of the response is too small, the body goes on in one of
 	// the pool. It stays if blocks follow it, but there has to be enough in
 	// front of them for sniffing and framing.
@@ -1216,6 +1224,38 @@ func (w *writer) startBody() {
 	w.responseBody = w.bufPool.data
 }
 
+// growInResponse has the response append p to the body, as it gets a large
+// buffer from a pool of those, and takes the buffer again. It reports whether it
+// could: the response may have another body by now, or keep its own buffer for
+// the caller.
+func (w *writer) growInResponse(p []byte) bool {
+	resp := &w.ctx.Response
+	if resp.KeepBodyBuffer || resp.IsBodyStream() || len(resp.Body()) > 0 {
+		return false
+	}
+	if w.bufPool != nil && cap(w.responseBody) <= bufferSize {
+		// AppendBody copies a raw body to a buffer that has room for p as well.
+		resp.SetBodyRaw(w.responseBody)
+	} else {
+		w.giveBuffer()
+	}
+	resp.AppendBody(p)
+	w.releaseBuffers()
+	w.lent, w.responseBody = true, resp.SwapBody(nil)
+	return true
+}
+
+// giveBuffer makes the buffer of the body that of the response, which loses its
+// own if it still has one. That has to be gone first: a response that gets a
+// large buffer for a small one returns a large one from its pool.
+func (w *writer) giveBuffer() {
+	resp := &w.ctx.Response
+	if !w.lent {
+		resp.SwapBody(nil)
+	}
+	resp.SwapBody(w.responseBody)
+}
+
 // leaveBuffer moves the body out of the buffer of the response, to one of the
 // pool, which it can outgrow.
 func (w *writer) leaveBuffer() {
@@ -1260,17 +1300,40 @@ func (w *writer) writeBlocks(p []byte) {
 	}
 }
 
-// joinBody copies the prefix and its following blocks once, when the
-// response is handed off. Only the fixed-size buffers go back to the pool.
-func (w *writer) joinBody(dst []byte) []byte {
+// joinInResponse makes the prefix and its following blocks the body of the
+// response, which has room for all of them before the first copy.
+func (w *writer) joinInResponse() {
+	resp := &w.ctx.Response
+	// SwapBody would read a previous stream. Discard it first, keeping the
+	// buffer of the response.
+	resp.SetBody(nil)
+	if w.lent {
+		w.lent = false
+		resp.SwapBody(w.responseBody)
+		bodybuffer.Reserve(resp, w.bodySize())
+	} else {
+		bodybuffer.Reserve(resp, w.bodySize())
+		resp.SetBody(w.responseBody)
+	}
+	for b := w.bufPool.next; b != nil; b = b.next {
+		resp.AppendBody(b.data)
+	}
+	w.releaseBuffers()
+}
+
+// bodySize returns the size of the prefix and its following blocks.
+func (w *writer) bodySize() int {
 	n := len(w.responseBody)
 	for b := w.bufPool.next; b != nil; b = b.next {
 		n += len(b.data)
 	}
-	if cap(dst) < n {
-		dst = make([]byte, 0, n)
-	}
-	dst = append(dst[:0], w.responseBody...)
+	return n
+}
+
+// joinBody returns a copy of the prefix and its following blocks. Only the
+// fixed-size buffers go back to the pool.
+func (w *writer) joinBody() []byte {
+	dst := append(make([]byte, 0, w.bodySize()), w.responseBody...)
 	for b := w.bufPool.next; b != nil; b = b.next {
 		dst = append(dst, b.data...)
 	}
@@ -1431,7 +1494,7 @@ func (w *writer) consumePreflush() []byte {
 	switch {
 	case w.tail != nil:
 		w.returnBuffer()
-		return w.joinBody(nil)
+		return w.joinBody()
 	case len(w.responseBody) == 0:
 		w.returnBuffer()
 		w.responseBody = nil

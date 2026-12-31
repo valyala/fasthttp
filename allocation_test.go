@@ -3,7 +3,9 @@
 package fasthttp
 
 import (
+	"bufio"
 	"bytes"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -38,6 +40,86 @@ func TestAllocationServeConn(t *testing.T) {
 
 	if n != 0 {
 		t.Fatalf("expected 0 allocations, got %f", n)
+	}
+}
+
+// A message finds the buffer of the last body again, whether it has kept it or
+// has to take it from a pool. The pools take none over the limit of
+// SetBodySizePoolLimit, so the buffer of a body within the limit mustn't be
+// larger than the limit. A body over the limit gets no more than it needs.
+//
+// Not parallel: SetBodySizePoolLimit is global.
+func TestAllocationBodyBuffer(t *testing.T) {
+	// A pool keeps a buffer where only the P that has put it back finds it.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	defer SetBodySizePoolLimit(-1, -1)
+
+	if !largeBodyTestPoolTakes(&requestBodyPool, maxKeptBodySize) || !largeBodyTestPoolTakes(&responseBodyPool, maxKeptBodySize) {
+		t.Skip("the pools take no buffers of this size any more")
+	}
+
+	for _, tc := range []struct {
+		size, reqLimit, respLimit int
+	}{
+		{20 << 10, -1, -1},
+		{40 << 10, -1, -1},
+		{40 << 10, 48 << 10, 48 << 10},
+		{64 << 10, -1, -1},
+		{70000, 80000, 80000},
+		{100 << 10, -1, -1},
+		{1200000, -1, -1},
+		{1200000, 1500000, 1500000},
+		// Neither message may take a buffer that the other could keep, but it
+		// can't.
+		{1200000, -1, 1500000},
+		{1200000, 1500000, -1},
+		{40 << 10, 4096, 4096},
+		{1200000, 4096, 4096},
+	} {
+		body := make([]byte, tc.size)
+		requestBytes := idleTestRequest("/", body)
+		responseBytes := fmt.Appendf(nil, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+		r := bytes.NewReader(nil)
+		br := bufio.NewReader(r)
+		read := func(m interface{ Read(*bufio.Reader) error }, b []byte) {
+			r.Reset(b)
+			br.Reset(r)
+			if err := m.Read(br); err != nil {
+				t.Fatal(err)
+			}
+		}
+		overLimit := tc.reqLimit >= 0 && tc.size > tc.reqLimit
+
+		for name, set := range map[string]func(req *Request, resp *Response){
+			"SetBody":       func(req *Request, resp *Response) { req.SetBody(body); resp.SetBody(body) },
+			"SetBodyString": func(req *Request, resp *Response) { req.SetBodyString(b2s(body)); resp.SetBodyString(b2s(body)) },
+			"AppendBody":    func(req *Request, resp *Response) { req.AppendBody(body); resp.AppendBody(body) },
+			"Read":          func(req *Request, resp *Response) { read(req, requestBytes); read(resp, responseBytes) },
+		} {
+			if name == "Read" && overLimit {
+				// It rounds the size up, as it does without a limit.
+				continue
+			}
+			for _, keep := range []bool{false, true} {
+				SetBodySizePoolLimit(tc.reqLimit, tc.respLimit)
+				var req Request
+				var resp Response
+				req.keepBodyBuffer, resp.keepBodyBuffer = keep, keep
+				got := allocatedBytesPerRun(func() {
+					set(&req, &resp)
+					req.Reset()
+					resp.Reset()
+				})
+				limit := uint64(1024)
+				if overLimit {
+					limit = uint64(2 * (tc.size + tc.size/8))
+				}
+				if got > limit {
+					t.Errorf("%s of %d bytes, limits %d and %d, keep %v: a request and a response allocate %d bytes. Expecting up to %d",
+						name, tc.size, tc.reqLimit, tc.respLimit, keep, got, limit)
+				}
+			}
+		}
 	}
 }
 

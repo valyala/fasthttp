@@ -3946,51 +3946,153 @@ func TestHandlerCopyIntoSmallBuffer(t *testing.T) {
 func TestHandlerReplacesBody(t *testing.T) {
 	t.Parallel()
 
-	for _, kind := range []string{"body", "raw", "stream"} {
-		for _, inHandler := range []bool{false, true} {
-			for _, writes := range [][]int{nil, {0}, {7}, {5000, 5000}, {5000, bufferSize}} {
-				var ctx fasthttp.RequestCtx
-				ctx.Response.KeepBodyBuffer = true
-				ctx.Response.SwapBody(make([]byte, 0, 8000))
-				unread := strings.NewReader("other")
-				stream := &closeRecorder{Reader: unread}
-				setBody := func() {
-					switch kind {
-					case "body":
-						ctx.Response.SetBodyString("other")
-					case "raw":
-						ctx.Response.SetBodyRaw([]byte("other"))
-					case "stream":
-						ctx.Response.SetBodyStream(stream, -1)
+	const before, between, after = "before the handler", "between its writes", "after its writes"
+	for _, keep := range []bool{false, true} {
+		for _, kind := range []string{"body", "raw", "stream"} {
+			for _, when := range []string{before, between, after} {
+				for _, writes := range [][]int{nil, {0}, {7}, {5000, 5000}, {5000, bufferSize}} {
+					var ctx fasthttp.RequestCtx
+					ctx.Response.KeepBodyBuffer = keep
+					ctx.Response.SwapBody(make([]byte, 0, 8000))
+					unread := strings.NewReader("other")
+					stream := &closeRecorder{Reader: unread}
+					setBody := func() {
+						switch kind {
+						case "body":
+							ctx.Response.SetBodyString("other")
+						case "raw":
+							ctx.Response.SetBodyRaw([]byte("other"))
+						case "stream":
+							ctx.Response.SetBodyStream(stream, -1)
+						}
 					}
-				}
-				if !inHandler {
-					setBody()
-				}
-				pieces := make([]string, len(writes))
-				for i, size := range writes {
-					pieces[i] = strings.Repeat(string(rune('a'+i)), size)
-				}
-				NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-					for _, piece := range pieces {
-						_, _ = io.WriteString(w, piece)
-					}
-					if inHandler {
+					if when == before {
 						setBody()
 					}
-				})(&ctx)
-				want := strings.Join(pieces, "")
-				if want == "" {
-					want = "other"
-				} else if kind == "stream" && (!stream.closed.Load() || unread.Len() != len("other")) {
-					t.Errorf("writes of %v: the replaced stream was not closed unread", writes)
-				}
-				if got := string(ctx.Response.Body()); got != want {
-					t.Errorf("writes of %v, %s set in the handler = %v: body of %d bytes = %.10q, want %d = %.10q", writes, kind, inHandler, len(got), got, len(want), want)
+					pieces := make([]string, len(writes))
+					for i, size := range writes {
+						pieces[i] = strings.Repeat(string(rune('a'+i)), size)
+					}
+					NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						for i, piece := range pieces {
+							if when == between && i == 1 {
+								setBody()
+							}
+							_, _ = io.WriteString(w, piece)
+						}
+						if when == after || when == between && len(pieces) < 2 {
+							setBody()
+						}
+					})(&ctx)
+					want := strings.Join(pieces, "")
+					if want == "" {
+						want = "other"
+					} else if kind == "stream" && (!stream.closed.Load() || unread.Len() != len("other")) {
+						t.Errorf("writes of %v, set %s: the replaced stream was not closed unread", writes, when)
+					}
+					if got := string(ctx.Response.Body()); got != want {
+						t.Errorf("writes of %v, %s set %s: body of %d bytes = %.10q, want %d = %.10q", writes, kind, when, len(got), got, len(want), want)
+					}
 				}
 			}
 		}
 	}
+}
+
+// A raw body may be large, and the handler's body replaces it. So it isn't
+// copied, and stays as it is until then.
+func TestHandlerLeavesRawBody(t *testing.T) {
+	t.Parallel()
+
+	raw := make([]byte, 100_000)
+	for _, writes := range [][]int{{0}, {2}, {40_000}, {2, 40_000}} {
+		var ctx fasthttp.RequestCtx
+		ctx.Response.SetBodyRaw(raw)
+		NewFastHTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			for _, size := range writes {
+				_, _ = w.Write(make([]byte, size))
+				if b := ctx.Response.Body(); len(b) != len(raw) || &b[0] != &raw[0] {
+					t.Errorf("writes of %v: the response has another body of %d bytes", writes, len(b))
+				}
+			}
+		})(&ctx)
+	}
+}
+
+// What the caller of the handler has got from the response's Body before is
+// the caller's own once the handler's body has replaced it. The caller may pass
+// it on to another response, so the server mustn't use its buffer again.
+func TestHandlerLeavesSlicesOfReplacedBody(t *testing.T) {
+	t.Parallel()
+
+	write := func(size int) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			piece := make([]byte, 4000)
+			for left := size; left > 0; left -= len(piece) {
+				_, _ = w.Write(piece[:min(len(piece), left)])
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{"small writes", write(1 << 20)},
+		{"one write", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(make([]byte, 1<<20)) }},
+		{"copied through a wrapper", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(struct{ io.Writer }{w}, r.Body)
+		}},
+	} {
+		for _, reset := range []bool{false, true} {
+			adapted := NewFastHTTPHandler(tc.handler)
+			var other fasthttp.Response
+			var want string
+			c := serveHandler(t, func(ctx *fasthttp.RequestCtx) {
+				if string(ctx.Path()) != "/first" {
+					ctx.SetBodyString(strings.Repeat("x", 60_000))
+					return
+				}
+				ctx.SetBodyString("the application's")
+				b := ctx.Response.Body()
+				if reset {
+					ctx.Response.ResetBody()
+				}
+				adapted(ctx)
+				want = string(b) // The handler may have written over it.
+				other.SwapBody(b)
+			})
+			// The first of these leaves the connection with a buffer that has
+			// room for the start of the handler's body.
+			for _, path := range []string{"/", "/first", "/", "/"} {
+				body := make([]byte, 100_000)
+				if _, err := fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n\r\n%s", path, len(body), body); err != nil {
+					t.Fatal(err)
+				}
+				var resp fasthttp.Response
+				if err := resp.Read(bufio.NewReader(c)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := string(other.Body()); got != want {
+				t.Errorf("%s, ResetBody before it: %v: the body of the other response is %q now. Expecting %q", tc.name, reset, got, want)
+			}
+		}
+	}
+}
+
+// serveHandler returns a connection to a server with the handler.
+func serveHandler(t *testing.T, h fasthttp.RequestHandler) net.Conn {
+	t.Helper()
+
+	ln := fasthttputil.NewInmemoryListener()
+	t.Cleanup(func() { ln.Close() })
+	go (&fasthttp.Server{Handler: h}).Serve(ln) //nolint:errcheck
+	c, err := ln.Dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
 }
 
 // Once the handler returned, the response is the server's: a writer the

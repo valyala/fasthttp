@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"unsafe"
+
+	"github.com/valyala/bytebufferpool"
 )
 
 // Every buffer that Request has is one that HoldsBytes knows, so that a new
@@ -27,8 +29,9 @@ func TestRequestHoldsBytesOfEveryBuffer(t *testing.T) {
 			v.SetBytes(bufs[path])
 		case v.Kind() == reflect.Struct && v.Type().PkgPath() == reflect.TypeFor[Request]().PkgPath():
 			for i := range v.NumField() {
-				// mulHeader has parts of the others, and bodyRaw is the caller's.
-				if name := v.Type().Field(i).Name; name != "mulHeader" && name != "bodyRaw" {
+				// mulHeader has parts of the others, bodyRaw is the caller's, and
+				// nobody has a slice of spareBody.
+				if name := v.Type().Field(i).Name; name != "mulHeader" && name != "bodyRaw" && name != "spareBody" {
 					fill(path+"."+name, v.Field(i))
 				}
 			}
@@ -40,6 +43,9 @@ func TestRequestHoldsBytesOfEveryBuffer(t *testing.T) {
 		case v.Kind() == reflect.Pointer && v.Type().Elem().Name() == "cookieHeader":
 			v.Set(reflect.New(v.Type().Elem()))
 			fill(path, v.Elem())
+		case v.Type() == reflect.TypeFor[*bytebufferpool.ByteBuffer]():
+			bufs[path] = make([]byte, 1, 8)
+			v.Set(reflect.ValueOf(&bytebufferpool.ByteBuffer{B: bufs[path]}))
 		}
 	}
 	fill("Request", reflect.ValueOf(&req).Elem())

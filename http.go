@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -76,15 +77,25 @@ type Request struct {
 	// if <= 0, means not set
 	timeout time.Duration
 
-	// Keep the four flags cleared by resetSkipHeader together so the compiler
-	// can reset them with a single store.
+	// Keep the flags cleared by resetSkipHeader together so the compiler can
+	// merge the stores that reset them.
 	parsedURI      bool
 	parsedPostArgs bool
-	bodyExposed    bool // Body may have returned a slice backed by body.
 
 	// Used by Server to indicate the request was received on a HTTPS endpoint.
 	// Client/HostClient shouldn't use this field but should depend on the uri.scheme instead.
 	isTLS bool
+
+	// bodyExposed is set if Body may have returned a slice backed by body. It
+	// stays set after Reset, if body keeps its buffer, and after SwapBody, whose
+	// caller may bring the buffer back. The server clears it once the handler
+	// has returned.
+	bodyExposed bool
+
+	// largeBody is set if the last body had a large buffer, for SwapBody to
+	// return one for the next body then. Only SwapBody clears it, if it gets a
+	// small buffer.
+	largeBody bool
 
 	secureErrorLogMessage bool
 
@@ -121,6 +132,11 @@ type Request struct {
 	// By default redirect path values are normalized, i.e.
 	// extra slashes are removed, special characters are encoded.
 	DisableRedirectPathNormalizing bool
+
+	// spareBody is a small buffer that a large one has replaced. Only large
+	// bodies need it, so it goes last, where it doesn't move the fields that
+	// every message uses to other cache lines.
+	spareBody *bytebufferpool.ByteBuffer
 }
 
 // Response represents HTTP response.
@@ -231,6 +247,12 @@ type Response struct {
 	// next response read into the same Response.
 	headResponse    bool
 	connectResponse bool
+
+	// These are the same as in Request, except that several goroutines may call
+	// Body, which sets bodyExposed, of a response that the application keeps.
+	bodyExposed atomic.Bool
+	largeBody   bool
+	spareBody   *bytebufferpool.ByteBuffer
 }
 
 // SetHost sets host for the request.
@@ -589,15 +611,23 @@ func (resp *Response) LocalAddr() net.Addr {
 // Use BodyStream or BodyWriteTo when the read error must be handled separately.
 func (resp *Response) Body() []byte {
 	if resp.bodyStream != nil {
-		bodyBuf := resp.bodyBuffer()
-		bodyBuf.Reset()
-		_, err := copyBodyStream(bodyBuf, resp.bodyStream)
-		resp.closeBodyStream(err) //nolint:errcheck
-		if err != nil {
-			bodyBuf.SetString(err.Error())
-		}
+		resp.bufferBodyStream()
 	}
-	return resp.bodyBytes()
+	body := resp.bodyBytes()
+	if resp.bodyRaw == nil && body != nil {
+		resp.setBodyExposed(true)
+	}
+	return body
+}
+
+// bufferBodyStream reads bodyStream into the body buffer.
+func (resp *Response) bufferBodyStream() {
+	resp.expectBody(resp.Header.ContentLength())
+	_, err := copyBodyStream((*responseBodyAppender)(resp), resp.bodyStream)
+	resp.closeBodyStream(err) //nolint:errcheck
+	if err != nil {
+		resp.bodyBuffer().SetString(err.Error())
+	}
 }
 
 func (resp *Response) bodyBytes() []byte {
@@ -615,16 +645,15 @@ func (req *Request) bodyBytes() []byte {
 		return req.bodyRaw
 	}
 	if req.bodyStream != nil {
-		bodyBuf := req.bodyBuffer()
-		bodyBuf.Reset()
+		req.expectBody(req.Header.ContentLength())
 		stream := req.bodyStream
-		_, err := copyBodyStream(bodyBuf, stream)
+		_, err := copyBodyStream((*requestBodyAppender)(req), stream)
 		req.closeBodyStream() //nolint:errcheck
 		if err != nil {
 			// Body and SwapBody cannot return an error. Keep the bytes
 			// received before a premature EOF on a fixed-length request.
 			if rs, ok := stream.(*requestStream); !ok || rs.releaseOnClose || !rs.truncated() {
-				bodyBuf.SetString(err.Error())
+				req.bodyBuffer().SetString(err.Error())
 			}
 		}
 	}
@@ -655,7 +684,7 @@ func (req *Request) bodyBuffer() *bytebufferpool.ByteBuffer {
 // immediately grow and copy bodyRaw a second time.
 func (resp *Response) bufferBodyRaw(extra int) {
 	bodyRaw := resp.bodyRaw
-	copyBodyRaw(resp.bodyBuffer(), bodyRaw, extra)
+	copyBodyRaw(resp.reserveBody(len(bodyRaw)+extra), bodyRaw, extra)
 }
 
 // bufferBodyRaw copies the body set with SetBodyRaw into the body buffer,
@@ -663,7 +692,7 @@ func (resp *Response) bufferBodyRaw(extra int) {
 // immediately grow and copy bodyRaw a second time.
 func (req *Request) bufferBodyRaw(extra int) {
 	bodyRaw := req.bodyRaw
-	copyBodyRaw(req.bodyBuffer(), bodyRaw, extra)
+	copyBodyRaw(req.reserveBody(len(bodyRaw)+extra), bodyRaw, extra)
 }
 
 func copyBodyRaw(bb *bytebufferpool.ByteBuffer, bodyRaw []byte, extra int) {
@@ -1009,8 +1038,8 @@ func (resp *Response) AppendBody(p []byte) {
 	if resp.bodyRaw != nil {
 		resp.bufferBodyRaw(len(p))
 	}
-	resp.closeBodyStream(nil)  //nolint:errcheck
-	resp.bodyBuffer().Write(p) //nolint:errcheck
+	resp.closeBodyStream(nil)                                    //nolint:errcheck
+	resp.reserveBody(len(resp.bodyBuffer().B) + len(p)).Write(p) //nolint:errcheck
 }
 
 // AppendBodyString appends s to response body.
@@ -1018,8 +1047,8 @@ func (resp *Response) AppendBodyString(s string) {
 	if resp.bodyRaw != nil {
 		resp.bufferBodyRaw(len(s))
 	}
-	resp.closeBodyStream(nil)        //nolint:errcheck
-	resp.bodyBuffer().WriteString(s) //nolint:errcheck
+	resp.closeBodyStream(nil)                                          //nolint:errcheck
+	resp.reserveBody(len(resp.bodyBuffer().B) + len(s)).WriteString(s) //nolint:errcheck
 }
 
 // SetBody sets response body.
@@ -1027,6 +1056,10 @@ func (resp *Response) AppendBodyString(s string) {
 // It is safe re-using body argument after the function returns.
 func (resp *Response) SetBody(body []byte) {
 	resp.closeBodyStream(nil) //nolint:errcheck
+	if len(body) > maxKeptBodySize/2 {
+		resp.emptyBodyBuffer(len(body)).Write(body) //nolint:errcheck
+		return
+	}
 	bodyBuf := resp.bodyBuffer()
 	bodyBuf.Reset()
 	bodyBuf.Write(body) //nolint:errcheck
@@ -1035,6 +1068,10 @@ func (resp *Response) SetBody(body []byte) {
 // SetBodyString sets response body.
 func (resp *Response) SetBodyString(body string) {
 	resp.closeBodyStream(nil) //nolint:errcheck
+	if len(body) > maxKeptBodySize/2 {
+		resp.emptyBodyBuffer(len(body)).WriteString(body) //nolint:errcheck
+		return
+	}
 	bodyBuf := resp.bodyBuffer()
 	bodyBuf.Reset()
 	bodyBuf.WriteString(body) //nolint:errcheck
@@ -1042,14 +1079,23 @@ func (resp *Response) SetBodyString(body string) {
 
 // ResetBody resets response body.
 func (resp *Response) ResetBody() {
+	resp.releaseBodyOverPoolLimit()
 	resp.bodyRaw = nil
 	resp.closeBodyStream(nil) //nolint:errcheck
 	if resp.body != nil {
 		if resp.KeepBodyBuffer || resp.keepBodyBuffer {
 			resp.body.Reset()
+			if isLargeBody(resp.body) && !resp.KeepBodyBuffer && !resp.bodyExposed.Load() {
+				// A stream that comes now may be open for long.
+				releaseLargeBody(&resp.body, &resp.spareBody)
+			}
 		} else {
-			responseBodyPool.Put(resp.body)
-			resp.body = nil
+			putBodyBuffer(&responseBodyPool, responseBodyPoolLimit(), resp.body)
+			if resp.spareBody != nil {
+				putBodyBuffer(&responseBodyPool, responseBodyPoolLimit(), resp.spareBody)
+			}
+			resp.body, resp.spareBody = nil, nil
+			resp.setBodyExposed(false)
 		}
 	}
 }
@@ -1079,12 +1125,17 @@ func (req *Request) SetBodyRaw(body []byte) {
 // The majority of workloads don't need this method.
 func (resp *Response) ReleaseBody(size int) {
 	resp.bodyRaw = nil
+	if b := resp.spareBody; b != nil && cap(b.B) > size {
+		resp.spareBody = nil
+	}
 	if resp.body == nil {
 		return
 	}
 	if cap(resp.body.B) > size {
 		resp.closeBodyStream(nil) //nolint:errcheck
 		resp.body = nil
+		resp.setBodyExposed(false)
+		restoreSpareBody(&resp.body, &resp.spareBody)
 	}
 }
 
@@ -1103,10 +1154,14 @@ func (req *Request) ReleaseBody(size int) {
 		req.resetPostArgs()
 	}
 	req.bodyRaw = nil
+	if b := req.spareBody; b != nil && cap(b.B) > size {
+		req.spareBody = nil
+	}
 	if releaseBuffer {
 		req.closeBodyStream() //nolint:errcheck
 		req.body = nil
 		req.bodyExposed = false
+		restoreSpareBody(&req.body, &req.spareBody)
 	}
 }
 
@@ -1119,22 +1174,19 @@ func (resp *Response) SwapBody(body []byte) []byte {
 	if resp.bodyRaw != nil {
 		resp.bufferBodyRaw(0)
 	}
-	bb := resp.bodyBuffer()
-
 	if resp.bodyStream != nil {
-		bb.Reset()
-		_, err := copyBodyStream(bb, resp.bodyStream)
-		resp.closeBodyStream(err) //nolint:errcheck
-		if err != nil {
-			bb.Reset()
-			bb.SetString(err.Error())
-		}
+		resp.bufferBodyStream()
 	}
 
+	if swapsForLargeBody(resp.body, body, resp.largeBody) && !resp.KeepBodyBuffer {
+		resp.moveBody(largeBodies.get(unknownBodySize, responseBodyPoolLimit()))
+	}
+	bb := resp.bodyBuffer()
 	resp.bodyRaw = nil
 
 	oldBody := bb.B
 	bb.B = body
+	resp.largeBody = cap(body) > maxKeptBodySize
 	return oldBody
 }
 
@@ -1152,18 +1204,22 @@ func (req *Request) SwapBody(body []byte) []byte {
 		req.bodyBytes()
 	}
 
-	bb := req.bodyBuffer()
 	if req.onlyMultipartForm() {
 		// A pre-parsed form has no body bytes of its own.
-		if err := WriteMultipartForm(bb, req.multipartForm, req.multipartFormBoundary); err != nil {
-			bb.SetString(err.Error())
+		if err := WriteMultipartForm((*requestBodyAppender)(req), req.multipartForm, req.multipartFormBoundary); err != nil {
+			req.bodyBuffer().SetString(err.Error())
 		}
 	}
 	// The form belongs to the old body.
 	req.RemoveMultipartFormFiles()
+
+	if swapsForLargeBody(req.body, body, req.largeBody) && !req.KeepBodyBuffer {
+		req.moveBody(largeBodies.get(unknownBodySize, requestBodyPoolLimit()))
+	}
+	bb := req.bodyBuffer()
 	oldBody := bb.B
 	bb.B = body
-	req.bodyExposed = false
+	req.largeBody = cap(body) > maxKeptBodySize
 	return oldBody
 }
 
@@ -1206,7 +1262,7 @@ func (req *Request) prepareBodyAppend(n int) *bytebufferpool.ByteBuffer {
 		req.bufferBodyRaw(n)
 	}
 	req.closeBodyStream() //nolint:errcheck
-	return req.bodyBuffer()
+	return req.reserveBody(len(req.bodyBuffer().B) + n)
 }
 
 // AppendBody appends p to request body.
@@ -1222,33 +1278,31 @@ func (req *Request) AppendBodyString(s string) {
 }
 
 // Replacing the body invalidates both forms even when the new body is empty.
-func (req *Request) prepareBodySet() *bytebufferpool.ByteBuffer {
+func (req *Request) prepareBodySet(n int) *bytebufferpool.ByteBuffer {
 	req.resetPostArgs()
 	req.RemoveMultipartFormFiles()
 	req.closeBodyStream() //nolint:errcheck
-	return req.bodyBuffer()
+	return req.emptyBodyBuffer(n)
 }
 
 // SetBody sets request body.
 //
 // It is safe re-using body argument after the function returns.
 func (req *Request) SetBody(body []byte) {
-	req.prepareBodySet().Set(body)
+	req.prepareBodySet(len(body)).Set(body)
 }
 
 // SetBodyString sets request body.
 func (req *Request) SetBodyString(body string) {
-	req.prepareBodySet().SetString(body)
+	req.prepareBodySet(len(body)).SetString(body)
 }
 
 // ResetBody resets request body.
 func (req *Request) ResetBody() {
 	req.resetPostArgs()
-	req.bodyExposed = false
 	req.resetBody()
 }
 
-// resetBody leaves bodyExposed for the caller to clear with the other flags.
 func (req *Request) resetBody() {
 	req.bodyRaw = nil
 	req.RemoveMultipartFormFiles()
@@ -1266,10 +1320,13 @@ func (req *Request) resetBody() {
 			// reads its prefetched bytes from this buffer, so leave the buffer
 			// to be pooled when the stream is released rather than now.
 			rs.body = req.body
-			req.body = nil
+			req.body, req.spareBody, req.bodyExposed = nil, nil, false
 		default:
-			requestBodyPool.Put(req.body)
-			req.body = nil
+			putBodyBuffer(&requestBodyPool, requestBodyPoolLimit(), req.body)
+			if req.spareBody != nil {
+				putBodyBuffer(&requestBodyPool, requestBodyPoolLimit(), req.spareBody)
+			}
+			req.body, req.spareBody, req.bodyExposed = nil, nil, false
 		}
 	}
 }
@@ -1290,12 +1347,14 @@ func (req *Request) CopyTo(dst *Request) {
 			dst.body.Reset()
 		}
 	case req.onlyMultipartForm():
-		buf := dst.bodyBuffer()
-		if err := WriteMultipartForm(buf, req.multipartForm, req.multipartFormBoundary); err != nil {
-			buf.Reset()
+		if dst.body != nil {
+			dst.body.Reset()
+		}
+		if err := WriteMultipartForm((*requestBodyAppender)(dst), req.multipartForm, req.multipartFormBoundary); err != nil {
+			dst.bodyBuffer().Reset()
 		}
 	case req.body != nil:
-		dst.bodyBuffer().Set(req.body.B)
+		dst.emptyBodyBuffer(len(req.body.B)).Set(req.body.B)
 	case dst.body != nil:
 		dst.body.Reset()
 	}
@@ -1334,7 +1393,7 @@ func (resp *Response) CopyTo(dst *Response) {
 			dst.body.Reset()
 		}
 	case resp.body != nil:
-		dst.bodyBuffer().Set(resp.body.B)
+		dst.emptyBodyBuffer(len(resp.body.B)).Set(resp.body.B)
 	case dst.body != nil:
 		dst.body.Reset()
 	}
@@ -1352,6 +1411,9 @@ func (resp *Response) copyToSkipBody(dst *Response) {
 
 func swapRequestBody(a, b *Request) {
 	a.body, b.body = b.body, a.body
+	// The small buffers that were set aside stay where they are.
+	restoreSpareBody(&a.body, &a.spareBody)
+	restoreSpareBody(&b.body, &b.spareBody)
 	a.bodyRaw, b.bodyRaw = b.bodyRaw, a.bodyRaw
 	a.bodyStream, b.bodyStream = b.bodyStream, a.bodyStream
 
@@ -1366,6 +1428,9 @@ func swapRequestBody(a, b *Request) {
 
 func swapResponseBody(a, b *Response) {
 	a.body, b.body = b.body, a.body
+	// The small buffers that were set aside stay where they are.
+	restoreSpareBody(&a.body, &a.spareBody)
+	restoreSpareBody(&b.body, &b.spareBody)
 	a.bodyRaw, b.bodyRaw = b.bodyRaw, a.bodyRaw
 	a.bodyStream, b.bodyStream = b.bodyStream, a.bodyStream
 }
@@ -1857,7 +1922,6 @@ func (req *Request) resetSkipHeader() {
 	req.releaseLargePostArgs()
 	req.parsedURI = false
 	req.parsedPostArgs = false
-	req.bodyExposed = false
 	req.isTLS = false
 }
 
@@ -1876,7 +1940,6 @@ func (req *Request) RemoveMultipartFormFiles() {
 
 // Reset clears response contents.
 func (resp *Response) Reset() {
-	resp.releaseBodyOverPoolLimit()
 	resp.ResetBody()
 	resp.Header.Reset()
 	resp.resetOptionsAndAddrs()
@@ -2112,21 +2175,22 @@ func (req *Request) ReadBody(r *bufio.Reader, contentLength, maxBodySize int) (e
 }
 
 func (req *Request) readBufferedBody(r *bufio.Reader, contentLength, maxBodySize int) (err error) {
-	bodyBuf := req.bodyBuffer()
-	bodyBuf.Reset()
+	if req.body != nil {
+		req.body.Reset()
+	}
 
 	switch {
 	case contentLength >= 0:
-		bodyBuf.B, err = readBody(r, contentLength, maxBodySize, bodyBuf.B)
+		err = readBody(r, contentLength, maxBodySize, req)
 	case contentLength == -1:
-		bodyBuf.B, err = readBodyChunked(r, maxBodySize, bodyBuf.B)
-		if err == nil && len(bodyBuf.B) == 0 {
+		err = readBodyChunked(r, maxBodySize, req)
+		if err == nil && len(req.body.B) == 0 {
 			req.Header.SetContentLength(0)
 		}
 	default:
-		bodyBuf.B, err = readBodyIdentity(r, maxBodySize, bodyBuf.B)
+		err = readBodyIdentity(r, maxBodySize, req)
 		if err == nil {
-			req.Header.SetContentLength(len(bodyBuf.B))
+			req.Header.SetContentLength(len(req.body.B))
 		}
 	}
 
@@ -2288,28 +2352,29 @@ func (resp *Response) readLimitBody(r *bufio.Reader, maxBodySize int, head, conn
 // StreamBodyIf limits this to some responses; maxBodySize applies to the
 // others.
 func (resp *Response) ReadBody(r *bufio.Reader, maxBodySize int) (err error) {
-	bodyBuf := resp.bodyBuffer()
-	bodyBuf.Reset()
-
 	contentLength := resp.Header.ContentLength()
 	if contentLength == -2 {
 		// The body ends at EOF, so the connection can't be reused. The header
 		// parser leaves this out for 'Connection: Upgrade', which may have no body.
 		resp.Header.SetConnectionClose()
 	}
+	resp.bodyRaw = nil
+	if resp.body != nil {
+		resp.body.Reset()
+	}
 	if resp.StreamBody && (resp.StreamBodyIf == nil || resp.StreamBodyIf(&resp.Header)) {
-		resp.bodyStream = acquireResponseStream(bodyBuf, r, &resp.Header)
+		resp.bodyStream = acquireResponseStream(resp.bodyBuffer(), r, &resp.Header)
 		return nil
 	}
 
 	switch {
 	case contentLength >= 0:
-		bodyBuf.B, err = readBody(r, contentLength, maxBodySize, bodyBuf.B)
+		err = readBody(r, contentLength, maxBodySize, resp)
 	case contentLength == -1:
-		bodyBuf.B, err = readBodyChunked(r, maxBodySize, bodyBuf.B)
+		err = readBodyChunked(r, maxBodySize, resp)
 	default:
-		bodyBuf.B, err = readBodyIdentity(r, maxBodySize, bodyBuf.B)
-		resp.Header.SetContentLength(len(bodyBuf.B))
+		err = readBodyIdentity(r, maxBodySize, resp)
+		resp.Header.SetContentLength(len(resp.body.B))
 	}
 	return err
 }
@@ -2799,15 +2864,10 @@ func (resp *Response) brotliBodyInline(level int, inline bool) {
 			// body size will be bigger than the original body size.
 			return
 		}
-		w := responseBodyPool.Get()
+		w := resp.acquireBody(len(bodyBytes))
 		w.B = appendBrotliBytesLevel(w.B, bodyBytes, level, inline)
 
-		// Hack: swap resp.body with w.
-		if resp.body != nil {
-			responseBodyPool.Put(resp.body)
-		}
-		resp.body = w
-		resp.bodyRaw = nil
+		resp.replaceBody(w)
 	}
 	resp.Header.SetContentEncodingBytes(strBr)
 	resp.Header.addVaryBytes(strAcceptEncoding)
@@ -2857,15 +2917,10 @@ func (resp *Response) gzipBodyInline(level int, inline bool) {
 			// body size will be bigger than the original body size.
 			return
 		}
-		w := responseBodyPool.Get()
+		w := resp.acquireBody(len(bodyBytes))
 		w.B = appendGzipBytesLevel(w.B, bodyBytes, level, inline)
 
-		// Hack: swap resp.body with w.
-		if resp.body != nil {
-			responseBodyPool.Put(resp.body)
-		}
-		resp.body = w
-		resp.bodyRaw = nil
+		resp.replaceBody(w)
 	}
 	resp.Header.SetContentEncodingBytes(strGzip)
 	resp.Header.addVaryBytes(strAcceptEncoding)
@@ -2914,15 +2969,10 @@ func (resp *Response) deflateBodyInline(level int, inline bool) {
 			// body size will be bigger than the original body size.
 			return
 		}
-		w := responseBodyPool.Get()
+		w := resp.acquireBody(len(bodyBytes))
 		w.B = appendDeflateBytesLevel(w.B, bodyBytes, level, inline)
 
-		// Hack: swap resp.body with w.
-		if resp.body != nil {
-			responseBodyPool.Put(resp.body)
-		}
-		resp.body = w
-		resp.bodyRaw = nil
+		resp.replaceBody(w)
 	}
 	resp.Header.SetContentEncodingBytes(strDeflate)
 	resp.Header.addVaryBytes(strAcceptEncoding)
@@ -2956,14 +3006,10 @@ func (resp *Response) zstdBody(level int) {
 		if len(bodyBytes) < minCompressLen {
 			return
 		}
-		w := responseBodyPool.Get()
+		w := resp.acquireBody(len(bodyBytes))
 		w.B = AppendZstdBytesLevel(w.B, bodyBytes, level)
 
-		if resp.body != nil {
-			responseBodyPool.Put(resp.body)
-		}
-		resp.body = w
-		resp.bodyRaw = nil
+		resp.replaceBody(w)
 	}
 	resp.Header.SetContentEncodingBytes(strZstd)
 	resp.Header.addVaryBytes(strAcceptEncoding)
@@ -3630,7 +3676,7 @@ func (cw *chunkedBodyWriter) Write(p []byte) (int, error) {
 // writeBodyChunked flushes each chunk; the last one stays buffered for the
 // trailer section that completes the body.
 func writeBodyChunked(w *bufio.Writer, r io.Reader) error {
-	// Frame WriteTo output directly, skipping copyBufPool, for bodies whose
+	// Frame WriteTo output directly, skipping the copyBuf, for bodies whose
 	// WriteTo is known to match reading.
 	var wt io.WriterTo
 	switch v := r.(type) {
@@ -3654,28 +3700,10 @@ func writeBodyChunked(w *bufio.Writer, r io.Reader) error {
 		return writeChunkNoFlush(w, nil)
 	}
 
-	vbuf := copyBufPool.Get()
-	buf := vbuf.([]byte) //nolint:forcetypeassert
-
-	var err error
-	var n int
-	for {
-		n, err = r.Read(buf)
-		if n > 0 {
-			if writeErr := writeChunk(w, buf[:n]); writeErr != nil {
-				err = writeErr
-				break
-			}
-		}
-		if err != nil {
-			if err == io.EOF {
-				err = writeChunkNoFlush(w, nil)
-			}
-			break
-		}
-	}
-
-	copyBufPool.Put(vbuf)
+	var buf copyBuf
+	buf.acquire(smallCopyBufPool)
+	err := buf.copyChunked(w, r)
+	buf.release()
 	return err
 }
 
@@ -3739,7 +3767,12 @@ func (w *fixedSizeBodyWriter) ReadFrom(r io.Reader) (int64, error) {
 	if limited != nil {
 		w.limitedReader.N = min(w.limitedReader.N, limited.N)
 	}
-	n, err := w.w.ReadFrom(&w.limitedReader)
+	var src io.Reader = &w.limitedReader
+	if _, ok := stream.(syscall.Conn); !ok {
+		// There is no descriptor to send from, so it is a copy anyway.
+		src = (*copyReader)(&w.limitedReader)
+	}
+	n, err := w.w.ReadFrom(src)
 	w.remaining -= n
 	if limited != nil {
 		limited.N -= n
@@ -3801,11 +3834,7 @@ func copyBodyStream(w io.Writer, r io.Reader) (int64, error) {
 			return bwt.WriteTo(w)
 		}
 
-		vbuf := copyBufPool.Get()
-		buf := vbuf.([]byte) //nolint:forcetypeassert
-		n, err := copyBuffer(w, r, buf)
-		copyBufPool.Put(vbuf)
-		return n, err
+		return copyPooled(w, r)
 	}
 
 	return copyZeroAlloc(w, r)
@@ -3873,50 +3902,7 @@ func copyZeroAlloc(w io.Writer, r io.Reader) (int64, error) {
 		return w.ReadFrom(r)
 	}
 
-	vbuf := copyBufPool.Get()
-	buf := vbuf.([]byte) //nolint:forcetypeassert
-	n, err := copyBuffer(w, r, buf)
-	copyBufPool.Put(vbuf)
-	return n, err
-}
-
-// copyBuffer is rewritten from io.copyBuffer. We do not check if src has a
-// WriteTo method, if dst has a ReadFrom method, or if buf is empty.
-func copyBuffer(dst io.Writer, src io.Reader, buf []byte) (written int64, err error) {
-	for {
-		nr, er := src.Read(buf)
-		if nr > 0 {
-			nw, ew := dst.Write(buf[0:nr])
-			if nw < 0 || nr < nw {
-				nw = 0
-				if ew == nil {
-					ew = errors.New("invalid write result")
-				}
-			}
-			written += int64(nw)
-			if ew != nil {
-				err = ew
-				break
-			}
-			if nr != nw {
-				err = io.ErrShortWrite
-				break
-			}
-		}
-		if er != nil {
-			if er != io.EOF {
-				err = er
-			}
-			break
-		}
-	}
-	return written, err
-}
-
-var copyBufPool = sync.Pool{
-	New: func() any {
-		return make([]byte, 4096)
-	},
+	return copyPooled(w, r)
 }
 
 func writeChunk(w *bufio.Writer, b []byte) error {
@@ -3988,43 +3974,39 @@ func copyZeroAllocWithLimit(w io.Writer, r io.Reader, maxBodySize int) (int64, e
 	return n, err
 }
 
-func readBody(r *bufio.Reader, contentLength, maxBodySize int, dst []byte) ([]byte, error) {
+func readBody(r *bufio.Reader, contentLength, maxBodySize int, o bodyOwner) (err error) {
 	if maxBodySize > 0 && contentLength > maxBodySize {
-		return dst, ErrBodyTooLarge
+		return ErrBodyTooLarge
 	}
-	return appendBodyFixedSize(r, dst, contentLength)
+	b := o.reserveBody(contentLength)
+	b.B, err = appendBodyFixedSize(r, b.B, contentLength)
+	return err
 }
 
-func readBodyIdentity(r *bufio.Reader, maxBodySize int, dst []byte) ([]byte, error) {
-	dst = dst[:cap(dst)]
-	if len(dst) == 0 {
-		dst = make([]byte, 1024)
-	}
-	offset := 0
+func readBodyIdentity(r *bufio.Reader, maxBodySize int, o bodyOwner) error {
+	b := o.bodyBuffer()
 	for {
-		nn, err := r.Read(dst[offset:])
-		if nn <= 0 {
-			switch {
-			case errors.Is(err, io.EOF):
-				return dst[:offset], nil
-			case err != nil:
-				return dst[:offset], err
-			default:
-				return dst[:offset], fmt.Errorf("bufio read returned (%d, nil)", nn)
-			}
-		}
-		offset += nn
-		if maxBodySize > 0 && offset > maxBodySize {
-			return dst[:offset], ErrBodyTooLarge
-		}
-		if len(dst) == offset {
-			n := roundUpForSliceCap(2 * offset)
+		if size := len(b.B); size == cap(b.B) {
+			n := max(roundUpForSliceCap(2*size), 1024)
 			if maxBodySize > 0 && n > maxBodySize {
 				n = maxBodySize + 1
 			}
-			b := make([]byte, n)
-			copy(b, dst)
-			dst = b
+			b = growBody(o, n)
+		}
+		nn, err := r.Read(b.B[len(b.B):cap(b.B)])
+		if nn <= 0 {
+			switch {
+			case errors.Is(err, io.EOF):
+				return nil
+			case err != nil:
+				return err
+			default:
+				return fmt.Errorf("bufio read returned (%d, nil)", nn)
+			}
+		}
+		b.B = b.B[:len(b.B)+nn]
+		if maxBodySize > 0 && len(b.B) > maxBodySize {
+			return ErrBodyTooLarge
 		}
 	}
 }
@@ -4067,8 +4049,9 @@ type ErrBrokenChunk struct {
 	error
 }
 
-func readBodyChunked(r *bufio.Reader, maxBodySize int, dst []byte) ([]byte, error) {
-	if len(dst) > 0 {
+func readBodyChunked(r *bufio.Reader, maxBodySize int, o bodyOwner) error {
+	b := o.bodyBuffer()
+	if len(b.B) > 0 {
 		// data integrity might be in danger. No idea what we received,
 		// but nothing we should write to.
 		panic("BUG: expected zero-length buffer")
@@ -4079,35 +4062,37 @@ func readBodyChunked(r *bufio.Reader, maxBodySize int, dst []byte) ([]byte, erro
 	for {
 		chunkSize, err := parseChunkSize(r, &excess)
 		if err != nil {
-			return dst, err
+			return err
 		}
 		if chunkSize == 0 {
-			return dst, err
+			return nil
 		}
-		if maxBodySize > 0 && len(dst)+chunkSize > maxBodySize {
-			return dst, ErrBodyTooLarge
+		if maxBodySize > 0 && len(b.B)+chunkSize > maxBodySize {
+			return ErrBodyTooLarge
 		}
-		if size := len(dst) + chunkSize + strCRLFLen; len(dst) > 100*1024*1024 && cap(dst) < size {
+		size := len(b.B) + chunkSize + strCRLFLen
+		if len(b.B) > 100*1024*1024 && cap(b.B) < size {
 			// roundUpForSliceCap doesn't round up above 100MB. Grow by a quarter,
 			// so that not every further chunk copies the whole body.
-			n := len(dst) + len(dst)/4
+			n := len(b.B) + len(b.B)/4
 			if maxBodySize > 0 {
 				n = min(n-strCRLFLen, maxBodySize) + strCRLFLen
 			}
 			if n > size {
-				dst = append(make([]byte, 0, n), dst...)
+				b.B = append(make([]byte, 0, n), b.B...)
 			}
 		}
-		dst, err = appendBodyFixedSize(r, dst, chunkSize+strCRLFLen)
+		b = o.reserveBody(size)
+		b.B, err = appendBodyFixedSize(r, b.B, chunkSize+strCRLFLen)
 		if err != nil {
-			return dst, err
+			return err
 		}
-		if !bytes.Equal(dst[len(dst)-strCRLFLen:], strCRLF) {
-			return dst, ErrBrokenChunk{
+		if !bytes.Equal(b.B[len(b.B)-strCRLFLen:], strCRLF) {
+			return ErrBrokenChunk{
 				error: errors.New("cannot find crlf at the end of chunk"),
 			}
 		}
-		dst = dst[:len(dst)-strCRLFLen]
+		b.B = b.B[:len(b.B)-strCRLFLen]
 	}
 }
 

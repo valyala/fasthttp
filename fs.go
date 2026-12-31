@@ -1119,8 +1119,9 @@ func (r *fsSmallFileReader) WriteTo(w io.Writer) (int64, error) {
 	}
 
 	curPos := r.startPos
-	bufv := copyBufPool.Get()
-	buf := bufv.([]byte) //nolint:forcetypeassert
+	var cb copyBuf
+	cb.acquire(smallCopyBufPool)
+	buf := cb.b
 	for err == nil {
 		tailLen := r.endPos - curPos
 		if tailLen <= 0 {
@@ -1155,7 +1156,7 @@ func (r *fsSmallFileReader) WriteTo(w io.Writer) (int64, error) {
 		}
 		err = readErr
 	}
-	copyBufPool.Put(bufv)
+	cb.release()
 
 	written := curPos - r.startPos
 	r.startPos = curPos
@@ -1697,7 +1698,6 @@ func (h *fsHandler) resetResponse(ctx *RequestCtx) {
 		return
 	}
 	// Leave the completion callback for the next full Reset.
-	resp.releaseBodyOverPoolLimit()
 	resp.ResetBody()
 	resp.resetOptionsAndAddrs()
 
