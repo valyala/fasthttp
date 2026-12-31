@@ -125,6 +125,10 @@ type Resolver interface {
 }
 
 // TCPDialer contains options to control a group of Dial calls.
+//
+// If a host has several addresses, the dial timeout is spread over them like
+// net.Dialer does, so an address that doesn't answer leaves time for the next
+// one. An address gets at least 2 seconds, or all the time left if it is less.
 type TCPDialer struct {
 	// This may be used to override DNS resolving policy, like this:
 	// var dialer = &fasthttp.TCPDialer{
@@ -309,7 +313,7 @@ func (d *TCPDialer) dial(addr string, dualStack bool, timeout time.Duration) (ne
 		network = "tcp"
 	}
 	if d.DisableDNSResolution {
-		return d.tryDial(network, addr, deadline, d.concurrencyCh)
+		return d.tryDial(network, addr, deadline, 1, d.concurrencyCh)
 	}
 	addrs, idx, err := d.getTCPAddrs(addr, dualStack, deadline)
 	if err != nil {
@@ -318,12 +322,13 @@ func (d *TCPDialer) dial(addr string, dualStack bool, timeout time.Duration) (ne
 	d.startTCPAddrsClean()
 	var conn net.Conn
 	n := uint32(len(addrs)) // #nosec G115
-	for range n {
-		conn, err = d.tryDial(network, addrs[idx%n].String(), deadline, d.concurrencyCh)
+	for i := range n {
+		conn, err = d.tryDial(network, addrs[idx%n].String(), deadline, n-i, d.concurrencyCh)
 		if err == nil {
 			return conn, nil
 		}
 		if errors.Is(err, ErrDialTimeout) {
+			// The whole timeout is used up, not only the share of this address.
 			return nil, err
 		}
 		idx++
@@ -332,7 +337,7 @@ func (d *TCPDialer) dial(addr string, dualStack bool, timeout time.Duration) (ne
 }
 
 func (d *TCPDialer) tryDial(
-	network string, addr string, deadline time.Time, concurrencyCh chan struct{},
+	network string, addr string, deadline time.Time, addrsLeft uint32, concurrencyCh chan struct{},
 ) (net.Conn, error) {
 	timeout := time.Until(deadline)
 	if timeout <= 0 {
@@ -366,16 +371,29 @@ func (d *TCPDialer) tryDial(
 		dialer.KeepAlive = d.KeepAlive
 	}
 
-	ctx, cancelCtx := context.WithDeadline(context.Background(), deadline)
+	ctx, cancelCtx := context.WithDeadline(context.Background(), addrDeadline(time.Now(), deadline, addrsLeft))
 	defer cancelCtx()
 	conn, err := dialer.DialContext(ctx, network, addr)
 	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
+		// Don't rely on ctx.Err() here. The socket has the same deadline as ctx
+		// and may time out first.
+		if time.Until(deadline) <= 0 {
 			return nil, wrapDialWithUpstream(ErrDialTimeout, addr)
 		}
 		return nil, wrapDialWithUpstream(err, addr)
 	}
 	return conn, nil
+}
+
+// addrDeadline returns the deadline for dialing the next of addrsLeft addresses.
+//
+// Like net.Dialer, it gives each address an equal share of the time left, but
+// at least 2 seconds if there is that much, as a shorter share may not be
+// enough to connect to a distant address.
+func addrDeadline(now, deadline time.Time, addrsLeft uint32) time.Time {
+	timeLeft := deadline.Sub(now)
+	share := max(timeLeft/time.Duration(addrsLeft), 2*time.Second)
+	return now.Add(min(share, timeLeft))
 }
 
 // ErrDialTimeout is returned when TCP dialing is timed out.

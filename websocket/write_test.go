@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -78,20 +79,8 @@ func TestWriterBlocksWrite(t *testing.T) {
 }
 
 // hijackLike stands in for fasthttp's hijacked conn: UnsafeConn and
-// UnsafeRawConn expose the socket and Close is a no-op unless keep is set, as
-// with KeepHijackedConns.
-type hijackLike struct {
-	net.Conn
-
-	keep bool
-}
-
-func (h hijackLike) Close() error {
-	if h.keep {
-		return h.Conn.Close()
-	}
-	return nil
-}
+// UnsafeRawConn expose the socket.
+type hijackLike struct{ net.Conn }
 
 func (h hijackLike) UnsafeConn() net.Conn    { return h.Conn }
 func (h hijackLike) UnsafeRawConn() net.Conn { return h.Conn }
@@ -473,18 +462,19 @@ func (c countingConn) Write(p []byte) (int, error) {
 func (c countingConn) UnsafeConn() net.Conn    { return c.Conn }
 func (c countingConn) UnsafeRawConn() net.Conn { return c.Conn }
 
-type countingListener struct {
+// wrapListener wraps the connections it accepts.
+type wrapListener struct {
 	net.Listener
 
-	n *atomic.Int64
+	wrap func(net.Conn) net.Conn
 }
 
-func (ln countingListener) Accept() (net.Conn, error) {
+func (ln wrapListener) Accept() (net.Conn, error) {
 	c, err := ln.Listener.Accept()
 	if err != nil {
 		return nil, err
 	}
-	return countingConn{Conn: c, n: ln.n}, nil
+	return ln.wrap(c), nil
 }
 
 // A large frame goes through the Write of a caller's connection, also under
@@ -514,7 +504,8 @@ func TestVectoredWriteKeepsCallersConn(t *testing.T) {
 				},
 				MaxConnsPerIP: maxConnsPerIP,
 			}
-			go func() { _ = s.Serve(countingListener{Listener: ln, n: &written}) }()
+			wrap := func(nc net.Conn) net.Conn { return countingConn{Conn: nc, n: &written} }
+			go func() { _ = s.Serve(wrapListener{Listener: ln, wrap: wrap}) }()
 			ts := &testServer{addr: ln.Addr().String(), reads: make(chan struct{}, 64)}
 			c := ts.dial(t, nil)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -535,6 +526,165 @@ func TestVectoredWriteKeepsCallersConn(t *testing.T) {
 				t.Fatal("the handler did not write")
 			}
 		})
+	}
+}
+
+// recordConn keeps what is written to it: a copy, and the slices it was given.
+type recordConn struct {
+	nopConn
+
+	wire   bytes.Buffer
+	writes [][]byte
+}
+
+func (c *recordConn) Write(p []byte) (int, error) {
+	c.writes = append(c.writes, p)
+	return c.wire.Write(p)
+}
+
+func (c *recordConn) Close() error { return nil }
+
+// A large message is sent through a buffer of bounded size: a client masks it
+// piece by piece, and a server without a vectored writer passes on what does
+// not fit with the header as it is.
+func TestWriteLargeInPieces(t *testing.T) {
+	for _, client := range []bool{false, true} {
+		limit := serverWriteBuf
+		if client {
+			limit = clientWriteBuf
+		}
+		room := limit - frameHeaderLen(limit, client)
+		for _, n := range []int{0, 1, room - 1, room, room + 1, room + limit - 1, room + limit, room + limit + 1, 5*limit + 3} {
+			t.Run(fmt.Sprintf("client=%v/%d", client, n), func(t *testing.T) {
+				nc := &recordConn{}
+				c := newConn(nc, nc, client, "", connConfig{})
+				c.pieceSize = limit // As for a socket.
+				msg := patternPayload(n)
+				room := limit - frameHeaderLen(n, client)
+				if err := c.Write(t.Context(), MessageBinary, msg); err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(msg, patternPayload(n)) {
+					t.Fatal("the caller's message was changed")
+				}
+				wire := bytes.NewReader(nc.wire.Bytes())
+				r := newConn(&fuzzConn{}, wire, !client, "", connConfig{maxMessageSize: n + 1})
+				if typ, got, err := r.Read(t.Context()); err != nil || typ != MessageBinary || !bytes.Equal(got, msg) || wire.Len() != 0 {
+					t.Fatalf("read back type %d, %d bytes, %v, with %d left", typ, len(got), err, wire.Len())
+				}
+				switch {
+				case n <= room:
+					if len(nc.writes) != 1 {
+						t.Fatalf("%d writes, want 1", len(nc.writes))
+					}
+				case client:
+					for i, w := range nc.writes {
+						if len(w) > limit || (i < len(nc.writes)-1 && len(w) != limit) {
+							t.Fatalf("write %d of %d has %d bytes", i, len(nc.writes), len(w))
+						}
+					}
+				default:
+					if len(nc.writes) != 2 || len(nc.writes[0]) != limit || &nc.writes[1][0] != &msg[room] {
+						t.Fatalf("%d writes, the first of %d bytes: the rest was copied", len(nc.writes), len(nc.writes[0]))
+					}
+				}
+			})
+		}
+	}
+}
+
+// The sockets and TLS connections of servers and clients get large messages in
+// pieces, also under the server's wrapper for MaxConnsPerIP.
+func TestPieceSize(t *testing.T) {
+	tlsConfig := serverTLSConfig(t)
+	for _, tt := range []struct {
+		name          string
+		maxConnsPerIP int
+		tls           *tls.Config
+	}{{"plain", 0, nil}, {"MaxConnsPerIP", 100, nil}, {"TLS", 0, tlsConfig}, {"MaxConnsPerIP TLS", 100, tlsConfig}} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := make(chan int, 1)
+			ts := startServerWith(t, nil, func(c *Conn) { server <- c.pieceSize }, func(s *fasthttp.Server) {
+				s.MaxConnsPerIP, s.TLSConfig = tt.maxConnsPerIP, tt.tls
+			})
+			url := "ws://" + ts.addr
+			if ts.tls {
+				url = "wss://" + ts.addr
+			}
+			c, err := Dial(t.Context(), url, &DialOptions{TLSConfig: &tls.Config{InsecureSkipVerify: true}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = c.CloseNow() }()
+			if n := receive(t, server, "the server's size"); n != serverWriteBuf || c.pieceSize != clientWriteBuf {
+				t.Fatalf("server %d, client %d", n, c.pieceSize)
+			}
+		})
+	}
+}
+
+// A large message takes one write to a transport that is neither a socket nor
+// TLS, which may hold a few writes of any size: over the pipe of an
+// InmemoryListener, both sides can send some before either reads.
+func TestWriteLargeAtOnceInMemory(t *testing.T) {
+	for _, client := range []bool{false, true} {
+		nc := &recordConn{}
+		c := newConn(nc, nc, client, "", connConfig{})
+		if err := c.Write(t.Context(), MessageBinary, make([]byte, 1<<20)); err != nil || len(nc.writes) != 1 {
+			t.Errorf("client=%v: %d writes, %v, want 1", client, len(nc.writes), err)
+		}
+	}
+
+	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
+	exchange := func(c *Conn) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for range 3 {
+			if err := c.Write(ctx, MessageBinary, make([]byte, 600<<10)); err != nil {
+				return err
+			}
+		}
+		for range 3 {
+			if _, p, err := c.Read(ctx); err != nil || len(p) != 600<<10 {
+				return fmt.Errorf("read %d bytes: %w", len(p), err)
+			}
+		}
+		return nil
+	}
+	served := make(chan error, 1)
+	go func() {
+		_ = fasthttp.Serve(ln, func(ctx *fasthttp.RequestCtx) {
+			_ = Accept(ctx, nil, func(c *Conn) { served <- exchange(c); _, _, _ = c.Read(context.Background()) })
+		})
+	}()
+	c, err := Dial(t.Context(), "ws://example.com/", &DialOptions{Dial: func(string) (net.Conn, error) { return ln.Dial() }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.CloseNow() }()
+	if err := errors.Join(exchange(c), receive(t, served, "the server's exchange")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A write that is cancelled between the pieces of its frame closes the
+// connection, whose frame stream cannot go on.
+func TestWriteCancelledBetweenPieces(t *testing.T) {
+	srv, cli := tcpPair(t)
+	c := newConn(cli, cli, true, "", connConfig{})
+	t.Cleanup(func() { _ = c.CloseNow() })
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		// The first piece has arrived in part, and nothing is read after it.
+		_, _ = io.ReadFull(srv, make([]byte, 1000))
+		cancel()
+	}()
+	if err := c.Write(ctx, MessageBinary, make([]byte, 64<<20)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("write: %v", err)
+	}
+	if !c.isClosed() {
+		t.Fatal("the connection is still open")
 	}
 }
 

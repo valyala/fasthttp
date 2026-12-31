@@ -231,6 +231,48 @@ func TestPathNotFoundFunc(t *testing.T) {
 	})
 }
 
+// A missing file and a directory without an index have separate error paths.
+// Only the former goes through PathNotFound.
+func TestFSPathNotFoundForDirectories(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		path      string
+		status    int
+		wantCalls int
+	}{
+		{"/missing", StatusNotFound, 1},
+		{"/file.txt/", StatusNotFound, 1},
+		{"/docs", StatusFound, 0},
+		{"/docs/", StatusForbidden, 0},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			var calls int
+			h := (&FS{
+				FS: fstest.MapFS{
+					"file.txt":   {Data: []byte("file")},
+					"docs/a.txt": {Data: []byte("a")},
+				},
+				SkipCache: true,
+				PathNotFound: func(ctx *RequestCtx) {
+					calls++
+					if got := ctx.Response.StatusCode(); got != StatusNotFound {
+						t.Errorf("status in PathNotFound = %d", got)
+					}
+					ctx.SetBodyString("custom")
+				},
+			}).NewRequestHandler()
+			resp := fsRootTestGet(t, h, tc.path, "", "")
+			if resp.status != tc.status || calls != tc.wantCalls {
+				t.Fatalf("status %d, PathNotFound called %d times", resp.status, calls)
+			}
+			if tc.wantCalls != 0 && resp.body != "custom" {
+				t.Fatalf("PathNotFound body replaced by %q", resp.body)
+			}
+		})
+	}
+}
+
 func TestServeFileHead(t *testing.T) {
 	// This test can't run parallel as files in / might be changed by other tests.
 
@@ -600,6 +642,63 @@ func TestFSBigFileReusesOpenFile(t *testing.T) {
 			if !skipCache && (files[0] != files[1] || files[1] != files[2]) {
 				t.Fatalf("compress=%v: cached file opened again", compress)
 			}
+		}
+	}
+}
+
+// TestFSBigFileReplacedAfterCached checks that overlapping requests get the
+// cached version of a big file after it was replaced, also by a file of the same
+// size and modification time, and after it was removed.
+func TestFSBigFileReplacedAfterCached(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "big.txt")
+	oldBody := bytes.Repeat([]byte("a"), 2*maxSmallFileSize)
+	fsRootTestWriteFiles(t, dir, map[string][]byte{
+		"big.txt":    oldBody,
+		"same.txt":   bytes.Repeat([]byte("b"), len(oldBody)),
+		"longer.txt": bytes.Repeat([]byte("c"), 3*maxSmallFileSize),
+	})
+	mtime := time.Now()
+	for _, name := range []string{"big.txt", "same.txt"} {
+		if err := os.Chtimes(filepath.Join(dir, name), mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Closing stop releases the cached file, whose open handles would
+	// otherwise keep t.TempDir cleanup from removing it on Windows.
+	stop := make(chan struct{})
+	defer close(stop)
+	h := (&FS{Root: dir, CleanStop: stop}).NewRequestHandler()
+
+	var ctxs [4]RequestCtx
+	for i := range ctxs {
+		ctxs[i].Init(&Request{}, nil, TestLogger{t: t})
+		ctxs[i].Request.SetRequestURI("/big.txt")
+		h(&ctxs[i])
+
+		var err error
+		switch i {
+		case 0:
+			err = os.Rename(filepath.Join(dir, "same.txt"), path)
+		case 1:
+			err = os.Rename(filepath.Join(dir, "longer.txt"), path)
+		case 2:
+			err = os.Remove(path)
+		}
+		if err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("cannot replace or remove an open file: %v", err)
+			}
+			t.Fatal(err)
+		}
+	}
+	for i := range ctxs {
+		resp := readResponseFromCtx(t, &ctxs[i], false)
+		if resp.StatusCode() != StatusOK || !bytes.Equal(resp.Body(), oldBody) {
+			t.Fatalf("request %d: got status %d and %d bytes, want the cached file", i, resp.StatusCode(), len(resp.Body()))
 		}
 	}
 }
@@ -1106,7 +1205,7 @@ func TestFSByteRangeIgnoreUnsupported(t *testing.T) {
 	}
 }
 
-func TestFSByteRangeZeroLengthSuffixRange(t *testing.T) {
+func TestFSByteRangeEmptyFile(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -1124,21 +1223,28 @@ func TestFSByteRangeZeroLengthSuffixRange(t *testing.T) {
 	}
 	h := fs.NewRequestHandler()
 
-	var ctx RequestCtx
-	ctx.Init(&Request{}, nil, nil)
-	ctx.Request.SetRequestURI("/empty.txt")
-	ctx.Request.Header.SetByteRange(-5, -1)
+	// No byte of an empty file can be named in a Content-Range, so the Range
+	// header must be ignored rather than answered with a 416.
+	for _, method := range []string{MethodGet, MethodHead} {
+		for _, byteRange := range []string{"bytes=0-", "bytes=0-1023", "bytes=-5"} {
+			var ctx RequestCtx
+			ctx.Init(&Request{}, nil, nil)
+			ctx.Request.Header.SetMethod(method)
+			ctx.Request.SetRequestURI("/empty.txt")
+			ctx.Request.Header.Set(HeaderRange, byteRange)
+			h(&ctx)
 
-	defer func() {
-		if r := recover(); r != nil {
-			t.Fatalf("unexpected panic for suffix range on empty file: %v", r)
+			resp := readResponseFromCtx(t, &ctx, method == MethodHead)
+			if resp.StatusCode() != StatusOK {
+				t.Fatalf("unexpected status code for %s %q: %d. Expecting %d", method, byteRange, resp.StatusCode(), StatusOK)
+			}
+			if cr := resp.Header.Peek(HeaderContentRange); len(cr) > 0 {
+				t.Fatalf("unexpected Content-Range for %s %q: %q", method, byteRange, cr)
+			}
+			if n := resp.Header.ContentLength(); n != 0 {
+				t.Fatalf("unexpected Content-Length for %s %q: %d. Expecting 0", method, byteRange, n)
+			}
 		}
-	}()
-	h(&ctx)
-
-	resp := readResponseFromCtx(t, &ctx, false)
-	if resp.StatusCode() != StatusRequestedRangeNotSatisfiable {
-		t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusRequestedRangeNotSatisfiable)
 	}
 }
 
@@ -1301,6 +1407,8 @@ func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
 		{"before If-Modified-Since", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older, HeaderIfModifiedSince: newer}, StatusPreconditionFailed},
 		{"If-Modified-Since after a met condition", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: same, HeaderIfModifiedSince: same}, StatusNotModified},
 		{"before If-None-Match", hETag, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older, HeaderIfNoneMatch: etag}, StatusPreconditionFailed},
+		{"failed If-Match before If-None-Match", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`, HeaderIfNoneMatch: "*"}, StatusPreconditionFailed},
+		{"If-None-Match after a met If-Match", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: "*", HeaderIfNoneMatch: etag}, StatusNotModified},
 
 		{"If-Match any", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: "*"}, StatusOK},
 		{"If-Match any, unknown modification time", hETag, "/notime.txt", MethodGet, headers{HeaderIfMatch: "*"}, StatusOK},
@@ -1389,6 +1497,47 @@ func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
 				t.Fatalf("got status %d, want %d", resp.StatusCode(), tc.want)
 			}
 		})
+	}
+
+	t.Run("locally set validator in the trailer section", func(t *testing.T) {
+		var ctx RequestCtx
+		ctx.Init(&Request{}, nil, nil)
+		defer ctx.Response.Reset()
+		ctx.Request.SetRequestURI("/file.txt")
+		if err := ctx.Request.Header.SetTrailer(HeaderIfNoneMatch); err != nil {
+			t.Fatal(err)
+		}
+		ctx.Request.Header.Set(HeaderIfNoneMatch, etag)
+		if len(ctx.Request.Header.h) != 0 || len(ctx.Request.Header.trailerH) == 0 {
+			t.Fatal("expected the validator only in the trailer section")
+		}
+		hETag(&ctx)
+		if got := ctx.Response.StatusCode(); got != StatusNotModified {
+			t.Fatalf("status = %d, want 304", got)
+		}
+	})
+}
+
+func TestFSByteRangeWithCompression(t *testing.T) {
+	t.Parallel()
+
+	stop := make(chan struct{})
+	defer close(stop)
+	h := (&FS{
+		FS:              fstest.MapFS{"file.txt": {Data: bytes.Repeat([]byte("0123456789"), 100)}},
+		Compress:        true,
+		AcceptByteRange: true,
+		CleanStop:       stop,
+	}).NewRequestHandler()
+
+	// A range still selects the original file when a gzip copy is cached.
+	full := fsRootTestGet(t, h, "/file.txt", "gzip", "")
+	if full.status != StatusOK || full.contentEncoding != "gzip" {
+		t.Fatalf("full response: status %d, encoding %q", full.status, full.contentEncoding)
+	}
+	partial := fsRootTestGet(t, h, "/file.txt", "gzip", "bytes=2-4")
+	if partial.status != StatusPartialContent || partial.contentEncoding != "" || partial.body != "234" {
+		t.Fatalf("range response: status %d, encoding %q, body %q", partial.status, partial.contentEncoding, partial.body)
 	}
 }
 
@@ -2543,6 +2692,15 @@ func TestFSDirectoryRedirect(t *testing.T) {
 			if ctx.Response.StatusCode() != StatusOK {
 				t.Fatalf("unexpected status code %d for %q. Expecting %d", ctx.Response.StatusCode(), location, StatusOK)
 			}
+
+			// A cached index must redirect to the same public URI even when
+			// PathRewrite changes the host, path or query.
+			ctx.Response.Reset()
+			ctx.Init(&req, nil, TestLogger{t})
+			h(&ctx)
+			if got := string(ctx.Response.Header.Peek(HeaderLocation)); ctx.Response.StatusCode() != StatusFound || got != tt.location {
+				t.Fatalf("cached directory: got %d %q, want %d %q", ctx.Response.StatusCode(), got, StatusFound, tt.location)
+			}
 		})
 	}
 }
@@ -2917,6 +3075,8 @@ func TestFSGenerateETag(t *testing.T) {
 		{"missing comma with space", `"other" ` + expectedETag, "", StatusOK},
 		{"missing comma after match", expectedETag + ` "other"`, "", StatusOK},
 		{"trailing garbage after match", expectedETag + `x`, "", StatusOK},
+		{"tab before and after tag", "\t,\t" + expectedETag + "\t,\t", "", StatusNotModified},
+		{"tab without comma", expectedETag + "\t\"other\"", "", StatusOK},
 		{"empty list elements", ` , ` + expectedETag + ` ,, "other" , `, "", StatusNotModified},
 		// "*" is only valid as the whole field value.
 		{"any with whitespace", " * ", "", StatusNotModified},
@@ -3840,6 +4000,30 @@ func TestFSRootStaleCompressedFiles(t *testing.T) {
 			t.Errorf("AllowSymlinksOutsideRoot=%v: compressed file wasn't written to CompressRoot (read error %v)",
 				allowSymlinksOutsideRoot, err)
 		}
+	}
+}
+
+// TestFSCompressedWhileCopied checks that a file compressed while it was still
+// being copied is compressed again, even if the copy ended within a second.
+func TestFSCompressedWhileCopied(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	full := bytes.Repeat([]byte("compressible-data-"), 1000)
+	h := (&FS{Root: root, Compress: true, SkipCache: true}).NewRequestHandler()
+
+	mtime := time.Now().Truncate(time.Second)
+	for _, content := range [][]byte{full[:len(full)/2], full} {
+		fsRootTestWriteFiles(t, root, map[string][]byte{"app.js": content})
+		if err := os.Chtimes(filepath.Join(root, "app.js"), mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+		resp := fsRootTestGet(t, h, "/app.js", "gzip", "")
+		body, err := AppendGunzipBytes(nil, []byte(resp.body))
+		if err != nil || !bytes.Equal(body, content) {
+			t.Fatalf("got %d bytes (gunzip error %v), want the %d bytes of the file", len(body), err, len(content))
+		}
+		mtime = mtime.Add(500 * time.Millisecond)
 	}
 }
 

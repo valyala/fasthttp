@@ -1,11 +1,13 @@
 package websocket
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha1" //nolint:gosec // RFC 6455 mandates SHA-1 for Sec-WebSocket-Accept.
 	"encoding/base64"
 	"errors"
+	"io"
 	"iter"
 	"net"
 	"slices"
@@ -14,7 +16,13 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/internal/hijack"
 )
+
+// smallReadBuf is the size of the read buffer of a connection that comes
+// without the server's: enough to get the header of a frame and a small message
+// with one read.
+const smallReadBuf = 256
 
 // AcceptOptions configures Accept. The zero value is valid.
 type AcceptOptions struct {
@@ -108,13 +116,9 @@ var (
 //
 // fasthttp skips the upgrade while shutting down with
 // [fasthttp.Server.CloseOnShutdown]. The Server's timeouts and Shutdown do not
-// apply to the upgraded connection; use the options here instead. The
-// connection's TCP or Unix socket is closed with the WebSocket connection,
-// and so is a connection counted for [fasthttp.Server.MaxConnsPerIP], which
-// gives its place under that limit back. A net.Conn of the caller's that
-// hides its socket and is not counted is closed by fasthttp when handler
-// returns, or with the WebSocket connection under
-// [fasthttp.Server.KeepHijackedConns].
+// apply to the upgraded connection; use the options here instead. The net.Conn
+// under it is closed with the WebSocket connection, also while handler goes on,
+// and gives its place under [fasthttp.Server.MaxConnsPerIP] back then.
 func Accept(ctx *fasthttp.RequestCtx, opts *AcceptOptions, handler func(*Conn)) error {
 	if opts == nil {
 		opts = &defaultAcceptOptions
@@ -189,7 +193,13 @@ func Accept(ctx *fasthttp.RequestCtx, opts *AcceptOptions, handler func(*Conn)) 
 		onPong:         opts.OnPongReceived,
 	}
 	ctx.Hijack(func(nc net.Conn) {
-		c := newConn(nc, nc, false, subprotocol, cfg)
+		var r io.Reader = nc
+		if hijack.Unbuffered(nc) {
+			r = bufio.NewReaderSize(nc, smallReadBuf)
+		}
+		hijack.TakeClose(nc) // The Conn closes it, without waiting for handler.
+		c := newConn(nc, r, false, subprotocol, cfg)
+		c.wrapped = c.pieceSize == 0 // Neither a socket nor TLS, as far as one can see.
 		defer c.shutdown()
 		handler(c)
 	})

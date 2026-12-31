@@ -187,18 +187,18 @@ func TestRequestHeaderKeySettersSanitizeDelimiters(t *testing.T) {
 func TestRemoveNewLines(t *testing.T) {
 	t.Parallel()
 
-	// Lengths on both sides of the switch to bytes.IndexByte, with a CR or
-	// LF, or another control byte the word check stops at, in every
-	// position, and a CR at the end that the check must still reach.
+	// Every control byte in every position, at lengths on both sides of a
+	// word, with a CR at the end that the check must still reach. HTAB is a
+	// valid value byte and stays.
 	for n := range 80 {
 		for pos := range n {
-			for _, c := range []byte{'\r', '\n', '\t', 0, 0x7f} {
+			for _, c := range []byte{'\r', '\n', '\t', 0, '\v', '\f', 0x7f, 0x80} {
 				src := bytes.Repeat([]byte{'a'}, n)
 				src[n-1] = '\r'
 				src[pos] = c
 				want := bytes.Clone(src)
 				for i, c := range want {
-					if c == '\r' || c == '\n' {
+					if (c < 0x20 && c != '\t') || c == 0x7f {
 						want[i] = ' '
 					}
 				}
@@ -207,6 +207,90 @@ func TestRemoveNewLines(t *testing.T) {
 				}
 			}
 		}
+	}
+
+	// Every byte value in every position, on both sides of the word and
+	// four-word rounds, against a clean fill and against a fill of HTAB,
+	// which must not hide the byte next to it or be replaced itself.
+	for _, n := range []int{1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 100} {
+		for _, fill := range []byte{'a', '\t', 0x80} {
+			for pos := range n {
+				for c := range 256 {
+					src := bytes.Repeat([]byte{fill}, n)
+					src[pos] = byte(c)
+					want := bytes.Clone(src)
+					for i, c := range want {
+						if (c < 0x20 && c != '\t') || c == 0x7f {
+							want[i] = ' '
+						}
+					}
+					if got := removeNewLines(bytes.Clone(src)); !bytes.Equal(got, want) {
+						t.Fatalf("removeNewLines(%q) = %q, want %q", src, got, want)
+					}
+				}
+			}
+		}
+	}
+
+	// Several invalid bytes in one word, next to HTAB and obs-text.
+	pattern := []byte{'a', '\t', 0, 0x7f, '\r', '\n', 0x80, '\v', '\f', 0x1f}
+	for n := range 130 {
+		src := make([]byte, n)
+		for i := range src {
+			src[i] = pattern[i%len(pattern)]
+		}
+		want := bytes.Clone(src)
+		for i, c := range want {
+			if (c < 0x20 && c != '\t') || c == 0x7f {
+				want[i] = ' '
+			}
+		}
+		if got := removeNewLines(bytes.Clone(src)); !bytes.Equal(got, want) {
+			t.Fatalf("removeNewLines(%q) = %q, want %q", src, got, want)
+		}
+	}
+}
+
+// The method and the request target are request line parts, where a space
+// is the delimiter: their setters replace only CR and LF and leave every
+// other control byte, NUL included, exactly as set. A header value is the
+// opposite: control bytes become a space, HTAB and obs-text stay.
+func TestRequestLineSettersOnlyReplaceCRLF(t *testing.T) {
+	t.Parallel()
+
+	long := strings.Repeat("a", 100)
+	for _, tc := range []struct{ in, want string }{
+		{in: "GET", want: "GET"},
+		{in: "GE\x00T", want: "GE\x00T"},
+		{in: "G\x0bE\x7fT\t", want: "G\x0bE\x7fT\t"},
+		{in: "GET\r\n", want: "GET  "},
+		{in: "/a\x00b\rc\nd", want: "/a\x00b c d"},
+		{in: long + "\r" + long + "\x00\n" + long, want: long + " " + long + "\x00 " + long},
+		{in: long + "\t\x00\x7f", want: long + "\t\x00\x7f"},
+	} {
+		var h RequestHeader
+		h.SetMethod(tc.in)
+		if got := string(h.Method()); got != tc.want {
+			t.Fatalf("SetMethod(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		h.SetMethodBytes([]byte(tc.in))
+		if got := string(h.Method()); got != tc.want {
+			t.Fatalf("SetMethodBytes(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		h.SetRequestURI(tc.in)
+		if got := string(h.requestURI); got != tc.want {
+			t.Fatalf("SetRequestURI(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		h.SetRequestURIBytes([]byte(tc.in))
+		if got := string(h.requestURI); got != tc.want {
+			t.Fatalf("SetRequestURIBytes(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	var h RequestHeader
+	h.Set("X-Test", "a\x00b\tc\x80d\x7fe\r\nf")
+	if got, want := string(h.Peek("X-Test")), "a b\tc\x80d e  f"; got != want {
+		t.Fatalf("header value = %q, want %q", got, want)
 	}
 }
 
@@ -227,6 +311,8 @@ func TestNormalizeHeaderKey(t *testing.T) {
 		{key: "x foo", normalized: "x foo", raw: "x foo"},
 		{key: "x-foo\r\nInjected: yes", normalized: "x-foo  Injected_ yes", raw: "x-foo  Injected_ yes"},
 		{key: "x\n", normalized: "x_", raw: "x_"},
+		{key: "x\x00foo", normalized: "x foo", raw: "x foo"},
+		{key: "x\vfoo\x7f", normalized: "x foo_", raw: "x foo_"},
 	}
 	for _, tc := range testCases {
 		for _, disableNormalizing := range []bool{false, true} {
@@ -238,6 +324,34 @@ func TestNormalizeHeaderKey(t *testing.T) {
 			normalizeHeaderKey(b, disableNormalizing)
 			if string(b) != want {
 				t.Fatalf("normalizeHeaderKey(%q, %v) = %q, want %q", tc.key, disableNormalizing, b, want)
+			}
+		}
+	}
+}
+
+func TestNormalizeHeaderKeyBytePositions(t *testing.T) {
+	t.Parallel()
+
+	// Vary every byte in two full groups and a partial last group.
+	// Invalid bytes must cause the entire original key to be sanitized.
+	const name = "x-MiXeD-Key"
+	for _, disabled := range []bool{false, true} {
+		for n := 1; n <= len(name); n++ {
+			for pos := range n {
+				for value := range 256 {
+					key := []byte(name[:n])
+					key[pos] = byte(value)
+					want := bytes.Clone(key)
+					if validHeaderFieldByte(key[pos]) {
+						normalizeHeaderKeyValidated(want, disabled)
+					} else {
+						sanitizeInvalidHeaderKey(want)
+					}
+					normalizeHeaderKey(key, disabled)
+					if !bytes.Equal(key, want) {
+						t.Fatalf("length %d, index %d, byte %x, disabled=%t: got %q, want %q", n, pos, value, disabled, key, want)
+					}
+				}
 			}
 		}
 	}
@@ -751,6 +865,45 @@ func TestRequestDisableSpecialHeaders(t *testing.T) {
 	}
 	if body := string(ambiguous.Body()); body != "test" {
 		t.Fatalf("body content incorrect with ambiguous framing: got %q, expected %q", body, "test")
+	}
+}
+
+// A request with special headers disabled keeps the original lines, but
+// still has to check the framing fields and decide whether to reuse the conn.
+func TestRequestHeaderRawFraming(t *testing.T) {
+	t.Parallel()
+
+	const length = "content-length: 3\r\n"
+	const chunked = "transfer-encoding: chunked\r\n"
+	for _, tc := range []struct {
+		name, fields string
+		wantErr      error
+	}{
+		{"length first", length + chunked, nil},
+		{"encoding first", chunked + length, nil},
+		{"duplicate length", length + length, ErrDuplicateContentLength},
+		{"duplicate encoding", chunked + chunked, ErrUnsupportedTransferEncoding},
+		{"invalid length after encoding", chunked + "content-length: 3x\r\n", ErrNonNumericChars},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var h RequestHeader
+			h.DisableSpecialHeader()
+			h.DisableNormalizing()
+			fields := "Host: example.org\r\n" + tc.fields + "\r\n"
+			err := h.Read(bufio.NewReader(strings.NewReader("POST / HTTP/1.1\r\n" + fields)))
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("got %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h.ContentLength() != -1 || !h.ConnectionClose() || string(h.RawHeaders()) != fields {
+				t.Fatalf("length %d, close %t, fields %q", h.ContentLength(), h.ConnectionClose(), h.RawHeaders())
+			}
+		})
 	}
 }
 
@@ -2167,41 +2320,120 @@ func TestResponseHeaderSwap(t *testing.T) {
 	}
 }
 
-func TestHeaderSwapAllFields(t *testing.T) {
+func TestHeaderFields(t *testing.T) {
 	t.Parallel()
 
-	testHeaderSwapAllFields(t, (*RequestHeader).Swap, func() *RequestHeader {
-		return &RequestHeader{
-			header: header{contentLength: 1}, method: []byte("a"), requestURI: []byte("b"), host: []byte("c"),
-			userAgent: []byte("d"), rawHeaders: []byte("e"), disableSpecialHeader: true, cookiesParsed: true, cookiesCollected: true,
-			userAgentSet: true,
+	fill := func(h *header, full bool) {
+		h.h = []argsKV{{key: []byte("X-A"), value: []byte("a")}}
+		h.trailerH = []argsKV{{key: []byte("X-B"), value: []byte("b")}}
+		h.cookies = []argsKV{{key: []byte("c"), value: []byte("d")}}
+		h.contentLengthBytes, h.contentLength = []byte("42"), 42
+		h.contentType, h.protocol = []byte("text/plain"), []byte("HTTP/1.0")
+		h.trailer, h.localTrailers = [][]byte{[]byte("X-B")}, 1
+		h.disableNormalizing, h.noDefaultContentType = true, true
+		h.noHTTP11, h.connectionClose = true, true
+		if full {
+			// CopyTo doesn't transfer scratch space, the logging policy
+			// or the state of a write in progress.
+			h.bufK, h.bufV = []byte("key"), []byte("value")
+			h.mulHeader = [][]byte{h.contentType}
+			h.secureErrorLogMessage, h.written = true, true
 		}
+	}
+
+	testHeaderFields(t, func(full bool) *RequestHeader {
+		h := new(RequestHeader)
+		fill(&h.header, full)
+		h.method, h.requestURI = []byte("POST"), []byte("/foo")
+		h.host, h.userAgent = []byte("example.com"), []byte("agent")
+		h.rawHeaders = []byte("X-A: a\r\n")
+		h.disableSpecialHeader, h.userAgentSet = true, true
+		h.cookiesParsed, h.cookiesCollected = true, true
+		return h
 	})
-	testHeaderSwapAllFields(t, (*ResponseHeader).Swap, func() *ResponseHeader {
-		return &ResponseHeader{
-			header: header{contentLength: 1}, statusMessage: []byte("a"), contentEncoding: []byte("b"), server: []byte("c"),
-			serverDefaultLine: []byte("d"), statusCode: 1, noDefaultDate: true, serverSet: true,
-		}
+	testHeaderFields(t, func(full bool) *ResponseHeader {
+		h := new(ResponseHeader)
+		fill(&h.header, full)
+		h.statusCode, h.statusMessage = StatusNotFound, []byte("Not Found")
+		h.contentEncoding, h.server = []byte("gzip"), []byte("server")
+		h.serverDefaultLine = []byte("Server: default\r\n")
+		h.noDefaultDate, h.serverSet = true, true
+		return h
 	})
 }
 
-// testHeaderSwapAllFields fails when filled leaves a field unset, or when
-// swap leaves one behind.
-func testHeaderSwapAllFields[T any](t *testing.T, swap func(a, b *T), filled func() *T) {
+// Give every field a non-zero value above, including fields of embedded
+// structs. By default a field is copied, swapped and cleared on reset.
+func testHeaderFields[T any, H interface {
+	*T
+	Reset()
+	Read(*bufio.Reader) error
+	CopyTo(*T)
+	Swap(*T)
+}](t *testing.T, fixture func(full bool) H) {
 	t.Helper()
 
-	a, want := filled(), filled()
-	v := reflect.ValueOf(a).Elem()
-	for i := range v.NumField() {
-		if name := v.Type().Field(i).Name; name != "noCopy" && v.Field(i).IsZero() {
-			t.Fatalf("set %T.%s here and make Swap exchange it", a, name)
+	src, dst, reused := fixture(true), H(new(T)), fixture(true)
+	src.CopyTo(dst)
+	H(new(T)).CopyTo(reused)
+	reset, read := fixture(true), fixture(true)
+	reset.Reset()
+	if err := read.Read(bufio.NewReader(strings.NewReader(""))); err != io.EOF {
+		t.Fatal(err)
+	}
+
+	for _, f := range headerTestFields(reflect.TypeFor[T]()) {
+		field := func(h H) reflect.Value { return reflect.ValueOf(h).Elem().FieldByIndex(f.Index) }
+		check := func(op string, h H, wantSet bool) {
+			t.Helper()
+			v := field(h)
+			set := !v.IsZero()
+			// Reset keeps empty buffers for reuse. The default Server line
+			// belongs to the server and must be dropped altogether.
+			if v.Kind() == reflect.Slice && f.Name != "serverDefaultLine" {
+				set = v.Len() != 0
+			}
+			if set != wantSet {
+				t.Errorf("%T.%s after %s: set=%t, want %t", h, f.Name, op, set, wantSet)
+			}
+		}
+		local := f.Name == "bufK" || f.Name == "bufV" || f.Name == "secureErrorLogMessage"
+		option := f.Name == "disableNormalizing" || f.Name == "noDefaultContentType" ||
+			f.Name == "disableSpecialHeader" || f.Name == "noDefaultDate"
+		check("initialization", src, true)
+		check("Reset", reset, local)
+		check("Read", read, local || option)
+		check("CopyTo from an empty header", reused, local)
+		if f.Type.Kind() == reflect.Slice && f.Name != "serverDefaultLine" &&
+			field(dst).Len() > 0 && field(dst).Pointer() == field(src).Pointer() {
+			t.Errorf("%T.CopyTo shared the %s buffer", src, f.Name)
 		}
 	}
-	b := new(T)
-	swap(a, b)
-	if !reflect.DeepEqual(b, want) || !reflect.DeepEqual(a, new(T)) {
-		t.Fatalf("%T.Swap left fields behind:\n%+v\n%+v", a, a, b)
+	if !reflect.DeepEqual(dst, fixture(false)) {
+		t.Errorf("%T.CopyTo didn't copy the expected fields", src)
 	}
+
+	other := H(new(T))
+	src.Swap(other)
+	if !reflect.DeepEqual(other, fixture(true)) || !reflect.DeepEqual(src, new(T)) {
+		t.Fatalf("%T.Swap left fields behind", src)
+	}
+}
+
+// Walk the embedded groups directly so even a shadowed field is tested.
+func headerTestFields(typ reflect.Type) []reflect.StructField {
+	var fields []reflect.StructField
+	for f := range typ.Fields() {
+		if f.Anonymous && f.Type.Kind() == reflect.Struct {
+			for _, inner := range headerTestFields(f.Type) {
+				inner.Index = slices.Concat(f.Index, inner.Index)
+				fields = append(fields, inner)
+			}
+		} else if f.Type != reflect.TypeFor[noCopy]() {
+			fields = append(fields, f)
+		}
+	}
+	return fields
 }
 
 func TestResponseContentTypeNoDefaultNotEmpty(t *testing.T) {
@@ -8218,6 +8450,27 @@ func TestHeaderSetterWithArgumentFromHeader(t *testing.T) {
 		"request":  func() setter { return &RequestHeader{} },
 		"response": func() setter { return &ResponseHeader{} },
 	} {
+		// Sanitizing the key must not change the value, even if they are
+		// the same slice. Exercise both sides of the stack copy limit.
+		for _, n := range []int{64, 65} {
+			t.Run(fmt.Sprintf("%s/SetCanonical/shared argument/%d", name, n), func(t *testing.T) {
+				t.Parallel()
+
+				h := h()
+				suffix := strings.Repeat("a", n-2)
+				value := "X:" + suffix
+				h.Set("X-Source", value)
+				arg := h.Peek("X-Source")
+				h.SetCanonical(arg, arg)
+				if got := h.Peek("X-Source"); string(got) != value {
+					t.Fatalf("SetCanonical changed X-Source to %q", got)
+				}
+				if got := h.Peek("X_" + suffix); string(got) != value {
+					t.Fatalf("value under the sanitized key is %q, want %q", got, value)
+				}
+			})
+		}
+
 		for _, method := range []string{"SetBytesK", "SetCanonical"} {
 			// SetCanonical copies a key on the stack or, past 64 bytes, in
 			// a buffer of the header.

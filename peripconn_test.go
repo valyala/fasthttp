@@ -70,6 +70,36 @@ func perIPTestDial(t *testing.T, addr string) net.Conn {
 	return &perIPTestConn{remoteAddr: remoteAddr}
 }
 
+func TestPerIPConnNoPeerIP(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name       string
+		remoteAddr net.Addr
+	}{
+		{name: "typed-nil TCPAddr", remoteAddr: (*net.TCPAddr)(nil)},
+		{name: "nil addr"},
+		{name: "non-TCP addr", remoteAddr: &net.UnixAddr{Name: "sock"}},
+	} {
+		conn := &perIPTestConn{remoteAddr: tt.remoteAddr}
+		if ip := getConnIP(conn); ip != nil {
+			t.Fatalf("%s: expected nil IP, got %v", tt.name, ip)
+		}
+		if _, ok := getPerIPKey(conn); ok {
+			t.Fatalf("%s: expected ok=false for connection with no IP", tt.name)
+		}
+
+		// The connection is served without being counted against MaxConnsPerIP.
+		s := &Server{MaxConnsPerIP: 1, Logger: &testLogger{}}
+		if wrapPerIPConn(s, conn) != conn {
+			t.Fatalf("%s: connection with no IP must be left uncounted", tt.name)
+		}
+		if n := len(s.perIPConnCounter.m); n != 0 {
+			t.Fatalf("%s: %d addresses counted for connection with no IP", tt.name, n)
+		}
+	}
+}
+
 func TestPerIPConnCounterIPv6(t *testing.T) {
 	t.Parallel()
 

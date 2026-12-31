@@ -111,6 +111,13 @@ type pipeConn struct {
 }
 
 func (c *pipeConn) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		if isClosedChan(c.pc.stopCh) {
+			return 0, ErrConnectionClosed
+		}
+		return 0, nil
+	}
+
 	b := acquireByteBuffer()
 	b.b = append(b.b[:0], p...)
 

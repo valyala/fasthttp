@@ -606,6 +606,22 @@ func TestMatchByteMask(t *testing.T) {
 	}
 }
 
+func TestInvalidHeaderValueLanes(t *testing.T) {
+	t.Parallel()
+
+	swarTestWords(t, func(word [8]byte, w uint64) {
+		var exp uint64
+		for i, c := range word {
+			if (c < 0x20 && c != '\t') || c == 0x7f {
+				exp |= 0x80 << (8 * i)
+			}
+		}
+		if got := invalidHeaderValueLanes(w); got != exp {
+			t.Fatalf("unexpected invalidHeaderValueLanes(%q): %#x. Expecting %#x", word[:], got, exp)
+		}
+	})
+}
+
 func TestHeaderKeyLanes(t *testing.T) {
 	t.Parallel()
 

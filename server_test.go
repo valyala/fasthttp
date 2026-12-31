@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp/fasthttputil"
+	"github.com/valyala/fasthttp/internal/hijack"
 )
 
 // Make sure RequestCtx implements context.Context.
@@ -809,13 +810,14 @@ func testRequestCtxNotModified(t *testing.T, setDate string, disableNormalizing,
 	}
 }
 
-func TestRequestCtxErrorKeepsHeaderNamesNormalizing(t *testing.T) {
+func TestRequestCtxResponseHeaderNormalization(t *testing.T) {
 	t.Parallel()
 
 	for _, disableNormalizing := range []bool{false, true} {
 		for name, respond := range map[string]func(*RequestCtx){
-			"Error":    func(ctx *RequestCtx) { ctx.Error("bad gateway", StatusBadGateway) },
-			"NotFound": func(ctx *RequestCtx) { ctx.NotFound() },
+			"Error":       func(ctx *RequestCtx) { ctx.Error("bad gateway", StatusBadGateway) },
+			"NotFound":    (*RequestCtx).NotFound,
+			"NotModified": (*RequestCtx).NotModified,
 		} {
 			t.Run(fmt.Sprintf("%s/disableNormalizing=%t", name, disableNormalizing), func(t *testing.T) {
 				s := &Server{
@@ -6100,6 +6102,48 @@ func TestRequestCtxHijackKeepHijackedConnsKeepsReaderOutOfPool(t *testing.T) {
 	}
 }
 
+// closeCountingConn counts its Close calls.
+type closeCountingConn struct {
+	net.Conn
+
+	closes int
+}
+
+func (c *closeCountingConn) Close() error {
+	c.closes++
+	return nil
+}
+
+// After hijack.TakeClose the Close of a hijacked connection closes it at once,
+// and the server doesn't close it again. It closes the next connection itself
+// as always, though it uses the same hijackConn for that.
+func TestHijackTakeClose(t *testing.T) {
+	t.Parallel()
+
+	for _, keep := range []bool{false, true} {
+		s := &Server{KeepHijackedConns: keep}
+		for i := range 10 {
+			take := i%2 == 0
+			c := &closeCountingConn{}
+			hijackConnHandler(&RequestCtx{s: s}, nil, c, s, func(hjc net.Conn) {
+				want := 0
+				if take {
+					hijack.TakeClose(hjc)
+				}
+				if take || keep {
+					want = 1
+				}
+				if err := hjc.Close(); err != nil || c.closes != want {
+					t.Errorf("keep=%v take=%v: Close returned %v and closed the connection %d times, want %d", keep, take, err, c.closes, want)
+				}
+			})
+			if c.closes != 1 {
+				t.Errorf("keep=%v take=%v: the connection was closed %d times", keep, take, c.closes)
+			}
+		}
+	}
+}
+
 func TestRequestCtxHijackKeepaliveLimits(t *testing.T) {
 	t.Parallel()
 
@@ -6268,6 +6312,40 @@ func TestRequestCtxHijackNoResponse(t *testing.T) {
 	}
 }
 
+type hijackDeadlineErrorConn struct {
+	readWriter
+
+	flushed bool
+}
+
+func (c *hijackDeadlineErrorConn) SetDeadline(time.Time) error {
+	c.flushed = strings.HasSuffix(c.w.String(), "\r\n\r\nok")
+	return net.ErrClosed
+}
+
+func TestRequestCtxHijackDeadlineError(t *testing.T) {
+	t.Parallel()
+
+	// Buffered input would normally allow batching the response. It must
+	// reach the peer before clearing the deadlines for the hijack.
+	c := &hijackDeadlineErrorConn{}
+	c.r.WriteString("GET / HTTP/1.1\r\nHost: example.org\r\n\r\nearly bytes")
+	var state ConnState
+	s := &Server{
+		ConnState: func(_ net.Conn, st ConnState) { state = st },
+		Handler: func(ctx *RequestCtx) {
+			ctx.SetBodyString("ok")
+			ctx.Hijack(func(net.Conn) {})
+		},
+	}
+	if err := s.ServeConn(c); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("ServeConn returned %v, want net.ErrClosed", err)
+	}
+	if !c.flushed || state != StateClosed {
+		t.Fatalf("response flushed=%t, final state %v, want true and StateClosed", c.flushed, state)
+	}
+}
+
 func TestRequestCtxHijackClearsDeadlines(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, server := net.Pipe()
@@ -6422,6 +6500,17 @@ func TestRequestCtxInit(t *testing.T) {
 	expectedLog := fmt.Sprintf("#%016X - 0.0.0.0:0<->0.0.0.0:0 - GET http:/// - foo bar 10\n", ctx.ID())
 	if logger.out != expectedLog {
 		t.Fatalf("Unexpected log output: %q. Expected %q", logger.out, expectedLog)
+	}
+}
+
+func TestRequestCtxRemoteIPTypedNil(t *testing.T) {
+	t.Parallel()
+
+	var ctx RequestCtx
+	var logger testLogger
+	ctx.Init(&ctx.Request, (*net.TCPAddr)(nil), &logger)
+	if ip := ctx.RemoteIP(); !ip.Equal(net.IPv4zero) {
+		t.Fatalf("unexpected RemoteIP: %q. Expected %q", ip, net.IPv4zero)
 	}
 }
 
@@ -8461,6 +8550,57 @@ func TestServerNewConnectionThatSendsNothing(t *testing.T) {
 	}
 }
 
+type readErrorAfterInput struct {
+	readWriter
+}
+
+func (c *readErrorAfterInput) Read(p []byte) (int, error) {
+	if c.r.Len() == 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	return c.r.Read(p)
+}
+
+func TestServerErrorBeforeRequestByte(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		input  string
+		want   error
+		reduce bool
+	}{
+		{name: "first request", want: io.ErrUnexpectedEOF},
+		{name: "byte reader", reduce: true},
+		{name: "keep-alive", input: "GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reported error
+			s := &Server{
+				ReduceMemoryUsage: tc.reduce,
+				Handler:           func(ctx *RequestCtx) { ctx.SetBodyString("ok") },
+				ErrorHandler: func(ctx *RequestCtx, err error) {
+					reported = err
+					ctx.Error("bad request", StatusBadRequest)
+				},
+			}
+			c := &readErrorAfterInput{}
+			c.r.WriteString(tc.input)
+			if err := s.ServeConn(c); err != tc.want || reported != tc.want {
+				t.Fatalf("ServeConn returned %v, ErrorHandler got %v, want %v", err, reported, tc.want)
+			}
+			switch {
+			case tc.want != nil:
+				verifyResponse(t, bufio.NewReader(&c.w), StatusBadRequest, string(defaultContentType), "bad request")
+			case tc.input != "":
+				verifyResponse(t, bufio.NewReader(&c.w), StatusOK, string(defaultContentType), "ok")
+			case c.w.Len() != 0:
+				t.Fatalf("unexpected response: %q", c.w.Bytes())
+			}
+		})
+	}
+}
+
 type sliceAddr []byte
 
 func (sliceAddr) Network() string  { return "test" }
@@ -8816,6 +8956,40 @@ func TestServerMaxRequestsPerConn(t *testing.T) {
 	}
 	if len(data) != 0 {
 		t.Fatalf("Unexpected data read after the first response %q. Expecting %q", data, "")
+	}
+}
+
+func TestServerMaxRequestsPerConnAfterTimeout(t *testing.T) {
+	t.Parallel()
+
+	// A timeout replaces the request context. The request still counts
+	// towards the connection limit and its response must announce the close.
+	var calls int
+	s := &Server{
+		MaxRequestsPerConn: 2,
+		Handler: func(ctx *RequestCtx) {
+			calls++
+			ctx.TimeoutError("timeout")
+		},
+	}
+	rw := &readWriter{}
+	rw.r.WriteString(strings.Repeat("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 3))
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("handler called %d times, want 2", calls)
+	}
+
+	br := bufio.NewReader(&rw.w)
+	var resp Response
+	for i := range calls {
+		if err := resp.Read(br); err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode() != StatusRequestTimeout || resp.ConnectionClose() != (i == calls-1) {
+			t.Fatalf("unexpected response %d: %s", i+1, &resp.Header)
+		}
 	}
 }
 
@@ -9764,6 +9938,39 @@ func TestMaxBodySizePerRequest(t *testing.T) {
 
 	if err := s.ServeConn(rw); err != ErrBodyTooLarge {
 		t.Fatalf("Unexpected error from serveConn: %v", err)
+	}
+}
+
+func TestHeaderReceivedBodyLimitKeepAlive(t *testing.T) {
+	t.Parallel()
+
+	s := &Server{
+		MaxRequestBodySize: 4,
+		HeaderReceived: func(h *RequestHeader) RequestConfig {
+			if string(h.RequestURI()) == "/first" {
+				return RequestConfig{MaxRequestBodySize: 5}
+			}
+			return RequestConfig{}
+		},
+		Handler: func(ctx *RequestCtx) {
+			ctx.SetBody(ctx.PostBody())
+		},
+	}
+	c := &readWriter{}
+	c.r.WriteString("POST /first HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n12345" +
+		"POST /second HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+	if err := s.ServeConn(c); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("ServeConn returned %v, want ErrBodyTooLarge", err)
+	}
+	br := bufio.NewReader(&c.w)
+	verifyResponse(t, br, StatusOK, string(defaultContentType), "12345")
+	// The second request must use the server limit before sending 100 Continue.
+	var h ResponseHeader
+	if err := h.Read(br); err != nil {
+		t.Fatal(err)
+	}
+	if h.StatusCode() != StatusRequestEntityTooLarge {
+		t.Fatalf("second response status = %d, want 413", h.StatusCode())
 	}
 }
 
@@ -11574,6 +11781,31 @@ type writeDeadlineRecorder struct {
 func (c *writeDeadlineRecorder) SetWriteDeadline(t time.Time) error {
 	c.deadlines = append(c.deadlines, t)
 	return nil
+}
+
+func TestHeaderReceivedWriteTimeoutKeepAlive(t *testing.T) {
+	t.Parallel()
+
+	c := &writeDeadlineRecorder{}
+	c.r.WriteString("GET /first HTTP/1.1\r\nHost: a\r\n\r\n" +
+		"GET /second HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	s := &Server{
+		HeaderReceived: func(h *RequestHeader) RequestConfig {
+			if string(h.RequestURI()) == "/first" {
+				return RequestConfig{ReadTimeout: time.Second, WriteTimeout: time.Minute}
+			}
+			return RequestConfig{}
+		},
+		Handler: func(*RequestCtx) {},
+	}
+	if err := s.ServeConn(c); err != nil {
+		t.Fatal(err)
+	}
+	// Clearing the first request's read deadline must leave the server's
+	// write timeout tracked so the second response can remove it.
+	if len(c.deadlines) != 2 || c.deadlines[0].IsZero() || !c.deadlines[1].IsZero() {
+		t.Fatalf("expected a write deadline followed by a reset, got %v", c.deadlines)
+	}
 }
 
 func TestServerKeepsWriteDeadlineOfOthers(t *testing.T) {

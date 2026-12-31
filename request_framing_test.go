@@ -40,6 +40,19 @@ func checkOnlyRequestOnWire(t *testing.T, wire, wantBody []byte) *http.Request {
 	return parsed
 }
 
+func TestRequestWriteClearsFramingForBodylessGet(t *testing.T) {
+	t.Parallel()
+	for _, oldLength := range []int{42, -1} {
+		var req Request
+		req.SetRequestURI("http://example.org/")
+		req.Header.SetContentLength(oldLength)
+		parsed := checkOnlyRequestOnWire(t, writeRequestForFramingTest(t, &req), nil)
+		if parsed.ContentLength != 0 || len(parsed.TransferEncoding) != 0 {
+			t.Fatalf("old length %d: Content-Length = %d, Transfer-Encoding = %v", oldLength, parsed.ContentLength, parsed.TransferEncoding)
+		}
+	}
+}
+
 func TestRequestWriteRawContentLengthMatchesBody(t *testing.T) {
 	t.Parallel()
 	body := []byte("body")
@@ -159,15 +172,22 @@ func TestRequestWriteRawChunkedFraming(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Header.Set("X-Trailer", "done")
+	check := func(wantBody string) {
+		t.Helper()
+		wire := writeRequestForFramingTest(t, &req)
+		if bytes.Count(wire, []byte("transfer-encoding: chunked\r\n")) != 1 {
+			t.Fatalf("chunked framing field missing or duplicated: %q", wire)
+		}
+		parsed := checkOnlyRequestOnWire(t, wire, []byte(wantBody))
+		if got := parsed.Trailer.Get("X-Trailer"); got != "done" {
+			t.Fatalf("trailer = %q, want done", got)
+		}
+	}
+
+	req.PostArgs().Set("color", "red")
+	check("color=red")
 	req.SetBodyString("body")
-	wire := writeRequestForFramingTest(t, &req)
-	if bytes.Count(wire, []byte("transfer-encoding: chunked\r\n")) != 1 {
-		t.Fatalf("chunked framing field missing or duplicated: %q", wire)
-	}
-	parsed := checkOnlyRequestOnWire(t, wire, []byte("body"))
-	if got := parsed.Trailer.Get("X-Trailer"); got != "done" {
-		t.Fatalf("trailer = %q, want done", got)
-	}
+	check("body")
 }
 
 type bodyReadFromBuffer struct {

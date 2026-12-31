@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -34,6 +35,7 @@ const (
 	writerBufSize     = 1 << minBufBits // A Writer's buffer fills a pool class.
 	writeChunkSize    = writerBufSize - maxFrameHeader
 	closeTimeout      = 5 * time.Second
+	lingerTimeout     = time.Second // How long a peer may be silent after a violation.
 )
 
 var (
@@ -109,7 +111,7 @@ type Conn struct {
 
 	r  io.Reader
 	nc net.Conn
-	vw net.Conn // The TCP or Unix socket under an accepted nc, or nil: written with writev, closed first.
+	vw net.Conn // The TCP or Unix socket under an accepted nc, or nil: written with writev.
 
 	readBuf *buffer
 	iov     net.Buffers // Over iovBuf; WriteTo consumes it.
@@ -128,6 +130,8 @@ type Conn struct {
 
 	cfg connConfig
 
+	pieceSize int // How much of a data frame its first write takes, or 0 for all of it.
+
 	rd frameReader
 
 	readMu  lock
@@ -136,8 +140,8 @@ type Conn struct {
 	pingMu  lock
 
 	closeMu sync.Mutex
-	ncMu    sync.Mutex
 	pongMu  sync.Mutex
+	closing sync.WaitGroup // The transport's Close, while it is in progress.
 
 	ctrlBuf [maxFrameHeader + maxControlPayload]byte
 	ctrlIn  [maxControlPayload]byte
@@ -149,7 +153,11 @@ type Conn struct {
 	closeStarted atomic.Bool // Set under frameMu before the Close frame is written; no data frame follows.
 	closeSent    atomic.Bool // Set once the Close frame is written.
 
-	client bool
+	reason   atomic.Pointer[CloseError] // The peer's violation or Close frame, set before our answer; closeWith prefers it.
+	ncClosed bool                       // The transport was closed; under closeMu. ctx can end before that.
+
+	client  bool
+	wrapped bool // The accepted nc is of a type of the caller's: its Close can take its time.
 }
 
 func newConn(nc net.Conn, r io.Reader, client bool, subprotocol string, cfg connConfig) *Conn {
@@ -175,6 +183,7 @@ func newConn(nc net.Conn, r io.Reader, client bool, subprotocol string, cfg conn
 	if !client {
 		c.vw = vectorWriter(nc)
 	}
+	c.pieceSize = pieceSize(nc, client)
 	return c
 }
 
@@ -186,16 +195,20 @@ func unwrapHijacked(nc net.Conn) net.Conn {
 	return nc
 }
 
+// rawConn returns the connection under fasthttp's hijacked conn, without the
+// server's wrapper for MaxConnsPerIP, which only overrides Close. Nothing else
+// is unwrapped: a connection of the caller's keeps its methods.
+func rawConn(nc net.Conn) net.Conn {
+	if u, ok := nc.(interface{ UnsafeRawConn() net.Conn }); ok {
+		return u.UnsafeRawConn()
+	}
+	return nc
+}
+
 // vectorWriter returns the TCP or Unix socket under nc, whose writev sends a
 // header and payload at once, or nil.
 func vectorWriter(nc net.Conn) net.Conn {
-	raw := nc
-	// fasthttp's hijacked conn shows its connection without the server's
-	// wrapper for MaxConnsPerIP, which only overrides Close. Nothing else is
-	// unwrapped: a connection of the caller's keeps its Write.
-	if u, ok := nc.(interface{ UnsafeRawConn() net.Conn }); ok {
-		raw = u.UnsafeRawConn()
-	}
+	raw := rawConn(nc)
 	switch raw.(type) {
 	case *net.TCPConn, *net.UnixConn:
 		return raw
@@ -203,8 +216,24 @@ func vectorWriter(nc net.Conn) net.Conn {
 	return nil
 }
 
-// Context returns a context that is cancelled when the connection is closed.
-// [context.Cause] reports the error that closed it.
+// pieceSize returns how much of a data frame to give nc with the first write, or
+// 0 for all of it. Only sockets and TLS, which take a write apart anyway, get a
+// large frame in pieces: another transport may hold a few writes of any size, as
+// the pipes of fasthttputil do.
+func pieceSize(nc net.Conn, client bool) int {
+	switch rawConn(nc).(type) {
+	case *net.TCPConn, *net.UnixConn, *tls.Conn:
+		if client {
+			return clientWriteBuf
+		}
+		return serverWriteBuf
+	}
+	return 0
+}
+
+// Context returns a context that is cancelled when the connection is closed, or
+// once the peer was told of a violation. [context.Cause] reports the error that
+// closed it.
 func (c *Conn) Context() context.Context {
 	return c.ctx
 }
@@ -222,30 +251,53 @@ func (c *Conn) closedErr() error {
 	return context.Cause(c.ctx)
 }
 
-// closeWith records err as the reason and closes the transport once; ncMu is
-// held meanwhile so shutdown can wait for it.
+// reasonErr returns the violation or Close frame of the peer that is ending the
+// connection, or nil.
+func (c *Conn) reasonErr() error {
+	if ce := c.reason.Load(); ce != nil {
+		return *ce
+	}
+	return nil
+}
+
+// closeWith ends the connection because of err, or of the peer's violation or
+// Close frame if there was one, which explains whatever failed after it, and
+// closes the transport. Once our Close frame is out too, that is left to the
+// read that got the reason. After a violation it gives the peer time to read
+// why: the application learns of the end before that is over, and cleans up.
 func (c *Conn) closeWith(err error) {
+	reason := c.reasonErr()
+	c.cancel(cmp.Or(reason, err))
+	if reason == nil || !c.closeSent.Load() {
+		c.hangUp()
+	}
+}
+
+// hangUp closes the transport once.
+func (c *Conn) hangUp() {
 	c.closeMu.Lock()
-	if c.isClosed() {
+	if c.ncClosed {
 		c.closeMu.Unlock()
 		return
 	}
-	c.cancel(err)
-	c.ncMu.Lock()
+	c.ncClosed = true
+	c.closing.Add(1)
 	c.closeMu.Unlock()
-	c.rdWatch.stopWatch()
-	c.wrWatch.stopWatch()
-	// A hijacked conn's Close is a no-op until the handler returns, unless
-	// the Server has KeepHijackedConns set or counts the connection for
-	// MaxConnsPerIP: with either, it closes the connection at once. The
-	// deadline unblocks reads and writes without them, and a socket in sight
-	// is closed at once.
-	_ = c.nc.SetDeadline(aLongTimeAgo)
-	if c.vw != nil {
-		_ = c.vw.Close()
+	c.rdWatch.close()
+	c.wrWatch.close()
+	_ = c.nc.SetDeadline(aLongTimeAgo) // Ends the calls in progress, should Close take its time.
+	if c.wrapped {
+		// A TLS connection hidden in there says goodbye for up to five seconds to
+		// a peer that does not read. Only shutdown waits for that.
+		go c.closeNC()
+	} else {
+		c.closeNC()
 	}
+}
+
+func (c *Conn) closeNC() {
+	defer c.closing.Done()
 	closeTransport(c.nc)
-	c.ncMu.Unlock()
 }
 
 // closeTransport closes the socket under a TLS connection before nc itself, so
@@ -261,10 +313,12 @@ func closeTransport(nc net.Conn) {
 // still uses the transport, after which fasthttp may recycle it.
 func (c *Conn) shutdown() {
 	c.closeWith(net.ErrClosed)
-	c.ncMu.Lock()
-	c.ncMu.Unlock() //nolint:gocritic,staticcheck // Waits for a concurrent closeWith.
-	c.readMu.wait()
+	c.readMu.wait() // Also for the time a read gives the peer after a violation.
 	c.frameMu.wait()
+	c.closing.Wait()
+	// Reads fail before they get to the decompressor from here on.
+	c.inf.releaseDecoder()
+	c.inf.releaseWindow()
 }
 
 // fatal closes the connection after a failed read or write and returns the
@@ -317,7 +371,9 @@ func earliest(deadlines ...time.Time) time.Time {
 	return d
 }
 
-// CloseNow closes the connection without a closing handshake.
+// CloseNow closes the connection without a closing handshake. Once the peer was
+// told of a violation, it leaves the transport to the read that found it, which
+// closes it when the peer had time to read why; see the package documentation.
 func (c *Conn) CloseNow() error {
 	c.closeWith(net.ErrClosed)
 	return nil
@@ -385,6 +441,12 @@ func (c *Conn) readUntilClose(ctx context.Context, discard bool) {
 				err = c.fail(ctx, StatusPolicyViolation, "unexpected data message")
 			}
 		}
+	} else if c.reasonErr() != nil {
+		select { // Another read found it, and may still wait for the peer.
+		case c.readMu <- struct{}{}:
+			c.readMu.release()
+		case <-ctx.Done():
+		}
 	}
 	_ = c.fatal(ctx, err)
 }
@@ -434,8 +496,10 @@ func (c *Conn) gotPong(p []byte) {
 }
 
 // ctxWatch applies a call's deadline to one direction of the transport and
-// aborts the call when its context is cancelled. The AfterFunc is reused while
-// calls share a Done channel.
+// aborts the call when its context is cancelled. The AfterFunc is kept for the
+// next call, which may share the Done channel. Once two channels in a row have
+// served one call each, it is stopped with the call instead: cancelling the
+// context of a finished call would start a goroutine for it.
 type ctxWatch struct {
 	c      *Conn
 	done   <-chan struct{}
@@ -447,6 +511,9 @@ type ctxWatch struct {
 	closed bool
 	write  bool
 	set    bool
+	needed bool // The end of done has to abort a call.
+	reused bool // More than one call had done.
+	single bool // done is new, and the one before it had one call.
 }
 
 // setDeadline sets the deadline of its direction, unless it is set already.
@@ -471,23 +538,36 @@ func (w *ctxWatch) begin(ctx context.Context, deadline time.Time) (time.Time, er
 	if w.closed {
 		return deadline, net.ErrClosed
 	}
-	if done := ctx.Done(); done != w.done {
-		if w.stop != nil {
-			w.stop()
-			w.stop = nil
-		}
-		w.done = done
-		w.gen++
-		if done != nil {
-			gen := w.gen
-			w.stop = context.AfterFunc(ctx, func() { w.abort(gen, ctx.Err()) })
-		}
+	if done := ctx.Done(); done == w.done {
+		w.reused, w.single = true, false
+	} else {
+		w.unwatch()
+		w.single = w.done != nil && !w.reused
+		w.done, w.reused = done, false
+		// Only the connection's end ends its own context, and that ends the call
+		// by itself. Asking that context for its channel would allocate it.
+		w.needed = done != nil && ctx != w.c.ctx
+	}
+	if w.needed && w.stop == nil {
+		gen := w.gen
+		w.stop = context.AfterFunc(ctx, func() { w.abort(gen, ctx.Err()) })
 	}
 	if err := ctx.Err(); err != nil {
 		return deadline, err
 	}
 	w.active = true
 	return deadline, w.setDeadline(deadline)
+}
+
+// detach leaves the call in progress to deadline t alone: its context does not
+// abort it anymore, and if it just did, that is undone.
+func (w *ctxWatch) detach(t time.Time) {
+	w.mu.Lock()
+	if !w.closed {
+		w.unwatch()
+		_ = w.setDeadline(t)
+	}
+	w.mu.Unlock()
 }
 
 // abort interrupts the call in progress through its deadline; a transport
@@ -504,18 +584,27 @@ func (w *ctxWatch) abort(gen uint64, err error) {
 func (w *ctxWatch) end() {
 	w.mu.Lock()
 	w.active = false
+	if w.single {
+		w.unwatch()
+	}
 	w.mu.Unlock()
 }
 
-func (w *ctxWatch) stopWatch() {
+// close ends the watch for good: later calls fail.
+func (w *ctxWatch) close() {
 	w.mu.Lock()
+	w.unwatch()
+	w.closed = true
+	w.mu.Unlock()
+}
+
+// unwatch stops the AfterFunc and makes one that is running stale.
+func (w *ctxWatch) unwatch() {
 	if w.stop != nil {
 		w.stop()
 		w.stop = nil
 	}
 	w.gen++
-	w.closed = true
-	w.mu.Unlock()
 }
 
 // lock is a mutex whose acquisition can be abandoned when a context ends or

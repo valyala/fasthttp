@@ -409,3 +409,61 @@ func TestBodyStreamTruncatedChunkFraming(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestStreamDiscard(t *testing.T) {
+	t.Parallel()
+
+	const limit = maxUnreadStreamBodySize
+	const next = "next"
+	for _, tc := range []struct {
+		name                   string
+		size, prefix, consumed int
+		chunked                bool
+	}{
+		{"prefetched", 4, 4, 1, false},
+		{"partly prefetched", 8, 4, 1, false},
+		{"beyond prefetch", 8, 4, 5, false},
+		{"fixed at limit", limit + 1, 4, 1, false},
+		{"fixed over limit", limit + 1, 4, 0, false},
+		{"chunked at limit", limit, 0, 0, true},
+		{"chunked over limit", limit + 2, 0, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var h RequestHeader
+			body := strings.Repeat("x", tc.size)
+			wire := body[tc.prefix:]
+			rs := &requestStream{header: &h, contentLength: tc.size}
+			if tc.chunked {
+				rs.contentLength = -1
+				wire = fmt.Sprintf("%x\r\n%s\r\n0\r\nX-End: done\r\n\r\n", tc.size, body)
+			}
+			rs.reader = bufio.NewReader(strings.NewReader(wire + next))
+			rs.prefetchedBytes.Reset([]byte(body[:tc.prefix]))
+			if _, err := io.ReadFull(rs, make([]byte, tc.consumed)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.size-tc.consumed > limit {
+				if rs.discard() {
+					t.Fatal("discard accepted an oversized body")
+				}
+				want := tc.consumed
+				if tc.chunked {
+					want += limit + 1
+				}
+				if rs.totalBytesRead != want {
+					t.Fatalf("read %d bytes, want %d", rs.totalBytesRead, want)
+				}
+				return
+			}
+			if !rs.discard() || rs.totalBytesRead != tc.size || !rs.eof {
+				t.Fatalf("did not finish the body: read %d bytes, EOF %t", rs.totalBytesRead, rs.eof)
+			}
+			if tc.chunked && string(h.PeekTrailer("X-End")) != "done" {
+				t.Fatal("missing trailer")
+			}
+			if rest, err := io.ReadAll(rs.reader); err != nil || string(rest) != next {
+				t.Fatalf("remaining input %q, error %v", rest, err)
+			}
+		})
+	}
+}

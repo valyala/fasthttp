@@ -67,7 +67,9 @@ return c.Close(ctx, websocket.StatusNormalClosure, "")
 - **Closing.** `Close` performs the closing handshake; `CloseNow` closes at
   once. A closed connection returns the error that closed it:
   `CloseStatus(err)` gives the status code of a closing handshake or protocol
-  violation.
+  violation. After a violation by the peer, the connection is closed up to five
+  seconds later, so that the peer can read why, also when `CloseNow` is called
+  or the handler returns meanwhile.
 - **Concurrency.** `Read`, `Reader` and `CloseRead` must not be called
   concurrently with each other, and a reader from `Reader` or a writer from
   `Writer` is for one goroutine at a time. All other `Conn` methods may be

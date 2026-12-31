@@ -2181,6 +2181,26 @@ func TestFSKeepHeadersOnErrorWire(t *testing.T) {
 	})
 }
 
+func TestFSKeepHeadersOnErrorCompletionCallback(t *testing.T) {
+	t.Parallel()
+
+	h := (&FS{FS: fstest.MapFS{}, KeepHeadersOnError: true, SkipCache: true}).NewRequestHandler()
+	var ctx RequestCtx
+	ctx.Init(&Request{}, nil, TestLogger{t: t})
+	ctx.Request.SetRequestURI("/missing")
+	ctx.Response.SetBodyRaw([]byte("old body"))
+	var calls int
+	ctx.Response.SetCompletionCallback(func() { calls++ })
+	h(&ctx)
+	if ctx.Response.StatusCode() != StatusNotFound || calls != 0 {
+		t.Fatalf("after FS: status %d, callback called %d times", ctx.Response.StatusCode(), calls)
+	}
+	ctx.Response.Reset()
+	if calls != 1 {
+		t.Fatalf("callback called %d times after Reset, want 1", calls)
+	}
+}
+
 func TestFSKeepHeadersOnErrorReusedByAnotherClient(t *testing.T) {
 	t.Parallel()
 
