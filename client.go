@@ -1982,22 +1982,28 @@ func (c *HostClient) doNonNilReqResp(req *Request, resp *Response) (bool, error)
 
 	req.uri.DisablePathNormalizing = c.DisablePathNormalizing
 
-	userAgentOld := req.Header.UserAgent()
-	if len(userAgentOld) == 0 {
-		userAgent := c.Name
-		if userAgent == "" && !c.NoDefaultUserAgentHeader {
-			userAgent = defaultUserAgent
-		}
-		if userAgent != "" {
-			req.Header.userAgent = append(req.Header.userAgent[:0], userAgent...)
-		}
-	}
+	req.Header.setClientUserAgent(c.Name, c.NoDefaultUserAgentHeader)
 
 	retry, err := c.transport().RoundTrip(c, req, resp)
 	// Restore the caller's setting so this client's StreamResponseBody doesn't
 	// bypass the next client's MaxResponseBodySize when resp is reused.
 	resp.StreamBody = customStreamBody
 	return retry, err
+}
+
+// Keep the same user agent selection for HostClient and both PipelineClient
+// request paths. An explicit client name also applies with the default disabled.
+func (h *RequestHeader) setClientUserAgent(name string, noDefault bool) {
+	if len(h.UserAgent()) != 0 {
+		return
+	}
+	if name == "" {
+		if noDefault {
+			return
+		}
+		name = defaultUserAgent
+	}
+	h.userAgent = append(h.userAgent[:0], name...)
 }
 
 func (c *HostClient) transport() RoundTripper {
@@ -3143,16 +3149,7 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 	chs := c.acquirePipelineConnChannels()
 	defer c.releasePipelineConnChannels(chs)
 
-	userAgentOld := req.Header.UserAgent()
-	if len(userAgentOld) == 0 {
-		userAgent := c.Name
-		if userAgent == "" && !c.NoDefaultUserAgentHeader {
-			userAgent = defaultUserAgent
-		}
-		if userAgent != "" {
-			req.Header.userAgent = append(req.Header.userAgent[:0], userAgent...)
-		}
-	}
+	req.Header.setClientUserAgent(c.Name, c.NoDefaultUserAgentHeader)
 
 	w := c.acquirePipelineWork(timeout)
 	w.respCopy.Header.disableNormalizing = c.DisableHeaderNamesNormalizing
@@ -3164,7 +3161,33 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 	w.req = &w.reqCopy
 	w.resp = &w.respCopy
 
-	// Make a copy of the request in order to avoid data races on timeouts
+	if err := w.takeRequest(req, serverStream); err != nil {
+		c.releasePipelineWork(w)
+		return err
+	}
+
+	if !chs.enqueueWithDeadline(w) {
+		c.releasePipelineWork(w)
+		return ErrTimeout
+	}
+
+	select {
+	case <-w.done:
+		if resp != nil {
+			w.copyResponseTo(req, resp, streamBody)
+		}
+		err := w.err
+		c.releasePipelineWork(w)
+		return err
+	case <-w.t.C:
+		// Once queued, the worker may still be using w.
+		return ErrTimeout
+	}
+}
+
+// The worker may outlive DoDeadline. Only move buffers the caller and
+// the server no longer need. Copy the bytes of a retained buffer.
+func (w *pipelineWork) takeRequest(req *Request, serverStream bool) error {
 	req.copyToSkipBody(&w.reqCopy)
 	switch {
 	case serverStream:
@@ -3177,7 +3200,6 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 	case req.onlyMultipartForm() && req.bodyStream == nil:
 		// The caller owns the form's temporary files and can remove them after a timeout.
 		if err := WriteMultipartForm(w.reqCopy.bodyBuffer(), req.multipartForm, req.multipartFormBoundary); err != nil {
-			c.releasePipelineWork(w)
 			return err
 		}
 		w.reqCopy.Header.SetMultipartFormBoundary(req.multipartFormBoundary)
@@ -3196,48 +3218,40 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 	default:
 		swapRequestBody(req, &w.reqCopy)
 	}
+	return nil
+}
 
-	// Put the request to outgoing queue
+// Prefer an available queue slot even if the timer has already fired.
+func (chs *pipelineConnChannels) enqueueWithDeadline(w *pipelineWork) bool {
 	select {
 	case chs.chW <- w:
-		// Fast path: len(c.ch) < cap(c.ch)
+		return true
 	default:
-		// Slow path
-		select {
-		case chs.chW <- w:
-		case <-w.t.C:
-			c.releasePipelineWork(w)
-			return ErrTimeout
-		}
 	}
-
-	// Wait for the response
-	var err error
 	select {
-	case <-w.done:
-		if resp != nil {
-			// copyToSkipBody resets resp, which clears StreamBodyIf.
-			streamBodyIf := resp.StreamBodyIf
-			if resp.KeepBodyBuffer && resp.body != nil {
-				w.respCopy.copyToSkipBody(resp)
-				resp.SetBody(w.respCopy.bodyBytes())
-				if streamBody && !resp.mustSkipBody() && !req.Header.IsHead() {
-					resp.bodyStream = bytes.NewReader(resp.bodyBytes())
-				}
-			} else {
-				w.respCopy.copyToSkipBody(resp)
-				swapResponseBody(resp, &w.respCopy)
-			}
-			resp.StreamBody = streamBody
-			resp.StreamBodyIf = streamBodyIf
-		}
-		err = w.err
-		c.releasePipelineWork(w)
+	case chs.chW <- w:
+		return true
 	case <-w.t.C:
-		err = ErrTimeout
+		return false
 	}
+}
 
-	return err
+// copyResponseTo returns the worker's response without losing the caller's
+// streaming options or replacing a buffer the caller chose to keep.
+func (w *pipelineWork) copyResponseTo(req *Request, resp *Response, streamBody bool) {
+	streamBodyIf := resp.StreamBodyIf
+	keepBuffer := resp.KeepBodyBuffer && resp.body != nil
+	w.respCopy.copyToSkipBody(resp)
+	if keepBuffer {
+		resp.SetBody(w.respCopy.bodyBytes())
+		if streamBody && !resp.mustSkipBody() && !req.Header.IsHead() {
+			resp.bodyStream = bytes.NewReader(resp.bodyBytes())
+		}
+	} else {
+		swapResponseBody(resp, &w.respCopy)
+	}
+	resp.StreamBody = streamBody
+	resp.StreamBodyIf = streamBodyIf
 }
 
 func (c *pipelineConnClient) acquirePipelineWork(timeout time.Duration) (w *pipelineWork) {
@@ -3305,16 +3319,7 @@ func (c *pipelineConnClient) Do(req *Request, resp *Response) error {
 	chs := c.acquirePipelineConnChannels()
 	defer c.releasePipelineConnChannels(chs)
 
-	userAgentOld := req.Header.UserAgent()
-	if len(userAgentOld) == 0 {
-		userAgent := c.Name
-		if userAgent == "" && !c.NoDefaultUserAgentHeader {
-			userAgent = defaultUserAgent
-		}
-		if userAgent != "" {
-			req.Header.userAgent = append(req.Header.userAgent[:0], userAgent...)
-		}
-	}
+	req.Header.setClientUserAgent(c.Name, c.NoDefaultUserAgentHeader)
 
 	w := c.acquirePipelineWork(0)
 	w.req = req
