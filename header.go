@@ -2688,16 +2688,6 @@ func (h *RequestHeader) delBytesCaseInsensitive(key []byte) {
 	h.trailerH = delAllArgsCaseInsensitive(h.trailerH, key)
 }
 
-// Set and Add usually see canonical names. Still accept other spellings
-// when normalization is disabled or callers use SetCanonical directly.
-func isContentLengthKey(key []byte) bool {
-	return string(key) == HeaderContentLength || caseInsensitiveCompare(strContentLength, key)
-}
-
-func isConnectionKey(key []byte) bool {
-	return string(key) == HeaderConnection || caseInsensitiveCompare(strConnection, key)
-}
-
 // Set and Add keep the original spelling of a valid length and leave the
 // previous value alone when the new length is invalid. Unlike wire parsing,
 // they can use ParseUint directly without formatting a discarded error.
@@ -2738,13 +2728,13 @@ func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 		case caseInsensitiveCompare(strContentType, key):
 			h.SetContentTypeBytes(value)
 			return true
-		case isContentLengthKey(key):
+		case caseInsensitiveCompare(strContentLength, key):
 			h.setContentLengthBytes(value)
 			return true
 		case caseInsensitiveCompare(strContentEncoding, key):
 			h.SetContentEncodingBytes(value)
 			return true
-		case isConnectionKey(key):
+		case caseInsensitiveCompare(strConnection, key):
 			h.setConnection(key, value)
 			return true
 		}
@@ -2844,10 +2834,10 @@ func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
 		case caseInsensitiveCompare(strContentType, key):
 			h.SetContentTypeBytes(value)
 			return true
-		case isContentLengthKey(key):
+		case caseInsensitiveCompare(strContentLength, key):
 			h.setContentLengthBytes(value)
 			return true
-		case isConnectionKey(key):
+		case caseInsensitiveCompare(strConnection, key):
 			h.setConnection(key, value)
 			return true
 		case caseInsensitiveCompare(strCookie, key):
