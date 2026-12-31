@@ -8831,6 +8831,40 @@ func TestServerMaxRequestsPerConn(t *testing.T) {
 	}
 }
 
+func TestServerMaxRequestsPerConnAfterTimeout(t *testing.T) {
+	t.Parallel()
+
+	// A timeout replaces the request context. The request still counts
+	// towards the connection limit and its response must announce the close.
+	var calls int
+	s := &Server{
+		MaxRequestsPerConn: 2,
+		Handler: func(ctx *RequestCtx) {
+			calls++
+			ctx.TimeoutError("timeout")
+		},
+	}
+	rw := &readWriter{}
+	rw.r.WriteString(strings.Repeat("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 3))
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("handler called %d times, want 2", calls)
+	}
+
+	br := bufio.NewReader(&rw.w)
+	var resp Response
+	for i := range calls {
+		if err := resp.Read(br); err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode() != StatusRequestTimeout || resp.ConnectionClose() != (i == calls-1) {
+			t.Fatalf("unexpected response %d: %s", i+1, &resp.Header)
+		}
+	}
+}
+
 func TestServerConnectionClose(t *testing.T) {
 	t.Parallel()
 
@@ -9776,6 +9810,39 @@ func TestMaxBodySizePerRequest(t *testing.T) {
 
 	if err := s.ServeConn(rw); err != ErrBodyTooLarge {
 		t.Fatalf("Unexpected error from serveConn: %v", err)
+	}
+}
+
+func TestHeaderReceivedBodyLimitKeepAlive(t *testing.T) {
+	t.Parallel()
+
+	s := &Server{
+		MaxRequestBodySize: 4,
+		HeaderReceived: func(h *RequestHeader) RequestConfig {
+			if string(h.RequestURI()) == "/first" {
+				return RequestConfig{MaxRequestBodySize: 5}
+			}
+			return RequestConfig{}
+		},
+		Handler: func(ctx *RequestCtx) {
+			ctx.SetBody(ctx.PostBody())
+		},
+	}
+	c := &readWriter{}
+	c.r.WriteString("POST /first HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n12345" +
+		"POST /second HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+	if err := s.ServeConn(c); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("ServeConn returned %v, want ErrBodyTooLarge", err)
+	}
+	br := bufio.NewReader(&c.w)
+	verifyResponse(t, br, StatusOK, string(defaultContentType), "12345")
+	// The second request must use the server limit before sending 100 Continue.
+	var h ResponseHeader
+	if err := h.Read(br); err != nil {
+		t.Fatal(err)
+	}
+	if h.StatusCode() != StatusRequestEntityTooLarge {
+		t.Fatalf("second response status = %d, want 413", h.StatusCode())
 	}
 }
 
@@ -11586,6 +11653,31 @@ type writeDeadlineRecorder struct {
 func (c *writeDeadlineRecorder) SetWriteDeadline(t time.Time) error {
 	c.deadlines = append(c.deadlines, t)
 	return nil
+}
+
+func TestHeaderReceivedWriteTimeoutKeepAlive(t *testing.T) {
+	t.Parallel()
+
+	c := &writeDeadlineRecorder{}
+	c.r.WriteString("GET /first HTTP/1.1\r\nHost: a\r\n\r\n" +
+		"GET /second HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	s := &Server{
+		HeaderReceived: func(h *RequestHeader) RequestConfig {
+			if string(h.RequestURI()) == "/first" {
+				return RequestConfig{ReadTimeout: time.Second, WriteTimeout: time.Minute}
+			}
+			return RequestConfig{}
+		},
+		Handler: func(*RequestCtx) {},
+	}
+	if err := s.ServeConn(c); err != nil {
+		t.Fatal(err)
+	}
+	// Clearing the first request's read deadline must leave the server's
+	// write timeout tracked so the second response can remove it.
+	if len(c.deadlines) != 2 || c.deadlines[0].IsZero() || !c.deadlines[1].IsZero() {
+		t.Fatalf("expected a write deadline followed by a reset, got %v", c.deadlines)
+	}
 }
 
 func TestServerKeepsWriteDeadlineOfOthers(t *testing.T) {

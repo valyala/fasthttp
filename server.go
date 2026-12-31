@@ -2860,6 +2860,64 @@ func (s *Server) idleTimeout() time.Duration {
 	return s.ReadTimeout
 }
 
+func (s *Server) maxRequestBodySize() int {
+	if s.MaxRequestBodySize > 0 {
+		return s.MaxRequestBodySize
+	}
+	return DefaultMaxRequestBodySize
+}
+
+func (s *Server) setRequestReadTimeout(c net.Conn, ctx *RequestCtx, timeout time.Duration) error {
+	if err := c.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return err
+	}
+	// Clear this deadline with the handler's deadlines unless the
+	// next idle wait will replace it.
+	if s.idleTimeout() <= 0 {
+		ctx.handlerReadDeadlineSet = true
+		ctx.handlerDeadlineSet.Store(true)
+	}
+	return nil
+}
+
+// Resolve overrides for this request against the server defaults.
+func (s *Server) requestLimits(conf RequestConfig) (int, time.Duration) {
+	if conf.MaxRequestBodySize <= 0 {
+		conf.MaxRequestBodySize = s.maxRequestBodySize()
+	}
+	if conf.WriteTimeout <= 0 {
+		conf.WriteTimeout = s.WriteTimeout
+	}
+	return conf.MaxRequestBodySize, conf.WriteTimeout
+}
+
+// A streamed body may still need the reader even when nothing is buffered.
+// A buffered byte may also belong to the next pipelined request.
+func (s *Server) shouldReleaseReader(br *bufio.Reader, err error) bool {
+	return (!s.StreamRequestBody && s.ReduceMemoryUsage && br.Buffered() == 0) || err != nil
+}
+
+// handleExpect reports whether to read the body and run the request handler.
+func (s *Server) handleExpect(ctx *RequestCtx, br *bufio.Reader) (bool, error) {
+	status := StatusContinue
+	expectHandler := s.ExpectHandler
+	if expectHandler != nil {
+		status = expectHandler(ctx)
+	} else if s.ContinueHandler != nil && !s.ContinueHandler(&ctx.Request.Header) {
+		status = StatusExpectationFailed
+	}
+	if status != StatusContinue {
+		if br != nil {
+			br.Reset(ctx.c)
+		}
+		ctx.SetStatusCode(status)
+	}
+	if expectHandler != nil && ctx.earlyHintsErr != nil {
+		return false, ctx.earlyHintsErr
+	}
+	return status == StatusContinue, nil
+}
+
 func (s *Server) serveConnCleanup(countConcurrency bool) {
 	s.open.Add(-1)
 	if countConcurrency {
@@ -2929,10 +2987,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 	serverNameLine := s.getServerNameLine(serverName)
 	connRequestNum := uint64(0)
 	connID := nextConnID()
-	maxRequestBodySize := s.MaxRequestBodySize
-	if maxRequestBodySize <= 0 {
-		maxRequestBodySize = DefaultMaxRequestBodySize
-	}
+	maxRequestBodySize := s.maxRequestBodySize()
 	var writeTimeout time.Duration
 	previousWriteTimeout := time.Duration(0)
 
@@ -2949,14 +3004,9 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 
 		timeoutResponse *Response
 
-		connectionClose bool
-		isHTTP11        bool
-
 		// The streamed body of the request being served. The loop, not the
 		// handler, owns draining and releasing it.
 		reqStream *requestStream
-
-		continueReadingRequest = true
 
 		// iw waits for the next request without holding br, bw and ctx.
 		// It is acquired the first time the server wants to wait that way,
@@ -3156,51 +3206,25 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				if onHdrRecv := s.HeaderReceived; onHdrRecv != nil {
 					reqConf := onHdrRecv(&ctx.Request.Header)
 					if reqConf.ReadTimeout > 0 {
-						deadline := time.Now().Add(reqConf.ReadTimeout)
-						if err = c.SetReadDeadline(deadline); err != nil {
+						if err = s.setRequestReadTimeout(c, ctx, reqConf.ReadTimeout); err != nil {
 							break
 						}
-						// Clear this deadline with the handler's deadlines unless
-						// the next idle wait will replace it.
-						if s.idleTimeout() <= 0 {
-							ctx.handlerReadDeadlineSet = true
-							ctx.handlerDeadlineSet.Store(true)
-						}
 					}
-					switch {
-					case reqConf.MaxRequestBodySize > 0:
-						maxRequestBodySize = reqConf.MaxRequestBodySize
-					case s.MaxRequestBodySize > 0:
-						maxRequestBodySize = s.MaxRequestBodySize
-					default:
-						maxRequestBodySize = DefaultMaxRequestBodySize
-					}
-					if reqConf.WriteTimeout > 0 {
-						writeTimeout = reqConf.WriteTimeout
-					} else {
-						writeTimeout = s.WriteTimeout
-					}
+					maxRequestBodySize, writeTimeout = s.requestLimits(reqConf)
 				}
 
-				if err == nil {
-					if err = ctx.Request.parseURI(); err != nil {
-						bw = s.writeErrorResponse(bw, ctx, serverName, err, writeTimeout, previousWriteTimeout)
-						break
-					}
+				if err = ctx.Request.parseURI(); err != nil {
+					bw = s.writeErrorResponse(bw, ctx, serverName, err, writeTimeout, previousWriteTimeout)
+					break
 				}
 
-				if err == nil {
-					// read body
-					if s.StreamRequestBody {
-						err = ctx.Request.readBodyStream(br, maxRequestBodySize, s.GetOnly, !s.DisablePreParseMultipartForm)
-					} else {
-						err = ctx.Request.readLimitBody(br, maxRequestBodySize, s.GetOnly, !s.DisablePreParseMultipartForm)
-					}
+				if s.StreamRequestBody {
+					err = ctx.Request.readBodyStream(br, maxRequestBodySize, s.GetOnly, !s.DisablePreParseMultipartForm)
+				} else {
+					err = ctx.Request.readLimitBody(br, maxRequestBodySize, s.GetOnly, !s.DisablePreParseMultipartForm)
 				}
 			}
-			// When StreamRequestBody is set to true, we cannot safely release br.
-			// For example, when using chunked encoding, it's possible that br has only read the request headers.
-			if (!s.StreamRequestBody && s.ReduceMemoryUsage && br.Buffered() == 0) || err != nil {
+			if s.shouldReleaseReader(br, err) {
 				releaseReader(s, br)
 				br = nil
 			}
@@ -3235,44 +3259,20 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 
 		// 'Expect: 100-continue' request handling.
 		// See https://www.rfc-editor.org/rfc/rfc9110.html#field.expect for details.
+		continueReadingRequest := true
 		if ctx.Request.MayContinue() {
-			// Allow the ability to deny reading the incoming request body.
-			if s.ExpectHandler != nil {
-				if expectStatus := s.ExpectHandler(ctx); expectStatus != StatusContinue {
-					continueReadingRequest = false
-					if br != nil {
-						br.Reset(ctx.c)
-					}
-					ctx.SetStatusCode(expectStatus)
-					// Close connection since client may have already started sending body data.
-					connectionClose = true
-				}
-				if ctx.earlyHintsErr != nil {
-					err = ctx.earlyHintsErr
-					break
-				}
-			} else if s.ContinueHandler != nil {
-				if continueReadingRequest = s.ContinueHandler(&ctx.Request.Header); !continueReadingRequest {
-					if br != nil {
-						br.Reset(ctx.c)
-					}
-
-					ctx.SetStatusCode(StatusExpectationFailed)
-					// Close connection since client may have already started sending body data.
-					connectionClose = true
-				}
-			}
-
-			// A body whose Content-Length is already over the limit would be
-			// rejected once read, so reject it now. Sending 100 Continue first
-			// makes the client upload the body only to find the connection closed.
-			if continueReadingRequest && !s.StreamRequestBody && ctx.Request.Header.ContentLength() > maxRequestBodySize {
-				err = ErrBodyTooLarge
-				bw = s.writeErrorResponse(bw, ctx, serverName, err, writeTimeout, previousWriteTimeout)
+			continueReadingRequest, err = s.handleExpect(ctx, br)
+			if err != nil {
 				break
 			}
-
 			if continueReadingRequest {
+				// Reject a known oversized body before inviting the client to send it.
+				if !s.StreamRequestBody && ctx.Request.Header.ContentLength() > maxRequestBodySize {
+					err = ErrBodyTooLarge
+					bw = s.writeErrorResponse(bw, ctx, serverName, err, writeTimeout, previousWriteTimeout)
+					break
+				}
+
 				if bw == nil {
 					bw = acquireWriter(ctx)
 				}
@@ -3311,7 +3311,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				} else {
 					err = ctx.Request.ContinueReadBody(br, maxRequestBodySize, !s.DisablePreParseMultipartForm)
 				}
-				if (!s.StreamRequestBody && s.ReduceMemoryUsage && br.Buffered() == 0) || err != nil {
+				if s.shouldReleaseReader(br, err) {
 					releaseReader(s, br)
 					br = nil
 				}
@@ -3322,13 +3322,13 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			}
 		}
 
-		// store req.ConnectionClose so even if it was changed inside of handler.
-		// Preserve connectionClose if already set (e.g., by ExpectHandler).
-		connectionClose = connectionClose || ctx.Request.Header.ConnectionClose()
+		// Save Connection: close before the handler can change it. A rejected
+		// expectation also closes the connection since the body may be on its way.
+		connectionClose := !continueReadingRequest || ctx.Request.Header.ConnectionClose()
 
 		// Remember the request version and method before a timeout can
 		// replace ctx with a fresh one.
-		isHTTP11 = ctx.Request.Header.IsHTTP11()
+		isHTTP11 := ctx.Request.Header.IsHTTP11()
 		isHead := ctx.IsHead()
 
 		if serverNameLine != nil {
@@ -3356,7 +3356,6 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		// has closed the stream.
 		ctx.Request.serverStream = reqStream
 
-		// If a client denies a request the handler should not be called
 		if continueReadingRequest {
 			// Reading a streamed body can still put such bytes in br.
 			if br != nil && (reqStream != nil || br.Buffered() > 0) {
@@ -3378,29 +3377,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				iw, noIdleWaiter = nil, true
 			}
 			reqStream = nil
-			oldCtx := ctx
-			// Acquire a new ctx because the old one will still be in use by the timeout out handler.
-			ctx = s.acquireCtx(c)
-			ctx.connTime = connTime
-			ctx.time = reqTime
-			timeoutResponse.CopyTo(&ctx.Response)
-
-			oldCtx.deadlineMu.Lock()
-			err = oldCtx.earlyHintsErr
-			if oldCtx.handlerReadDeadlineSet {
-				ctx.handlerReadDeadlineSet = true
-				ctx.handlerDeadlineSet.Store(true)
-			}
-			if oldCtx.handlerWriteDeadlineSet.Load() {
-				ctx.handlerWriteDeadlineSet.Store(true)
-				ctx.handlerDeadlineSet.Store(true)
-			}
-			oldCtx.deadlineMu.Unlock()
-			if oldCtx.dropTimeoutHandlerRef() {
-				// User value closers may be slow. Don't let them hold up
-				// the timeout response.
-				go oldCtx.releaseTimeoutResources()
-			}
+			ctx, err = s.acquireTimeoutCtx(c, ctx, timeoutResponse, connTime, reqTime)
 			if err != nil {
 				// EarlyHints may still be writing through bw.
 				bw = nil
@@ -3424,48 +3401,13 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		// A handler that took the deadlines may already use the connection.
 		if (writeTimeout > 0 || previousWriteTimeout > 0) &&
 			(hijackHandler == nil || !ctx.hijackTookDeadlines) {
-			ctx.deadlineMu.Lock()
-			switch {
-			case ctx.handlerWriteDeadlineSet.Load():
-				previousWriteTimeout = 0
-			case writeTimeout > 0:
-				if err = c.SetWriteDeadline(time.Now().Add(writeTimeout)); err == nil {
-					previousWriteTimeout = writeTimeout
-				}
-			case previousWriteTimeout > 0:
-				// We don't want a write timeout but we previously set one, remove it.
-				if err = c.SetWriteDeadline(zeroTime); err == nil {
-					previousWriteTimeout = 0
-				}
-			}
-			ctx.deadlineMu.Unlock()
-			if err != nil {
+			if err = ctx.startResponseWriteTimeout(c, writeTimeout, &previousWriteTimeout); err != nil {
 				break
 			}
 		}
 
 		connectionClose = connectionClose ||
-			ctx.Response.Header.ConnectionClose() ||
-			(reqStream != nil && reqStream.failed) ||
-			(s.CloseOnShutdown && s.stop.Load() == 1)
-		// DisableKeepalive and MaxRequestsPerConn end the connection's use for
-		// requests, which a hijack does as well, so they do not skip it.
-		if hijackHandler == nil {
-			connectionClose = connectionClose || s.DisableKeepalive ||
-				(s.MaxRequestsPerConn > 0 && connRequestNum >= uint64(s.MaxRequestsPerConn)) // #nosec G115
-		}
-
-		// If no response stream can consume the request body, a known-length
-		// body over the drain limit means the connection must close. Decide
-		// that now so the response includes Connection: close. A response stream
-		// may read the request body while it is written, so check its remaining
-		// length after writeResponse instead.
-		if reqStream != nil && !connectionClose && hijackHandler == nil &&
-			ctx.Response.bodyStream == nil &&
-			reqStream.bodyOverflows(maxUnreadStreamBodySize) {
-			connectionClose = true
-		}
-
+			s.shouldCloseAfterResponse(&ctx.Response, reqStream, connRequestNum, hijackHandler != nil)
 		if connectionClose {
 			ctx.Response.Header.SetConnectionClose()
 		} else if !isHTTP11 {
@@ -3581,30 +3523,9 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		ctx.Request.serverStream = nil
 
 		if ctx.handlerDeadlineSet.Load() {
-			ctx.deadlineMu.Lock()
-			if ctx.handlerReadDeadlineSet {
-				if err = c.SetReadDeadline(zeroTime); err != nil {
-					ctx.deadlineMu.Unlock()
-					break
-				}
-				ctx.handlerReadDeadlineSet = false
+			if err = ctx.clearHandlerDeadlines(c, bw, &previousWriteTimeout); err != nil {
+				break
 			}
-			if ctx.handlerWriteDeadlineSet.Load() {
-				if bw != nil && bw.Buffered() > 0 {
-					if err = bw.Flush(); err != nil {
-						ctx.deadlineMu.Unlock()
-						break
-					}
-				}
-				if err = c.SetWriteDeadline(zeroTime); err != nil {
-					ctx.deadlineMu.Unlock()
-					break
-				}
-				ctx.handlerWriteDeadlineSet.Store(false)
-				previousWriteTimeout = 0
-			}
-			ctx.handlerDeadlineSet.Store(false)
-			ctx.deadlineMu.Unlock()
 		}
 
 		// A response held back for the next pipelined request hasn't been sent,
@@ -3670,6 +3591,55 @@ func (s *Server) removeIdleConn(c net.Conn) bool {
 	}
 	s.idleConnsMu.Unlock()
 	return ok
+}
+
+// acquireTimeoutCtx replaces a context that the timed-out handler may still
+// use. The connection keeps the deadlines set by the handler.
+func (s *Server) acquireTimeoutCtx(
+	c net.Conn, oldCtx *RequestCtx, timeoutResponse *Response, connTime, reqTime time.Time,
+) (*RequestCtx, error) {
+	ctx := s.acquireCtx(c)
+	ctx.connTime = connTime
+	ctx.time = reqTime
+	timeoutResponse.CopyTo(&ctx.Response)
+
+	oldCtx.deadlineMu.Lock()
+	err := oldCtx.earlyHintsErr
+	if oldCtx.handlerReadDeadlineSet {
+		ctx.handlerReadDeadlineSet = true
+		ctx.handlerDeadlineSet.Store(true)
+	}
+	if oldCtx.handlerWriteDeadlineSet.Load() {
+		ctx.handlerWriteDeadlineSet.Store(true)
+		ctx.handlerDeadlineSet.Store(true)
+	}
+	oldCtx.deadlineMu.Unlock()
+	if oldCtx.dropTimeoutHandlerRef() {
+		// User value closers may be slow. Don't let them hold up
+		// the timeout response.
+		go oldCtx.releaseTimeoutResources()
+	}
+	return ctx, err
+}
+
+// shouldCloseAfterResponse reports whether to announce Connection: close
+// before writing the response. A response stream may still consume the request
+// body or encounter a framing error during the write.
+func (s *Server) shouldCloseAfterResponse(resp *Response, reqStream *requestStream, connRequestNum uint64, hijacked bool) bool {
+	if resp.Header.ConnectionClose() ||
+		(reqStream != nil && reqStream.failed) ||
+		(s.CloseOnShutdown && s.stop.Load() == 1) {
+		return true
+	}
+	// A hijack already ends the connection's use for HTTP requests.
+	if hijacked {
+		return false
+	}
+	if s.DisableKeepalive || (s.MaxRequestsPerConn > 0 && connRequestNum >= uint64(s.MaxRequestsPerConn)) { // #nosec G115
+		return true
+	}
+	// Without a response stream the unread body can't shrink before the drain.
+	return reqStream != nil && resp.bodyStream == nil && reqStream.bodyOverflows(maxUnreadStreamBodySize)
 }
 
 func (s *Server) releaseAfterCompression(done <-chan struct{}, br *bufio.Reader, ctx *RequestCtx, reqStream *requestStream) {
@@ -4227,6 +4197,51 @@ func startWriteTimeout(c net.Conn, timeout, previousTimeout time.Duration) error
 	case previousTimeout > 0:
 		return c.SetWriteDeadline(zeroTime)
 	}
+	return nil
+}
+
+// startResponseWriteTimeout tracks only deadlines set by the server.
+// A handler may replace or clear the deadline for this response.
+func (ctx *RequestCtx) startResponseWriteTimeout(c net.Conn, timeout time.Duration, previousTimeout *time.Duration) error {
+	ctx.deadlineMu.Lock()
+	defer ctx.deadlineMu.Unlock()
+
+	if ctx.handlerWriteDeadlineSet.Load() {
+		*previousTimeout = 0
+		return nil
+	}
+	if err := startWriteTimeout(c, timeout, *previousTimeout); err != nil {
+		return err
+	}
+	*previousTimeout = max(timeout, 0)
+	return nil
+}
+
+// clearHandlerDeadlines finishes any buffered writes under the handler's
+// deadline before clearing it for the next request.
+func (ctx *RequestCtx) clearHandlerDeadlines(c net.Conn, bw *bufio.Writer, previousWriteTimeout *time.Duration) error {
+	ctx.deadlineMu.Lock()
+	defer ctx.deadlineMu.Unlock()
+
+	if ctx.handlerReadDeadlineSet {
+		if err := c.SetReadDeadline(zeroTime); err != nil {
+			return err
+		}
+		ctx.handlerReadDeadlineSet = false
+	}
+	if ctx.handlerWriteDeadlineSet.Load() {
+		if bw != nil && bw.Buffered() > 0 {
+			if err := bw.Flush(); err != nil {
+				return err
+			}
+		}
+		if err := c.SetWriteDeadline(zeroTime); err != nil {
+			return err
+		}
+		ctx.handlerWriteDeadlineSet.Store(false)
+		*previousWriteTimeout = 0
+	}
+	ctx.handlerDeadlineSet.Store(false)
 	return nil
 }
 
