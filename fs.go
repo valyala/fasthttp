@@ -2203,13 +2203,15 @@ func (h *fsHandler) openUncompressed(ctx *RequestCtx, filePath, fileEncoding str
 
 func (h *fsHandler) openIndexFile(ctx *RequestCtx, dirPath string, mustCompress bool, fileEncoding string) (*fsFile, error) {
 	indexDir := dirPath
-	if _, ok := h.filesystem.(*osFS); ok {
+	_, isOSFS := h.filesystem.(*osFS)
+	if isOSFS {
 		// A root directory, such as "/" or `C:\`, ends in a separator.
 		indexDir = strings.TrimSuffix(dirPath, string(filepath.Separator))
 	}
 	for _, indexName := range h.indexNames {
 		indexFilePath := indexName
-		if dirPath != "" {
+		// On an io/fs.FS, the "." root must open "index.html", not "./index.html".
+		if dirPath != "" && (isOSFS || dirPath != ".") {
 			indexFilePath = indexDir + "/" + indexName
 		}
 
@@ -2591,8 +2593,9 @@ func (h *fsHandler) newCompressedFSFile(f fs.File, fileInfo fs.FileInfo, filePat
 }
 
 func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding string) (*fsFile, error) {
-	// The empty path is the root directory, which has no compressed copy.
-	mustCompress = mustCompress && filePath != ""
+	_, isOSFS := h.filesystem.(*osFS)
+	// The empty path (and "." on an fs.FS) is the root directory, which has no compressed copy.
+	mustCompress = mustCompress && filePath != "" && (isOSFS || filePath != ".")
 	filePathOriginal := filePath
 	if mustCompress {
 		filePath += h.compressedFileSuffixes[fileEncoding]

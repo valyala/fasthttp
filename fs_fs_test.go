@@ -2386,3 +2386,120 @@ func TestFSFSRootDirectoryCompressed(t *testing.T) {
 		}
 	}
 }
+
+func TestFSFSRootDotIndexAndDirListing(t *testing.T) {
+	t.Parallel()
+
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	indexData := bytes.Repeat([]byte("hello root "), 32)
+	mapFS := fstest.MapFS{
+		"index.html":     {Data: indexData},
+		"..fasthttp.gz":  {Data: []byte("not the root")},
+		"..fasthttp.br":  {Data: []byte("not the root")},
+		"..fasthttp.zst": {Data: []byte("not the root")},
+	}
+	noIndexFS := fstest.MapFS{
+		"visible.txt": {Data: []byte("file body")},
+	}
+
+	tests := []struct {
+		name               string
+		fsys               fs.FS
+		root               string
+		indexNames         []string
+		generateIndexPages bool
+		acceptEncoding     string
+		wantContains       []byte
+	}{
+		{
+			name:         "mapfs dot root index",
+			fsys:         mapFS,
+			root:         ".",
+			indexNames:   []string{"index.html"},
+			wantContains: indexData,
+		},
+		{
+			name:         "mapfs dot slash root index fallback",
+			fsys:         mapFS,
+			root:         "./",
+			indexNames:   []string{"missing.html", "index.html"},
+			wantContains: indexData,
+		},
+		{
+			name:           "mapfs dot root index gzip",
+			fsys:           mapFS,
+			root:           ".",
+			indexNames:     []string{"index.html"},
+			acceptEncoding: "gzip",
+			wantContains:   indexData,
+		},
+		{
+			name:               "mapfs dot root listing fallback",
+			fsys:               noIndexFS,
+			root:               ".",
+			indexNames:         []string{"index.html"},
+			generateIndexPages: true,
+			wantContains:       []byte(`href="/visible.txt"`),
+		},
+		{
+			name:               "dirfs dot root listing fallback",
+			fsys:               dirTestFilesystem,
+			root:               ".",
+			indexNames:         []string{"nonexistent-index.html"},
+			generateIndexPages: true,
+			wantContains:       []byte(`href="/README.md"`),
+		},
+		{
+			name:         "dirfs dot root index",
+			fsys:         dirTestFilesystem,
+			root:         ".",
+			indexNames:   []string{"README.md"},
+			wantContains: readme,
+		},
+		{
+			name:         "embedfs dot root index",
+			fsys:         fsTestFilesystem,
+			root:         ".",
+			indexNames:   []string{"README.md"},
+			wantContains: readme,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := (&FS{
+				FS:                 tt.fsys,
+				Root:               tt.root,
+				IndexNames:         tt.indexNames,
+				GenerateIndexPages: tt.generateIndexPages,
+				Compress:           true,
+			}).NewRequestHandler()
+
+			var ctx RequestCtx
+			ctx.Init(&Request{}, nil, TestLogger{t: t})
+			ctx.Request.SetRequestURI("http://foobar.com/")
+			if tt.acceptEncoding != "" {
+				ctx.Request.Header.Set(HeaderAcceptEncoding, tt.acceptEncoding)
+			}
+			h(&ctx)
+
+			resp := readResponseFromCtx(t, &ctx, false)
+			if resp.StatusCode() != StatusOK {
+				t.Fatalf("unexpected status code %d (%q), want %d", resp.StatusCode(), resp.Body(), StatusOK)
+			}
+			body, err := resp.BodyUncompressed()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(body, tt.wantContains) {
+				t.Fatalf("unexpected body %q, want it to contain %q", body, tt.wantContains)
+			}
+		})
+	}
+}
