@@ -1868,13 +1868,17 @@ func (req *Request) RemoveMultipartFormFiles() {
 
 // Reset clears response contents.
 func (resp *Response) Reset() {
-	if !resp.preserveBodyBuffer && !resp.KeepBodyBuffer {
-		if bodyPoolSizeLimit := int(atomic.LoadInt64(&responseBodyPoolSizeLimit)); bodyPoolSizeLimit >= 0 && resp.body != nil {
-			resp.ReleaseBody(bodyPoolSizeLimit)
-		}
-	}
-	resp.resetSkipHeader()
+	resp.releaseBodyOverPoolLimit()
+	resp.ResetBody()
 	resp.Header.Reset()
+	resp.resetOptionsAndAddrs()
+	if cb := resp.completionCallback; cb != nil {
+		resp.completionCallback = nil
+		cb()
+	}
+}
+
+func (resp *Response) resetOptionsAndAddrs() {
 	resp.SkipBody = false
 	resp.headResponse = false
 	resp.connectResponse = false
@@ -1883,9 +1887,14 @@ func (resp *Response) Reset() {
 	resp.ImmediateHeaderFlush = false
 	resp.StreamBody = false
 	resp.StreamBodyIf = nil
-	if cb := resp.completionCallback; cb != nil {
-		resp.completionCallback = nil
-		cb()
+}
+
+func (resp *Response) releaseBodyOverPoolLimit() {
+	if resp.preserveBodyBuffer || resp.KeepBodyBuffer {
+		return
+	}
+	if limit := int(atomic.LoadInt64(&responseBodyPoolSizeLimit)); limit >= 0 {
+		resp.ReleaseBody(limit)
 	}
 }
 
@@ -1907,10 +1916,6 @@ func (resp *Response) Reset() {
 // Setting a callback replaces the previous one. Pass nil to remove it.
 func (resp *Response) SetCompletionCallback(callback func()) {
 	resp.completionCallback = callback
-}
-
-func (resp *Response) resetSkipHeader() {
-	resp.ResetBody()
 }
 
 // Read reads a request (including the body) from r.
@@ -2229,7 +2234,7 @@ func (resp *Response) ReadLimitBody(r *bufio.Reader, maxBodySize int) error {
 func (resp *Response) readLimitBody(r *bufio.Reader, maxBodySize int, head, connect, knownMethod bool) error {
 	resp.headResponse = head
 	resp.connectResponse = connect
-	resp.resetSkipHeader()
+	resp.ResetBody()
 	err := resp.Header.Read(r)
 	if err != nil {
 		return err

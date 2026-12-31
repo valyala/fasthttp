@@ -809,13 +809,14 @@ func testRequestCtxNotModified(t *testing.T, setDate string, disableNormalizing,
 	}
 }
 
-func TestRequestCtxErrorKeepsHeaderNamesNormalizing(t *testing.T) {
+func TestRequestCtxResponseHeaderNormalization(t *testing.T) {
 	t.Parallel()
 
 	for _, disableNormalizing := range []bool{false, true} {
 		for name, respond := range map[string]func(*RequestCtx){
-			"Error":    func(ctx *RequestCtx) { ctx.Error("bad gateway", StatusBadGateway) },
-			"NotFound": func(ctx *RequestCtx) { ctx.NotFound() },
+			"Error":       func(ctx *RequestCtx) { ctx.Error("bad gateway", StatusBadGateway) },
+			"NotFound":    (*RequestCtx).NotFound,
+			"NotModified": (*RequestCtx).NotModified,
 		} {
 			t.Run(fmt.Sprintf("%s/disableNormalizing=%t", name, disableNormalizing), func(t *testing.T) {
 				s := &Server{
