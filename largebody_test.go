@@ -695,6 +695,40 @@ func TestCompressedBodyPoolLimit(t *testing.T) {
 	}
 }
 
+// allocatedBytesPerRun returns how many bytes f allocates in a run once the pools
+// have what it needs.
+//
+// It can only count what the whole process allocates. On several processors
+// that depends on the scheduler: each has its own part of every pool, and its
+// own finished goroutines that a new one can reuse, as those of the zstd encoder
+// do. So f gets only one. Goroutines that other tests have left may still
+// allocate something in a few of the runs, which don't count.
+//
+// The test must not be parallel, nor run under the race detector, which makes
+// the pools drop items at random.
+func allocatedBytesPerRun(f func()) uint64 {
+	// The compressors start a worker for each processor when they are first used,
+	// and other tests need them, too.
+	f()
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	// A garbage collection empties the pools.
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+
+	for range 5 {
+		f()
+	}
+	allocated := make([]uint64, 20)
+	for i := range allocated {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		f()
+		runtime.ReadMemStats(&after)
+		allocated[i] = after.TotalAlloc - before.TotalAlloc
+	}
+	slices.Sort(allocated)
+	return allocated[len(allocated)*3/4]
+}
+
 // The buffers that a response has are the same after it was compressed and
 // sent, or come from the pools that have got the others.
 //
@@ -703,8 +737,6 @@ func TestCompressedBodyAllocations(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the pools drop items at random under the race detector")
 	}
-	// They drop them after a garbage collection as well.
-	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 
 	ctx := (&Server{}).acquireCtx(nil)
 	for _, size := range []int{100 << 10, 1 << 20} {
@@ -719,28 +751,14 @@ func TestCompressedBodyAllocations(t *testing.T) {
 				"zstd":    func() { ctx.Response.zstdBody(CompressZstdSpeedNotSet) },
 			} {
 				var compressed int
-				respond := func() {
+				if got := allocatedBytesPerRun(func() {
 					ctx.SetBodyString("small")
 					ctx.SetBody(body)
 					compress()
 					compressed = len(ctx.Response.body.B)
 					ctx.reset()
 					ctx.Request.keepBodyBuffer, ctx.Response.keepBodyBuffer = true, true
-				}
-				for range 5 {
-					respond()
-				}
-				// A compressor may be missing in its pool now and then.
-				allocated := make([]uint64, 20)
-				for i := range allocated {
-					var before, after runtime.MemStats
-					runtime.ReadMemStats(&before)
-					respond()
-					runtime.ReadMemStats(&after)
-					allocated[i] = after.TotalAlloc - before.TotalAlloc
-				}
-				slices.Sort(allocated)
-				if got := allocated[len(allocated)*3/4]; got > 4<<10 {
+				}); got > 4<<10 {
 					t.Errorf("%s: a body of %d bytes, compressed to %d, allocated %d bytes", name, size, compressed, got)
 				}
 			}

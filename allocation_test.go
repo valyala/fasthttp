@@ -43,18 +43,6 @@ func TestAllocationServeConn(t *testing.T) {
 	}
 }
 
-// allocatedBytesPerRun is testing.AllocsPerRun for the number of bytes.
-func allocatedBytesPerRun(runs int, f func()) int {
-	f()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	for range runs {
-		f()
-	}
-	runtime.ReadMemStats(&after)
-	return int(after.TotalAlloc-before.TotalAlloc) / runs
-}
-
 // A message finds the buffer of the last body again, whether it has kept it or
 // has to take it from a pool. The pools take none over the limit of
 // SetBodySizePoolLimit, so the buffer of a body within the limit mustn't be
@@ -117,14 +105,14 @@ func TestAllocationBodyBuffer(t *testing.T) {
 				var req Request
 				var resp Response
 				req.keepBodyBuffer, resp.keepBodyBuffer = keep, keep
-				got := allocatedBytesPerRun(10, func() {
+				got := allocatedBytesPerRun(func() {
 					set(&req, &resp)
 					req.Reset()
 					resp.Reset()
 				})
-				limit := 1024
+				limit := uint64(1024)
 				if overLimit {
-					limit = 2 * (tc.size + tc.size/8)
+					limit = uint64(2 * (tc.size + tc.size/8))
 				}
 				if got > limit {
 					t.Errorf("%s of %d bytes, limits %d and %d, keep %v: a request and a response allocate %d bytes. Expecting up to %d",
