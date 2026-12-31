@@ -2683,6 +2683,27 @@ func TestRequestMultipartFormAfterReadBody(t *testing.T) {
 	}
 }
 
+func TestRequestContinueReadBodyMultipartContentType(t *testing.T) {
+	t.Parallel()
+
+	const wire = "--x\r\nContent-Disposition: form-data; name=\"color\"\r\n\r\nred\r\n--x--\r\n"
+	for _, raw := range []bool{false, true} {
+		var req Request
+		if raw {
+			req.Header.DisableSpecialHeader()
+		}
+		req.Header.Set(HeaderContentLength, strconv.Itoa(len(wire)))
+		req.Header.Set(HeaderContentType, "Multipart/Form-Data; boundary=x")
+		if err := req.ContinueReadBody(bufio.NewReader(strings.NewReader(wire)), 0); err != nil {
+			t.Fatal(err)
+		}
+		if req.multipartForm == nil || len(req.multipartForm.Value["color"]) != 1 || req.multipartForm.Value["color"][0] != "red" {
+			t.Fatalf("raw=%t: form was not pre-parsed", raw)
+		}
+		req.Reset()
+	}
+}
+
 func TestRequestMultipartFileAfterContinueReadBody(t *testing.T) {
 	t.Parallel()
 
