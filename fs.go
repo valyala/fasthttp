@@ -2765,12 +2765,12 @@ func readFileHeader(f io.Reader, compressed bool, fileEncoding string) ([]byte, 
 		N: 512,
 	}
 	data, err := io.ReadAll(lr)
-	seeker, ok := f.(io.Seeker)
-	if !ok {
-		return nil, errors.New("must implement seek")
-	}
-	if _, err := seeker.Seek(0, io.SeekStart); err != nil {
-		return nil, err
+	// A file without Seek is opened again for every reader, so the part read
+	// here isn't missing from the response.
+	if seeker, ok := f.(io.Seeker); ok {
+		if _, err := seeker.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
 	}
 
 	if br != nil {

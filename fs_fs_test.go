@@ -1,6 +1,7 @@
 package fasthttp
 
 import (
+	"archive/zip"
 	"bufio"
 	"bytes"
 	"embed"
@@ -1637,6 +1638,50 @@ func TestServeFSNonSeekableFile(t *testing.T) {
 				}
 			} else if got := string(resp.Body()); got != body {
 				t.Fatalf("got body %q, want %q", got, body)
+			}
+		})
+	}
+}
+
+// Files in a zip archive have no Seek method.
+func TestFSZipFileWithoutKnownExtension(t *testing.T) {
+	t.Parallel()
+
+	body := "<html>" + strings.Repeat("0123456789", 1000)
+	var archive bytes.Buffer
+	zw := zip.NewWriter(&archive)
+	w, err := zw.Create("page")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.WriteString(w, body); err != nil {
+		t.Fatal(err)
+	}
+	if err = zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fsys, err := zip.NewReader(bytes.NewReader(archive.Bytes()), int64(archive.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, compress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compress=%t", compress), func(t *testing.T) {
+			h := (&FS{FS: fsys, Compress: compress, SkipCache: true}).NewRequestHandler()
+			var ctx RequestCtx
+			ctx.Init(&Request{}, nil, TestLogger{t: t})
+			ctx.Request.SetRequestURI("/page")
+			ctx.Request.Header.Set(HeaderAcceptEncoding, "gzip")
+			h(&ctx)
+
+			if ctx.Response.StatusCode() != StatusOK {
+				t.Fatalf("got status %d, want %d", ctx.Response.StatusCode(), StatusOK)
+			}
+			if ct := string(ctx.Response.Header.ContentType()); ct != "text/html; charset=utf-8" {
+				t.Fatalf("unexpected content type %q", ct)
+			}
+			if got := string(ctx.Response.Body()); got != body {
+				t.Fatalf("got %d bytes, want the %d bytes of the file", len(got), len(body))
 			}
 		})
 	}
