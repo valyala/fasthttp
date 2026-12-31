@@ -1400,6 +1400,8 @@ func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
 		{"before If-Modified-Since", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older, HeaderIfModifiedSince: newer}, StatusPreconditionFailed},
 		{"If-Modified-Since after a met condition", h, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: same, HeaderIfModifiedSince: same}, StatusNotModified},
 		{"before If-None-Match", hETag, "/file.txt", MethodGet, headers{HeaderIfUnmodifiedSince: older, HeaderIfNoneMatch: etag}, StatusPreconditionFailed},
+		{"failed If-Match before If-None-Match", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: `"other"`, HeaderIfNoneMatch: "*"}, StatusPreconditionFailed},
+		{"If-None-Match after a met If-Match", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: "*", HeaderIfNoneMatch: etag}, StatusNotModified},
 
 		{"If-Match any", hETag, "/file.txt", MethodGet, headers{HeaderIfMatch: "*"}, StatusOK},
 		{"If-Match any, unknown modification time", hETag, "/notime.txt", MethodGet, headers{HeaderIfMatch: "*"}, StatusOK},
@@ -1488,6 +1490,47 @@ func TestFSIfMatchIfUnmodifiedSince(t *testing.T) {
 				t.Fatalf("got status %d, want %d", resp.StatusCode(), tc.want)
 			}
 		})
+	}
+
+	t.Run("locally set validator in the trailer section", func(t *testing.T) {
+		var ctx RequestCtx
+		ctx.Init(&Request{}, nil, nil)
+		defer ctx.Response.Reset()
+		ctx.Request.SetRequestURI("/file.txt")
+		if err := ctx.Request.Header.SetTrailer(HeaderIfNoneMatch); err != nil {
+			t.Fatal(err)
+		}
+		ctx.Request.Header.Set(HeaderIfNoneMatch, etag)
+		if len(ctx.Request.Header.h) != 0 || len(ctx.Request.Header.trailerH) == 0 {
+			t.Fatal("expected the validator only in the trailer section")
+		}
+		hETag(&ctx)
+		if got := ctx.Response.StatusCode(); got != StatusNotModified {
+			t.Fatalf("status = %d, want 304", got)
+		}
+	})
+}
+
+func TestFSByteRangeWithCompression(t *testing.T) {
+	t.Parallel()
+
+	stop := make(chan struct{})
+	defer close(stop)
+	h := (&FS{
+		FS:              fstest.MapFS{"file.txt": {Data: bytes.Repeat([]byte("0123456789"), 100)}},
+		Compress:        true,
+		AcceptByteRange: true,
+		CleanStop:       stop,
+	}).NewRequestHandler()
+
+	// A range still selects the original file when a gzip copy is cached.
+	full := fsRootTestGet(t, h, "/file.txt", "gzip", "")
+	if full.status != StatusOK || full.contentEncoding != "gzip" {
+		t.Fatalf("full response: status %d, encoding %q", full.status, full.contentEncoding)
+	}
+	partial := fsRootTestGet(t, h, "/file.txt", "gzip", "bytes=2-4")
+	if partial.status != StatusPartialContent || partial.contentEncoding != "" || partial.body != "234" {
+		t.Fatalf("range response: status %d, encoding %q, body %q", partial.status, partial.contentEncoding, partial.body)
 	}
 }
 
@@ -2642,6 +2685,15 @@ func TestFSDirectoryRedirect(t *testing.T) {
 			if ctx.Response.StatusCode() != StatusOK {
 				t.Fatalf("unexpected status code %d for %q. Expecting %d", ctx.Response.StatusCode(), location, StatusOK)
 			}
+
+			// A cached index must redirect to the same public URI even when
+			// PathRewrite changes the host, path or query.
+			ctx.Response.Reset()
+			ctx.Init(&req, nil, TestLogger{t})
+			h(&ctx)
+			if got := string(ctx.Response.Header.Peek(HeaderLocation)); ctx.Response.StatusCode() != StatusFound || got != tt.location {
+				t.Fatalf("cached directory: got %d %q, want %d %q", ctx.Response.StatusCode(), got, StatusFound, tt.location)
+			}
 		})
 	}
 }
@@ -3016,6 +3068,8 @@ func TestFSGenerateETag(t *testing.T) {
 		{"missing comma with space", `"other" ` + expectedETag, "", StatusOK},
 		{"missing comma after match", expectedETag + ` "other"`, "", StatusOK},
 		{"trailing garbage after match", expectedETag + `x`, "", StatusOK},
+		{"tab before and after tag", "\t,\t" + expectedETag + "\t,\t", "", StatusNotModified},
+		{"tab without comma", expectedETag + "\t\"other\"", "", StatusOK},
 		{"empty list elements", ` , ` + expectedETag + ` ,, "other" , `, "", StatusNotModified},
 		// "*" is only valid as the whole field value.
 		{"any with whitespace", " * ", "", StatusNotModified},
