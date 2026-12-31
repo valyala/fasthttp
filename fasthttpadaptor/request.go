@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/internal/trailer"
 )
 
 // maxStackTarget is the length of the longest target setPathAndQuery puts
@@ -454,9 +455,10 @@ func appendTCPAddr(dst []byte, addr net.Addr) ([]byte, bool) {
 // can only travel after a chunked body. A trailer whose name is also in
 // r.Header is dropped too: a fasthttp.Request sends a name either as a header
 // or as a trailer, and the trailer, which a client controls, must not replace
-// a header the application set. Set such headers before the conversion: one
-// set on req afterwards under the name of a trailer becomes that trailer.
-// Trailer values present in r.Trailer
+// a header the application set. The same goes for a header set on req
+// afterwards, as long as the body has not been read. From then on both are
+// sent, the header as a header. To replace a trailer, announce it with
+// req.Header.AddTrailer before setting it. Trailer values present in r.Trailer
 // are copied at conversion time and synchronized again when the attached
 // body reaches EOF, since for server requests net/http populates r.Trailer
 // only while the body is being read. fasthttp writes trailers after draining
@@ -549,22 +551,9 @@ func ConvertNetHTTPRequestToFastHTTPRequest(r *http.Request, req *fasthttp.Reque
 
 	var trailerKeys []string
 	if hasBody {
-	trailers:
 		for k, values := range r.Trailer {
-			// PeekAll is case-sensitive when normalization is disabled.
-			if req.Header.NormalizingDisabled() {
-				for key, vv := range r.Header {
-					if len(vv) > 0 && strings.EqualFold(key, k) {
-						continue trailers
-					}
-				}
-			}
-			if len(req.Header.PeekAll(k)) > 0 || req.Header.AddTrailer(k) != nil {
-				continue
-			}
-			trailerKeys = append(trailerKeys, k)
-			if len(values) > 0 {
-				req.Header.Set(k, strings.Join(values, ", "))
+			if trailer.Receive(&req.Header, k, values, true) {
+				trailerKeys = append(trailerKeys, k)
 			}
 		}
 	}
@@ -770,9 +759,8 @@ func (l *limitedBodyReader) Close() error {
 // trailer map into the fasthttp request header. net/http completes the map
 // right before a body read returns io.EOF, and fasthttp writes trailers only
 // after the body stream is drained, so the copied values are the ones
-// written to the wire. Only keys accepted by AddTrailer are synchronized: a
-// forbidden name must not reach Set, where it would be treated as a special
-// header carrying real state.
+// written to the wire. Values the application has set since the conversion,
+// as a header or as a trailer, are left alone.
 type trailerSyncReader struct {
 	body    io.ReadCloser
 	trailer http.Header
@@ -801,9 +789,7 @@ func (t *trailerSyncReader) sync() {
 	}
 	t.synced = true
 	for _, k := range t.keys {
-		if values := t.trailer[k]; len(values) > 0 {
-			t.header.Set(k, strings.Join(values, ", "))
-		}
+		trailer.Receive(t.header, k, t.trailer[k], false)
 	}
 }
 

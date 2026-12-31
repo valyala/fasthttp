@@ -2332,6 +2332,7 @@ func TestHeaderFields(t *testing.T) {
 		h.trailer, h.localTrailers = [][]byte{[]byte("X-B")}, 1
 		h.disableNormalizing, h.noDefaultContentType = true, true
 		h.noHTTP11, h.connectionClose = true, true
+		h.peekReceived = true
 		if full {
 			// CopyTo doesn't transfer scratch space, the logging policy
 			// or the state of a write in progress.

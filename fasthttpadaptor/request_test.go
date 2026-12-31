@@ -1738,6 +1738,104 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		}
 	})
 
+	t.Run("trailer does not replace a header set after the conversion", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name     string
+			set      func(req *fasthttp.Request)
+			header   []string // X-User of the header section
+			trailer  []string // X-User of the trailer section
+			keepsSum bool
+		}{
+			{"Set", func(req *fasthttp.Request) {
+				req.Header.Set("X-User", "alice")
+			}, []string{"alice"}, nil, true},
+			{"Add", func(req *fasthttp.Request) {
+				req.Header.Add("X-User", "alice")
+				req.Header.Add("X-User", "bob")
+			}, []string{"alice", "bob"}, nil, true},
+			{"Set without normalizing", func(req *fasthttp.Request) {
+				req.Header.DisableNormalizing()
+				req.Header.Set("x-user", "alice")
+			}, []string{"alice"}, nil, true},
+			{"Set after the body", func(req *fasthttp.Request) {
+				req.Body()
+				req.Header.Set("X-User", "alice")
+				if v := req.Header.PeekAll("X-User"); len(v) != 1 || string(v[0]) != "alice" {
+					t.Errorf("got %q, want alice", v)
+				}
+			}, []string{"alice"}, []string{"admin"}, true},
+			{"announced", func(req *fasthttp.Request) {
+				if err := req.Header.AddTrailer("X-User"); err != nil {
+					t.Error(err)
+				}
+				req.Header.Set("X-User", "alice")
+			}, nil, []string{"alice"}, true},
+			{"no trailers", func(req *fasthttp.Request) {
+				req.Body()
+				req.Header.Del("Trailer")
+			}, nil, nil, false},
+			{"no trailers before the body", func(req *fasthttp.Request) {
+				req.Header.Del("Trailer")
+				req.Body()
+			}, nil, nil, false},
+		} {
+			httpReq, err := http.ReadRequest(bufio.NewReader(strings.NewReader("POST / HTTP/1.1\r\nHost: a\r\n" +
+				"Transfer-Encoding: chunked\r\nTrailer: X-User, X-Sum\r\n\r\n" +
+				"4\r\ndata\r\n0\r\nX-User: admin\r\nX-Sum: 1\r\n\r\n")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var req fasthttp.Request
+			ConvertNetHTTPRequestToFastHTTPRequest(httpReq, &req)
+			tc.set(&req)
+			var buf bytes.Buffer
+			bw := bufio.NewWriter(&buf)
+			if err := req.Write(bw); err != nil {
+				t.Fatal(err)
+			}
+			if err := bw.Flush(); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := http.ReadRequest(bufio.NewReader(&buf))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.Copy(io.Discard, got.Body); err != nil {
+				t.Fatal(err)
+			}
+			if v := got.Header["X-User"]; !slices.Equal(v, tc.header) {
+				t.Errorf("%s: got header %q, want %q", tc.name, v, tc.header)
+			}
+			if v := got.Trailer["X-User"]; !slices.Equal(v, tc.trailer) {
+				t.Errorf("%s: got trailer X-User %q, want %q", tc.name, v, tc.trailer)
+			}
+			if v := got.Trailer.Get("X-Sum"); (v == "1") != tc.keepsSum {
+				t.Errorf("%s: got trailer X-Sum %q", tc.name, v)
+			}
+		}
+	})
+
+	t.Run("Peek returns a trailer without a header", func(t *testing.T) {
+		t.Parallel()
+		var req, dst fasthttp.Request
+		ConvertNetHTTPRequestToFastHTTPRequest(&http.Request{
+			Method:  http.MethodPost,
+			Body:    io.NopCloser(strings.NewReader("data")),
+			Trailer: http.Header{"X-Sum": {"1", "2"}},
+		}, &req)
+		req.CopyTo(&dst)
+		for _, h := range []*fasthttp.RequestHeader{&req.Header, &dst.Header} {
+			if v := h.Peek("X-Sum"); string(v) != "1, 2" {
+				t.Errorf("Peek() = %q, want %q", v, "1, 2")
+			}
+			if v := h.PeekAll("X-Sum"); len(v) != 1 || string(v[0]) != "1, 2" {
+				t.Errorf("PeekAll() = %q, want %q", v, "1, 2")
+			}
+		}
+	})
+
 	t.Run("materialized body writes synced trailer values", func(t *testing.T) {
 		t.Parallel()
 		raw := "POST /upload HTTP/1.1\r\n" +
