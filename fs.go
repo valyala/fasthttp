@@ -1625,7 +1625,9 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	contentLength := ff.contentLength
 	if h.acceptByteRange {
 		hdr.setNonSpecial(strAcceptRanges, strBytes)
-		if isSingleByteRange(byteRange) && fsIfRangeMatch(ctx, ff) {
+		// An empty file has no byte that a Content-Range could name, so Range
+		// is ignored for it: some clients send one with every request.
+		if contentLength > 0 && isSingleByteRange(byteRange) && fsIfRangeMatch(ctx, ff) {
 			startPos, endPos, err := ParseByteRange(byteRange, contentLength)
 			if err != nil {
 				_ = r.Close()
