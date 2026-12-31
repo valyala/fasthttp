@@ -8323,3 +8323,56 @@ func TestRequestBodyStreamWarning(t *testing.T) {
 		t.Fatalf("unexpected log message: got %q, want %q", out, expectedWarning)
 	}
 }
+
+func TestContinueReadBodyStreamNonPositiveMaxBodySize(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		maxBodySize  int
+		bodyLen      int
+		wantPrefetch int
+	}{
+		{"negative small", -1, 5, 5},
+		{"negative large", -1, 9000, 8 * 1024},
+		{"zero small", 0, 5, 5},
+		{"zero large", 0, 9000, 8 * 1024},
+		{"positive cap", 1024, 9000, 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			payload := strings.Repeat("a", tc.bodyLen)
+			const nextReq = "GET /next HTTP/1.1\r\nHost: example.com\r\n\r\n"
+			raw := fmt.Sprintf("POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n\r\n%s%s",
+				tc.bodyLen, payload, nextReq)
+			br := bufio.NewReader(strings.NewReader(raw))
+
+			var req Request
+			defer req.Reset()
+			if err := req.Header.Read(br); err != nil {
+				t.Fatal(err)
+			}
+			if err := req.ContinueReadBodyStream(br, tc.maxBodySize, false); err != nil {
+				t.Fatalf("ContinueReadBodyStream(%d) failed: %v", tc.maxBodySize, err)
+			}
+			if got := len(req.bodyBuffer().B); got != tc.wantPrefetch {
+				t.Fatalf("prefetched bytes = %d, want %d", got, tc.wantPrefetch)
+			}
+			got, err := io.ReadAll(req.BodyStream())
+			if err != nil {
+				t.Fatalf("ReadAll(BodyStream) failed: %v", err)
+			}
+			if string(got) != payload {
+				t.Fatalf("body len = %d, want %d", len(got), len(payload))
+			}
+			var next Request
+			if err := next.Read(br); err != nil {
+				t.Fatalf("reading pipelined request failed: %v", err)
+			}
+			if string(next.URI().Path()) != "/next" {
+				t.Fatalf("next path = %q, want %q", next.URI().Path(), "/next")
+			}
+		})
+	}
+}
