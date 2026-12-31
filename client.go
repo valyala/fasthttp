@@ -1437,7 +1437,8 @@ func doRequestFollowRedirects(
 		}
 		// A relative location keeps the userinfo of the current URI, while
 		// an absolute one only has its own, as with url.URL.ResolveReference.
-		if !hasAuthority(location) {
+		newAuthority := hasAuthority(location)
+		if !newAuthority {
 			redirectURI.SetUsernameBytes(req.uri.username)
 			redirectURI.SetPasswordBytes(req.uri.password)
 		}
@@ -1475,6 +1476,12 @@ func doRequestFollowRedirects(
 		}
 
 		stripSensitiveHeadersOnRedirect(req, initialHost, wasHTTPS, redirectURI)
+
+		// A custom Host header is for the authority it was set for, so keep it
+		// only if the location doesn't name one.
+		if req.UseHostHeader && newAuthority {
+			req.Header.SetHostBytes(redirectURI.Host())
+		}
 
 		// Set the URI here and not at the top of the loop: DoRedirects
 		// passes req.URI().String() as url, which leaves out the userinfo,
@@ -1975,22 +1982,28 @@ func (c *HostClient) doNonNilReqResp(req *Request, resp *Response) (bool, error)
 
 	req.uri.DisablePathNormalizing = c.DisablePathNormalizing
 
-	userAgentOld := req.Header.UserAgent()
-	if len(userAgentOld) == 0 {
-		userAgent := c.Name
-		if userAgent == "" && !c.NoDefaultUserAgentHeader {
-			userAgent = defaultUserAgent
-		}
-		if userAgent != "" {
-			req.Header.userAgent = append(req.Header.userAgent[:0], userAgent...)
-		}
-	}
+	req.Header.setClientUserAgent(c.Name, c.NoDefaultUserAgentHeader)
 
 	retry, err := c.transport().RoundTrip(c, req, resp)
 	// Restore the caller's setting so this client's StreamResponseBody doesn't
 	// bypass the next client's MaxResponseBodySize when resp is reused.
 	resp.StreamBody = customStreamBody
 	return retry, err
+}
+
+// Keep the same user agent selection for HostClient and both PipelineClient
+// request paths. An explicit client name also applies with the default disabled.
+func (h *RequestHeader) setClientUserAgent(name string, noDefault bool) {
+	if len(h.UserAgent()) != 0 {
+		return
+	}
+	if name == "" {
+		if noDefault {
+			return
+		}
+		name = defaultUserAgent
+	}
+	h.userAgent = append(h.userAgent[:0], name...)
 }
 
 func (c *HostClient) transport() RoundTripper {
@@ -2623,11 +2636,10 @@ func dialAddr(
 	addr string, dial DialFunc, dialWithTimeout DialFuncWithTimeout, dialDualStack, isTLS bool,
 	tlsConfig *tls.Config, dialTimeout, writeTimeout time.Duration,
 ) (net.Conn, error) {
-	handshakeTimeout := writeTimeout
-	if dialTimeout > 0 && dialTimeout < handshakeTimeout {
-		handshakeTimeout = dialTimeout
+	var requestDeadline time.Time
+	if dialTimeout > 0 {
+		requestDeadline = time.Now().Add(dialTimeout)
 	}
-	deadline := time.Now().Add(handshakeTimeout)
 	conn, err := callDialFunc(addr, dial, dialWithTimeout, dialDualStack, isTLS, dialTimeout)
 	if err != nil {
 		return nil, err
@@ -2643,6 +2655,12 @@ func dialAddr(
 	if isTLS && !isTLSAlready {
 		if writeTimeout == 0 {
 			return tls.Client(conn, tlsConfig), nil
+		}
+		// The dial may have taken longer than writeTimeout, so start it only now.
+		// A negative writeTimeout times out immediately.
+		deadline := time.Now().Add(writeTimeout)
+		if dialTimeout > 0 && requestDeadline.Before(deadline) {
+			deadline = requestDeadline
 		}
 		return tlsClientHandshake(conn, tlsConfig, deadline)
 	}
@@ -3131,16 +3149,7 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 	chs := c.acquirePipelineConnChannels()
 	defer c.releasePipelineConnChannels(chs)
 
-	userAgentOld := req.Header.UserAgent()
-	if len(userAgentOld) == 0 {
-		userAgent := c.Name
-		if userAgent == "" && !c.NoDefaultUserAgentHeader {
-			userAgent = defaultUserAgent
-		}
-		if userAgent != "" {
-			req.Header.userAgent = append(req.Header.userAgent[:0], userAgent...)
-		}
-	}
+	req.Header.setClientUserAgent(c.Name, c.NoDefaultUserAgentHeader)
 
 	w := c.acquirePipelineWork(timeout)
 	w.respCopy.Header.disableNormalizing = c.DisableHeaderNamesNormalizing
@@ -3152,7 +3161,33 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 	w.req = &w.reqCopy
 	w.resp = &w.respCopy
 
-	// Make a copy of the request in order to avoid data races on timeouts
+	if err := w.takeRequest(req, serverStream); err != nil {
+		c.releasePipelineWork(w)
+		return err
+	}
+
+	if !chs.enqueueWithDeadline(w) {
+		c.releasePipelineWork(w)
+		return ErrTimeout
+	}
+
+	select {
+	case <-w.done:
+		if resp != nil {
+			w.copyResponseTo(req, resp, streamBody)
+		}
+		err := w.err
+		c.releasePipelineWork(w)
+		return err
+	case <-w.t.C:
+		// Once queued, the worker may still be using w.
+		return ErrTimeout
+	}
+}
+
+// The worker may outlive DoDeadline. Only move buffers the caller and
+// the server no longer need. Copy the bytes of a retained buffer.
+func (w *pipelineWork) takeRequest(req *Request, serverStream bool) error {
 	req.copyToSkipBody(&w.reqCopy)
 	switch {
 	case serverStream:
@@ -3165,7 +3200,6 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 	case req.onlyMultipartForm() && req.bodyStream == nil:
 		// The caller owns the form's temporary files and can remove them after a timeout.
 		if err := WriteMultipartForm(w.reqCopy.bodyBuffer(), req.multipartForm, req.multipartFormBoundary); err != nil {
-			c.releasePipelineWork(w)
 			return err
 		}
 		w.reqCopy.Header.SetMultipartFormBoundary(req.multipartFormBoundary)
@@ -3184,50 +3218,42 @@ func (c *pipelineConnClient) DoDeadline(req *Request, resp *Response, deadline t
 	default:
 		swapRequestBody(req, &w.reqCopy)
 	}
+	return nil
+}
 
-	// Put the request to outgoing queue
+// Prefer an available queue slot even if the timer has already fired.
+func (chs *pipelineConnChannels) enqueueWithDeadline(w *pipelineWork) bool {
 	select {
 	case chs.chW <- w:
-		// Fast path: len(c.ch) < cap(c.ch)
+		return true
 	default:
-		// Slow path
-		select {
-		case chs.chW <- w:
-		case <-w.t.C:
-			c.releasePipelineWork(w)
-			return ErrTimeout
-		}
 	}
-
-	// Wait for the response
-	var err error
 	select {
-	case <-w.done:
-		if resp != nil {
-			// copyToSkipBody resets resp, which clears StreamBodyIf.
-			streamBodyIf := resp.StreamBodyIf
-			if resp.KeepBodyBuffer && resp.body != nil {
-				w.respCopy.copyToSkipBody(resp)
-				resp.SetBody(w.respCopy.bodyBytes())
-				if streamBody && !resp.mustSkipBody() && !req.Header.IsHead() {
-					resp.bodyStream = bytes.NewReader(resp.bodyBytes())
-				}
-			} else {
-				w.respCopy.copyToSkipBody(resp)
-				// respCopy takes the buffer of resp, and it is pooled with w.
-				resp.setBodyAside()
-				swapResponseBody(resp, &w.respCopy)
-			}
-			resp.StreamBody = streamBody
-			resp.StreamBodyIf = streamBodyIf
-		}
-		err = w.err
-		c.releasePipelineWork(w)
+	case chs.chW <- w:
+		return true
 	case <-w.t.C:
-		err = ErrTimeout
+		return false
 	}
+}
 
-	return err
+// copyResponseTo returns the worker's response without losing the caller's
+// streaming options or replacing a buffer the caller chose to keep.
+func (w *pipelineWork) copyResponseTo(req *Request, resp *Response, streamBody bool) {
+	streamBodyIf := resp.StreamBodyIf
+	keepBuffer := resp.KeepBodyBuffer && resp.body != nil
+	w.respCopy.copyToSkipBody(resp)
+	if keepBuffer {
+		resp.SetBody(w.respCopy.bodyBytes())
+		if streamBody && !resp.mustSkipBody() && !req.Header.IsHead() {
+			resp.bodyStream = bytes.NewReader(resp.bodyBytes())
+		}
+	} else {
+		// respCopy takes the buffer of resp, and it is pooled with w.
+		resp.setBodyAside()
+		swapResponseBody(resp, &w.respCopy)
+	}
+	resp.StreamBody = streamBody
+	resp.StreamBodyIf = streamBodyIf
 }
 
 func (c *pipelineConnClient) acquirePipelineWork(timeout time.Duration) (w *pipelineWork) {
@@ -3295,16 +3321,7 @@ func (c *pipelineConnClient) Do(req *Request, resp *Response) error {
 	chs := c.acquirePipelineConnChannels()
 	defer c.releasePipelineConnChannels(chs)
 
-	userAgentOld := req.Header.UserAgent()
-	if len(userAgentOld) == 0 {
-		userAgent := c.Name
-		if userAgent == "" && !c.NoDefaultUserAgentHeader {
-			userAgent = defaultUserAgent
-		}
-		if userAgent != "" {
-			req.Header.userAgent = append(req.Header.userAgent[:0], userAgent...)
-		}
-	}
+	req.Header.setClientUserAgent(c.Name, c.NoDefaultUserAgentHeader)
 
 	w := c.acquirePipelineWork(0)
 	w.req = req
@@ -3938,52 +3955,7 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 
 	resp.ParseNetConn(conn)
 
-	writeDeadline := clientDeadline(deadline, hc.WriteTimeout)
-	if cc.firstRequest {
-		cc.firstRequest = false
-		if hc.IsTLS && (hc.ReadTimeout > 0 || !writeDeadline.IsZero()) {
-			handshakeDeadline := writeDeadline
-			if hc.WriteTimeout == 0 {
-				handshakeDeadline = clientDeadline(deadline, hc.ReadTimeout)
-			}
-			if err = cc.handshake(handshakeDeadline); err != nil {
-				hc.CloseConn(cc)
-				return true, err
-			}
-		}
-	}
-
-	if !writeDeadline.IsZero() || cc.writeDeadlineSet {
-		if err = conn.SetWriteDeadline(writeDeadline); err != nil {
-			hc.CloseConn(cc)
-			return true, err
-		}
-		cc.writeDeadlineSet = !writeDeadline.IsZero()
-	}
-
-	resetConnection := false
-	if hc.MaxConnDuration > 0 && time.Since(cc.createdTime) > hc.MaxConnDuration && !req.ConnectionClose() {
-		req.SetConnectionClose()
-		resetConnection = true
-	}
-
-	bw := hc.AcquireWriter(conn)
-	err = req.Write(bw)
-
-	if resetConnection {
-		req.Header.ResetConnectionClose()
-	}
-
-	if err == nil {
-		err = bw.Flush()
-	}
-	hc.ReleaseWriter(bw)
-
-	// Return ErrTimeout on any timeout.
-	if x, ok := err.(interface{ Timeout() bool }); ok && x.Timeout() {
-		err = ErrTimeout
-	}
-
+	expired, err := hc.writeRequest(cc, req, deadline)
 	if err != nil {
 		hc.CloseConn(cc)
 		return true, err
@@ -4008,12 +3980,12 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 	if err != nil {
 		hc.ReleaseReader(br)
 		hc.CloseConn(cc)
-		// Don't retry in case of ErrBodyTooLarge since we will just get the same again.
-		needRetry := err != ErrBodyTooLarge
-		return needRetry, err
+		err = clientReadError(err)
+		// Retrying the same response won't help if the body exceeds the limit.
+		return err != ErrBodyTooLarge, err
 	}
 
-	closeConn := resetConnection || req.ConnectionClose() || resp.ConnectionClose() ||
+	closeConn := expired || req.ConnectionClose() || resp.ConnectionClose() ||
 		resp.StatusCode() == StatusSwitchingProtocols || resp.isConnectTunnel()
 	if customSkipBody && !isHead && !resp.Header.mustSkipContentLength() && resp.Header.ContentLength() != 0 {
 		// The body of this response was left unread on the connection,
@@ -4021,43 +3993,109 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 		closeConn = true
 	}
 	if customStreamBody && resp.bodyStream != nil {
-		// releaseConn runs when the caller closes the body stream, so it has to
-		// re-check resp.ConnectionClose(): a caller may only decide that the
-		// connection is unusable while consuming the streamed body.
-		releaseConn := func(discard bool) {
-			if closeConn || discard || resp.ConnectionClose() {
-				hc.CloseConn(cc)
-			} else {
-				hc.releaseConn(cc)
-			}
-		}
-		// The body stream ReadLimitBody creates when StreamBody is enabled is
-		// always a network-backed requestStream. It creates none for a body
-		// that StreamBodyIf kept buffered. A Read may still be in flight when
-		// the caller closes, so interrupt it and wait before pooling anything.
-		rs := resp.bodyStream.(*requestStream) //nolint:forcetypeassert
-		resp.bodyStream = &clientStreamBody{
-			reader:    rs,
-			fullyRead: rs.contentLength == 0,
-			interrupt: func() {
-				_ = conn.Close()
-			},
-			release: func(discard bool) {
-				discard = discard || hasSurplus(br)
-				hc.ReleaseReader(br)
-				releaseRequestStream(rs)
-				releaseConn(discard)
-			},
-		}
-		return false, nil
-	}
-	surplus := hasSurplus(br)
-	hc.ReleaseReader(br)
-
-	if closeConn || surplus {
-		hc.CloseConn(cc)
+		hc.streamResponse(cc, br, resp, closeConn)
 	} else {
-		hc.releaseConn(cc)
+		hc.finishResponse(cc, br, nil, closeConn)
 	}
 	return false, nil
+}
+
+// writeRequest reports whether the connection has reached MaxConnDuration.
+// In that case only this write should carry Connection: close.
+func (c *HostClient) writeRequest(cc *clientConn, req *Request, deadline time.Time) (bool, error) {
+	writeDeadline := clientDeadline(deadline, c.WriteTimeout)
+	if cc.firstRequest {
+		cc.firstRequest = false
+		if c.IsTLS && (c.ReadTimeout > 0 || !writeDeadline.IsZero()) {
+			handshakeDeadline := writeDeadline
+			if c.WriteTimeout == 0 {
+				handshakeDeadline = clientDeadline(deadline, c.ReadTimeout)
+			}
+			if err := cc.handshake(handshakeDeadline); err != nil {
+				return false, err
+			}
+		}
+	}
+
+	if !writeDeadline.IsZero() || cc.writeDeadlineSet {
+		if err := cc.c.SetWriteDeadline(writeDeadline); err != nil {
+			return false, err
+		}
+		cc.writeDeadlineSet = !writeDeadline.IsZero()
+	}
+
+	expired := false
+	if c.MaxConnDuration > 0 && time.Since(cc.createdTime) > c.MaxConnDuration && !req.ConnectionClose() {
+		req.SetConnectionClose()
+		expired = true
+	}
+
+	bw := c.AcquireWriter(cc.c)
+	err := req.Write(bw)
+
+	if expired {
+		req.Header.ResetConnectionClose()
+	}
+
+	if err == nil {
+		err = bw.Flush()
+	}
+	c.ReleaseWriter(bw)
+
+	// Return ErrTimeout on any timeout.
+	if x, ok := err.(interface{ Timeout() bool }); ok && x.Timeout() {
+		err = ErrTimeout
+	}
+	return expired, err
+}
+
+func clientReadError(err error) error {
+	// Return ErrTimeout on any timeout. The header reader only does so
+	// for a timeout before the first byte.
+	// ErrBrokenChunk has no Unwrap, so look at the error inside it.
+	cause := err
+	if broken, ok := err.(ErrBrokenChunk); ok {
+		cause = broken.error
+	}
+	// errors.As would allocate its target on every read error.
+	if x, ok := errors.AsType[interface {
+		error
+		Timeout() bool
+	}](cause); ok && x.Timeout() {
+		err = ErrTimeout
+	}
+	return err
+}
+
+// streamResponse keeps the reader and connection until the caller closes
+// the stream. A body that StreamBodyIf kept buffered never comes here.
+func (c *HostClient) streamResponse(cc *clientConn, br *bufio.Reader, resp *Response, closeConn bool) {
+	rs := resp.bodyStream.(*requestStream) //nolint:forcetypeassert
+	conn := cc.c
+	resp.bodyStream = &clientStreamBody{
+		reader:    rs,
+		fullyRead: rs.contentLength == 0,
+		interrupt: func() {
+			_ = conn.Close()
+		},
+		release: func(discard bool) {
+			// The caller may have requested a close while reading the body.
+			c.finishResponse(cc, br, rs, closeConn || discard || resp.ConnectionClose())
+		},
+	}
+}
+
+// Check for surplus bytes before returning the reader to its pool. A
+// stream's release callback runs only after any in-flight Read has stopped.
+func (c *HostClient) finishResponse(cc *clientConn, br *bufio.Reader, rs *requestStream, closeConn bool) {
+	closeConn = closeConn || hasSurplus(br)
+	c.ReleaseReader(br)
+	if rs != nil {
+		releaseRequestStream(rs)
+	}
+	if closeConn {
+		c.CloseConn(cc)
+	} else {
+		c.releaseConn(cc)
+	}
 }

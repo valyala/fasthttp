@@ -171,6 +171,57 @@ func BenchmarkClientGetTimeoutFastServer(b *testing.B) {
 	})
 }
 
+// BenchmarkHostClientStreamBody measures reading and closing a streamed
+// response on a reused connection, without network I/O.
+func BenchmarkHostClientStreamBody(b *testing.B) {
+	conn := &singleReadConn{s: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"}
+	c := &HostClient{
+		Addr:               "example.org",
+		Dial:               func(string) (net.Conn, error) { return conn, nil },
+		StreamResponseBody: true,
+	}
+	defer c.CloseIdleConnections()
+
+	var req Request
+	var resp Response
+	req.SetRequestURI("http://example.org/")
+	b.ReportAllocs()
+	for b.Loop() {
+		conn.n = 0
+		if err := c.Do(&req, &resp); err != nil {
+			b.Fatal(err)
+		}
+		if n, err := io.Copy(io.Discard, resp.BodyStream()); err != nil || n != 2 {
+			b.Fatalf("read %d bytes, error %v", n, err)
+		}
+		if err := resp.CloseBodyStream(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkHostClientResponseEOF measures the response read error path, for a
+// server that closes the connection without a response.
+func BenchmarkHostClientResponseEOF(b *testing.B) {
+	conn := &singleReadConn{}
+	c := &HostClient{
+		Addr: "foobar",
+		Dial: func(string) (net.Conn, error) { return conn, nil },
+	}
+	var req Request
+	var resp Response
+	req.SetRequestURI("http://foobar/")
+	// A GET would be retried.
+	req.Header.SetMethod(MethodPost)
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := c.Do(&req, &resp); err != ErrConnectionClosed {
+			b.Fatalf("unexpected error: %v. Expecting %v", err, ErrConnectionClosed)
+		}
+	}
+}
+
 func fasthttpEchoHandler(ctx *RequestCtx) {
 	ctx.Success("text/plain", ctx.RequestURI())
 }

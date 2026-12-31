@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"runtime"
 	"slices"
 	"strings"
@@ -710,6 +711,111 @@ func TestDeflateFinalBlocksInMessage(t *testing.T) {
 	}
 	if got, err := io.ReadAll(r); err != nil || string(got) != "pending" {
 		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+// The context stays in step with the peer's whichever way messages are read:
+// whole, through a Reader, or left unread, with final blocks inside them, and
+// from a few bytes to more than the window.
+func TestDeflateContextAcrossReads(t *testing.T) {
+	x := uint32(1)
+	next := func(n int) int { x = x*1664525 + 1013904223; return int(x>>8) % n }
+	for _, readContext := range []bool{true, false} {
+		in := &repeatReader{}
+		c := newConn(&fuzzConn{}, in, false, "", connConfig{deflate: newDeflateConfig(readContext, true, 0, 0)})
+		var history []byte // What the peer's compressor may refer back to.
+		for i := range 100 {
+			if !readContext {
+				history = nil
+			}
+			msg, z := make([]byte, 0, 90000), make([]byte, 0, 90000)
+			for range 1 + next(3) {
+				part := make([]byte, []int{1, 100, 5000, 40000, 90000}[next(5)])
+				for j := range part {
+					part[j] = "abcdefgh"[next(8)]
+				}
+				copy(part[len(part)/2:], lastN(history, deflateWindow)) // Matches as far back as the window goes.
+				var out bytes.Buffer
+				w, err := flate.NewWriterDict(&out, 6, lastN(history, deflateWindow))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = w.Write(part)
+				_ = w.Close()
+				z = append(z, out.Bytes()...)
+				msg = append(msg, part...)
+				history = append(history, part...)
+			}
+			cut := next(len(z))
+			in.b = append(frame(opBinary|rsv1, false, z[:cut]), frame(opContinuation, true, z[cut:])...)
+			in.off = 0
+			mode := next(3)
+			if mode == 0 {
+				if _, got, err := c.Read(t.Context()); err != nil || !bytes.Equal(got, msg) {
+					t.Fatalf("message %d: read %d bytes of %d, %v", i, len(got), len(msg), err)
+				}
+				continue
+			}
+			_, r, err := c.Reader(t.Context())
+			if err != nil {
+				t.Fatalf("message %d: %v", i, err)
+			}
+			n := len(msg)
+			if mode == 2 {
+				n = next(n + 1)
+			}
+			got := make([]byte, n)
+			if _, err := io.ReadFull(r, got); err != nil || !bytes.Equal(got, msg[:n]) {
+				t.Fatalf("message %d: reader gave the wrong %d bytes of %d, %v", i, n, len(msg), err)
+			}
+			if mode == 1 {
+				if _, err := r.Read(got[:1]); err != io.EOF {
+					t.Fatalf("message %d: %v, want EOF", i, err)
+				}
+				continue
+			}
+			// The next message is appended to the source while this one is discarded.
+			rest := in.b[in.off:]
+			if in.off == 0 {
+				rest = nil // All of it was served.
+			}
+			in.b, in.off = slices.Concat(rest, frame(opBinary, true, []byte("plain"))), 0
+			if _, got, err := c.Read(t.Context()); err != nil || string(got) != "plain" {
+				t.Fatalf("message %d: after a discard: %q, %v", i, got, err)
+			}
+		}
+	}
+}
+
+// The window's buffer grows with what was received, and an accepted connection
+// gives it back when it ends.
+func TestDeflateWindowGrows(t *testing.T) {
+	c, peer := deflateServer(t, 0)
+	def := newTestDeflater()
+	for _, tc := range []struct{ size, want int }{{100, 4 << 10}, {4000, 8 << 10}, {30 << 10, 64 << 10}, {100 << 10, 64 << 10}, {100, 64 << 10}} {
+		msg := patternPayload(tc.size)
+		peer.send(frame(opBinary|rsv1, true, def.message(t, msg)))
+		if _, got, err := c.Read(t.Context()); err != nil || !bytes.Equal(got, msg) {
+			t.Fatalf("read %d bytes of %d: %v", len(got), len(msg), err)
+		}
+		if c.inf.win == nil || cap(c.inf.win.b) != tc.want || c.inf.dec != nil {
+			t.Fatalf("after %d bytes: window %+v, want a buffer of %d", tc.size, c.inf.win, tc.want)
+		}
+	}
+	peer.send(frame(opBinary|rsv1, true, def.message(t, patternPayload(5000))))
+	_, r, err := c.Reader(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Read(make([]byte, 10)); err != nil {
+		t.Fatal(err)
+	}
+	c.shutdown()
+	if c.inf.win != nil || c.inf.dec != nil {
+		t.Fatal("shutdown kept decompression state")
+	}
+	if _, err := r.Read(make([]byte, 10)); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("read after shutdown: %v", err)
 	}
 }
 

@@ -118,6 +118,14 @@ func controlLanes(w uint64) uint64 {
 	return (^(b + notBelowSpace) | (b + lowBits)) &^ w & highBits
 }
 
+// invalidHeaderValueLanes returns a word with bit 7 set in exactly the
+// lanes of w that cannot appear in a header field value: the control
+// characters controlLanes flags, except HTAB, which a value may carry.
+// DEL is flagged by controlLanes and is not HTAB, so it stays flagged.
+func invalidHeaderValueLanes(w uint64) uint64 {
+	return controlLanes(w) &^ matchByteMask(w, '\t')
+}
+
 // foldEqualWords reports whether x and y hold the same bytes lane by lane,
 // with ASCII letters compared regardless of case. Lanes may differ only in the
 // case bit, which d<<2 moves to bit 7, and only where x holds a letter: the

@@ -2537,6 +2537,64 @@ func TestRequestContinueReadBody(t *testing.T) {
 	}
 }
 
+// Continuing after Expect can finish before a body buffer is filled.
+// Arguments set while deciding whether to continue must still be dropped.
+func TestRequestContinueReadBodyResetsPostArgs(t *testing.T) {
+	t.Parallel()
+
+	const head = "POST / HTTP/1.1\r\nHost: example.com\r\nExpect: 100-continue\r\n"
+	const next = "GET /next HTTP/1.1\r\nHost: example.com\r\n\r\n"
+	const form = "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nnew\r\n--x--\r\n"
+	formHeaders := fmt.Sprintf("Content-Type: multipart/form-data; boundary=x\r\nContent-Length: %d\r\n", len(form))
+	for _, tc := range []struct {
+		name, headers, body string
+		limit               int
+	}{
+		{name: "no framing"},
+		{name: "multipart", headers: formHeaders, body: form},
+		{name: "over limit", headers: formHeaders, body: form, limit: 4},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				var req Request
+				defer req.Reset()
+				br := bufio.NewReader(strings.NewReader(head + tc.headers + "\r\n" + tc.body + next))
+				if err := req.Read(br); err != nil {
+					t.Fatal(err)
+				}
+				req.PostArgs().Set("old", "value")
+
+				read := req.ContinueReadBody
+				if stream {
+					read = req.ContinueReadBodyStream
+				}
+				err := read(br, tc.limit)
+				wantTail := next
+				if tc.limit > 0 && !stream {
+					if !errors.Is(err, ErrBodyTooLarge) {
+						t.Fatalf("got %v, want ErrBodyTooLarge", err)
+					}
+					wantTail = tc.body + next
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				if got := req.PostArgs().String(); got != "" {
+					t.Fatalf("stale post args %q", got)
+				}
+				if wantStream := tc.limit > 0 && stream; req.IsBodyStream() != wantStream {
+					t.Fatalf("IsBodyStream() = %t, want %t", req.IsBodyStream(), wantStream)
+				}
+				if req.IsBodyStream() && string(req.Body()) != tc.body {
+					t.Fatal("expected the full body on the stream")
+				}
+				if tail, err := io.ReadAll(br); err != nil || string(tail) != wantTail {
+					t.Fatalf("unread input %q, %v, want %q", tail, err, wantTail)
+				}
+			})
+		}
+	}
+}
+
 func TestRequestReadKeepsHeaderWhenBodyFails(t *testing.T) {
 	t.Parallel()
 
@@ -4852,6 +4910,8 @@ func TestRequestPostArgsAfterBodyChange(t *testing.T) {
 		{"SwapBody", func(r *Request) { r.SwapBody([]byte("color=blue")) }, "color=blue"},
 		{"AppendBody", func(r *Request) { r.AppendBody([]byte("&size=M")) }, "color=red&size=M"},
 		{"AppendBodyString", func(r *Request) { r.AppendBodyString("&size=M") }, "color=red&size=M"},
+		{"BodyWriter.Write", func(r *Request) { _, _ = r.BodyWriter().Write([]byte("&size=M")) }, "color=red&size=M"},
+		{"BodyWriter.WriteString", func(r *Request) { _, _ = io.WriteString(r.BodyWriter(), "&size=M") }, "color=red&size=M"},
 		{"ResetBody", (*Request).ResetBody, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4868,6 +4928,61 @@ func TestRequestPostArgsAfterBodyChange(t *testing.T) {
 				t.Fatalf("post args = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRequestPostArgsAfterReleaseBody(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		set  func(*Request, []byte)
+	}{
+		{"buffered", (*Request).SetBody},
+		{"raw", (*Request).SetBodyRaw},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req Request
+			defer req.Reset()
+			req.SetRequestURI("http://example.org/")
+			req.Header.SetMethod(MethodPost)
+			req.Header.SetContentTypeBytes(strPostArgsContentType)
+			tc.set(&req, []byte("color=red"))
+			if got := req.PostArgs().String(); got != "color=red" {
+				t.Fatalf("initial post args = %q", got)
+			}
+			req.ReleaseBody(0)
+			if body := req.Body(); len(body) != 0 {
+				t.Fatalf("body after release = %q", body)
+			}
+			if got := req.PostArgs().String(); got != "" {
+				t.Errorf("post args after release = %q", got)
+			}
+			// Write falls back to PostArgs when the body is empty.
+			checkOnlyRequestOnWire(t, writeRequestForFramingTest(t, &req), nil)
+		})
+	}
+}
+
+func TestRequestReleaseBodyKeepsPostArgsWithoutDiscardingBytes(t *testing.T) {
+	t.Parallel()
+
+	var req Request
+	defer req.Reset()
+	req.KeepBodyBuffer = true
+	req.Header.SetContentTypeBytes(strPostArgsContentType)
+	req.SetBodyString("color=red")
+	req.PostArgs().Set("color", "blue")
+	req.ReleaseBody(cap(req.body.B))
+	if got := req.PostArgs().String(); got != "color=blue" {
+		t.Errorf("post args with retained body = %q", got)
+	}
+
+	req.ResetBody()
+	req.PostArgs().Set("color", "green")
+	req.ReleaseBody(0)
+	if got := req.PostArgs().String(); got != "color=green" {
+		t.Errorf("post args after dropping an empty buffer = %q", got)
 	}
 }
 
@@ -5023,16 +5138,71 @@ func TestRequestPostArgsContentTypeAfterWriterPanic(t *testing.T) {
 	}
 }
 
-func TestRequestPostArgsAfterEmptyAppend(t *testing.T) {
+// With no body bytes, Write sends any arguments set through PostArgs.
+// An empty append keeps those arguments, an empty replacement drops them.
+func TestRequestPostArgsAfterEmptyWrite(t *testing.T) {
 	t.Parallel()
 
-	var req Request
-	defer req.Reset()
-	req.PostArgs().Set("color", "red")
-	req.AppendBody(nil)
-	req.AppendBodyString("")
-	if got := req.PostArgs().String(); got != "color=red" {
-		t.Fatalf("empty append changed post args to %q", got)
+	for _, tc := range []struct {
+		name   string
+		change func(*Request)
+		want   string
+	}{
+		{"AppendBody", func(r *Request) { r.AppendBody(nil) }, "color=red"},
+		{"AppendBodyString", func(r *Request) { r.AppendBodyString("") }, "color=red"},
+		{"SetBody", func(r *Request) { r.SetBody(nil) }, ""},
+		{"SetBodyString", func(r *Request) { r.SetBodyString("") }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req Request
+			defer req.Reset()
+			req.SetRequestURI("http://example.com/")
+			req.Header.SetMethod(MethodPost)
+			req.PostArgs().Set("color", "red")
+			tc.change(&req)
+			_, body, ok := strings.Cut(req.String(), "\r\n\r\n")
+			if !ok || body != tc.want {
+				t.Fatalf("sent body %q, want %q", body, tc.want)
+			}
+		})
+	}
+}
+
+func TestRequestMultipartFormAfterBodyChange(t *testing.T) {
+	t.Parallel()
+
+	const field = "--x\r\nContent-Disposition: form-data; name=\"color\"\r\n\r\n"
+	const end = "\r\n--x--\r\n"
+	for _, tc := range []struct {
+		name   string
+		change func(*Request)
+		want   string
+	}{
+		{"SetBody", func(r *Request) { r.SetBody([]byte(field + "blue" + end)) }, "blue"},
+		{"SetBodyString", func(r *Request) { r.SetBodyString(field + "blue" + end) }, "blue"},
+		{"AppendBody", func(r *Request) { r.AppendBody([]byte("epilogue")) }, "red"},
+		{"AppendBodyString", func(r *Request) { r.AppendBodyString("") }, "red"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req Request
+			defer req.Reset()
+			req.Header.SetMultipartFormBoundary("x")
+			req.SetBodyString(field + "red" + end)
+			form, err := req.MultipartForm()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Distinguish a fresh parse of the same bytes from the cached form.
+			form.Value["color"][0] = "cached"
+			tc.change(&req)
+			form, err = req.MultipartForm()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := form.Value["color"]; len(got) != 1 || got[0] != tc.want {
+				t.Fatalf("form color %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

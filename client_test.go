@@ -1377,6 +1377,47 @@ func TestPipelineClientClosesAbandonedRequestStream(t *testing.T) {
 	}
 }
 
+func TestPipelineClientDeadlineStreamOwnership(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		capacity   int
+		wantClosed int
+	}{
+		{"before enqueue", 0, 1},
+		{"after enqueue", 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Leave the queue without a worker so the deadline expires
+				// either waiting for a slot or waiting for the response.
+				chs := &pipelineConnChannels{chW: make(chan *pipelineWork, tc.capacity)}
+				c := &pipelineConnClient{chs: chs}
+				var req Request
+				var closed int
+				req.SetRequestURI("http://example.test/")
+				req.SetBodyStream(&testReader{onClose: func() error {
+					closed++
+					return nil
+				}}, 1)
+				err := c.DoDeadline(&req, nil, time.Now().Add(time.Second))
+				if !errors.Is(err, ErrTimeout) {
+					t.Fatalf("got %v, want ErrTimeout", err)
+				}
+				req.Reset()
+				if closed != tc.wantClosed {
+					t.Fatalf("closed %d times at timeout, want %d", closed, tc.wantClosed)
+				}
+				c.tryRetirePipelineConnChannels(chs)
+				if closed != 1 {
+					t.Fatalf("closed %d times after retirement, want 1", closed)
+				}
+			})
+		})
+	}
+}
+
 func TestPipelineClientPendingRequestsDoesNotStartWorker(t *testing.T) {
 	t.Parallel()
 
@@ -2899,6 +2940,7 @@ func TestPipelineClientDeadlineMethodsPreserveStreamBody(t *testing.T) {
 	tests := []struct {
 		name string
 		do   func(*PipelineClient, *Request, *Response) error
+		keep bool
 	}{
 		{
 			name: "DoTimeout",
@@ -2908,6 +2950,13 @@ func TestPipelineClientDeadlineMethodsPreserveStreamBody(t *testing.T) {
 		},
 		{
 			name: "DoDeadline",
+			do: func(c *PipelineClient, req *Request, resp *Response) error {
+				return c.DoDeadline(req, resp, time.Now().Add(time.Second))
+			},
+		},
+		{
+			name: "DoDeadline/keep buffer",
+			keep: true,
 			do: func(c *PipelineClient, req *Request, resp *Response) error {
 				return c.DoDeadline(req, resp, time.Now().Add(time.Second))
 			},
@@ -2943,6 +2992,11 @@ func TestPipelineClientDeadlineMethodsPreserveStreamBody(t *testing.T) {
 			var req Request
 			req.SetRequestURI("http://example.com/")
 			var resp Response
+			if tc.keep {
+				resp.KeepBodyBuffer = true
+				resp.SetBodyString("previous response")
+			}
+			original := resp.body
 			resp.StreamBody = true
 			resp.StreamBodyIf = func(*ResponseHeader) bool {
 				t.Error("PipelineClient called StreamBodyIf")
@@ -2951,6 +3005,9 @@ func TestPipelineClientDeadlineMethodsPreserveStreamBody(t *testing.T) {
 
 			if err := tc.do(&client, &req, &resp); err != nil {
 				t.Fatalf("request failed: %v", err)
+			}
+			if tc.keep && resp.body != original {
+				t.Fatal("the worker replaced the caller's response buffer")
 			}
 			if !resp.StreamBody || !resp.IsBodyStream() {
 				t.Fatalf("stream body setting was lost: enabled=%v, stream=%T", resp.StreamBody, resp.BodyStream())
@@ -5055,6 +5112,44 @@ func TestHostClientMaxConnDuration(t *testing.T) {
 	}
 }
 
+func TestHostClientMaxConnDurationStream(t *testing.T) {
+	t.Parallel()
+
+	var conn readWriter
+	conn.r.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+	c := &HostClient{
+		Addr:               "example.org",
+		Dial:               func(string) (net.Conn, error) { return &conn, nil },
+		MaxConnDuration:    time.Second,
+		StreamResponseBody: true,
+	}
+	defer c.CloseIdleConnections()
+	cc, err := c.AcquireConn(0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc.createdTime = time.Now().Add(-2 * c.MaxConnDuration)
+	c.ReleaseConn(cc)
+
+	var req Request
+	var resp Response
+	defer resp.Reset()
+	req.SetRequestURI("http://example.org/")
+	if err := c.Do(&req, &resp); err != nil {
+		t.Fatal(err)
+	}
+	// The caller should get the original request back once the header is on the wire.
+	if req.ConnectionClose() || !strings.Contains(conn.w.String(), "\r\nConnection: close\r\n") {
+		t.Fatalf("request close=%v, sent %q", req.ConnectionClose(), conn.w.Bytes())
+	}
+	if !resp.IsBodyStream() || c.ConnsCount() != 1 || c.IdleConnsCount() != 0 {
+		t.Fatal("the stream should still own the connection")
+	}
+	if got := string(resp.Body()); got != "ok" || c.ConnsCount() != 0 {
+		t.Fatalf("got body %q and %d connections after reading the stream", got, c.ConnsCount())
+	}
+}
+
 func TestHostClientMultipleAddrs(t *testing.T) {
 	t.Parallel()
 
@@ -6522,6 +6617,67 @@ func TestClientRedirectIPv6Zone(t *testing.T) {
 		}
 		ReleaseRequest(req)
 		ReleaseResponse(resp)
+	}
+}
+
+func TestClientRedirectCustomHost(t *testing.T) {
+	t.Parallel()
+
+	newServer := func(h RequestHandler) string {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &Server{Handler: h}
+		go s.Serve(ln) //nolint:errcheck
+		t.Cleanup(func() { _ = s.Shutdown() })
+		return ln.Addr().String()
+	}
+	echoHost := func(ctx *RequestCtx) {
+		_, _ = ctx.Write(ctx.Request.Header.Host())
+	}
+	target := newServer(func(ctx *RequestCtx) {
+		if string(ctx.Path()) == "/relative" {
+			ctx.Response.Header.Set(HeaderLocation, "/echo")
+			ctx.SetStatusCode(StatusFound)
+			return
+		}
+		echoHost(ctx)
+	})
+	origin := newServer(func(ctx *RequestCtx) {
+		if location := ctx.QueryArgs().Peek("to"); len(location) > 0 {
+			ctx.Response.Header.SetBytesV(HeaderLocation, location)
+			ctx.SetStatusCode(StatusFound)
+			return
+		}
+		echoHost(ctx)
+	})
+
+	for _, tc := range []struct {
+		name, location, host string
+	}{
+		{"relative", "/echo", "app.example.com"},
+		{"absolute", "http://" + target + "/echo", target},
+		{"scheme-relative", "//" + target + "/echo", target},
+		{"absolute then relative", "http://" + target + "/relative", target},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := AcquireRequest()
+			defer ReleaseRequest(req)
+			resp := AcquireResponse()
+			defer ReleaseResponse(resp)
+
+			req.SetRequestURI("http://" + origin + "/")
+			req.URI().QueryArgs().Set("to", tc.location)
+			req.UseHostHeader = true
+			req.Header.SetHost("app.example.com")
+			if err := (&Client{}).DoRedirects(req, resp, 3); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(resp.Body()); got != tc.host {
+				t.Fatalf("unexpected Host after a redirect to %q: %q, want %q", tc.location, got, tc.host)
+			}
+		})
 	}
 }
 
@@ -8164,6 +8320,65 @@ func TestClientTLSHandshakeTimeout(t *testing.T) {
 	}
 }
 
+func TestClientPartialResponseTimeout(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ name, response string }{
+		{name: "header", response: "HTTP/1.1 200 OK\r\nContent-Le"},
+		{name: "after interim response", response: "HTTP/1.1 103 Early Hints\r\n\r\n"},
+		{name: "fixed size body", response: "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n12345"},
+		{name: "inside a chunk", response: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n12345"},
+		{name: "between chunks", response: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n"},
+		{name: "chunk extension", response: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext"},
+		{name: "chunk size line end", response: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n0\r"},
+		{name: "trailer", response: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n0\r\nX-Tr"},
+		{name: "body until close", response: "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n12345"},
+	} {
+		for _, readTimeout := range []bool{false, true} {
+			name := tc.name + "/DoTimeout"
+			if readTimeout {
+				name = tc.name + "/ReadTimeout"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				client, peer := net.Pipe()
+				defer peer.Close()
+				go func() {
+					// Send a part of the response, then stall.
+					var req Request
+					if err := req.Read(bufio.NewReader(peer)); err == nil {
+						_, _ = io.WriteString(peer, tc.response)
+					}
+				}()
+
+				c := &HostClient{
+					Addr: "localhost:80",
+					Dial: func(string) (net.Conn, error) { return client, nil },
+				}
+				var req Request
+				var resp Response
+				req.SetRequestURI("http://localhost/")
+				// A GET is retried, and the retry finds the timeout expired.
+				req.Header.SetMethod(MethodPost)
+				req.SetBodyString("{}")
+
+				timeout := testTimeout(100 * time.Millisecond)
+				var err error
+				if readTimeout {
+					c.ReadTimeout = timeout
+					err = c.Do(&req, &resp)
+				} else {
+					err = c.DoTimeout(&req, &resp, timeout)
+				}
+				if err != ErrTimeout {
+					t.Fatalf("unexpected error: %v. Expecting %v", err, ErrTimeout)
+				}
+			})
+		}
+	}
+}
+
 func TestClientTLSHandshakeDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name                                      string
@@ -8174,6 +8389,7 @@ func TestClientTLSHandshakeDeadline(t *testing.T) {
 		{name: "request", requestTimeout: 50 * time.Millisecond, want: ErrTimeout},
 		{name: "read", readTimeout: 50 * time.Millisecond, want: ErrTimeout},
 		{name: "longer write", writeTimeout: time.Minute, requestTimeout: 50 * time.Millisecond, want: ErrTLSHandshakeTimeout},
+		{name: "negative write", readTimeout: 30 * time.Millisecond, writeTimeout: -1, want: ErrTLSHandshakeTimeout},
 		{name: "unused pooled connection", preconnect: true, requestTimeout: 50 * time.Millisecond, want: ErrTimeout},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -8213,6 +8429,29 @@ func TestClientTLSHandshakeDeadline(t *testing.T) {
 				t.Fatalf("TLS handshake exceeded timeout (returned %v after closing peer)", <-done)
 			}
 		})
+	}
+}
+
+func TestClientTLSHandshakeAfterSlowDial(t *testing.T) {
+	t.Parallel()
+
+	s := startEchoServerTLS(t, "tcp", "127.0.0.1:0")
+	defer s.Stop()
+
+	writeTimeout := testTimeout(200 * time.Millisecond)
+	c := &HostClient{
+		Addr:         s.Addr(),
+		IsTLS:        true,
+		TLSConfig:    &tls.Config{InsecureSkipVerify: true},
+		WriteTimeout: writeTimeout,
+		Dial: func(addr string) (net.Conn, error) {
+			time.Sleep(writeTimeout)
+			return net.Dial("tcp", addr)
+		},
+	}
+	defer c.CloseIdleConnections()
+	if _, _, err := c.Get(nil, "https://"+s.Addr()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
@@ -9164,6 +9403,56 @@ func TestTCPDialerDNSCacheDualStack(t *testing.T) {
 	}
 }
 
+func TestTCPDialerUnresponsiveAddress(t *testing.T) {
+	t.Parallel()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer ln.Close()
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Nothing answers on 192.0.2.1, an address reserved for documentation.
+	dialer := &TCPDialer{Resolver: &staticResolver{
+		addrs: []net.IPAddr{{IP: net.IPv4(192, 0, 2, 1)}, {IP: net.IPv4(127, 0, 0, 1)}},
+	}}
+
+	// The addresses take turns being the first one, so one of these dials
+	// starts with the address that doesn't answer.
+	for range 2 {
+		conn, err := dialer.DialTimeout("example.com:"+port, 4*time.Second)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		conn.Close()
+	}
+}
+
+func TestTCPDialerAddrDeadline(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	for _, tc := range []struct {
+		timeLeft  time.Duration
+		addrsLeft uint32
+		want      time.Duration
+	}{
+		{timeLeft: 10 * time.Second, addrsLeft: 1, want: 10 * time.Second},
+		{timeLeft: 10 * time.Second, addrsLeft: 2, want: 5 * time.Second},
+		{timeLeft: 3 * time.Second, addrsLeft: 2, want: 2 * time.Second},
+		{timeLeft: time.Second, addrsLeft: 2, want: time.Second},
+		{timeLeft: -time.Second, addrsLeft: 2, want: -time.Second},
+	} {
+		if got := addrDeadline(now, now.Add(tc.timeLeft), tc.addrsLeft).Sub(now); got != tc.want {
+			t.Errorf("unexpected share %v of %v with %d addresses left. Expecting %v", got, tc.timeLeft, tc.addrsLeft, tc.want)
+		}
+	}
+}
+
 func TestTCPDialerDNSLookupTimeout(t *testing.T) {
 	t.Parallel()
 
@@ -9199,6 +9488,34 @@ func TestTCPDialerDNSLookupError(t *testing.T) {
 	_, err := dialer.DialTimeout("example.com:80", time.Minute)
 	if err != error(lookupErr) {
 		t.Fatalf("unexpected error %v. Expecting %v", err, lookupErr)
+	}
+}
+
+func TestTCPDialerConnectTimeout(t *testing.T) {
+	t.Parallel()
+
+	// Nothing answers on 192.0.2.1, an address reserved for documentation.
+	dialer := &TCPDialer{Resolver: &staticResolver{addrs: []net.IPAddr{{IP: net.IPv4(192, 0, 2, 1)}}}}
+
+	// The socket and the context time out at the same moment. Dial many times,
+	// as either of them can be first.
+	errs := make(chan error, 200)
+	for range cap(errs) {
+		go func() {
+			conn, err := dialer.DialTimeout("example.com:80", 50*time.Millisecond)
+			if err == nil {
+				conn.Close()
+			}
+			errs <- err
+		}()
+	}
+	for range cap(errs) {
+		err := <-errs
+		// ErrDialTimeout is not a net.Error. Other errors are fine, as the
+		// network may refuse to route the address.
+		if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+			t.Fatalf("unexpected error %v. Expecting %v", err, ErrDialTimeout)
+		}
 	}
 }
 

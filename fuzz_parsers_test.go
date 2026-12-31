@@ -311,9 +311,12 @@ func FuzzRequestCookies(f *testing.F) {
 		for k, v := range h.Cookies() {
 			lazy = append(lazy, [2]string{string(k), string(v)})
 		}
-		// Header setters sanitize CR/LF, so compare their actual stored value
-		// against the direct parser only when no sanitization is needed.
-		if strings.ContainsAny(data, "\r\n") {
+		// Header setters sanitize control bytes, so compare their actual
+		// stored value against the direct parser only when no sanitization
+		// is needed.
+		if strings.ContainsFunc(data, func(r rune) bool {
+			return (r < 0x20 && r != '\t') || r == 0x7f
+		}) {
 			return
 		}
 		var direct [][2]string

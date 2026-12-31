@@ -3,12 +3,15 @@ package websocket
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/flate"
 	"github.com/valyala/fasthttp"
 )
 
@@ -98,11 +101,12 @@ func BenchmarkEchoMixed(b *testing.B) {
 }
 
 // BenchmarkWrite measures Write over loopback TCP to a peer that discards,
-// from the server (unmasked) and the client (masked) side.
+// from the server (unmasked), without and with TLS, and the client (masked)
+// side.
 func BenchmarkWrite(b *testing.B) {
-	for _, client := range []bool{false, true} {
+	for _, side := range []string{"server", "servertls", "client"} {
 		for _, n := range benchSizes {
-			b.Run(map[bool]string{false: "server", true: "client"}[client]+"/"+strconv.Itoa(n), func(b *testing.B) {
+			b.Run(side+"/"+strconv.Itoa(n), func(b *testing.B) {
 				ln, err := net.Listen("tcp", "127.0.0.1:0")
 				if err != nil {
 					b.Fatal(err)
@@ -110,15 +114,22 @@ func BenchmarkWrite(b *testing.B) {
 				defer ln.Close()
 				go func() {
 					peer, err := ln.Accept()
-					if err == nil {
-						_, _ = io.Copy(io.Discard, peer)
+					if err != nil {
+						return
 					}
+					if side == "servertls" {
+						peer = tls.Client(peer, &tls.Config{InsecureSkipVerify: true})
+					}
+					_, _ = io.Copy(io.Discard, peer)
 				}()
 				nc, err := net.Dial("tcp", ln.Addr().String())
 				if err != nil {
 					b.Fatal(err)
 				}
-				c := newConn(nc, nc, client, "", connConfig{})
+				if side == "servertls" {
+					nc = tls.Server(nc, serverTLSConfig(b))
+				}
+				c := newConn(nc, nc, side == "client", "", connConfig{})
 				defer func() { _ = c.CloseNow() }()
 				msg := make([]byte, n)
 				ctx := context.Background()
@@ -211,6 +222,84 @@ func BenchmarkRead(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// BenchmarkReadDeflate decompresses JSON records from memory.
+func BenchmarkReadDeflate(b *testing.B) {
+	for _, takeover := range []bool{false, true} {
+		for _, n := range []int{512, 4 << 10, 64 << 10, 1 << 20} {
+			b.Run(map[bool]string{false: "nocontext", true: "context"}[takeover]+"/"+strconv.Itoa(n), func(b *testing.B) {
+				var z bytes.Buffer
+				w, _ := flate.NewWriter(&z, flate.BestSpeed)
+				_, _ = w.Write(jsonRecords(n))
+				_ = w.Flush()
+				frame := appendFrame(nil, opText|rsv1, true, true, bytes.TrimSuffix(z.Bytes(), deflateTail))
+				c := newConn(nopConn{}, &repeatReader{b: frame}, false, "", connConfig{deflate: newDeflateConfig(takeover, takeover, 0, 0)})
+				ctx := context.Background()
+				b.SetBytes(int64(n))
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, _, err := c.Read(ctx); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// jsonRecords returns n bytes of records that differ in their values.
+func jsonRecords(n int) []byte {
+	var p []byte
+	for x := uint64(1); len(p) < n; {
+		x = x*6364136223846793005 + 1442695040888963407
+		p = fmt.Appendf(p, `{"id":%d,"name":"user%d","score":%d.%d,"active":%t},`, x>>40, x>>50, x>>54, x>>30&99, x>>33&1 == 0)
+	}
+	return p[:n]
+}
+
+// BenchmarkReadContext reads small messages with one cancellable context for
+// all calls and with a timeout context for each.
+func BenchmarkReadContext(b *testing.B) {
+	frame := appendFrame(nil, opBinary, true, true, make([]byte, 64))
+	b.Run("shared", func(b *testing.B) {
+		c := newConn(nopConn{}, &repeatReader{b: frame}, false, "", connConfig{})
+		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		defer cancel()
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, _, err := c.Read(ctx); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("percall", func(b *testing.B) {
+		c := newConn(nopConn{}, &repeatReader{b: frame}, false, "", connConfig{})
+		b.ReportAllocs()
+		for b.Loop() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			if _, _, err := c.Read(ctx); err != nil {
+				b.Fatal(err)
+			}
+			cancel()
+		}
+	})
+}
+
+// BenchmarkFirstWrite makes a connection, writes one message with a cancellable
+// context that is not the connection's and closes the connection.
+func BenchmarkFirstWrite(b *testing.B) {
+	ctx := b.Context()
+	msg := make([]byte, 64)
+	b.ReportAllocs()
+	for b.Loop() {
+		nc := &fuzzConn{}
+		c := newConn(nc, nc, false, "", connConfig{})
+		if err := c.Write(ctx, MessageBinary, msg); err != nil {
+			b.Fatal(err)
+		}
+		_ = c.CloseNow()
 	}
 }
 
