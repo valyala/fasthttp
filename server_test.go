@@ -6125,7 +6125,7 @@ func TestHijackTakeClose(t *testing.T) {
 		for i := range 10 {
 			take := i%2 == 0
 			c := &closeCountingConn{}
-			hijackConnHandler(&RequestCtx{s: s}, c, c, s, func(hjc net.Conn) {
+			hijackConnHandler(&RequestCtx{s: s}, nil, c, s, func(hjc net.Conn) {
 				want := 0
 				if take {
 					hijack.TakeClose(hjc)
