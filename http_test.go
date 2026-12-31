@@ -1362,6 +1362,53 @@ func TestRequestMultipartFormWithLimitGzip(t *testing.T) {
 	})
 }
 
+func TestBodyUncompressedWithLimitNoEncoding(t *testing.T) {
+	t.Parallel()
+
+	type message interface {
+		SetBody(body []byte)
+		SetBodyRaw(body []byte)
+		SetBodyStream(bodyStream io.Reader, bodySize int)
+		BodyUncompressedWithLimit(maxBodySize int) ([]byte, error)
+	}
+	const body = "0123456789"
+	for name, newMessage := range map[string]func() message{
+		"request":  func() message { return new(Request) },
+		"response": func() message { return new(Response) },
+	} {
+		for _, kind := range []string{"buffer", "raw", "stream"} {
+			for _, limit := range []int{-1, 0, 1, len(body) - 1, len(body), math.MaxInt} {
+				m := newMessage()
+				// Reading a stream must end shortly after the limit.
+				stream := &io.LimitedReader{R: strings.NewReader(body + strings.Repeat("x", 1<<20)), N: int64(len(body))}
+				tooLarge := limit > 0 && limit < len(body)
+				switch kind {
+				case "buffer":
+					m.SetBody([]byte(body))
+				case "raw":
+					m.SetBodyRaw([]byte(body))
+				case "stream":
+					if tooLarge {
+						stream.N = 1 << 20
+					}
+					m.SetBodyStream(stream, -1)
+				}
+				got, err := m.BodyUncompressedWithLimit(limit)
+				if tooLarge {
+					if err != ErrBodyTooLarge || got != nil {
+						t.Errorf("%s %s, limit %d: got %d bytes and error %v, want ErrBodyTooLarge", name, kind, limit, len(got), err)
+					}
+					if kind == "stream" && stream.N < 1<<20-64<<10 {
+						t.Errorf("%s, limit %d: read %d bytes of the stream", name, limit, 1<<20-stream.N)
+					}
+				} else if err != nil || string(got) != body {
+					t.Errorf("%s %s, limit %d: got %q and error %v, want %q", name, kind, limit, got, err, body)
+				}
+			}
+		}
+	}
+}
+
 func TestBodyUncompressedNonCanonicalHeaderName(t *testing.T) {
 	t.Parallel()
 
