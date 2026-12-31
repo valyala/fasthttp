@@ -3705,7 +3705,7 @@ func (h *ResponseHeader) tryRead(r *bufio.Reader, n int, searched *int) error {
 // PeekAllTrailer to access the received values.
 func (h *RequestHeader) ReadTrailer(r *bufio.Reader) error {
 	start := len(h.trailerH)
-	if err := h.header.ReadTrailer(r); err != nil {
+	if err := h.readTrailer(r, true); err != nil {
 		return err
 	}
 	for i := start; i < len(h.trailerH); i++ {
@@ -3718,10 +3718,17 @@ func (h *RequestHeader) ReadTrailer(r *bufio.Reader) error {
 //
 // io.EOF is returned if r is closed before reading the first byte.
 func (h *header) ReadTrailer(r *bufio.Reader) error {
+	return h.readTrailer(r, false)
+}
+
+// readTrailer applies the termination rules of request header blocks to
+// request trailers: accepting another end than a peer in front of the server
+// does would let a client smuggle a request past it.
+func (h *header) readTrailer(r *bufio.Reader, request bool) error {
 	n := 1
 	var searched int
 	for {
-		err := h.tryReadTrailer(r, n, &searched)
+		err := h.tryReadTrailer(r, n, &searched, request)
 		if err == nil {
 			return nil
 		}
@@ -3732,7 +3739,7 @@ func (h *header) ReadTrailer(r *bufio.Reader) error {
 	}
 }
 
-func (h *header) tryReadTrailer(r *bufio.Reader, n int, searched *int) error {
+func (h *header) tryReadTrailer(r *bufio.Reader, n int, searched *int, request bool) error {
 	b, err := r.Peek(n)
 	if len(b) == 0 {
 		// Return ErrTimeout on any timeout.
@@ -3761,13 +3768,20 @@ func (h *header) tryReadTrailer(r *bufio.Reader, n int, searched *int) error {
 	b = mustPeekBuffered(r)
 	// A retry reparses the whole section, so it waits for the terminator
 	// while more may still arrive. An empty section ends at its CRLF.
-	if n > 1 && err == nil && !emptyHeaderBlock(b) && !blockTerminated(b, searched) {
-		return ErrNeedMore
+	if n > 1 && err == nil {
+		if request {
+			if requestHeaderBlockEnd(b, *searched) == 0 {
+				*searched = len(b)
+				return ErrNeedMore
+			}
+		} else if !emptyHeaderBlock(b) && !blockTerminated(b, searched) {
+			return ErrNeedMore
+		}
 	}
 	// The scanner finalizes fields as it goes, so a retry must not keep the
 	// ones an incomplete parse already appended: it reparses from the start.
 	committed, committedKeys := len(h.trailerH), len(h.trailer)
-	headersLen, errParse := h.parseTrailer(b)
+	headersLen, errParse := h.parseTrailer(b, request)
 	if errParse != nil {
 		h.trailerH, h.trailer = h.trailerH[:committed], h.trailer[:committedKeys]
 		if err == io.EOF && errParse == ErrNeedMore {
@@ -4418,9 +4432,10 @@ func (h *RequestHeader) parse(buf []byte) (int, error) {
 	return m + n, nil
 }
 
-func (h *header) parseTrailer(src []byte) (int, error) {
+func (h *header) parseTrailer(src []byte, request bool) (int, error) {
 	var s headerScanner
 	s.b = src
+	s.request = request
 	s.secure = h.secureErrorLogMessage
 	var set trailerSet
 

@@ -185,6 +185,10 @@ func (s *headerScanner) endMixedLineBlock(end int) bool {
 // skips bytes already searched for LF. The bytes before each LF determine
 // whether the line is blank, even if they arrived in an earlier read.
 func requestHeaderBlockEnd(b []byte, start int) int {
+	// With one new byte, only a newline can end the block.
+	if start == len(b)-1 && b[start] != '\n' {
+		return 0
+	}
 	for start < len(b) {
 		i := bytes.IndexByte(b[start:], '\n')
 		if i < 0 {
