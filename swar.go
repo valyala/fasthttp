@@ -141,6 +141,14 @@ func matchByteMask(w uint64, c byte) uint64 {
 	return ^((x | highBits) - lowBits | x) & highBits
 }
 
+// argEscapeMask marks the first '%' or '+' in w. A borrow can mark
+// later bytes too, so only the first set lane is significant.
+func argEscapeMask(w uint64) uint64 {
+	x := w ^ repeatByte('%')
+	y := w ^ repeatByte('+')
+	return ((x-lowBits)&^x | (y-lowBits)&^y) & highBits
+}
+
 // replacePlusWord returns w with every '+' (0x2b) lane replaced by ' ' (0x20).
 // '+' ^ ' ' is 0x0b, so moving each '+' lane's bit-7 marker down to bit 0 and
 // multiplying by 0x0b flips those lanes in place without branches.

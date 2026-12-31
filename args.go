@@ -656,19 +656,38 @@ func (s *argsScanner) next(kv *argsKV) bool {
 }
 
 func decodeArgAppend(dst, src []byte) []byte {
-	if len(src) < 32 {
-		i := 0
-		for i+8 <= len(src) {
-			w := loadWord(src[i:])
-			if m := matchByteMask(w, '%') | matchByteMask(w, '+'); m != 0 {
-				return decodeArgAppendSlow(dst, src, i+(bits.TrailingZeros64(m)>>3))
-			}
-			i += 8
-		}
-		for ; i < len(src); i++ {
-			if c := src[i]; c == '%' || c == '+' {
+	if len(src) < 8 {
+		for i, c := range src {
+			if c == '%' || c == '+' {
 				return decodeArgAppendSlow(dst, src, i)
 			}
+		}
+		return append(dst, src...)
+	}
+	if len(src) < 32 {
+		last := len(src) - 8
+		i := 0
+		// Test the first two words together, but keep their positions
+		// separate so the first escape in src wins.
+		if len(src) > 16 {
+			a := argEscapeMask(loadWord(src))
+			b := argEscapeMask(loadWord(src[8:]))
+			if a|b != 0 {
+				if a != 0 {
+					return decodeArgAppendSlow(dst, src, bits.TrailingZeros64(a)>>3)
+				}
+				return decodeArgAppendSlow(dst, src, 8+(bits.TrailingZeros64(b)>>3))
+			}
+			i = 16
+		}
+		if i < last {
+			if m := argEscapeMask(loadWord(src[i:])); m != 0 {
+				return decodeArgAppendSlow(dst, src, i+(bits.TrailingZeros64(m)>>3))
+			}
+		}
+		// Overlapping bytes were checked above and contain neither escape.
+		if m := argEscapeMask(loadWord(src[last:])); m != 0 {
+			return decodeArgAppendSlow(dst, src, last+(bits.TrailingZeros64(m)>>3))
 		}
 		return append(dst, src...)
 	}

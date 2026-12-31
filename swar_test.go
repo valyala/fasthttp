@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/bits"
 	"math/rand/v2"
 	"testing"
 )
@@ -622,6 +623,20 @@ func TestHeaderKeyLanes(t *testing.T) {
 	})
 }
 
+func TestArgEscapeMask(t *testing.T) {
+	t.Parallel()
+
+	swarTestWords(t, func(word [8]byte, w uint64) {
+		want := bytes.IndexAny(word[:], "%+")
+		if want < 0 {
+			want = len(word)
+		}
+		if got := bits.TrailingZeros64(argEscapeMask(w)) >> 3; got != want {
+			t.Fatalf("first escape in %q at %d, want %d", word, got, want)
+		}
+	})
+}
+
 func TestReplacePlusWord(t *testing.T) {
 	t.Parallel()
 
@@ -769,6 +784,25 @@ func TestDecodeArgMatchesReference(t *testing.T) {
 	}
 	if got := decodeArgAppendAt(nil, []byte("abc"), 3); string(got) != "abc" {
 		t.Fatalf("decodeArgAppendAt(nil, \"abc\", 3) = %q, want \"abc\"", got)
+	}
+
+	// Both of the first two words contain an escape. The earlier word
+	// wins even when its escape is in a higher lane.
+	checkDecodeArgMatchesReference(t, []byte("abcdefg+%20abcdef"))
+	checkDecodeArgMatchesReference(t, []byte("abcdefg%+abcdefgh"))
+
+	// Exercise every possible first escape, including the overlap between
+	// the last two words and the transition to the long-input scan.
+	for n := 7; n <= 33; n++ {
+		b := bytes.Repeat([]byte("a"), n)
+		checkDecodeArgMatchesReference(t, b)
+		for i := range b {
+			b[i] = '+'
+			checkDecodeArgMatchesReference(t, b)
+			b[i] = '%'
+			checkDecodeArgMatchesReference(t, b)
+			b[i] = 'a'
+		}
 	}
 
 	// Deterministic cases covering every branch of decodeArgAppend for len >= 32:
