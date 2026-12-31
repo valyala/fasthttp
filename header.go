@@ -2710,7 +2710,8 @@ func (h *header) setConnection(key, value []byte) {
 	} else {
 		h.ResetConnectionClose()
 	}
-	h.setNonSpecial(key, value)
+	// Both callers already ruled out a local trailer.
+	h.h = setArgBytes(h.h, key, value, argsHasValue)
 }
 
 // setSpecialHeader handles special headers and returns true when the header
