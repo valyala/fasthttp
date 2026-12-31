@@ -582,16 +582,9 @@ func (h *RequestHeader) SetMultipartFormBoundary(boundary string) {
 // where ... is substituted by the given boundary, in quotes if it holds
 // a character that a token can't, such as ':' or '='.
 func (h *RequestHeader) SetMultipartFormBoundaryBytes(boundary []byte) {
-	// The boundary may be a part of bufV, when it is taken from what Header
-	// returned, so it is copied before bufV is written: on the stack when it
-	// fits, and a header whose bufV has room allocates nothing for it.
+	// The boundary may be part of the buffer we build the Content-Type in.
 	var buf [setterStackCopySize]byte
-	if len(boundary) <= len(buf) {
-		boundary = buf[:copy(buf[:], boundary)]
-	} else {
-		h.bufK = append(h.bufK[:0], boundary...)
-		boundary = h.bufK
-	}
+	boundary = h.copySetterArg(boundary, &buf)
 	b := h.bufV[:0]
 	b = append(b, strMultipartFormData...)
 	b = append(b, ';', ' ')
@@ -933,11 +926,8 @@ func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
 		// longer one is copied to bufK, see addTrailersIndexed, and only
 		// if it is in room that is taken.
 		var buf [setterStackCopySize]byte
-		if len(trailer) <= len(buf) {
-			trailer = buf[:copy(buf[:], trailer)]
-		} else if h.returnsOver(trailer, kept, d) {
-			h.bufK = append(h.bufK[:0], trailer...)
-			trailer = h.bufK
+		if len(trailer) <= len(buf) || h.returnsOver(trailer, kept, d) {
+			trailer = h.copySetterArg(trailer, &buf)
 		}
 	}
 	for _, name := range h.trailer[kept:] {
@@ -3007,16 +2997,9 @@ func (h *ResponseHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked response body.
 func (h *ResponseHeader) SetCanonical(key, value []byte) {
-	// The key is copied before the value is, like SetBytesK's: on the stack
-	// when it fits, so that a new header doesn't allocate bufK for it.
+	// Sanitize our own copy before setCanonical writes the value to bufV.
 	var buf [setterStackCopySize]byte
-	if len(key) <= len(buf) {
-		key = buf[:copy(buf[:], key)]
-	} else {
-		h.bufK = append(h.bufK[:0], key...)
-		key = h.bufK
-	}
-	// The copy is this call's own: it is sanitized in place.
+	key = h.copySetterArg(key, &buf)
 	normalizeHeaderKey(key, true)
 	h.setCanonical(key, value)
 }
@@ -3291,16 +3274,9 @@ func (h *RequestHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked request body.
 func (h *RequestHeader) SetCanonical(key, value []byte) {
-	// The key is copied before the value is, like SetBytesK's: on the stack
-	// when it fits, so that a new header doesn't allocate bufK for it.
+	// Sanitize our own copy before setCanonical writes the value to bufV.
 	var buf [setterStackCopySize]byte
-	if len(key) <= len(buf) {
-		key = buf[:copy(buf[:], key)]
-	} else {
-		h.bufK = append(h.bufK[:0], key...)
-		key = h.bufK
-	}
-	// The copy is this call's own: it is sanitized in place.
+	key = h.copySetterArg(key, &buf)
 	normalizeHeaderKey(key, true)
 	h.setCanonical(key, value)
 }
@@ -5300,10 +5276,18 @@ func normalizeHeaderKey(b []byte, disableNormalizing bool) {
 	normalizeHeaderKeyValidated(b, disableNormalizing)
 }
 
-// setterStackCopySize is the longest argument that SetCanonical,
-// SetMultipartFormBoundaryBytes and SetTrailerBytes copy on the stack, and
-// not into a buffer of the header.
 const setterStackCopySize = 64
+
+// copySetterArg saves an argument before a setter reuses its storage.
+// Use the caller's stack buffer when it fits to avoid allocating bufK on
+// a new header. Leave bufV alone since Header and TrailerHeader return it.
+func (h *header) copySetterArg(arg []byte, buf *[setterStackCopySize]byte) []byte {
+	if len(arg) <= len(buf) {
+		return buf[:copy(buf[:], arg)]
+	}
+	h.bufK = append(h.bufK[:0], arg...)
+	return h.bufK
+}
 
 // sanitizeInvalidHeaderKey keeps delimiters in a name from changing where
 // peers see the header name or line end. Only edge whitespace is structural.
