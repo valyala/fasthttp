@@ -393,7 +393,11 @@ func TestSaveMultipartFileRetryAfterError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer form.RemoveAll()
+	t.Cleanup(func() {
+		if err := form.RemoveAll(); err != nil {
+			t.Error(err)
+		}
+	})
 
 	fh := form.File["file"][0]
 	dir := t.TempDir()
