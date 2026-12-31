@@ -44,15 +44,22 @@ type header struct {
 	// trailer section.
 	localTrailers int
 
-	disableNormalizing    bool
+	headerOptions //nolint:embeddedstructfieldcheck // Keep the options with the other flags to avoid padding.
+
+	// Set by the server or client. Reset and CopyTo leave it in place.
 	secureErrorLogMessage bool
 	noHTTP11              bool
 	connectionClose       bool
-	noDefaultContentType  bool
 
 	// written is set while a streamed body is written: the header block is
 	// out, so announcing a name then no longer moves its values.
 	written bool
+}
+
+// Shared options survive a read, are cleared by Reset and follow CopyTo.
+type headerOptions struct {
+	disableNormalizing   bool
+	noDefaultContentType bool
 }
 
 // emptyHeaderBlock reports whether the block after the start line is the
@@ -86,9 +93,11 @@ func blockTerminated(b []byte, searched *int) bool {
 // goroutines.
 type ResponseHeader struct {
 	header
+	noCopy               noCopy
+	responseHeaderFields //nolint:embeddedstructfieldcheck // A trailing noCopy would increase the header size.
+}
 
-	noCopy noCopy
-
+type responseHeaderFields struct {
 	statusMessage   []byte
 	contentEncoding []byte
 	server          []byte
@@ -113,9 +122,11 @@ type ResponseHeader struct {
 // goroutines.
 type RequestHeader struct {
 	header
+	noCopy              noCopy
+	requestHeaderFields //nolint:embeddedstructfieldcheck // A trailing noCopy would increase the header size.
+}
 
-	noCopy noCopy
-
+type requestHeaderFields struct {
 	method     []byte
 	requestURI []byte
 	host       []byte
@@ -2038,80 +2049,64 @@ func (h *header) SetNoDefaultContentType(noDefaultContentType bool) {
 	h.noDefaultContentType = noDefaultContentType
 }
 
-// Reset clears response header.
-func (h *ResponseHeader) Reset() {
-	h.disableNormalizing = false
-	h.SetNoDefaultContentType(false)
-	h.noDefaultDate = false
-	h.resetSkipNormalize()
-}
-
-func (h *ResponseHeader) resetSkipNormalize() {
+// resetForRead clears the previous message but keeps the caller's options
+// and scratch buffers, including when a partial header is read again.
+func (h *header) resetForRead() {
 	h.noHTTP11 = false
 	h.connectionClose = false
-
-	h.statusCode = 0
-	h.statusMessage = h.statusMessage[:0]
-	h.protocol = h.protocol[:0]
+	h.written = false
 	h.contentLength = 0
 	h.contentLengthBytes = h.contentLengthBytes[:0]
-
 	h.contentType = h.contentType[:0]
+	h.protocol = h.protocol[:0]
+	h.h = h.h[:0]
+	h.trailerH = h.trailerH[:0]
+	h.cookies = h.cookies[:0]
+	h.trailer = h.trailer[:0]
+	h.localTrailers = 0
+	h.mulHeader = h.mulHeader[:0]
+}
+
+// Reset clears response header.
+func (h *ResponseHeader) Reset() {
+	h.headerOptions = headerOptions{}
+	h.noDefaultDate = false
+	h.resetForRead()
+}
+
+func (h *ResponseHeader) resetForRead() {
+	h.header.resetForRead()
+	h.statusCode = 0
+	h.statusMessage = h.statusMessage[:0]
 	h.contentEncoding = h.contentEncoding[:0]
 	h.server = h.server[:0]
 	h.serverSet = false
 	h.serverDefaultLine = nil
-
-	h.h = h.h[:0]
-	h.trailerH = h.trailerH[:0]
-	h.cookies = h.cookies[:0]
-	h.trailer = h.trailer[:0]
-	h.localTrailers = 0
-	h.mulHeader = h.mulHeader[:0]
-	h.written = false
 }
 
 // Reset clears request header.
 func (h *RequestHeader) Reset() {
+	h.headerOptions = headerOptions{}
 	h.disableSpecialHeader = false
-	h.disableNormalizing = false
-	h.SetNoDefaultContentType(false)
-	h.resetSkipNormalize()
+	h.resetForRead()
 }
 
-func (h *RequestHeader) resetSkipNormalize() {
-	h.noHTTP11 = false
-	h.connectionClose = false
-
-	h.contentLength = 0
-	h.contentLengthBytes = h.contentLengthBytes[:0]
-
+func (h *RequestHeader) resetForRead() {
+	h.header.resetForRead()
 	h.method = h.method[:0]
-	h.protocol = h.protocol[:0]
 	h.requestURI = h.requestURI[:0]
 	h.host = h.host[:0]
-	h.contentType = h.contentType[:0]
 	h.userAgent = h.userAgent[:0]
 	h.userAgentSet = false
-	h.trailer = h.trailer[:0]
-	h.localTrailers = 0
-	h.mulHeader = h.mulHeader[:0]
-
-	h.h = h.h[:0]
-	h.trailerH = h.trailerH[:0]
-	h.cookies = h.cookies[:0]
 	h.cookiesParsed = false
 	h.cookiesCollected = false
-	h.written = false
-
 	h.rawHeaders = h.rawHeaders[:0]
 }
 
 func (h *header) copyTo(dst *header) {
-	dst.disableNormalizing = h.disableNormalizing
+	dst.headerOptions = h.headerOptions
 	dst.noHTTP11 = h.noHTTP11
 	dst.connectionClose = h.connectionClose
-	dst.noDefaultContentType = h.noDefaultContentType
 	dst.contentLength = h.contentLength
 	dst.contentLengthBytes = append(dst.contentLengthBytes, h.contentLengthBytes...)
 
@@ -2145,15 +2140,9 @@ func (h *ResponseHeader) CopyTo(dst *ResponseHeader) {
 // Values obtained from h before the call keep pointing to the buffers
 // that other owns after it, and vice versa.
 func (h *ResponseHeader) Swap(other *ResponseHeader) {
-	// Field by field: assigning the whole value would copy noCopy.
+	// Swap both groups of fields without copying noCopy.
+	h.responseHeaderFields, other.responseHeaderFields = other.responseHeaderFields, h.responseHeaderFields
 	h.header, other.header = other.header, h.header
-	h.statusMessage, other.statusMessage = other.statusMessage, h.statusMessage
-	h.contentEncoding, other.contentEncoding = other.contentEncoding, h.contentEncoding
-	h.server, other.server = other.server, h.server
-	h.serverDefaultLine, other.serverDefaultLine = other.serverDefaultLine, h.serverDefaultLine
-	h.statusCode, other.statusCode = other.statusCode, h.statusCode
-	h.noDefaultDate, other.noDefaultDate = other.noDefaultDate, h.noDefaultDate
-	h.serverSet, other.serverSet = other.serverSet, h.serverSet
 }
 
 // CopyTo copies all the headers to dst.
@@ -2183,17 +2172,9 @@ func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 // Values obtained from h before the call keep pointing to the buffers
 // that other owns after it, and vice versa.
 func (h *RequestHeader) Swap(other *RequestHeader) {
-	// Field by field: assigning the whole value would copy noCopy.
+	// Swap both groups of fields without copying noCopy.
+	h.requestHeaderFields, other.requestHeaderFields = other.requestHeaderFields, h.requestHeaderFields
 	h.header, other.header = other.header, h.header
-	h.method, other.method = other.method, h.method
-	h.requestURI, other.requestURI = other.requestURI, h.requestURI
-	h.host, other.host = other.host, h.host
-	h.userAgent, other.userAgent = other.userAgent, h.userAgent
-	h.rawHeaders, other.rawHeaders = other.rawHeaders, h.rawHeaders
-	h.disableSpecialHeader, other.disableSpecialHeader = other.disableSpecialHeader, h.disableSpecialHeader
-	h.cookiesParsed, other.cookiesParsed = other.cookiesParsed, h.cookiesParsed
-	h.cookiesCollected, other.cookiesCollected = other.cookiesCollected, h.cookiesCollected
-	h.userAgentSet, other.userAgentSet = other.userAgentSet, h.userAgentSet
 }
 
 // All returns an iterator over key-value pairs in h.
@@ -3661,7 +3642,7 @@ func (h *ResponseHeader) Read(r *bufio.Reader) error {
 			return nil
 		}
 		if err != ErrNeedMore {
-			h.resetSkipNormalize()
+			h.resetForRead()
 			return err
 		}
 		n = r.Buffered() + 1
@@ -3669,7 +3650,7 @@ func (h *ResponseHeader) Read(r *bufio.Reader) error {
 }
 
 func (h *ResponseHeader) tryRead(r *bufio.Reader, n int, searched *int) error {
-	h.resetSkipNormalize()
+	h.resetForRead()
 	b, err := r.Peek(n)
 	if len(b) == 0 {
 		// Return ErrTimeout on any timeout.
@@ -3842,7 +3823,7 @@ func (h *RequestHeader) readLoop(r *bufio.Reader, waitForMore bool) error {
 			return nil
 		}
 		if !waitForMore || err != ErrNeedMore {
-			h.resetSkipNormalize()
+			h.resetForRead()
 			return err
 		}
 		n = r.Buffered() + 1
@@ -3850,7 +3831,7 @@ func (h *RequestHeader) readLoop(r *bufio.Reader, waitForMore bool) error {
 }
 
 func (h *RequestHeader) tryRead(r *bufio.Reader, n int, searched *int) error {
-	h.resetSkipNormalize()
+	h.resetForRead()
 	if r.Buffered() >= n {
 		headersLen, errParse := h.parse(mustPeekBuffered(r))
 		if errParse != nil {

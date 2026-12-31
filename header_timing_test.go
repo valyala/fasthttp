@@ -340,7 +340,8 @@ func BenchmarkRemoveNewLines(b *testing.B) {
 }
 
 func BenchmarkRequestHeaderIsGet(b *testing.B) {
-	req := &RequestHeader{method: []byte(MethodGet)}
+	var req RequestHeader
+	req.SetMethod(MethodGet)
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			req.IsGet()
