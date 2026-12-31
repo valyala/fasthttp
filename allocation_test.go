@@ -4,6 +4,7 @@ package fasthttp
 
 import (
 	"bytes"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -33,6 +34,35 @@ func TestAllocationServeConn(t *testing.T) {
 		}
 
 		// Reset the write buffer to make space for the next response.
+		rw.w.Reset()
+	})
+
+	if n != 0 {
+		t.Fatalf("expected 0 allocations, got %f", n)
+	}
+}
+
+func TestAllocationServeConnBodyStreamHTTP10(t *testing.T) {
+	data := []byte("Hello, World!")
+	body := bytes.NewReader(nil)
+	// Hide WriteTo, so the stream has to be read.
+	stream := struct{ io.Reader }{body}
+	s := &Server{
+		Handler: func(ctx *RequestCtx) {
+			body.Reset(data)
+			ctx.SetBodyStream(&stream, -1)
+		},
+	}
+
+	rw := &readWriter{}
+	rw.r.Grow(1024)
+	rw.w.Grow(1024)
+
+	n := testing.AllocsPerRun(100, func() {
+		rw.r.WriteString("GET / HTTP/1.0\r\n\r\n")
+		if err := s.ServeConn(rw); err != nil {
+			t.Fatal(err)
+		}
 		rw.w.Reset()
 	})
 

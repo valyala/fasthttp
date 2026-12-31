@@ -5503,11 +5503,24 @@ func TestServeConnBodyStreamHTTP10(t *testing.T) {
 			ctx.Response.Header.ResetConnectionClose()
 			ctx.SetBodyStream(strings.NewReader("data"), -1)
 		}, "Connection: close\r\n", "data"},
+		{"HTTP/1.0 set by the handler", "GET / HTTP/1.1\r\nHost: a\r\n", func(ctx *RequestCtx) {
+			ctx.Response.Header.SetProtocol([]byte("HTTP/1.0"))
+			ctx.SetBodyStream(strings.NewReader("data"), -1)
+		}, "Connection: close\r\n", "data"},
 		{"known size", "GET / HTTP/1.0\r\nConnection: keep-alive\r\n", setStream(4), "Content-Length: 4\r\nConnection: keep-alive\r\n", "data"},
 		{"limited reader", "GET / HTTP/1.0\r\nConnection: keep-alive\r\n", func(ctx *RequestCtx) {
 			ctx.SetBodyStream(io.LimitReader(strings.NewReader("data"), 4), -1)
 		}, "Content-Length: 4\r\nConnection: keep-alive\r\n", "data"},
 		{"HTTP/1.1", "GET / HTTP/1.1\r\nHost: a\r\n", setStream(-1), "Transfer-Encoding: chunked\r\n", "4\r\ndata\r\n0\r\n\r\n"},
+		{"proxied HTTP/1.0 response sent as HTTP/1.1", "GET / HTTP/1.1\r\nHost: a\r\n", func(ctx *RequestCtx) {
+			br := bufio.NewReader(strings.NewReader("HTTP/1.0 200 OK\r\n\r\n"))
+			if err := ctx.Response.Header.Read(br); err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			ctx.Response.Header.ResetConnectionClose()
+			ctx.Response.Header.SetProtocol([]byte("HTTP/1.1"))
+			ctx.SetBodyStream(strings.NewReader("data"), -1)
+		}, "Transfer-Encoding: chunked\r\n", "4\r\ndata\r\n0\r\n\r\n"},
 	} {
 		rw := &readWriter{}
 		rw.r.WriteString(tc.req + "\r\n")
@@ -5520,8 +5533,12 @@ func TestServeConnBodyStreamHTTP10(t *testing.T) {
 		if !strings.Contains(header+"\r\n", tc.header) || body != tc.body {
 			t.Errorf("%s: expected header %q and body %q, got:\n%q", tc.name, tc.header, tc.body, wire)
 		}
-		if tc.name != "HTTP/1.1" && strings.Contains(header, "Transfer-Encoding") {
+		chunked := strings.HasPrefix(tc.header, "Transfer-Encoding")
+		if strings.Contains(header, "Transfer-Encoding") != chunked {
 			t.Errorf("%s: unexpected Transfer-Encoding, got:\n%q", tc.name, wire)
+		}
+		if chunked && strings.Contains(header, "Connection: close") {
+			t.Errorf("%s: unexpected Connection: close, got:\n%q", tc.name, wire)
 		}
 	}
 }

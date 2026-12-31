@@ -3452,7 +3452,7 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 			// Trailers frame the body, so a response without one has none.
 			if err == nil && sendBody {
 				if untilClose {
-					err = writeBodyUntilClose(w, resp.bodyStream)
+					err = writeBodyUnframed(w, resp.bodyStream)
 				} else if err = writeBodyChunked(w, resp.bodyStream); err == nil {
 					err = resp.Header.writeTrailer(w, dateTrailer)
 				}
@@ -3672,6 +3672,22 @@ func writeBodyChunked(w *bufio.Writer, r io.Reader) error {
 		return writeChunkNoFlush(w, nil)
 	}
 
+	err := writeBodyReads(w, r, true)
+	if err == nil {
+		err = writeChunkNoFlush(w, nil)
+	}
+	return err
+}
+
+// writeBodyUnframed writes the body as it is, so the caller must close the
+// connection after it.
+func writeBodyUnframed(w *bufio.Writer, r io.Reader) error {
+	return writeBodyReads(w, r, false)
+}
+
+// writeBodyReads writes and flushes what each Read returns until EOF, as a
+// chunk if chunked is set.
+func writeBodyReads(w *bufio.Writer, r io.Reader, chunked bool) error {
 	vbuf := copyBufPool.Get()
 	buf := vbuf.([]byte) //nolint:forcetypeassert
 
@@ -3680,28 +3696,25 @@ func writeBodyChunked(w *bufio.Writer, r io.Reader) error {
 	for {
 		n, err = r.Read(buf)
 		if n > 0 {
-			if writeErr := writeChunk(w, buf[:n]); writeErr != nil {
+			var writeErr error
+			if chunked {
+				writeErr = writeChunk(w, buf[:n])
+			} else if _, writeErr = w.Write(buf[:n]); writeErr == nil {
+				writeErr = w.Flush()
+			}
+			if writeErr != nil {
 				err = writeErr
 				break
 			}
 		}
 		if err != nil {
 			if err == io.EOF {
-				err = writeChunkNoFlush(w, nil)
+				err = nil
 			}
 			break
 		}
 	}
 
-	copyBufPool.Put(vbuf)
-	return err
-}
-
-// writeBodyUntilClose writes the body without framing it, so the caller must
-// close the connection after it. As in writeBodyChunked, each read is flushed.
-func writeBodyUntilClose(w *bufio.Writer, r io.Reader) error {
-	vbuf := copyBufPool.Get()
-	_, err := copyBuffer(&flushWriter{wf: w, bw: w}, r, vbuf.([]byte)) //nolint:forcetypeassert
 	copyBufPool.Put(vbuf)
 	return err
 }
