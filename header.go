@@ -364,6 +364,20 @@ func (h *RequestHeader) SetContentLength(contentLength int) {
 	}
 }
 
+// Raw fields need checking even for a bodyless request. A previous write
+// may also have left a length or transfer encoding to clear.
+func (h *RequestHeader) needsEmptyBodyFraming() bool {
+	return h.disableSpecialHeader || h.contentLength > 0 || len(peekArgBytes(h.h, strTransferEncoding)) > 0
+}
+
+func (h *RequestHeader) setBufferedBodyFraming(contentLength int, hasBody bool) error {
+	if h.disableSpecialHeader {
+		return h.setRawBodyFraming(contentLength, hasBody)
+	}
+	h.SetContentLength(contentLength)
+	return nil
+}
+
 var errConflictingRequestFraming = errors.New("fasthttp: request content-length and transfer-encoding conflict")
 
 // setRawBodyFraming makes the framing of a written request agree with its body.
@@ -4393,7 +4407,8 @@ func (h *ResponseHeader) parse(buf []byte) (int, error) {
 }
 
 func (h *RequestHeader) ignoreBody() bool {
-	return h.IsGet() || h.IsHead()
+	method := h.Method()
+	return string(method) == MethodGet || string(method) == MethodHead
 }
 
 func (h *RequestHeader) parse(buf []byte) (int, error) {
