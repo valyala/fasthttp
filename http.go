@@ -1089,11 +1089,14 @@ func (resp *Response) ReleaseBody(size int) {
 // Use this method only if you really understand how it works.
 // The majority of workloads don't need this method.
 func (req *Request) ReleaseBody(size int) {
-	req.bodyRaw = nil
-	if req.body == nil {
-		return
+	releaseBuffer := req.body != nil && cap(req.body.B) > size
+	// Don't let Write resend discarded bytes through its PostArgs fallback.
+	// Releasing an empty buffer must keep manually supplied arguments.
+	if len(req.bodyRaw) > 0 || (releaseBuffer && len(req.body.B) > 0) {
+		req.resetPostArgs()
 	}
-	if cap(req.body.B) > size {
+	req.bodyRaw = nil
+	if releaseBuffer {
 		req.closeBodyStream() //nolint:errcheck
 		req.body = nil
 		req.bodyExposed = false
