@@ -2021,7 +2021,13 @@ func (req *Request) readBodyStream(r *bufio.Reader, maxBodySize int, getOnly, pr
 func (req *Request) readBodyAfterHeader(
 	r *bufio.Reader, maxBodySize int, getOnly, preParseMultipartForm bool, mode requestBodyMode,
 ) error {
-	if getOnly && !req.Header.IsGet() && !req.Header.IsHead() {
+	h := &req.Header
+	if h.ignoreBody() {
+		// Without framing a fresh GET or HEAD is ready to handle.
+		if !h.disableSpecialHeader && h.contentLength == -2 {
+			return nil
+		}
+	} else if getOnly {
 		return ErrGetOnly
 	}
 	if req.MayContinue() {
@@ -2047,9 +2053,11 @@ func (req *Request) readBodyAfterHeader(
 func (req *Request) MayContinue() bool {
 	// Expect is an ordinary field. A request with only dedicated fields
 	// such as Host has no header or trailer entries to search.
-	h := &req.Header
-	return h.IsHTTP11() && (len(h.h) != 0 || len(h.trailerH) != 0) &&
-		caseInsensitiveCompare(h.peekSections(strExpect), str100Continue)
+	return (len(req.Header.h) != 0 || len(req.Header.trailerH) != 0) && req.Header.expectsContinue()
+}
+
+func (h *RequestHeader) expectsContinue() bool {
+	return h.IsHTTP11() && caseInsensitiveCompare(h.peekSections([]byte(HeaderExpect)), str100Continue)
 }
 
 // ContinueReadBody reads request body if request header contains
