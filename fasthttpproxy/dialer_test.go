@@ -2,12 +2,15 @@ package fasthttpproxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"io"
 	"net"
+	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -305,6 +308,32 @@ func TestDialerGetDialFuncForTLS(t *testing.T) {
 	}
 }
 
+func TestDialerRejectsMalformedExplicitProxy(t *testing.T) {
+	const bad = "socks5://user:secret@127.0.0.1:1080\n"
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	conn, err := FasthttpSocksDialer(bad)(ln.Addr().String())
+	if conn != nil {
+		conn.Close()
+		t.Fatal("connected directly despite malformed proxy URL")
+	}
+	if err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("expected a proxy error without credentials, got %v", err)
+	}
+
+	d := getDialer("127.0.0.1:8080", bad, "internal.example")
+	if _, err := d.GetDialFunc(false); err == nil {
+		t.Fatal("expected a proxy configuration error")
+	}
+	if _, err := d.GetDialFuncForTLS(false, false); err != nil {
+		t.Fatalf("unused HTTPS proxy prevented HTTP dialer setup: %v", err)
+	}
+}
+
 func TestDialerGetDialFuncForTLSCGIEnvironment(t *testing.T) {
 	proxyURL := "http://127.0.0.1:8080"
 	t.Setenv("HTTP_PROXY", proxyURL)
@@ -347,6 +376,242 @@ func TestDialerGetDialFuncForTLSNoProxy(t *testing.T) {
 	if strings.Contains(err.Error(), "unknown scheme") {
 		t.Fatalf("NO_PROXY was not applied: %v", err)
 	}
+}
+
+func TestHTTPProxyDialPreservesBufferedTunnelBytes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("coalesced server banner and follow-up payload", func(t *testing.T) {
+		t.Parallel()
+
+		clientConn, serverConn := net.Pipe()
+		defer serverConn.Close()
+
+		const (
+			banner   = "SSH-2.0-OpenSSH_9.0\r\n"
+			followUp = "subsequent-tunnel-data"
+		)
+
+		errCh := make(chan error, 1)
+		go func() {
+			defer close(errCh)
+			req := fasthttp.AcquireRequest()
+			defer fasthttp.ReleaseRequest(req)
+			if err := req.Read(bufio.NewReader(serverConn)); err != nil {
+				errCh <- err
+				return
+			}
+			// Deliver the CONNECT response and the first tunnel bytes together so
+			// httpProxyDial's bufio.Reader reads past the response header.
+			if _, err := serverConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n" + banner)); err != nil {
+				errCh <- err
+				return
+			}
+			ping := make([]byte, 4)
+			if _, err := io.ReadFull(serverConn, ping); err != nil {
+				errCh <- err
+				return
+			}
+			if _, err := serverConn.Write([]byte(followUp)); err != nil {
+				errCh <- err
+				return
+			}
+			_ = serverConn.Close()
+		}()
+
+		conn, err := httpProxyDial(DialerFunc(func(_, _ string) (net.Conn, error) {
+			return clientConn, nil
+		}), "tcp4", "target.example:22", "127.0.0.1:8080", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+
+		// A zero-length read must not drop buffered bytes.
+		if n, err := conn.Read(nil); n != 0 || err != nil {
+			t.Fatalf("Read(nil) = (%d, %v), want (0, nil)", n, err)
+		}
+
+		// Read the banner in small chunks to verify partial buffer draining.
+		gotBanner := make([]byte, 0, len(banner))
+		chunk := make([]byte, 4)
+		for len(gotBanner) < len(banner) {
+			n, err := conn.Read(chunk[:min(len(chunk), len(banner)-len(gotBanner))])
+			if err != nil {
+				t.Fatalf("reading banner after %q: %v", gotBanner, err)
+			}
+			gotBanner = append(gotBanner, chunk[:n]...)
+		}
+		if string(gotBanner) != banner {
+			t.Fatalf("banner = %q, want %q", gotBanner, banner)
+		}
+
+		if _, err := conn.Write([]byte("ping")); err != nil {
+			t.Fatal(err)
+		}
+		gotFollowUp, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotFollowUp) != followUp {
+			t.Fatalf("follow-up = %q, want %q", gotFollowUp, followUp)
+		}
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("payload larger than reader buffer", func(t *testing.T) {
+		t.Parallel()
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		payload := bytes.Repeat([]byte("0123456789abcdef"), 128) // 2048 bytes > 1024-byte bufio.Reader
+
+		errCh := make(chan error, 1)
+		go func() {
+			defer close(errCh)
+			c, err := ln.Accept()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer c.Close()
+			req := fasthttp.AcquireRequest()
+			defer fasthttp.ReleaseRequest(req)
+			if err := req.Read(bufio.NewReader(c)); err != nil {
+				errCh <- err
+				return
+			}
+			msg := append([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"), payload...)
+			if _, err := c.Write(msg); err != nil {
+				errCh <- err
+			}
+		}()
+
+		conn, err := FasthttpHTTPDialer(ln.Addr().String())("target.example:443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("read %d bytes, want %d bytes", len(got), len(payload))
+		}
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("no wrapper when no buffered bytes", func(t *testing.T) {
+		t.Parallel()
+
+		clientConn, serverConn := net.Pipe()
+		defer serverConn.Close()
+
+		go func() {
+			req := fasthttp.AcquireRequest()
+			defer fasthttp.ReleaseRequest(req)
+			_ = req.Read(bufio.NewReader(serverConn))
+			_, _ = serverConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+		}()
+
+		conn, err := httpProxyDial(DialerFunc(func(_, _ string) (net.Conn, error) {
+			return clientConn, nil
+		}), "tcp4", "target.example:443", "127.0.0.1:8080", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+
+		if conn != clientConn {
+			t.Fatalf("expected original net.Conn without wrapper when no bytes are buffered, got %T", conn)
+		}
+	})
+
+	t.Run("concurrent reads of buffered bytes", func(t *testing.T) {
+		t.Parallel()
+
+		for range 50 {
+			clientConn, serverConn := net.Pipe()
+			errCh := make(chan error, 1)
+			go func() {
+				defer close(errCh)
+				req := fasthttp.AcquireRequest()
+				defer fasthttp.ReleaseRequest(req)
+				if err := req.Read(bufio.NewReader(serverConn)); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := serverConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\nAB")); err != nil {
+					errCh <- err
+				}
+			}()
+
+			conn, err := httpProxyDial(DialerFunc(func(_, _ string) (net.Conn, error) {
+				return clientConn, nil
+			}), "tcp4", "target.example:443", "127.0.0.1:8080", "")
+			if err != nil {
+				_ = serverConn.Close()
+				t.Fatal(err)
+			}
+
+			start := make(chan struct{})
+			var results [2]byte
+			var readCounts [2]int
+			var readErrs [2]error
+			var wg sync.WaitGroup
+			for i := range 2 {
+				wg.Go(func() {
+					<-start
+					var b [1]byte
+					n, readErr := conn.Read(b[:])
+					readCounts[i] = n
+					readErrs[i] = readErr
+					if n == 1 {
+						results[i] = b[0]
+					}
+				})
+			}
+			close(start)
+			wg.Wait()
+
+			_ = conn.Close()
+			_ = serverConn.Close()
+			if err := <-errCh; err != nil {
+				t.Fatal(err)
+			}
+			for i := range 2 {
+				if readErrs[i] != nil {
+					t.Fatalf("goroutine %d Read error: %v", i, readErrs[i])
+				}
+				if readCounts[i] != 1 {
+					t.Fatalf("goroutine %d read %d bytes, want 1", i, readCounts[i])
+				}
+			}
+			got := string(results[:])
+			if got != "AB" && got != "BA" {
+				t.Fatalf("concurrent reads got %q, want %q or %q", got, "AB", "BA")
+			}
+		}
+	})
 }
 
 func TestHTTPProxyDialRejectsTargetAddrContainingNewlines(t *testing.T) {
@@ -478,6 +743,36 @@ func TestHTTPProxyURLWithPath(t *testing.T) {
 	}
 }
 
+func TestHTTPProxyURLWithoutPort(t *testing.T) {
+	t.Parallel()
+
+	// net/http dials port 80 for an http:// proxy URL without a port, and
+	// HTTP_PROXY is often set that way.
+	tests := []struct {
+		proxy string
+		addr  string
+	}{
+		{"http://127.0.0.1", "127.0.0.1:80"},
+		{"http://127.0.0.1/", "127.0.0.1:80"},
+		{"http://127.0.0.1:", "127.0.0.1:"},
+		{"http://user:pass@proxy.example.com", "proxy.example.com:80"},
+		{"http://[::1]", "[::1]:80"},
+		{"http://proxy.example.com:3128", "proxy.example.com:3128"},
+	}
+	for _, tt := range tests {
+		pu, err := url.Parse(tt.proxy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Without and with the auth cache of dial functions that pick the proxy per dial.
+		for _, authCache := range []*sync.Map{nil, {}} {
+			if addr, _ := addrAndAuth(pu, authCache); addr != tt.addr {
+				t.Errorf("proxy %q: dialing %q, want %q", tt.proxy, addr, tt.addr)
+			}
+		}
+	}
+}
+
 func TestProxyDialerConstructorsReturnErroringDialFunc(t *testing.T) {
 	t.Setenv("HTTP_PROXY", "socket6://127.0.0.1:8080")
 	t.Setenv("HTTPS_PROXY", "socket6://127.0.0.1:8080")
@@ -572,6 +867,40 @@ func startProxyServer(t *testing.T, ports []string, counts []atomic.Int64) (lns 
 		}()
 	}
 	return lns
+}
+
+func TestHTTPProxyURLWithInvalidPort(t *testing.T) {
+	t.Parallel()
+
+	// httpproxy parses "http://proxy.example.com:abc" again with another
+	// http:// prefix, which gives the host "http:", and "/proxy" as
+	// "http:///proxy", which has no host. A proxy address with no host or an
+	// empty or invalid port fails to dial without a lookup.
+	for _, proxy := range []string{"http://proxy.example.com:abc", "http://127.0.0.1:", "/proxy"} {
+		resolver := &countingResolver{}
+		d := getDialer(proxy, proxy, "")
+		d.Resolver = resolver
+		dialFunc, err := d.GetDialFunc(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dialFunc("example.com:80"); err == nil {
+			t.Errorf("proxy %q: expected a dial error", proxy)
+		}
+		if n := resolver.lookups.Load(); n != 0 {
+			t.Errorf("proxy %q: expected no lookup, got %d", proxy, n)
+		}
+	}
+}
+
+// countingResolver counts lookups and fails them.
+type countingResolver struct {
+	lookups atomic.Int64
+}
+
+func (r *countingResolver) LookupIPAddr(_ context.Context, _ string) ([]net.IPAddr, error) {
+	r.lookups.Add(1)
+	return nil, errDirectDial
 }
 
 var errDirectDial = errors.New("direct dial")

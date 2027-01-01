@@ -47,6 +47,72 @@ func TestConvertRequestPreservesDuplicateHeaders(t *testing.T) {
 	}
 }
 
+func TestConvertRequestStringsSurviveReuse(t *testing.T) {
+	var ctx fasthttp.RequestCtx
+	read := func(raw string) {
+		t.Helper()
+		ctx.Request.Reset()
+		if err := ctx.Request.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	read("POST /one?q=one HTTP/1.1\r\nHost: one.example\r\nAuthorization: first\r\nContent-Length: 0\r\n\r\n")
+	var r http.Request
+	if err := ConvertRequest(&ctx, &r, true); err != nil {
+		t.Fatal(err)
+	}
+
+	authorization := r.Header.Get("Authorization")
+
+	// Reuse the same buffers for a different request.
+	read("HEAD /two?q=two HTTP/1.0\r\nHost: two.example\r\nX-Other: other\r\n\r\n")
+	_ = ctx.Host()
+
+	if r.Method != "POST" || r.Proto != "HTTP/1.1" || r.Host != "one.example" {
+		t.Errorf("method %q, protocol %q, host %q", r.Method, r.Proto, r.Host)
+	}
+	if r.RequestURI != "/one?q=one" || r.URL.Path != "/one" || r.URL.RawQuery != "q=one" {
+		t.Errorf("request URI %q, URL %q", r.RequestURI, r.URL)
+	}
+	if authorization != "first" {
+		t.Errorf("retained Authorization = %q, want first", authorization)
+	}
+	if got := r.Header.Get("Authorization"); got != "first" {
+		t.Errorf("Authorization = %q, want first", got)
+	}
+}
+
+func TestConvertRequestClose(t *testing.T) {
+	var r http.Request
+	for _, tc := range []struct {
+		proto, connection string
+		wantClose         bool
+	}{
+		{"HTTP/1.1", "TE, close", true},
+		{"HTTP/1.1", "", false},
+		{"HTTP/1.0", "", true},
+		{"HTTP/1.0", "keep-alive", false},
+	} {
+		raw := "GET / " + tc.proto + "\r\nHost: example.com\r\n"
+		if tc.connection != "" {
+			raw += "Connection: " + tc.connection + "\r\n"
+		}
+		var ctx fasthttp.RequestCtx
+		if err := ctx.Request.Read(bufio.NewReader(strings.NewReader(raw + "\r\n"))); err != nil {
+			t.Fatal(err)
+		}
+		for _, forServer := range []bool{true, false} {
+			if err := ConvertRequest(&ctx, &r, forServer); err != nil {
+				t.Fatal(err)
+			}
+			if r.Close != tc.wantClose {
+				t.Errorf("%s Connection %q, forServer=%t: Close = %t, want %t", tc.proto, tc.connection, forServer, r.Close, tc.wantClose)
+			}
+		}
+	}
+}
+
 func TestConvertRequestTarget(t *testing.T) {
 	for _, tc := range []struct {
 		method, target, host, path, query string
@@ -57,6 +123,13 @@ func TestConvertRequestTarget(t *testing.T) {
 		{"GET", "http://files.example/p#frag", "files.example", "/p", ""},
 		{"GET", "//internal/report.txt?x=://", "", "/report.txt", "x=://"},
 		{"CONNECT", "x:/admin/users?id=1", "files.example", "/x:/admin/users", "id=1"},
+		{"CONNECT", "example.com:443", "example.com:443", "", ""},
+		{"CONNECT", "127.0.0.1:443", "127.0.0.1:443", "", ""},
+		{"CONNECT", "[::1]:443?x=1", "[::1]:443", "", "x=1"},
+		{"CONNECT", "www.example.com:80", "www.example.com", "", ""},
+		{"CONNECT", "www.example.com:80", "other.example", "", ""},
+		{"CONNECT", "[::1]:443", "[::1]", "", ""},
+		{"CONNECT", "/p", "www.example.com", "/p", ""},
 	} {
 		t.Run(tc.method+" "+tc.target, func(t *testing.T) {
 			var ctx fasthttp.RequestCtx
@@ -72,6 +145,13 @@ func TestConvertRequestTarget(t *testing.T) {
 			}
 			if tc.method == "CONNECT" && r.URL.Scheme != "" {
 				t.Errorf("unexpected scheme %q for CONNECT path", r.URL.Scheme)
+			}
+			// net/http puts an authority-form target in URL.Host and Host.
+			if authority, _, _ := strings.Cut(tc.target, "?"); tc.path == "" && (r.URL.Host != authority || r.Host != authority) {
+				t.Errorf("host %q, URL host %q for CONNECT authority, want %q", r.Host, r.URL.Host, authority)
+			}
+			if tc.path != "" && tc.host != "" && r.Host != tc.host {
+				t.Errorf("host %q, want %q", r.Host, tc.host)
 			}
 		})
 	}
@@ -132,6 +212,27 @@ func (r *closeTrackingReader) Close() error {
 
 func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 	t.Parallel()
+
+	t.Run("literal hash in request target", func(t *testing.T) {
+		const target = "/p#x?q=a#b&escaped=%23"
+		const want = "/p%23x?q=a%23b&escaped=%23"
+		r, err := http.ReadRequest(bufio.NewReader(strings.NewReader(
+			"GET " + target + " HTTP/1.1\r\nHost: example.com\r\n\r\n")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, raw := range []string{target, ""} {
+			r.RequestURI = raw
+			var req fasthttp.Request
+			ConvertNetHTTPRequestToFastHTTPRequest(r, &req)
+			if got := string(req.Header.RequestURI()); got != want {
+				t.Errorf("RequestURI %q: header target %q, want %q", raw, got, want)
+			}
+			if got := string(req.URI().RequestURI()); got != want {
+				t.Errorf("RequestURI %q: parsed target %q, want %q", raw, got, want)
+			}
+		}
+	})
 
 	t.Run("basic conversion", func(t *testing.T) {
 		t.Parallel()
@@ -1403,8 +1504,8 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		if string(parsed.Body()) != bodyContent {
 			t.Errorf("expected body %q, got %q", bodyContent, parsed.Body())
 		}
-		if string(parsed.Header.Peek("X-Checksum")) != "abc123" {
-			t.Errorf("expected trailer value abc123, got %q", parsed.Header.Peek("X-Checksum"))
+		if string(parsed.Header.PeekTrailer("X-Checksum")) != "abc123" {
+			t.Errorf("expected trailer value abc123, got %q", parsed.Header.PeekTrailer("X-Checksum"))
 		}
 	})
 
@@ -1536,8 +1637,8 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		if string(parsed.Body()) != bodyContent {
 			t.Errorf("expected body %q, got %q", bodyContent, parsed.Body())
 		}
-		if string(parsed.Header.Peek("X-Checksum")) != "abc123" {
-			t.Errorf("expected trailer value abc123, got %q", parsed.Header.Peek("X-Checksum"))
+		if string(parsed.Header.PeekTrailer("X-Checksum")) != "abc123" {
+			t.Errorf("expected trailer value abc123, got %q", parsed.Header.PeekTrailer("X-Checksum"))
 		}
 	})
 
@@ -1576,8 +1677,8 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		if string(parsed.Body()) != "data" {
 			t.Errorf("expected body data, got %q", parsed.Body())
 		}
-		if string(parsed.Header.Peek("X-Final")) != "done" {
-			t.Errorf("expected trailer value done, got %q", parsed.Header.Peek("X-Final"))
+		if string(parsed.Header.PeekTrailer("X-Final")) != "done" {
+			t.Errorf("expected trailer value done, got %q", parsed.Header.PeekTrailer("X-Final"))
 		}
 	})
 
@@ -1600,8 +1701,8 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		if string(req.Body()) != "data" {
 			t.Errorf("expected body data, got %q", req.Body())
 		}
-		if string(req.Header.Peek("X-Final")) != "done" {
-			t.Errorf("expected trailer value done, got %q", req.Header.Peek("X-Final"))
+		if string(req.Header.PeekTrailer("X-Final")) != "done" {
+			t.Errorf("expected trailer value done, got %q", req.Header.PeekTrailer("X-Final"))
 		}
 
 		var buf bytes.Buffer
@@ -1620,8 +1721,8 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		if string(parsed.Body()) != "data" {
 			t.Errorf("expected body data, got %q", parsed.Body())
 		}
-		if string(parsed.Header.Peek("X-Final")) != "done" {
-			t.Errorf("expected trailer value done, got %q", parsed.Header.Peek("X-Final"))
+		if string(parsed.Header.PeekTrailer("X-Final")) != "done" {
+			t.Errorf("expected trailer value done, got %q", parsed.Header.PeekTrailer("X-Final"))
 		}
 	})
 
@@ -2245,8 +2346,7 @@ func TestConvertRequestCarriesTrailers(t *testing.T) {
 	}
 }
 
-// A reused destination request must not inherit its predecessor's trailers.
-func TestConvertRequestResetsTrailerOnReuse(t *testing.T) {
+func TestConvertRequestResetsDestinationOnReuse(t *testing.T) {
 	t.Parallel()
 
 	ctx := &fasthttp.RequestCtx{}
@@ -2257,21 +2357,40 @@ func TestConvertRequestResetsTrailerOnReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx.Request.Header.Set("X-T", "first")
+	ctx.Request.Header.SetContentType("application/x-www-form-urlencoded")
+	ctx.Request.SetBodyString("user=first")
 
-	var r http.Request
-	if err := ConvertRequest(ctx, &r, true); err != nil {
+	r := new(http.Request).WithContext(t.Context())
+	if err := ConvertRequest(ctx, r, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := r.Trailer.Get("X-T"); got != "first" {
 		t.Fatalf("Trailer[X-T] = %q, want first", got)
 	}
 
+	if got := r.PostFormValue("user"); got != "first" {
+		t.Fatalf("PostFormValue(user) = %q, want first", got)
+	}
+	r.SetPathValue("id", "first")
+
 	plain := &fasthttp.RequestCtx{}
 	plain.Request.Header.SetMethod(fasthttp.MethodGet)
-	plain.Request.SetRequestURI("/")
+	plain.Request.SetRequestURI("/?user=second")
 	plain.Request.Header.SetHost("example.com")
-	if err := ConvertRequest(plain, &r, true); err != nil {
+	if err := ConvertRequest(plain, r, false); err != nil {
 		t.Fatal(err)
+	}
+	if got := r.FormValue("user"); got != "second" {
+		t.Errorf("FormValue(user) = %q, want second", got)
+	}
+	if got := r.PostFormValue("user"); got != "" {
+		t.Errorf("PostFormValue(user) = %q, want empty", got)
+	}
+	if r.PathValue("id") != "" || r.RequestURI != "" {
+		t.Errorf("outgoing request retained path value %q or RequestURI %q", r.PathValue("id"), r.RequestURI)
+	}
+	if r.Context() != t.Context() {
+		t.Error("caller context lost on reuse")
 	}
 	if r.Trailer != nil {
 		t.Fatalf("Trailer = %v after a trailer-free request, want nil", r.Trailer)

@@ -11,9 +11,11 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
 )
 
@@ -75,8 +77,9 @@ func TestWriterBlocksWrite(t *testing.T) {
 	}
 }
 
-// hijackLike stands in for fasthttp's hijacked conn: UnsafeConn exposes the
-// socket and Close is a no-op unless keep is set, as with KeepHijackedConns.
+// hijackLike stands in for fasthttp's hijacked conn: UnsafeConn and
+// UnsafeRawConn expose the socket and Close is a no-op unless keep is set, as
+// with KeepHijackedConns.
 type hijackLike struct {
 	net.Conn
 
@@ -90,7 +93,8 @@ func (h hijackLike) Close() error {
 	return nil
 }
 
-func (h hijackLike) UnsafeConn() net.Conn { return h.Conn }
+func (h hijackLike) UnsafeConn() net.Conn    { return h.Conn }
+func (h hijackLike) UnsafeRawConn() net.Conn { return h.Conn }
 
 func TestMaskBytes(t *testing.T) {
 	key := [4]byte{1, 2, 3, 4}
@@ -408,6 +412,129 @@ func TestVectoredWriteReleasesPayload(t *testing.T) {
 	}
 	if c.iovBuf[1] != nil {
 		t.Fatal("a failed vectored write retained the payload")
+	}
+}
+
+// A large frame goes out with writev to the socket under the server's wrapper
+// for MaxConnsPerIP, and closing the connection closes that socket at once,
+// although the handler has not returned.
+func TestVectoredWriteMaxConnsPerIP(t *testing.T) {
+	payload := bytes.Repeat([]byte{'v'}, 16<<10)
+	release := make(chan struct{})
+	defer close(release)
+	type result struct {
+		err      error
+		vectored bool
+	}
+	wrote := make(chan result, 1)
+	ts := startServerWith(t, nil, func(c *Conn) {
+		err := c.Write(context.Background(), MessageBinary, payload)
+		_ = c.CloseNow()
+		wrote <- result{err: err, vectored: c.vw != nil}
+		<-release
+	}, func(s *fasthttp.Server) { s.MaxConnsPerIP = 1 })
+	c := ts.dial(t, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, p, err := c.Read(ctx); err != nil || !bytes.Equal(p, payload) {
+		t.Fatalf("read %d bytes: %v", len(p), err)
+	}
+	select {
+	case r := <-wrote:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		if !r.vectored {
+			t.Fatal("the socket under the server's wrapper is not the vectored writer")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler did not write")
+	}
+	_ = c.nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.nc.Read(make([]byte, 1)); err == nil || isTimeout(err) {
+		t.Fatalf("the socket is still open: %v", err)
+	}
+}
+
+// countingConn is a caller's connection that counts the bytes written to it.
+// It has the methods fasthttp's hijacked conn shows its connection by.
+type countingConn struct {
+	net.Conn
+
+	n *atomic.Int64
+}
+
+func (c countingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+func (c countingConn) UnsafeConn() net.Conn    { return c.Conn }
+func (c countingConn) UnsafeRawConn() net.Conn { return c.Conn }
+
+type countingListener struct {
+	net.Listener
+
+	n *atomic.Int64
+}
+
+func (ln countingListener) Accept() (net.Conn, error) {
+	c, err := ln.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return countingConn{Conn: c, n: ln.n}, nil
+}
+
+// A large frame goes through the Write of a caller's connection, also under
+// the server's wrapper for MaxConnsPerIP: only that wrapper is looked under.
+func TestVectoredWriteKeepsCallersConn(t *testing.T) {
+	payload := bytes.Repeat([]byte{'v'}, 16<<10)
+	for _, maxConnsPerIP := range []int{0, 1} {
+		t.Run("MaxConnsPerIP="+strconv.Itoa(maxConnsPerIP), func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { ln.Close() })
+			var written atomic.Int64
+			type result struct {
+				err error
+				n   int64
+			}
+			wrote := make(chan result, 1)
+			s := &fasthttp.Server{
+				Handler: func(ctx *fasthttp.RequestCtx) {
+					_ = Accept(ctx, nil, func(c *Conn) {
+						before := written.Load()
+						err := c.Write(context.Background(), MessageBinary, payload)
+						wrote <- result{err: err, n: written.Load() - before}
+					})
+				},
+				MaxConnsPerIP: maxConnsPerIP,
+			}
+			go func() { _ = s.Serve(countingListener{Listener: ln, n: &written}) }()
+			ts := &testServer{addr: ln.Addr().String(), reads: make(chan struct{}, 64)}
+			c := ts.dial(t, nil)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if _, p, err := c.Read(ctx); err != nil || !bytes.Equal(p, payload) {
+				t.Fatalf("read %d bytes: %v", len(p), err)
+			}
+			select {
+			case r := <-wrote:
+				if r.err != nil {
+					t.Fatal(r.err)
+				}
+				// The frame's header takes 4 bytes.
+				if r.n != 4+int64(len(payload)) {
+					t.Fatalf("the connection's Write took %d bytes", r.n)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the handler did not write")
+			}
+		})
 	}
 }
 

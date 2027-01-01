@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,7 +26,7 @@ var errNoCertOrKeyProvided = errors.New("cert or key has not provided")
 // Deprecated: ErrAlreadyServing is never returned from Serve. See issue #633.
 var ErrAlreadyServing = errors.New("fasthttp: server is already serving connections")
 
-// ErrNilConnection is returned when attempting to set deadlines on a nil connection.
+// ErrNilConnection is returned when attempting to set deadlines without an underlying connection.
 var ErrNilConnection = errors.New("fasthttp: nil connection")
 
 // ErrDeadlineUpdatesDisabled is returned when attempting to set deadlines on a RequestCtx
@@ -297,6 +298,9 @@ type Server struct {
 	// the full request including body. The connection's read
 	// deadline is reset when the connection opens, or for
 	// keep-alive connections after the first byte has been read.
+	// A TLS handshake gets a ReadTimeout of its own before that.
+	// A new connection that sends nothing before the deadline is
+	// closed without a response.
 	//
 	// By default request read timeout is unlimited.
 	ReadTimeout time.Duration
@@ -393,6 +397,11 @@ type Server struct {
 	// serving mostly idle keep-alive connections. This may reduce memory
 	// usage by more than 50%.
 	//
+	// On Unix systems, a server with many open connections releases the
+	// buffers of idle plain TCP and Unix socket connections even without
+	// this option. Setting the option extends that to servers with fewer
+	// connections and to other kinds of connections, such as TLS.
+	//
 	// Aggressive memory usage reduction is disabled by default.
 	ReduceMemoryUsage bool
 
@@ -406,6 +415,26 @@ type Server struct {
 	// By default the request time is recorded immediately before
 	// calling the request handler.
 	LazyRequestTime bool
+
+	// Compresses responses on the goroutine serving the request if set to
+	// true, instead of handing them to a worker goroutine.
+	//
+	// CompressHandler and its variants then gzip, deflate or brotli a
+	// response body that isn't streamed on the serving goroutine while
+	// one of GOMAXPROCS slots is free, and leave it to a worker otherwise.
+	// That saves two goroutine switches per response, which shows on a
+	// server with idle CPUs and not on a saturated one.
+	//
+	// The price is stack. A goroutine serving requests over plain TCP has
+	// 4 KB of it. Gzip and deflate grow that to 8 KB, which the goroutine
+	// keeps for as long as its connection lives. One serving over TLS, or
+	// running handlers that need 8 KB themselves, as those of frameworks
+	// with deep middleware chains do, has the 8 KB anyway. Brotli takes
+	// any of them to 16 KB while it compresses, and GC brings that back to
+	// 8 KB.
+	//
+	// By default responses are compressed on worker goroutines.
+	InlineCompression bool
 
 	// Rejects all non-GET requests if set to true.
 	//
@@ -540,8 +569,12 @@ func TimeoutWithCodeHandler(h RequestHandler, timeout time.Duration, msg string,
 			ch = make(chan struct{}, 1)
 			ctx.timeoutCh = ch
 		}
+		ctx.timeoutHandlers.Add(1)
 		go func() {
 			h(ctx)
+			if ctx.dropTimeoutHandlerRef() {
+				ctx.releaseTimeoutResources()
+			}
 			ch <- struct{}{}
 			<-concurrencyCh
 		}()
@@ -549,7 +582,10 @@ func TimeoutWithCodeHandler(h RequestHandler, timeout time.Duration, msg string,
 		select {
 		case <-ch:
 		case <-ctx.timeoutTimer.C:
-			ctx.TimeoutErrorWithCode(msg, statusCode)
+			// The server releases the context once h returns.
+			resp := &Response{}
+			ctx.timeoutMessage(resp, msg, statusCode)
+			ctx.setTimeoutResponse(resp)
 		}
 		stopTimer(ctx.timeoutTimer)
 	}
@@ -595,11 +631,13 @@ func CompressHandlerLevel(h RequestHandler, level int) RequestHandler {
 		if ctx.timedOut.Load() {
 			return
 		}
+		// A ctx that no server serves is compressed by the workers.
+		inline := ctx.s != nil && ctx.s.InlineCompression
 		switch {
 		case ctx.Request.Header.HasAcceptEncodingBytes(strGzip):
-			ctx.Response.gzipBody(level)
+			ctx.Response.gzipBodyInline(level, inline)
 		case ctx.Request.Header.HasAcceptEncodingBytes(strDeflate):
-			ctx.Response.deflateBody(level)
+			ctx.Response.deflateBodyInline(level, inline)
 		case ctx.Request.Header.HasAcceptEncodingBytes(strZstd):
 			ctx.Response.zstdBody(level)
 		}
@@ -631,13 +669,15 @@ func CompressHandlerBrotliLevel(h RequestHandler, brotliLevel, otherLevel int) R
 		if ctx.timedOut.Load() {
 			return
 		}
+		// A ctx that no server serves is compressed by the workers.
+		inline := ctx.s != nil && ctx.s.InlineCompression
 		switch {
 		case ctx.Request.Header.HasAcceptEncodingBytes(strBr):
-			ctx.Response.brotliBody(brotliLevel)
+			ctx.Response.brotliBodyInline(brotliLevel, inline)
 		case ctx.Request.Header.HasAcceptEncodingBytes(strGzip):
-			ctx.Response.gzipBody(otherLevel)
+			ctx.Response.gzipBodyInline(otherLevel, inline)
 		case ctx.Request.Header.HasAcceptEncodingBytes(strDeflate):
-			ctx.Response.deflateBody(otherLevel)
+			ctx.Response.deflateBodyInline(otherLevel, inline)
 		case ctx.Request.Header.HasAcceptEncodingBytes(strZstd):
 			ctx.Response.zstdBody(otherLevel)
 		}
@@ -656,8 +696,8 @@ func CompressHandlerBrotliLevel(h RequestHandler, brotliLevel, otherLevel int) R
 // before return.
 //
 // It is unsafe modifying/reading RequestCtx instance from concurrently
-// running goroutines. The only exception is TimeoutError*, which may be called
-// while other goroutines accessing RequestCtx.
+// running goroutines. The context.Context methods and TimeoutError* may be called
+// concurrently with the handler.
 type RequestCtx struct {
 	noCopy noCopy
 
@@ -679,6 +719,10 @@ type RequestCtx struct {
 	timeoutResponse *Response
 	timeoutCh       chan struct{}
 	timeoutTimer    *time.Timer
+	// Counts running TimeoutHandler goroutines. The server also subtracts one
+	// when it abandons the context, so -1 means both sides are finished.
+	timeoutHandlers atomic.Int32
+	timeoutRetained atomic.Bool
 
 	hijackHandler HijackHandler
 	formValueFunc FormValueFunc
@@ -697,6 +741,10 @@ type RequestCtx struct {
 	handlerDeadlineSet      atomic.Bool
 	handlerReadDeadlineSet  bool
 	handlerWriteDeadlineSet atomic.Bool
+
+	// Set by NewVHostPathRewriter when it ends the path with a slash that the
+	// client didn't send, so that FS redirects instead of serving the index.
+	pathRewriteAddedSlash bool
 }
 
 // EarlyHints allows the server to hint to the browser what resources a page would need
@@ -726,7 +774,9 @@ func (ctx *RequestCtx) EarlyHints() error {
 	if !ctx.Request.Header.IsHTTP11() {
 		return nil
 	}
-	links := ctx.Response.Header.PeekAll(b2s(strLink))
+	// A Link of the trailer section is written after the body, with the
+	// trailers: it isn't a hint to send ahead of the response.
+	links := ctx.Response.Header.headerLinks()
 	if len(links) > 0 {
 		c := acquireWriter(ctx)
 		defer releaseWriter(ctx.s, c)
@@ -735,9 +785,6 @@ func (ctx *RequestCtx) EarlyHints() error {
 			return err
 		}
 		for _, l := range links {
-			if len(l) == 0 {
-				continue
-			}
 			_, err = c.Write(strLink)
 			if err != nil {
 				return err
@@ -775,6 +822,9 @@ func (ctx *RequestCtx) EarlyHints() error {
 //
 // If KeepHijackedConns is disabled, which is by default,
 // the connection c is automatically closed after returning from HijackHandler.
+// Closing c before that has no effect, except on a connection counted for
+// MaxConnsPerIP: it is closed at once, which gives its place under the limit
+// back.
 //
 // The connection c must not be used after returning from the handler, if KeepHijackedConns is disabled.
 //
@@ -932,6 +982,18 @@ func (ctx *RequestCtx) tlsConnection() (tlsConn, bool) {
 	return tc, ok
 }
 
+// tlsFailedAfterHello reports whether the TLS handshake failed once the client's
+// hello had set Version.
+func (ctx *RequestCtx) tlsFailedAfterHello() bool {
+	tc, ok := ctx.tlsConnection()
+	if !ok {
+		return false
+	}
+	state := tc.ConnectionState()
+	failed := state.Version != 0 && !state.HandshakeComplete
+	return failed
+}
+
 // IsTLS returns true if the underlying connection is tls.Conn.
 //
 // tls.Conn is an encrypted connection (aka SSL, HTTPS).
@@ -1014,6 +1076,12 @@ func (ctx *RequestCtx) reset() {
 
 	ctx.Request.Reset()
 	ctx.Response.Reset()
+	ctx.resetConn()
+}
+
+// resetConn clears everything that ties ctx to a connection or to a request
+// on it, except for ctx.Request and ctx.Response.
+func (ctx *RequestCtx) resetConn() {
 	ctx.fbr.reset()
 
 	ctx.connID = 0
@@ -1023,10 +1091,17 @@ func (ctx *RequestCtx) reset() {
 	ctx.time = zeroTime
 	ctx.deadlineMu.Lock()
 	ctx.c = nil
-	ctx.timedOut.Store(false)
-	ctx.handlerDeadlineSet.Store(false)
+	// These are rarely set, and a load is cheaper than a store.
+	if ctx.timedOut.Load() {
+		ctx.timedOut.Store(false)
+	}
+	if ctx.handlerDeadlineSet.Load() {
+		ctx.handlerDeadlineSet.Store(false)
+	}
 	ctx.handlerReadDeadlineSet = false
-	ctx.handlerWriteDeadlineSet.Store(false)
+	if ctx.handlerWriteDeadlineSet.Load() {
+		ctx.handlerWriteDeadlineSet.Store(false)
+	}
 	ctx.deadlineMu.Unlock()
 
 	// Don't reset ctx.s!
@@ -1257,7 +1332,9 @@ func (ctx *RequestCtx) MultipartForm() (*multipart.Form, error) {
 // MultipartFormWithLimit returns request's multipart form and limits the read
 // multipart body size to maxBodySize bytes.
 //
-// If maxBodySize <= 0, then no limit is applied.
+// If the server already parsed the form, the limit applies to the original
+// body size. Set Server.DisablePreParseMultipartForm to enforce the limit
+// during parsing. If maxBodySize <= 0, then no limit is applied.
 //
 // Call this method before FormValue/FormFile if you need a limit for
 // multipart parsing.
@@ -1543,7 +1620,9 @@ func addrToIP(addr net.Addr) net.IP {
 //
 // Warning: this will reset the response headers and body already set!
 func (ctx *RequestCtx) Error(msg string, statusCode int) {
+	disableNormalizing := ctx.Response.Header.disableNormalizing
 	ctx.Response.Reset()
+	ctx.Response.Header.disableNormalizing = disableNormalizing
 	ctx.SetStatusCode(statusCode)
 	ctx.SetContentTypeBytes(defaultContentType)
 	ctx.SetBodyString(msg)
@@ -1575,6 +1654,8 @@ func (ctx *RequestCtx) SuccessString(contentType, body string) {
 //
 // The redirect uri may be either absolute or relative to the current
 // request uri. Fasthttp will always send an absolute uri back to the client.
+// An HTTP(S) target with an empty authority, such as ///example/path,
+// keeps the request host.
 // A uri with a scheme but no authority, such as mailto:user@example.com
 // or com.example.app:/callback, is sent as is.
 // To send a relative uri you can use the following code:
@@ -1592,6 +1673,11 @@ func (ctx *RequestCtx) Redirect(uri string, statusCode int) {
 	u := AcquireURI()
 	ctx.URI().CopyTo(u)
 	u.Update(uri)
+	if len(u.Host()) == 0 && (u.isHTTP() || u.isHTTPS()) {
+		// Clients may interpret the first path segment as the host of a
+		// Location like http:///example/path.
+		u.SetHostBytes(ctx.URI().Host())
+	}
 	ctx.redirect(u.FullURI(), statusCode)
 	ReleaseURI(u)
 }
@@ -1611,6 +1697,8 @@ func (ctx *RequestCtx) Redirect(uri string, statusCode int) {
 //
 // The redirect uri may be either absolute or relative to the current
 // request uri. Fasthttp will always send an absolute uri back to the client.
+// An HTTP(S) target with an empty authority, such as ///example/path,
+// keeps the request host.
 // To send a relative uri you can use the following code:
 //
 //	strLocation = []byte("Location") // Put this with your top level var () declarations.
@@ -1632,7 +1720,7 @@ func hasSchemeWithoutAuthority(uri string) bool {
 }
 
 func (ctx *RequestCtx) redirect(uri []byte, statusCode int) {
-	ctx.Response.Header.SetCanonical(strLocation, uri)
+	ctx.Response.Header.setCanonical(strLocation, uri)
 	statusCode = getRedirectStatusCode(statusCode)
 	ctx.Response.SetStatusCode(statusCode)
 }
@@ -1767,7 +1855,9 @@ func isNotModifiedHeader(key []byte) bool {
 
 // NotFound resets response and sets '404 Not Found' response status code.
 func (ctx *RequestCtx) NotFound() {
+	disableNormalizing := ctx.Response.Header.disableNormalizing
 	ctx.Response.Reset()
+	ctx.Response.Header.disableNormalizing = disableNormalizing
 	ctx.SetStatusCode(StatusNotFound)
 	ctx.SetBodyString("404 Page not found")
 }
@@ -1876,9 +1966,17 @@ func (ctx *RequestCtx) TimeoutError(msg string) {
 // from pending goroutines instead of using this function.
 func (ctx *RequestCtx) TimeoutErrorWithCode(msg string, statusCode int) {
 	var resp Response
+	ctx.timeoutMessage(&resp, msg, statusCode)
+	ctx.TimeoutErrorWithResponse(&resp)
+}
+
+// timeoutMessage makes resp the response of a timeout whose body is msg. It
+// is the server's own response, and gets no default Content-Type where
+// Server.NoDefaultContentType says so.
+func (ctx *RequestCtx) timeoutMessage(resp *Response, msg string, statusCode int) {
+	resp.Header.SetNoDefaultContentType(ctx.s != nil && ctx.s.NoDefaultContentType)
 	resp.SetStatusCode(statusCode)
 	resp.SetBodyString(msg)
-	ctx.TimeoutErrorWithResponse(&resp)
 }
 
 // TimeoutErrorWithResponse marks the ctx as timed out and sends the given
@@ -1894,8 +1992,46 @@ func (ctx *RequestCtx) TimeoutErrorWithCode(msg string, statusCode int) {
 func (ctx *RequestCtx) TimeoutErrorWithResponse(resp *Response) {
 	respCopy := &Response{}
 	resp.CopyTo(respCopy)
-	ctx.timeoutResponse = respCopy
+	// The caller may keep using the context after its handler returns.
+	ctx.timeoutRetained.Store(true)
+	ctx.setTimeoutResponse(respCopy)
+}
+
+func (ctx *RequestCtx) setTimeoutResponse(resp *Response) {
+	ctx.timeoutResponse = resp
 	ctx.timedOut.Store(true)
+}
+
+// dropTimeoutHandlerRef reports whether the caller dropped the last reference
+// to a context that must now be released with releaseTimeoutResources.
+func (ctx *RequestCtx) dropTimeoutHandlerRef() bool {
+	return ctx.timeoutHandlers.Add(-1) == -1 && !ctx.timeoutRetained.Load()
+}
+
+// releaseTimeoutResources releases what the context of a handler that timed
+// out holds, once nothing uses it. Its response is never written.
+func (ctx *RequestCtx) releaseTimeoutResources() {
+	ctx.Request.ResetUserValues()
+	ctx.Request.RemoveMultipartFormFiles()
+	_ = ctx.Request.CloseBodyStream()
+	ctx.closeUnsentResponseBody()
+}
+
+// closeUnsentResponseBody closes the body stream of a response that is never
+// written. A panic of its Close is the stream's failure, as it is while a
+// response is written: recovered, logged as *ErrBodyStreamWritePanic, and not
+// tried again. On the goroutine of a handler that timed out nothing else
+// would recover it.
+func (ctx *RequestCtx) closeUnsentResponseBody() {
+	defer func() {
+		if r := recover(); r != nil {
+			ctx.Response.bodyStream = nil
+			ctx.s.logger().Printf("error when releasing the response of a timed out handler: %v", &ErrBodyStreamWritePanic{
+				error: fmt.Errorf("panic while writing body stream: %+v", r),
+			})
+		}
+	}()
+	_ = ctx.Response.CloseBodyStream()
 }
 
 // NextProto adds nph to be processed when key is negotiated when TLS
@@ -2236,11 +2372,12 @@ func (s *Server) Shutdown() error {
 // ShutdownWithContext works by first closing all open listeners and then waiting for all connections to return to idle
 // or context timeout and then shut down.
 //
-// A connection that is still reading the headers of its first request is
-// closed once the accept-time grace for new connections has passed, like a
-// connection that sent nothing, so a client that stalls mid-headers cannot
-// block shutdown when no ReadTimeout is set. Once the headers are read the
-// request is waited for, even while its body is still arriving.
+// ShutdownWithContext closes connections still negotiating TLS or reading
+// their first request's headers once the grace period expires, even when
+// no ReadTimeout is set. The deadline is five seconds after acceptance,
+// rounded down to the nearest second. Once the headers are read,
+// ShutdownWithContext waits for the request to finish, even while its
+// body is still arriving.
 //
 // When ShutdownWithContext is called, Serve, ListenAndServe, and ListenAndServeTLS immediately return nil.
 // Make sure the program doesn't exit and waits instead for ShutdownWithContext to return.
@@ -2307,8 +2444,9 @@ func acceptConn(s *Server, ln net.Listener, lastPerIPErrorTime *time.Time) (net.
 	for {
 		c, err := ln.Accept()
 		if err != nil {
-			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-				s.logger().Printf("Timeout error when accepting new connections: %v", netErr)
+			// Temporary includes descriptor exhaustion, which can clear as connections close.
+			if netErr, ok := err.(net.Error); ok && (netErr.Timeout() || netErr.Temporary()) { //nolint:staticcheck
+				s.logger().Printf("Temporary error when accepting new connections: %v", netErr)
 				time.Sleep(time.Second)
 				continue
 			}
@@ -2541,28 +2679,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		s.concurrency.Add(1)
 	}
 
-	proto, err := s.getNextProto(c)
-	if err != nil {
-		return err
-	}
-	if handler, ok := s.nextProtos[proto]; ok {
-		// Remove read or write deadlines that might have previously been set.
-		// The next handler is responsible for setting its own deadlines.
-		if s.ReadTimeout > 0 || s.WriteTimeout > 0 {
-			if err := c.SetDeadline(zeroTime); err != nil {
-				return err
-			}
-		}
-
-		return handler(c)
-	}
-
 	connTime := time.Now()
-	if s.LazyRequestTime {
-		// The refresher keeps the coarse second the idle bookkeeping runs on.
-		serverDateOnce.Do(updateServerDate)
-	}
-
 	s.idleConnsMu.Lock()
 	if s.idleConns == nil {
 		s.idleConns = make(map[net.Conn]*atomic.Int64)
@@ -2577,12 +2694,38 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		s.idleConns[c] = idleConnTime
 	}
 
-	// Count the connection as Idle after 5 seconds.
-	// Same as net/http.Server:
+	// The grace period covers the TLS handshake and first request headers.
+	// Like net/http.Server, track new connections in whole seconds.
 	// https://github.com/golang/go/blob/85d7bab91d9a3ed1f76842e4328973ea75efef54/src/net/http/server.go#L2834-L2836
 	firstRequestDeadline := connTime.Add(time.Second * 5).Unix()
 	idleConnTime.Store(firstRequestDeadline)
 	s.idleConnsMu.Unlock()
+
+	proto, err := s.getNextProto(c)
+	if err != nil {
+		s.removeIdleConn(c)
+		return err
+	}
+	if handler, ok := s.nextProtos[proto]; ok {
+		// Hand the connection over only if Shutdown hasn't already closed it.
+		if !s.removeIdleConn(c) {
+			return nil
+		}
+		// Remove read or write deadlines that might have previously been set.
+		// The next handler is responsible for setting its own deadlines.
+		if s.ReadTimeout > 0 || s.WriteTimeout > 0 {
+			if err := c.SetDeadline(zeroTime); err != nil {
+				return err
+			}
+		}
+
+		return handler(c)
+	}
+
+	if s.LazyRequestTime {
+		// The refresher keeps the coarse second the idle bookkeeping runs on.
+		serverDateOnce.Do(updateServerDate)
+	}
 
 	serverName := s.getServerName()
 	serverNameLine := s.getServerNameLine(serverName)
@@ -2592,19 +2735,21 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 	if maxRequestBodySize <= 0 {
 		maxRequestBodySize = DefaultMaxRequestBodySize
 	}
-	writeTimeout := s.WriteTimeout
+	var writeTimeout time.Duration
 	previousWriteTimeout := time.Duration(0)
 
 	ctx := s.acquireCtx(c)
-	ctx.connTime = connTime
 	isTLS := ctx.IsTLS()
+	if isTLS {
+		// ConnTime starts after the handshake, unlike the shutdown grace.
+		connTime = time.Now()
+	}
+	ctx.connTime = connTime
 	var (
 		br *bufio.Reader
 		bw *bufio.Writer
 
-		timeoutResponse  *Response
-		hijackHandler    HijackHandler
-		hijackNoResponse bool
+		timeoutResponse *Response
 
 		connectionClose bool
 		isHTTP11        bool
@@ -2614,14 +2759,30 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		reqStream *requestStream
 
 		continueReadingRequest = true
+
+		// iw waits for the next request without holding br, bw and ctx.
+		// It is acquired the first time the server wants to wait that way,
+		// and released once the connection has been served. A br that iw
+		// has returned reads through it, so iw is dropped instead wherever
+		// br is handed to code that may read it after this function has
+		// returned. noIdleWaiter records that the connection or the
+		// platform doesn't support iw, so that it isn't tried again.
+		iw           *idleWaiter
+		noIdleWaiter bool
 	)
 	for {
 		connRequestNum++
+		// The write timeout that HeaderReceived returns holds for one request.
+		writeTimeout = s.WriteTimeout
 
 		if connRequestNum == 1 {
 			// Apply ReadTimeout to the first request byte.
 			if s.ReadTimeout > 0 {
 				if err = c.SetReadDeadline(time.Now().Add(s.ReadTimeout)); err != nil {
+					// Shutdown may have closed the connection during the TLS handshake.
+					if idleConnTime.Load() == idleConnClaimedByShutdown {
+						err = nil
+					}
 					break
 				}
 			}
@@ -2634,7 +2795,33 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			}
 		}
 
-		if !s.ReduceMemoryUsage || br != nil {
+		// releaseIdle reports whether br, bw and ctx go back to their pools
+		// if the connection has to wait for the request.
+		releaseIdle := !noIdleWaiter && (s.ReduceMemoryUsage || s.open.Load() >= idleReleaseMinConns)
+		if releaseIdle && iw == nil {
+			iw = newIdleWaiter(s, c)
+			noIdleWaiter = iw == nil
+			releaseIdle = iw != nil
+		}
+
+		switch {
+		case releaseIdle && (br == nil || br.Buffered() == 0):
+			// The same wait as in the cases below, except that br, bw and
+			// ctx go back to their pools for as long as the connection has
+			// nothing to read. wait may return different ones.
+			ctx, br, bw, err = iw.wait(ctx, br, bw)
+			if err != nil && err != io.EOF {
+				if s.ReduceMemoryUsage {
+					// Behave like acquireByteReader, which this wait
+					// stands in for under ReduceMemoryUsage: close a
+					// connection that fails before its first byte
+					// without a response.
+					err = io.EOF
+				} else {
+					err = ErrNothingRead{error: err}
+				}
+			}
+		case !s.ReduceMemoryUsage || br != nil:
 			if br == nil {
 				br = acquireReader(ctx)
 			}
@@ -2651,12 +2838,16 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 					err = ErrNothingRead{error: err}
 				}
 			}
-		} else {
+		default:
 			// On keep-alive connections acquireByteReader will read the first byte
 			// while the idle timeout is active.
 			br, err = acquireByteReader(&ctx)
 		}
 
+		// ctx may not be the one that served the previous request.
+		ctx.connTime = connTime
+		ctx.connID = connID
+		ctx.connRequestNum = connRequestNum
 		ctx.Request.isTLS = isTLS
 		ctx.Request.logger = s.logger()
 		ctx.Response.Header.noDefaultContentType = s.NoDefaultContentType
@@ -2769,6 +2960,12 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 						if err = c.SetReadDeadline(deadline); err != nil {
 							break
 						}
+						// Clear this deadline with the handler's deadlines unless
+						// the next idle wait will replace it.
+						if s.idleTimeout() <= 0 {
+							ctx.handlerReadDeadlineSet = true
+							ctx.handlerDeadlineSet.Store(true)
+						}
 					}
 					switch {
 					case reqConf.MaxRequestBodySize > 0:
@@ -2787,7 +2984,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 
 				if err == nil {
 					if err = ctx.Request.parseURI(); err != nil {
-						bw = s.writeErrorResponse(bw, ctx, serverName, err)
+						bw = s.writeErrorResponse(bw, ctx, serverName, err, writeTimeout, previousWriteTimeout)
 						break
 					}
 				}
@@ -2813,12 +3010,10 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			if err == io.EOF {
 				err = nil
 			} else if nr, ok := err.(ErrNothingRead); ok {
-				if connRequestNum > 1 {
-					// This is not the first request and we haven't read a single byte
-					// of a new request yet. This means it's just a keep-alive connection
-					// closing down either because the remote closed it or because
-					// or a read timeout on our side. Either way just close the connection
-					// and don't return any error response.
+				if connRequestNum > 1 || (isConnReadError(c, nr.error) && !ctx.tlsFailedAfterHello()) {
+					// A keep-alive connection closing, or a new one that was never
+					// used: close it without an error response. A client that sent
+					// its TLS hello did use it, so that failed handshake is reported.
 					err = nil
 				} else {
 					err = nr.error
@@ -2826,12 +3021,12 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			}
 			// A connection the server closed itself, as Shutdown does with an
 			// idle one, gets no error response.
-			if errors.Is(err, net.ErrClosed) {
+			if err != nil && (idleConnTime.Load() == idleConnClaimedByShutdown || errors.Is(err, net.ErrClosed)) {
 				err = nil
 			}
 
 			if err != nil {
-				bw = s.writeErrorResponse(bw, ctx, serverName, err)
+				bw = s.writeErrorResponse(bw, ctx, serverName, err, writeTimeout, previousWriteTimeout)
 			}
 			break
 		}
@@ -2862,9 +3057,28 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				}
 			}
 
+			// A body whose Content-Length is already over the limit would be
+			// rejected once read, so reject it now. Sending 100 Continue first
+			// makes the client upload the body only to find the connection closed.
+			if continueReadingRequest && !s.StreamRequestBody && ctx.Request.Header.ContentLength() > maxRequestBodySize {
+				err = ErrBodyTooLarge
+				bw = s.writeErrorResponse(bw, ctx, serverName, err, writeTimeout, previousWriteTimeout)
+				break
+			}
+
 			if continueReadingRequest {
 				if bw == nil {
 					bw = acquireWriter(ctx)
+				}
+
+				// The deadline of the previous response may have expired while
+				// the connection was idle, and a handler may have removed it.
+				// A deadline that ExpectHandler set is kept.
+				if !ctx.handlerWriteDeadlineSet.Load() {
+					if err = startWriteTimeout(c, writeTimeout, previousWriteTimeout); err != nil {
+						break
+					}
+					previousWriteTimeout = writeTimeout
 				}
 
 				// Send 'HTTP/1.1 100 Continue' response.
@@ -2887,7 +3101,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				}
 
 				if s.StreamRequestBody {
-					err = ctx.Request.ContinueReadBodyStream(br, maxRequestBodySize, !s.DisablePreParseMultipartForm)
+					err = ctx.Request.continueReadBodyStream(br, maxRequestBodySize, !s.DisablePreParseMultipartForm, true)
 				} else {
 					err = ctx.Request.ContinueReadBody(br, maxRequestBodySize, !s.DisablePreParseMultipartForm)
 				}
@@ -2896,7 +3110,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 					br = nil
 				}
 				if err != nil {
-					bw = s.writeErrorResponse(bw, ctx, serverName, err)
+					bw = s.writeErrorResponse(bw, ctx, serverName, err, writeTimeout, previousWriteTimeout)
 					break
 				}
 			}
@@ -2914,8 +3128,6 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		if serverNameLine != nil {
 			ctx.Response.Header.setServerDefault(serverNameLine)
 		}
-		ctx.connID = connID
-		ctx.connRequestNum = connRequestNum
 		var (
 			reqTime   time.Time
 			reqSecond int64
@@ -2952,6 +3164,8 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			if reqStream != nil {
 				connectionClose = true
 				br = nil
+				// br reads through iw.
+				iw, noIdleWaiter = nil, true
 			}
 			reqStream = nil
 			oldCtx := ctx
@@ -2971,15 +3185,20 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				ctx.handlerDeadlineSet.Store(true)
 			}
 			oldCtx.deadlineMu.Unlock()
+			if oldCtx.dropTimeoutHandlerRef() {
+				// User value closers may be slow. Don't let them hold up
+				// the timeout response.
+				go oldCtx.releaseTimeoutResources()
+			}
 		}
 
 		if isHead {
 			ctx.Response.SkipBody = true
 		}
 
-		hijackHandler = ctx.hijackHandler
+		hijackHandler := ctx.hijackHandler
 		ctx.hijackHandler = nil
-		hijackNoResponse = ctx.hijackNoResponse && hijackHandler != nil
+		hijackNoResponse := ctx.hijackNoResponse && hijackHandler != nil
 		ctx.hijackNoResponse = false
 
 		if writeTimeout > 0 || previousWriteTimeout > 0 {
@@ -3055,6 +3274,8 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 					// Return so the connection closes and unblocks network reads.
 					go s.releaseAfterCompression(cs.done, br, ctx, reqStream)
 					br, ctx, reqStream = nil, nil, nil
+					// br reads through iw.
+					iw = nil
 				}
 				break
 			}
@@ -3101,14 +3322,6 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		}
 
 		if hijackHandler != nil {
-			var hjr io.Reader = c
-			if br != nil {
-				hjr = br
-				br = nil
-			}
-			// The hijack handler may still read the request stream, so leave
-			// it to the GC instead of releasing it.
-			reqStream = nil
 			if bw != nil {
 				err = bw.Flush()
 				if err != nil {
@@ -3121,7 +3334,15 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			if err != nil {
 				break
 			}
+			var hjr io.Reader = c
+			if br != nil {
+				hjr = br
+			}
 			go hijackConnHandler(ctx, hjr, c, s, hijackHandler)
+			// The hijack handler now owns the context and its request stream,
+			// and br, which reads through iw.
+			br, ctx, reqStream = nil, nil, nil
+			iw = nil
 			err = errHijacked
 			break
 		}
@@ -3190,13 +3411,10 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		}
 	}
 
-	if br != nil {
-		releaseReader(s, br)
-	}
 	if bw != nil {
 		releaseWriter(s, bw)
 	}
-	if ctx != nil && hijackHandler == nil {
+	if ctx != nil {
 		s.releaseCtx(ctx)
 	}
 	// Release the stream of the last request if the loop ended before doing
@@ -3205,7 +3423,21 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 	if reqStream != nil {
 		releaseRequestStream(reqStream)
 	}
+	// Request cleanup may still use the reader.
+	if br != nil {
+		releaseReader(s, br)
+	}
+	// And the reader reads through iw.
+	if iw != nil {
+		iw.release()
+	}
 
+	s.removeIdleConn(c)
+	return err
+}
+
+// removeIdleConn stops tracking c and reports whether Shutdown left it open.
+func (s *Server) removeIdleConn(c net.Conn) bool {
 	s.idleConnsMu.Lock()
 	ic, ok := s.idleConns[c]
 	if ok {
@@ -3213,18 +3445,17 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		delete(s.idleConns, c)
 	}
 	s.idleConnsMu.Unlock()
-
-	return err
+	return ok
 }
 
 func (s *Server) releaseAfterCompression(done <-chan struct{}, br *bufio.Reader, ctx *RequestCtx, reqStream *requestStream) {
 	<-done
-	if br != nil {
-		releaseReader(s, br)
-	}
 	s.releaseCtx(ctx)
 	if reqStream != nil {
 		releaseRequestStream(reqStream)
+	}
+	if br != nil {
+		releaseReader(s, br)
 	}
 }
 
@@ -3244,16 +3475,17 @@ func hijackConnHandler(ctx *RequestCtx, r io.Reader, c net.Conn, s *Server, h Hi
 	hjc := s.acquireHijackConn(r, c)
 	h(hjc)
 
-	// When the caller keeps using the hijacked connection after return,
-	// the buffered reader must remain owned by that escaped connection.
-	if br, ok := r.(*bufio.Reader); ok && !s.KeepHijackedConns {
-		releaseReader(s, br)
-	}
 	if !s.KeepHijackedConns {
 		c.Close()
 		s.releaseHijackConn(hjc)
 	}
 	s.releaseCtx(ctx)
+
+	// When the caller keeps using the hijacked connection after return,
+	// the buffered reader must remain owned by that escaped connection.
+	if br, ok := r.(*bufio.Reader); ok && !s.KeepHijackedConns {
+		releaseReader(s, br)
+	}
 }
 
 // detachReader makes br read c directly, keeping its buffered bytes. An error
@@ -3298,7 +3530,35 @@ type hijackConn struct {
 	s *Server
 }
 
+// UnsafeConn returns the connection under the hijacked one as the server
+// holds it: inside the server's wrapper for MaxConnsPerIP, if the connection
+// is counted for that limit.
+//
+// Use it to close the connection: closing the returned connection closes the
+// wrapper, which gives the connection's place under MaxConnsPerIP back. To
+// reach the connection's own type, use UnsafeRawConn.
 func (c *hijackConn) UnsafeConn() net.Conn {
+	return c.Conn
+}
+
+// UnsafeRawConn returns the connection UnsafeConn returns without the
+// server's wrapper for MaxConnsPerIP, and the same connection if it has no
+// such wrapper. Only that wrapper is skipped: a TLS connection and a wrapper
+// of the caller's are returned as they are.
+//
+// Use it to reach the connection's own type, as *net.TCPConn for a write
+// with writev. Closing the returned connection does not close the wrapper:
+// the connection keeps its place under MaxConnsPerIP until the wrapper is
+// closed as well. The server closes it when the handler returns. With
+// KeepHijackedConns it doesn't, and closing only the raw connection leaves
+// the place taken: close the hijacked connection too.
+func (c *hijackConn) UnsafeRawConn() net.Conn {
+	switch w := c.Conn.(type) {
+	case *perIPConn:
+		return w.Conn
+	case *perIPTLSConn:
+		return w.Conn
+	}
 	return c.Conn
 }
 
@@ -3308,9 +3568,16 @@ func (c *hijackConn) Read(p []byte) (int, error) {
 
 func (c *hijackConn) Close() error {
 	if !c.s.KeepHijackedConns {
-		// when we do not keep hijacked connections,
-		// it is closed in hijackConnHandler.
-		return nil
+		switch c.Conn.(type) {
+		case *perIPConn, *perIPTLSConn:
+			// A connection counted for MaxConnsPerIP gives its place back
+			// when it is closed, so it is closed now. Its Close is
+			// idempotent: the one in hijackConnHandler is a no-op.
+		default:
+			// when we do not keep hijacked connections,
+			// it is closed in hijackConnHandler.
+			return nil
+		}
 	}
 
 	return c.Conn.Close()
@@ -3328,6 +3595,13 @@ func writeResponse(ctx *RequestCtx, w *bufio.Writer) error {
 	if ctx.timeoutResponse != nil {
 		return errors.New("cannot write timed out response")
 	}
+	// Server.NoDefaultDate is for every response the server writes. What it
+	// sets on a request's response as the request arrives is gone from one
+	// that was reset since, as Error and NotModified reset it, and was never
+	// on one put in its place, a timeout's or one copied over it.
+	if ctx.s.NoDefaultDate {
+		ctx.Response.Header.noDefaultDate = true
+	}
 	err := ctx.Response.write(ctx.c, w)
 
 	return err
@@ -3337,6 +3611,21 @@ const (
 	defaultReadBufferSize  = 4096
 	defaultWriteBufferSize = 4096
 )
+
+// idleReleaseMinConns is the value of Server.open at which a server starts
+// releasing the buffers and the RequestCtx of a connection while it waits
+// for its next request, where the connection supports that (see idleWaiter).
+// Server.open counts the open connections and each listener that waits in
+// Accept. With ReduceMemoryUsage the server does it at any number of
+// connections.
+//
+// Releasing and reacquiring them costs a few pool operations for every
+// request that has to be waited for. That pays off when there are many
+// connections: those being served share a few buffers that stay in the CPU
+// caches instead of each using its own, and idle connections hold no
+// buffers. With few connections the buffers fit in the caches anyway and add
+// up to little, so each connection keeps its own.
+const idleReleaseMinConns = 128
 
 func acquireByteReader(ctxP **RequestCtx) (*bufio.Reader, error) {
 	ctx := *ctxP
@@ -3373,17 +3662,23 @@ func acquireByteReader(ctxP **RequestCtx) (*bufio.Reader, error) {
 }
 
 func acquireReader(ctx *RequestCtx) *bufio.Reader {
-	v := ctx.s.readerPool.Get()
+	return ctx.s.acquireReaderFrom(ctx.c)
+}
+
+// acquireReaderFrom returns a reader with the server's read buffer size that
+// reads from r.
+func (s *Server) acquireReaderFrom(r io.Reader) *bufio.Reader {
+	v := s.readerPool.Get()
 	if v == nil {
-		n := ctx.s.ReadBufferSize
+		n := s.ReadBufferSize
 		if n <= 0 {
 			n = defaultReadBufferSize
 		}
-		return bufio.NewReaderSize(ctx.c, n)
+		return bufio.NewReaderSize(r, n)
 	}
-	r := v.(*bufio.Reader) //nolint:forcetypeassert
-	r.Reset(ctx.c)
-	return r
+	br := v.(*bufio.Reader) //nolint:forcetypeassert
+	br.Reset(r)
+	return br
 }
 
 func releaseReader(s *Server, r *bufio.Reader) {
@@ -3434,6 +3729,8 @@ func (s *Server) acquireCtx(c net.Conn) (ctx *RequestCtx) {
 // conn is used only for determining local and remote addresses.
 //
 // This function is intended for custom Server implementations.
+// Call NextRequest after reading each request from the connection, including
+// the first one, immediately before calling the handler.
 // See https://github.com/valyala/httpteleport for details.
 func (ctx *RequestCtx) Init2(conn net.Conn, logger Logger, reduceMemoryUsage bool) {
 	ctx.c = conn
@@ -3451,6 +3748,28 @@ func (ctx *RequestCtx) Init2(conn net.Conn, logger Logger, reduceMemoryUsage boo
 	ctx.Response.keepBodyBuffer = keepBodyBuffer
 	ctx.Request.KeepBodyBuffer = false
 	ctx.Response.KeepBodyBuffer = false
+}
+
+// NextRequest prepares ctx for the next request on the connection it was set
+// up for with Init2. It does what Server does for each request read from a
+// kept-alive connection: the connection ID and connection time stay, the
+// request number is incremented, the request time is refreshed, and the
+// previous handler's remote address override and hijack no-response setting
+// are cleared. It also restores the request logger after Request.Reset.
+//
+// Call NextRequest after reading the request, immediately before calling
+// the handler, so the request time does not include time spent waiting for
+// the next request.
+//
+// The caller is responsible for resetting the request, the response and the
+// user values between requests. Do not reuse ctx after calling TimeoutError
+// or a variant: the previous handler may still be using it.
+func (ctx *RequestCtx) NextRequest() {
+	ctx.connRequestNum++
+	ctx.time = time.Now()
+	ctx.remoteAddr = nil
+	ctx.Request.logger = ctx.logger.logger
+	ctx.hijackNoResponse = false
 }
 
 // Init prepares ctx for passing to RequestHandler.
@@ -3520,9 +3839,13 @@ func (ctx *RequestCtx) Err() error {
 // the same key returns the same result.
 //
 // This method is present to make RequestCtx implement the context interface.
-// This method is the same as calling ctx.UserValue(key).
+// Unlike UserValue, Value may be called concurrently with the handler.
+// Request-scoped values must only be used during the handler.
 func (ctx *RequestCtx) Value(key any) any {
-	return ctx.UserValue(key)
+	d := &ctx.Request.userValues
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.Get(key)
 }
 
 var fakeServer = func() *Server {
@@ -3533,8 +3856,6 @@ var fakeServer = func() *Server {
 }()
 
 type fakeAddrer struct {
-	net.Conn
-
 	laddr net.Addr
 	raddr net.Addr
 }
@@ -3545,6 +3866,18 @@ func (fa *fakeAddrer) RemoteAddr() net.Addr {
 
 func (fa *fakeAddrer) LocalAddr() net.Addr {
 	return fa.laddr
+}
+
+func (*fakeAddrer) SetDeadline(time.Time) error {
+	return ErrNilConnection
+}
+
+func (*fakeAddrer) SetReadDeadline(time.Time) error {
+	return ErrNilConnection
+}
+
+func (*fakeAddrer) SetWriteDeadline(time.Time) error {
+	return ErrNilConnection
 }
 
 func (fa *fakeAddrer) Read(p []byte) (int, error) {
@@ -3630,9 +3963,29 @@ func (s *Server) writeFastError(w io.Writer, statusCode int, msg string) {
 		len(msg), msg)
 }
 
+// isConnReadError reports whether err comes from reading c itself. A tls.Config
+// callback can fail with a read error too, but one with another connection's
+// address, or none.
+func isConnReadError(c net.Conn, err error) bool {
+	opErr, ok := errors.AsType[*net.OpError](err)
+	if !ok || opErr.Op != "read" || opErr.Addr == nil {
+		return false
+	}
+	// Pointer addresses such as *net.TCPAddr are always comparable.
+	// Skip Value.Comparable for them since it can allocate.
+	addr := reflect.ValueOf(opErr.Addr)
+	if addr.Kind() != reflect.Pointer && !addr.Comparable() {
+		return false
+	}
+	sameAddr := opErr.Addr == c.RemoteAddr()
+	return sameAddr
+}
+
 func defaultErrorHandler(ctx *RequestCtx, err error) {
 	if _, ok := err.(*ErrSmallBuffer); ok {
 		ctx.Error("Too big request header", StatusRequestHeaderFieldsTooLarge)
+	} else if errors.Is(err, ErrBodyTooLarge) {
+		ctx.Error("Request Entity Too Large", StatusRequestEntityTooLarge)
 	} else if netErr, ok := err.(*net.OpError); ok && netErr.Timeout() {
 		ctx.Error("Request timeout", StatusRequestTimeout)
 	} else {
@@ -3640,7 +3993,22 @@ func defaultErrorHandler(ctx *RequestCtx, err error) {
 	}
 }
 
-func (s *Server) writeErrorResponse(bw *bufio.Writer, ctx *RequestCtx, serverName string, err error) *bufio.Writer {
+// startWriteTimeout sets the deadline of a write that starts now. Without a
+// timeout it removes the deadline that the server set for the previous
+// response, and leaves a deadline that the server didn't set.
+func startWriteTimeout(c net.Conn, timeout, previousTimeout time.Duration) error {
+	switch {
+	case timeout > 0:
+		return c.SetWriteDeadline(time.Now().Add(timeout))
+	case previousTimeout > 0:
+		return c.SetWriteDeadline(zeroTime)
+	}
+	return nil
+}
+
+func (s *Server) writeErrorResponse(
+	bw *bufio.Writer, ctx *RequestCtx, serverName string, err error, writeTimeout, previousWriteTimeout time.Duration,
+) *bufio.Writer {
 	errorHandler := defaultErrorHandler
 	if s.ErrorHandler != nil {
 		errorHandler = s.ErrorHandler
@@ -3654,6 +4022,13 @@ func (s *Server) writeErrorResponse(bw *bufio.Writer, ctx *RequestCtx, serverNam
 	ctx.SetConnectionClose()
 	if bw == nil {
 		bw = acquireWriter(ctx)
+	}
+
+	// The deadline of the previous response may have expired while the
+	// connection was idle. The timeout starts after the error handler, which
+	// may take a while, unless the handler set a deadline itself.
+	if !ctx.handlerWriteDeadlineSet.Load() {
+		startWriteTimeout(ctx.c, writeTimeout, previousWriteTimeout) //nolint:errcheck
 	}
 
 	writeResponse(ctx, bw) //nolint:errcheck

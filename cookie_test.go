@@ -2,6 +2,8 @@ package fasthttp
 
 import (
 	"bufio"
+	"bytes"
+	"math/rand/v2"
 	"net/http"
 	"strings"
 	"testing"
@@ -639,6 +641,7 @@ func TestCookieAppendBytes(t *testing.T) {
 	c := &Cookie{}
 
 	testCookieAppendBytes(t, c, "", "bar", "bar")
+	testCookieAppendBytes(t, c, "", "user=root", "=user=root")
 	testCookieAppendBytes(t, c, "foo", "", "foo=")
 	testCookieAppendBytes(t, c, "ффф", "12 лодлы", "ффф=12 лодлы")
 
@@ -705,6 +708,120 @@ func TestParseRequestCookiesSkipsInvalidQuotedValues(t *testing.T) {
 	testParseRequestCookies(t, `session="abc; admin=true`, "admin=true")
 	testParseRequestCookies(t, `session=abc"; admin=true`, "admin=true")
 	testParseRequestCookies(t, `session="abc\"; admin=true`, "admin=true")
+}
+
+// trimCookieArgBytewise makes cookieScannerBytewise, which is in
+// fuzz_parsers_test.go, scan as nextRaw does.
+func trimCookieArgBytewise(_, src []byte, skipQuotes bool) []byte {
+	return trimCookieArgNoCopy(src, skipQuotes)
+}
+
+// cookiePartsFollow reports whether key or val changes with the bytes of src,
+// which is to say whether one of them is a part of src and not a copy.
+func cookiePartsFollow(src, key, val []byte) bool {
+	k, v := bytes.Clone(key), bytes.Clone(val)
+	for i := range src {
+		src[i] ^= 0xff
+	}
+	follow := !bytes.Equal(k, key) || !bytes.Equal(v, val)
+	for i := range src {
+		src[i] ^= 0xff
+	}
+	return follow
+}
+
+func TestCookieScannerMatchesBytewise(t *testing.T) {
+	t.Parallel()
+
+	var src []byte
+	var reused []argsKV
+	var walk func(n int)
+	walk = func(n int) {
+		for _, raw := range []bool{false, true} {
+			s := cookieScanner{b: src}
+			old := cookieScannerBytewise{b: src}
+			arg := decodeCookieArg
+			if raw {
+				arg = trimCookieArgBytewise
+			}
+			var k, v, wantK, wantV []byte
+			for i := 0; ; i++ {
+				var more bool
+				if raw {
+					more = s.nextRaw(&k, &v)
+				} else {
+					more = s.next(&k, &v)
+				}
+				wantMore := old.scan(&wantK, &wantV, arg)
+				if more != wantMore {
+					t.Fatalf("raw=%v, cookie %d of %q: got more=%v, want %v", raw, i, src, more, wantMore)
+				}
+				if more && (!bytes.Equal(k, wantK) || !bytes.Equal(v, wantV)) {
+					t.Fatalf("raw=%v, cookie %d of %q: got %q=%q, want %q=%q", raw, i, src, k, v, wantK, wantV)
+				}
+				if !more {
+					break
+				}
+				// nextRaw hands out parts of what it scans, which Cookie.ParseBytes
+				// copies. next has to copy: parseRequestCookies keeps what it
+				// returns for as long as the request lives.
+				inSrc := raw && len(k)+len(v) > 0
+				if follow := cookiePartsFollow(src, k, v); follow != inSrc {
+					t.Fatalf("raw=%v, cookie %d of %q: %q=%q is in the scanned bytes: %v, want %v",
+						raw, i, src, k, v, follow, inSrc)
+				}
+			}
+		}
+		reused = parseRequestCookies(reused[:0], src)
+		if want := parseRequestCookiesBytewise(src); !sameCookies(reused, want) {
+			t.Fatalf("parseRequestCookies(%q) = %q, want %q",
+				src, appendRequestCookieBytes(nil, reused), appendRequestCookieBytes(nil, want))
+		}
+		if n == 0 {
+			return
+		}
+		for _, c := range []byte("a=; \t\"\\") {
+			src = append(src, c)
+			walk(n - 1)
+			src = src[:len(src)-1]
+		}
+	}
+	walk(7)
+}
+
+func TestValidCookieValueMatchesBytewise(t *testing.T) {
+	t.Parallel()
+
+	// Every byte in every position of values up to three words long, among
+	// bytes that can't match.
+	buf := make([]byte, 24)
+	for n := 0; n <= len(buf); n++ {
+		for pos := 0; pos < n; pos++ {
+			for c := range 256 {
+				for i := range buf[:n] {
+					buf[i] = 'a'
+				}
+				buf[pos] = byte(c)
+				if got, want := validCookieValue(buf[:n]), validCookieValueBytewise(buf[:n]); got != want {
+					t.Fatalf("validCookieValue(%q) = %v, want %v", buf[:n], got, want)
+				}
+			}
+		}
+	}
+
+	// Mixes of the rejected bytes, their neighbours and the lane values that
+	// borrow or carry in word arithmetic.
+	alphabet := []byte("\"#!;:<\\[]\x00\x01\x7f\x80\xffa")
+	r := rand.New(rand.NewPCG(1, 2))
+	for range 200000 {
+		v := buf[:r.IntN(len(buf)+1)]
+		for i := range v {
+			v[i] = alphabet[r.IntN(len(alphabet))]
+		}
+		if got, want := validCookieValue(v), validCookieValueBytewise(v); got != want {
+			t.Fatalf("validCookieValue(%q) = %v, want %v", v, got, want)
+		}
+	}
 }
 
 func testParseRequestCookies(t *testing.T, s, expectedS string) {
@@ -955,5 +1072,136 @@ func TestCookieParseTrimsTabs(t *testing.T) {
 	h.Set(HeaderCookie, "a=b;\tc=d")
 	if v := h.Cookie("c"); string(v) != "d" {
 		t.Errorf("unexpected request cookie value: %q", v)
+	}
+}
+
+func TestCookieEdgeWhitespaceValueRoundTrip(t *testing.T) {
+	// A quoted value keeps its inner edge whitespace through the parser, so
+	// the emitter must quote it back: a raw emit would be trimmed on the
+	// next parse, changing the value or dropping a whitespace-only cookie.
+	var h RequestHeader
+	h.Set("Cookie", `k=" b"; " "`)
+	out := string(h.peek(strCookie))
+	kv := parseRequestCookies(nil, []byte(out))
+	if len(kv) != 2 {
+		t.Fatalf("expected 2 cookies after round trip, got %d: %q -> %v", len(kv), out, kv)
+	}
+	if string(kv[0].key) != "k" || string(kv[0].value) != " b" {
+		t.Fatalf("unexpected first cookie: %q -> %q=%q", out, kv[0].key, kv[0].value)
+	}
+	if len(kv[1].key) != 0 || string(kv[1].value) != " " {
+		t.Fatalf("whitespace-only nameless cookie lost: %q -> %q=%q", out, kv[1].key, kv[1].value)
+	}
+
+	var c Cookie
+	if err := c.ParseBytes([]byte(`k=" b"; Path=/`)); err != nil {
+		t.Fatal(err)
+	}
+	var c2 Cookie
+	if err := c2.ParseBytes(c.Cookie()); err != nil {
+		t.Fatalf("re-parse of %q failed: %v", c.Cookie(), err)
+	}
+	if string(c2.Value()) != " b" {
+		t.Fatalf("unexpected value after round trip: %q", c2.Value())
+	}
+}
+
+func TestCookieTabValueNetHTTPInterop(t *testing.T) {
+	t.Parallel()
+
+	// net/http trims a trailing tab from a raw value and still returns the
+	// cookie, so appendCookieValue keeps tab-carrying values raw: quoting
+	// them would hide the cookie from net/http entirely.
+
+	// Request side: Cookie header written by fasthttp, read by net/http.
+	var h RequestHeader
+	h.SetMethod(MethodGet)
+	h.SetRequestURI("/")
+	h.SetHost("example.com")
+	h.SetCookie("k", "id\t")
+	var sb strings.Builder
+	bw := bufio.NewWriter(&sb)
+	if err := h.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.ReadRequest(bufio.NewReader(strings.NewReader(sb.String())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ck, err := req.Cookie("k")
+	if err != nil {
+		t.Fatalf("net/http dropped request cookie written by fasthttp: %v", err)
+	}
+	if ck.Value != "id" {
+		t.Fatalf("unexpected net/http request cookie value: %q", ck.Value)
+	}
+
+	// Response side: Set-Cookie written by fasthttp, read by net/http.
+	var c Cookie
+	c.SetKey("k")
+	c.SetValue("id\t")
+	var rh ResponseHeader
+	rh.SetStatusCode(StatusOK)
+	rh.SetCookie(&c)
+	sb.Reset()
+	bw.Reset(&sb)
+	if err := rh.Write(bw); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(strings.NewReader(sb.String())), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	found := false
+	for _, rc := range resp.Cookies() {
+		if rc.Name == "k" {
+			found = true
+			if rc.Value != "id" {
+				t.Fatalf("unexpected net/http response cookie value: %q", rc.Value)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("net/http dropped response cookie written by fasthttp: %q", sb.String())
+	}
+}
+
+// The quoted emit must not cost Peek more allocations than a raw one.
+func TestCookieEdgeWhitespaceValuePeekAllocations(t *testing.T) {
+	var h RequestHeader
+	h.SetCookie("session", " leading")
+	n := testing.AllocsPerRun(100, func() {
+		if v := h.Peek("Cookie"); string(v) != `session=" leading"` {
+			t.Fatalf("unexpected cookie header: %q", v)
+		}
+	})
+	if n != 2 {
+		t.Fatalf("expecting 2 allocations for Peek, got %f", n)
+	}
+}
+
+func BenchmarkCookieAppendBytesLongTrailingTab(b *testing.B) {
+	tail := strings.Repeat("a", 4094) + "\t"
+	for _, tc := range []struct{ name, value string }{
+		{"plain", "a" + tail},
+		{"leadingSpace", " " + tail},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var c Cookie
+			c.SetKey("k")
+			c.SetValue(tc.value)
+			dst := make([]byte, 0, len("k=")+len(tc.value))
+			b.ReportAllocs()
+			for b.Loop() {
+				dst = c.AppendBytes(dst[:0])
+			}
+		})
 	}
 }

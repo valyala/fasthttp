@@ -141,6 +141,50 @@ func TestURIRejectInvalidIPv6(t *testing.T) {
 	}
 }
 
+func TestURIIPv6ZoneRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	// Host keeps the zone unescaped, as the address to dial, while the
+	// uri writes it as "%25", as net/url does, so Parse reads it back.
+	for _, tc := range []struct{ raw, host, full string }{
+		{"http://[fe80::1%25en0]/foo", "[fe80::1%en0]", "http://[fe80::1%25en0]/foo"},
+		{"http://[fe80::1%25en0]:8080/foo?bar#baz", "[fe80::1%en0]:8080", "http://[fe80::1%25en0]:8080/foo?bar#baz"},
+		{"http://[::ffff:192.0.2.1%25en0]/", "[::ffff:192.0.2.1%en0]", "http://[::ffff:192.0.2.1%25en0]/"},
+		{"http://[fe80::1%25ethernet%202]/", "[fe80::1%ethernet 2]", "http://[fe80::1%25ethernet%202]/"},
+		{"http://[2001:db8::1]:8080/", "[2001:db8::1]:8080", "http://[2001:db8::1]:8080/"},
+	} {
+		var u URI
+		if err := u.Parse(nil, []byte(tc.raw)); err != nil {
+			t.Fatalf("unexpected error for %q: %v", tc.raw, err)
+		}
+		if got := string(u.Host()); got != tc.host {
+			t.Fatalf("unexpected host %q for %q. Expecting %q", got, tc.raw, tc.host)
+		}
+		if got := string(u.FullURI()); got != tc.full {
+			t.Fatalf("unexpected uri %q for %q. Expecting %q", got, tc.raw, tc.full)
+		}
+
+		var u2 URI
+		if err := u2.Parse(nil, u.FullURI()); err != nil {
+			t.Fatalf("cannot parse %q again: %v", tc.full, err)
+		}
+		if got := string(u2.Host()); got != tc.host {
+			t.Fatalf("unexpected host %q after parsing %q again. Expecting %q", got, tc.full, tc.host)
+		}
+
+		// A path is resolved against the uri as it's written out.
+		for _, ref := range []string{"/abs", "rel"} {
+			u.CopyTo(&u2)
+			if err := u2.UpdateBytesErr([]byte(ref)); err != nil {
+				t.Fatalf("cannot update %q with %q: %v", tc.full, ref, err)
+			}
+			if got := string(u2.Host()); got != tc.host {
+				t.Fatalf("unexpected host %q after updating %q with %q. Expecting %q", got, tc.full, ref, tc.host)
+			}
+		}
+	}
+}
+
 func TestURIRejectInvalidScheme(t *testing.T) {
 	t.Parallel()
 
@@ -205,6 +249,7 @@ func TestURIUpdate(t *testing.T) {
 
 	// hash
 	testURIUpdate(t, "http://example.com/#fragment1", "#fragment2", "http://example.com/#fragment2")
+	testURIUpdate(t, "http://example.com/path#old", "#", "http://example.com/path#")
 
 	// uri without scheme
 	testURIUpdate(t, "https://example.net/dir/path1.html", "//example.com/dir/path2.html", "https://example.com/dir/path2.html")
@@ -213,6 +258,7 @@ func TestURIUpdate(t *testing.T) {
 	testURIUpdate(t, "http://example.net/", "//example.com:8080/", "http://example.com:8080/")
 
 	// "//" that isn't preceded by a scheme stays part of the reference
+	testURIUpdate(t, "http://example.net/dir/path1.html", "://example.com/b", "http://example.net/dir/:/example.com/b")
 	testURIUpdate(t, "http://example.net/dir/path1.html", "https//example.com/x", "http://example.net/dir/https/example.com/x")
 	testURIUpdate(t, "http://example.net/dir/path1.html", "a//b", "http://example.net/dir/a/b")
 	testURIUpdate(t, "http://example.net/dir/path1.html", "/a//b", "http://example.net/a/b")
@@ -604,13 +650,13 @@ func TestURICopyTo(t *testing.T) {
 	var u URI
 	var copyU URI
 	u.CopyTo(&copyU)
-	if !reflect.DeepEqual(&u, &copyU) {
+	if !reflect.DeepEqual(&u, &copyU) { //nolint:govet // neither uri has a parse error
 		t.Fatalf("URICopyTo fail, u: \n%+v\ncopyu: \n%+v\n", &u, &copyU)
 	}
 
 	u.UpdateBytes([]byte("https://example.com/foo?bar=baz&baraz#qqqq"))
 	u.CopyTo(&copyU)
-	if !reflect.DeepEqual(&u, &copyU) {
+	if !reflect.DeepEqual(&u, &copyU) { //nolint:govet // neither uri has a parse error
 		t.Fatalf("URICopyTo fail, u: \n%+v\ncopyu: \n%+v\n", &u, &copyU)
 	}
 }
@@ -737,6 +783,12 @@ func TestURIParse(t *testing.T) {
 	testURIParse(t, &u, "example.com", "/a.b.c?def=gkl#mnop",
 		"http://example.com/a.b.c?def=gkl#mnop", "example.com", "/a.b.c", "/a.b.c", "def=gkl", "mnop")
 
+	// an explicit empty fragment is preserved, like an explicit empty query
+	testURIParse(t, &u, "example.com", "/path#",
+		"http://example.com/path#", "example.com", "/path", "/path", "", "")
+	testURIParse(t, &u, "example.com", "/path?x=1#",
+		"http://example.com/path?x=1#", "example.com", "/path", "/path", "x=1", "")
+
 	// '?' and '#' in hash
 	testURIParse(t, &u, "example.com", "/foo#bar?baz=aaa#bbb",
 		"http://example.com/foo#bar?baz=aaa#bbb", "example.com", "/foo", "/foo", "", "bar?baz=aaa#bbb")
@@ -777,10 +829,10 @@ func TestURIParse(t *testing.T) {
 		"http:///", "", "/", "", "", "")
 
 	testURIParse(t, &u, "", "http://[fe80::1%25en0]/",
-		"http://[fe80::1%en0]/", "[fe80::1%en0]", "/", "/", "", "")
+		"http://[fe80::1%25en0]/", "[fe80::1%en0]", "/", "/", "", "")
 
 	testURIParse(t, &u, "", "http://[fe80::1%25en0]:8080/",
-		"http://[fe80::1%en0]:8080/", "[fe80::1%en0]:8080", "/", "/", "", "")
+		"http://[fe80::1%25en0]:8080/", "[fe80::1%en0]:8080", "/", "/", "", "")
 
 	testURIParse(t, &u, "", "http://hello.世界.com/foo",
 		"http://hello.世界.com/foo", "hello.世界.com", "/foo", "/foo", "", "")

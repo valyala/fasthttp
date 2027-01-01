@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"iter"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -50,9 +51,10 @@ type Args struct {
 }
 
 type argsKV struct {
-	key     []byte
-	value   []byte
-	noValue bool
+	key             []byte
+	value           []byte
+	noValue         bool
+	receivedTrailer bool // Parsed request trailers stay out of the header section.
 }
 
 // Reset clears query args.
@@ -196,12 +198,12 @@ func (a *Args) WriteTo(w io.Writer) (int64, error) {
 
 // Del deletes argument with the given key from query args.
 func (a *Args) Del(key string) {
-	a.args = delAllArgsStable(a.args, key)
+	a.args = delAllArgs(a.args, key)
 }
 
 // DelBytes deletes argument with the given key from query args.
 func (a *Args) DelBytes(key []byte) {
-	a.args = delAllArgsStable(a.args, b2s(key))
+	a.args = delAllArgs(a.args, b2s(key))
 }
 
 // Add adds 'key=value' argument.
@@ -415,11 +417,12 @@ func copyArgs(dst, src []argsKV) []argsKV {
 			dstKV.value = append(dstKV.value[:0], srcKV.value...)
 		}
 		dstKV.noValue = srcKV.noValue
+		dstKV.receivedTrailer = srcKV.receivedTrailer
 	}
 	return dst
 }
 
-func delAllArgsStable(args []argsKV, key string) []argsKV {
+func delAllArgs(args []argsKV, key string) []argsKV {
 	for i := range args {
 		if key != string(args[i].key) {
 			continue
@@ -437,16 +440,22 @@ func delAllArgsStable(args []argsKV, key string) []argsKV {
 	return args
 }
 
-func delAllArgs(args []argsKV, key string) []argsKV {
-	n := len(args)
-	for i := 0; i < n; i++ {
-		if key == string(args[i].key) {
-			args[i], args[n-1] = args[n-1], args[i]
-			n--
-			i--
+func delAllArgsCaseInsensitive(args []argsKV, key []byte) []argsKV {
+	for i := range args {
+		if !caseInsensitiveCompare(args[i].key, key) {
+			continue
 		}
+		write := i
+		for read := i + 1; read < len(args); read++ {
+			if !caseInsensitiveCompare(args[read].key, key) {
+				// Keep the removed entries' buffers available for reuse.
+				args[write], args[read] = args[read], args[write]
+				write++
+			}
+		}
+		return args[:write]
 	}
-	return args[:n]
+	return args
 }
 
 func setArgBytes(h []argsKV, key, value []byte, noValue bool) []argsKV {
@@ -464,7 +473,8 @@ func setArg(h []argsKV, key, value string, noValue bool) []argsKV {
 				kv.value = append(kv.value[:0], value...)
 			}
 			kv.noValue = noValue
-			tail := delAllArgsStable(h[i+1:], b2s(kv.key))
+			kv.receivedTrailer = false
+			tail := delAllArgs(h[i+1:], b2s(kv.key))
 			return h[:i+1+len(tail)]
 		}
 	}
@@ -483,21 +493,14 @@ func appendArgNormalized(args []argsKV, key, value []byte, disableNormalizing bo
 	if disableNormalizing {
 		kv.key = append(kv.key[:0], key...)
 	} else {
-		dst := kv.key[:0]
-		upper := true
-		for _, c := range key {
-			if upper {
-				c = toUpperTable[c]
-			} else {
-				c = toLowerTable[c]
-			}
-			upper = c == '-'
-			dst = append(dst, c)
-		}
-		kv.key = dst
+		// Grown as append would, but not copied: canonicalizeHeaderKey
+		// writes every byte.
+		kv.key = slices.Grow(kv.key[:0], len(key))[:len(key)]
+		canonicalizeHeaderKey(kv.key, key)
 	}
 	kv.value = append(kv.value[:0], value...)
 	kv.noValue = argsHasValue
+	kv.receivedTrailer = false
 	return args
 }
 
@@ -511,6 +514,7 @@ func appendArg(args []argsKV, key, value string, noValue bool) []argsKV {
 		kv.value = append(kv.value[:0], value...)
 	}
 	kv.noValue = noValue
+	kv.receivedTrailer = false
 	return args
 }
 

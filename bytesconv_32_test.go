@@ -42,9 +42,9 @@ func TestParseUintError32(t *testing.T) {
 	t.Parallel()
 
 	// Overflow by last digit: 2 ** 32 / 2 * 10 ** n
-	testParseUintError(t, "2147483648")
-	testParseUintError(t, "21474836480")
-	testParseUintError(t, "214748364800")
+	testParseUintError(t, "2147483648", errTooLongInt)
+	testParseUintError(t, "21474836480", errTooLongInt)
+	testParseUintError(t, "214748364800", errTooLongInt)
 }
 
 func TestParseUintSuccess(t *testing.T) {

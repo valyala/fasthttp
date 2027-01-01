@@ -1,6 +1,7 @@
 package fasthttp
 
 import (
+	"crypto/tls"
 	"net"
 	"testing"
 )
@@ -97,5 +98,69 @@ func TestPerIPConnCounterIPv6(t *testing.T) {
 	}
 	if c := wrapPerIPConn(s, perIPTestDial(t, "[::ffff:1.2.3.4]:2222")); c != nil {
 		t.Fatal("::ffff:1.2.3.4 counted apart from 1.2.3.4")
+	}
+}
+
+type perIPCloseCountConn struct {
+	net.Conn
+
+	closed int
+}
+
+func (c *perIPCloseCountConn) Close() error {
+	c.closed++
+	return nil
+}
+
+// The server closes a hijacked connection once its handler has returned. The
+// connection's own Close does it before that only for one counted for
+// MaxConnsPerIP, whose place under the limit it gives back.
+func TestHijackConnClosePerIP(t *testing.T) {
+	t.Parallel()
+
+	key := perIPKey{1, 2, 3, 4}
+	for _, tt := range []struct {
+		name    string
+		keep    bool
+		counted bool
+		tls     bool
+		want    int
+	}{
+		{name: "plain"},
+		{name: "TLS", tls: true},
+		{name: "counted", counted: true, want: 1},
+		{name: "counted TLS", counted: true, tls: true, want: 1},
+		{name: "kept", keep: true, want: 1},
+		{name: "kept and counted", keep: true, counted: true, want: 1},
+	} {
+		s := &Server{KeepHijackedConns: tt.keep}
+		inner := &perIPCloseCountConn{}
+		var c net.Conn = inner
+		if tt.tls {
+			c = tls.Server(inner, &tls.Config{})
+		}
+		if tt.counted {
+			s.perIPConnCounter.Register(key)
+			c = newPerIPConn(c, key, &s.perIPConnCounter)
+		}
+
+		hjc := &hijackConn{Conn: c, s: s}
+		if err := hjc.Close(); err != nil {
+			t.Fatalf("%s: %v", tt.name, err)
+		}
+		if inner.closed != tt.want {
+			t.Fatalf("%s: Close closed the connection %d times, want %d", tt.name, inner.closed, tt.want)
+		}
+		if n := len(s.perIPConnCounter.m); n != 0 {
+			t.Fatalf("%s: %d addresses are still counted", tt.name, n)
+		}
+		if tt.keep {
+			continue
+		}
+		// What hijackConnHandler does when the handler has returned.
+		_ = c.Close()
+		if inner.closed != 1 {
+			t.Fatalf("%s: the connection was closed %d times", tt.name, inner.closed)
+		}
 	}
 }

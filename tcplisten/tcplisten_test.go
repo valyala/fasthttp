@@ -7,8 +7,11 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestConfigDeferAccept(t *testing.T) {
@@ -46,6 +49,32 @@ func TestConfigBacklog(t *testing.T) {
 		Backlog: 32,
 	}
 	testConfig(t, cfg)
+}
+
+func TestGetSockaddrZone(t *testing.T) {
+	ifs, err := net.Interfaces()
+	if err != nil || len(ifs) == 0 {
+		t.Skipf("no network interfaces: %v", err)
+	}
+	ifi := ifs[0]
+
+	// Like net.Listen, accept a zone given by interface name or by index.
+	for _, network := range []string{"tcp", "tcp6"} {
+		for _, zone := range []string{ifi.Name, strconv.Itoa(ifi.Index)} {
+			addr := "[fe80::1%" + zone + "]:10083"
+			sa, _, err := getSockaddr(network, addr)
+			if err != nil {
+				t.Fatalf("getSockaddr(%q, %q): %v", network, addr, err)
+			}
+			sa6, ok := sa.(*unix.SockaddrInet6)
+			if !ok {
+				t.Fatalf("getSockaddr(%q, %q) returned %T", network, addr, sa)
+			}
+			if int(sa6.ZoneId) != ifi.Index {
+				t.Fatalf("getSockaddr(%q, %q): zone id %d, want %d", network, addr, sa6.ZoneId, ifi.Index)
+			}
+		}
+	}
 }
 
 func testConfig(t *testing.T, cfg Config) {

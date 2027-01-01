@@ -186,6 +186,20 @@ func BenchmarkRequestHeaderCopyTo(b *testing.B) {
 	}
 }
 
+// A boundary is set on a header that has a value: the buffer the Content-Type
+// is built in has room for it, and the header is a new one each time, so the
+// buffers it allocates are counted.
+func BenchmarkRequestHeaderSetMultipartFormBoundaryNewHeader(b *testing.B) {
+	value := strings.Repeat("v", 64)
+	boundary := []byte("0123456789abcdef")
+	b.ReportAllocs()
+	for b.Loop() {
+		var h RequestHeader
+		h.Set("X-Id", value)
+		h.SetMultipartFormBoundaryBytes(boundary)
+	}
+}
+
 func BenchmarkRequestHeaderSwap(b *testing.B) {
 	var h, other RequestHeader
 	if err := h.Read(bufio.NewReader(strings.NewReader(benchBrowserRequestHeader))); err != nil {

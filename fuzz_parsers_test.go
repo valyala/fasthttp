@@ -205,6 +205,88 @@ func FuzzArgsParse(f *testing.F) {
 	})
 }
 
+// cookieScannerBytewise is cookieScanner as it was before it searched for
+// the separators with bytes.IndexByte: one pass over every byte, the name
+// ending at the first '=' and the cookie at the first ';'. FuzzRequestCookies
+// and the tests in cookie_test.go hold the scanner, and validCookieValue, to
+// the results of this version. It lives here so that this file still builds
+// without the package's other tests, as a fuzzing harness builds it.
+type cookieScannerBytewise struct {
+	b []byte
+}
+
+func (s *cookieScannerBytewise) scan(key, val *[]byte, arg func(dst, src []byte, skipQuotes bool) []byte) bool {
+	b := s.b
+	if len(b) == 0 {
+		return false
+	}
+
+	isKey := true
+	k := 0
+	for i, c := range b {
+		switch c {
+		case '=':
+			if isKey {
+				isKey = false
+				*key = arg(*key, b[:i], false)
+				k = i + 1
+			}
+		case ';':
+			if isKey {
+				*key = (*key)[:0]
+			}
+			*val = arg(*val, b[k:i], true)
+			j := i + 1
+			if j < len(b) && b[j] == ' ' {
+				j++
+			}
+			s.b = b[j:]
+			return true
+		}
+	}
+
+	if isKey {
+		*key = (*key)[:0]
+	}
+	*val = arg(*val, b[k:], true)
+	s.b = b[len(b):]
+	return true
+}
+
+func validCookieValueBytewise(value []byte) bool {
+	for _, c := range value {
+		if c == '"' || c == ';' || c == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseRequestCookiesBytewise(src []byte) []argsKV {
+	s := cookieScannerBytewise{b: src}
+	var cookies []argsKV
+	var kv *argsKV
+	cookies, kv = allocArg(cookies)
+	for s.scan(&kv.key, &kv.value, decodeCookieArg) {
+		if (len(kv.key) > 0 || len(kv.value) > 0) && validCookieValueBytewise(kv.value) {
+			cookies, kv = allocArg(cookies)
+		}
+	}
+	return releaseArg(cookies)
+}
+
+func sameCookies(a, b []argsKV) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !bytes.Equal(a[i].key, b[i].key) || !bytes.Equal(a[i].value, b[i].value) {
+			return false
+		}
+	}
+	return true
+}
+
 func FuzzRequestCookies(f *testing.F) {
 	for _, s := range []string{`a=1; a=2; empty=`, `quoted="hello"; other=x`, `flag; a=b=c`, "a=bad\x00value; good=yes"} {
 		f.Add(s)
@@ -214,6 +296,10 @@ func FuzzRequestCookies(f *testing.F) {
 			return
 		}
 		first := parseRequestCookies(nil, []byte(data))
+		if want := parseRequestCookiesBytewise([]byte(data)); !sameCookies(first, want) {
+			t.Fatalf("parseRequestCookies(%q) = %q, want %q",
+				data, appendRequestCookieBytes(nil, first), appendRequestCookieBytes(nil, want))
+		}
 		reused := parseRequestCookies(nil, []byte("old=one; stale=two; third=three"))
 		reused = parseRequestCookies(reused[:0], []byte(data))
 		if !bytes.Equal(appendRequestCookieBytes(nil, first), appendRequestCookieBytes(nil, reused)) {

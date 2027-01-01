@@ -115,6 +115,32 @@ func BenchmarkClientDoDispatch(b *testing.B) {
 	})
 }
 
+// BenchmarkClientGetIPv6ZoneNoRedirect measures Client.Get for a host with an
+// IPv6 zone when the server doesn't redirect. Only a redirect needs the
+// unescaped initial host, so this shouldn't allocate.
+func BenchmarkClientGetIPv6ZoneNoRedirect(b *testing.B) {
+	c := &Client{
+		Transport: &TransportMock{wrapperFunc: func(_ *HostClient, _ *Request, resp *Response) (bool, error) {
+			resp.SetStatusCode(StatusOK)
+			return false, nil
+		}},
+	}
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		var dst []byte
+		for pb.Next() {
+			statusCode, body, err := c.Get(dst[:0], "http://[fe80::1%25en0]:8080/start")
+			if err != nil {
+				b.Fatalf("unexpected error: %v", err)
+			}
+			if statusCode != StatusOK {
+				b.Fatalf("unexpected status code %d. Expecting %d", statusCode, StatusOK)
+			}
+			dst = body
+		}
+	})
+}
+
 func BenchmarkClientGetTimeoutFastServer(b *testing.B) {
 	body := []byte("123456789099")
 	s := fmt.Appendf(nil, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s", len(body), body)

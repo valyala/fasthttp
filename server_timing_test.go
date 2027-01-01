@@ -2,6 +2,7 @@ package fasthttp
 
 import (
 	"bytes"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -180,6 +182,22 @@ func BenchmarkServerMaxConnsPerIP(b *testing.B) {
 	req := "GET /foo HTTP/1.1\r\nHost: google.com\r\n\r\n"
 	benchmarkServer(b, s, clientsCount, requestsPerConn, req)
 	verifyRequestsServed(b, ch)
+}
+
+func BenchmarkServerTLSResetBeforeClientHello(b *testing.B) {
+	reset := &net.OpError{Op: "read", Net: "tcp", Addr: &net.TCPAddr{}, Err: syscall.ECONNRESET}
+	c := &firstReadErrorConn{err: reset}
+	config := &tls.Config{}
+	var s Server
+
+	b.ReportAllocs()
+	for b.Loop() {
+		conn := tls.Server(c, config)
+		err := s.ServeConn(conn)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 func BenchmarkServerTimeoutError(b *testing.B) {

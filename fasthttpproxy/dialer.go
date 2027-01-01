@@ -80,6 +80,7 @@ type Dialer struct {
 
 // GetDialFunc method returns a fasthttp-style dial function. The useEnv parameter
 // determines whether the proxy address comes from Dialer.Config or from environment variables.
+// An unparseable proxy address in Dialer.Config returns an error.
 //
 // The returned DialFunc cannot observe the request scheme. When HTTPProxy and
 // HTTPSProxy differ, it assumes port 443 is HTTPS and every other port is HTTP.
@@ -92,6 +93,7 @@ func (d *Dialer) GetDialFunc(useEnv bool) (fasthttp.DialFunc, error) {
 // GetDialFuncForTLS returns a fasthttp-style dial function that selects
 // HTTPProxy or HTTPSProxy from isTLS instead of inferring the scheme from the
 // destination port. The isTLS value should match fasthttp.HostClient.IsTLS.
+// An unparseable address for the selected proxy in Dialer.Config returns an error.
 func (d *Dialer) GetDialFuncForTLS(useEnv, isTLS bool) (fasthttp.DialFunc, error) {
 	scheme := httpScheme
 	if isTLS {
@@ -100,10 +102,29 @@ func (d *Dialer) GetDialFuncForTLS(useEnv, isTLS bool) (fasthttp.DialFunc, error
 	return d.getDialFunc(useEnv, scheme)
 }
 
+// httpproxy silently ignores an address if neither URL form parses.
+func validProxyAddress(addr string) bool {
+	if addr == "" {
+		return true
+	}
+	if _, err := url.Parse(addr); err == nil {
+		return true
+	}
+	_, err := url.Parse("http://" + addr)
+	return err == nil
+}
+
 func (d *Dialer) getDialFunc(useEnv bool, scheme string) (fasthttp.DialFunc, error) {
 	config := &d.Config
 	if useEnv {
 		config = httpproxy.FromEnvironment()
+	} else {
+		if scheme != httpsScheme && !validProxyAddress(config.HTTPProxy) {
+			return nil, errors.New("proxy: invalid HTTP proxy address")
+		}
+		if scheme != httpScheme && !validProxyAddress(config.HTTPSProxy) {
+			return nil, errors.New("proxy: invalid HTTPS proxy address")
+		}
 	}
 	proxyURLIsStatic := config.NoProxy == "" &&
 		(scheme != "" || config.HTTPSProxy == config.HTTPProxy)
@@ -261,7 +282,8 @@ func httpProxyDial(dialer proxy.Dialer, network, addr, proxyAddr, auth string) (
 	res := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseResponse(res)
 	res.SkipBody = true
-	if err = res.Read(bufio.NewReaderSize(conn, 1024)); err != nil {
+	br := bufio.NewReaderSize(conn, 1024)
+	if err = res.Read(br); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -270,7 +292,39 @@ func httpProxyDial(dialer proxy.Dialer, network, addr, proxyAddr, auth string) (
 		err = fmt.Errorf("could not connect to proxy addr: %s status code: %d", proxyAddr, res.Header.StatusCode())
 		return nil, err
 	}
-	return conn, err
+	if n := br.Buffered(); n > 0 {
+		buf, peekErr := br.Peek(n)
+		if peekErr != nil {
+			_ = conn.Close()
+			return nil, peekErr
+		}
+		return &bufferedConn{Conn: conn, buf: buf}, nil
+	}
+	return conn, nil
+}
+
+// bufferedConn serves bytes already read ahead past the CONNECT response header
+// before delegating subsequent reads to the underlying connection.
+type bufferedConn struct {
+	net.Conn
+
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	if len(c.buf) > 0 {
+		n := copy(p, c.buf)
+		c.buf = c.buf[n:]
+		if len(c.buf) == 0 {
+			c.buf = nil
+		}
+		c.mu.Unlock()
+		return n, nil
+	}
+	c.mu.Unlock()
+	return c.Conn.Read(p)
 }
 
 // Cache authentication information for HTTP proxies.
@@ -281,24 +335,33 @@ type proxyInfo struct {
 
 func addrAndAuth(pu *url.URL, authCache *sync.Map) (proxyAddr, auth string) {
 	// Only the host is dialed: a proxy URL may end in a path, most often the
-	// trailing slash of http://proxy:8080/.
-	if pu.User == nil {
-		return pu.Host, auth
+	// trailing slash of http://proxy:8080/. Without a port, dial port 80, as
+	// net/http does for an http:// proxy URL. A URL without a host name
+	// (httpproxy turns /proxy into http:///proxy) or with a host that ends in
+	// a colon, an empty or invalid port (httpproxy turns http://proxy:abc into
+	// the host "http:"), is dialed as it is, and the dial fails.
+	portMissing := pu.Port() == "" && pu.Hostname() != "" && !strings.HasSuffix(pu.Host, ":")
+	if pu.User == nil && !portMissing {
+		return pu.Host, ""
 	}
+	// Look up the cache before building anything, so a cache hit doesn't allocate.
 	if authCache != nil {
 		if v, ok := authCache.Load(pu); ok {
 			info := v.(*proxyInfo) //nolint:forcetypeassert
 			return info.addr, info.auth
 		}
 	}
-	// Send the decoded credentials; User.String() would percent-encode them.
-	credentials := pu.User.Username()
-	if password, ok := pu.User.Password(); ok {
-		credentials += ":" + password
+	info := &proxyInfo{addr: pu.Host}
+	if portMissing {
+		info.addr = net.JoinHostPort(pu.Hostname(), "80")
 	}
-	info := &proxyInfo{
-		auth: base64.StdEncoding.EncodeToString([]byte(credentials)),
-		addr: pu.Host,
+	if pu.User != nil {
+		// Send the decoded credentials; User.String() would percent-encode them.
+		credentials := pu.User.Username()
+		if password, ok := pu.User.Password(); ok {
+			credentials += ":" + password
+		}
+		info.auth = base64.StdEncoding.EncodeToString([]byte(credentials))
 	}
 	if authCache != nil {
 		authCache.Store(pu, info)

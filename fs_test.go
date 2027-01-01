@@ -64,6 +64,12 @@ func TestNewVHostPathRewriter(t *testing.T) {
 	if string(path) != expectedPath {
 		t.Fatalf("unexpected path %q. Expecting %q", path, expectedPath)
 	}
+
+	ctx.Request.Reset()
+	ctx.Request.SetRequestURI("https://aaa.bbb.cc/one")
+	if path := f(&ctx); string(path) != "/aaa.bbb.cc/" {
+		t.Fatalf("fully stripped path = %q, want /aaa.bbb.cc/", path)
+	}
 }
 
 func TestNewVHostPathRewriterMaliciousHost(t *testing.T) {
@@ -78,7 +84,7 @@ func TestNewVHostPathRewriterMaliciousHost(t *testing.T) {
 
 		f := NewVHostPathRewriter(0)
 		path := f(&ctx)
-		expectedPath := "/invalid-host/"
+		expectedPath := "/invalid-host/foo/bar/baz"
 		if string(path) != expectedPath {
 			t.Fatalf("unexpected path %q for host %q. Expecting %q", path, host, expectedPath)
 		}
@@ -96,6 +102,7 @@ func TestNewVHostPathRewriterEndToEnd(t *testing.T) {
 	for name, body := range map[string]string{
 		"root-private.txt":                    "ROOT-PRIVATE-MARKER",
 		"example.com/public.txt":              "PUBLIC-MARKER",
+		"example.com/index.html":              "INDEX-MARKER",
 		"example.com/%2e%2e/literal-name.txt": "LITERAL-NAME-MARKER",
 	} {
 		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o600); err != nil {
@@ -111,34 +118,50 @@ func TestNewVHostPathRewriterEndToEnd(t *testing.T) {
 		CleanStop:   stop,
 	}
 	server := &Server{Handler: fs.NewRequestHandler(), Logger: TestLogger{t}}
-
-	// Windows normalization leaves `/../root-private.txt`, which FS must reject.
-	backslashStatus, backslashBody := StatusNotFound, "Cannot open requested path"
-	if runtime.GOOS == "windows" {
-		backslashStatus, backslashBody = StatusInternalServerError, "Internal Server Error"
+	// A PathRewrite that wraps the rewriter gets the same redirect.
+	mountRewrite := NewVHostPathRewriter(1)
+	mountFS := &FS{
+		Root:        root,
+		PathRewrite: func(ctx *RequestCtx) []byte { return mountRewrite(ctx) },
+		IndexNames:  []string{"index.html"},
+		CleanStop:   stop,
 	}
+	mountServer := &Server{Handler: mountFS.NewRequestHandler(), Logger: TestLogger{t}}
 
 	for _, tc := range []struct {
-		name       string
-		host       string
-		path       string
-		wantStatus int
-		wantBody   string
+		name         string
+		host         string
+		path         string
+		wantStatus   int
+		wantBody     string
+		mount        bool
+		wantLocation string
 	}{
-		{"normal vhost file", "example.com", "/public.txt", StatusOK, "PUBLIC-MARKER"},
-		{"root file is isolated", "example.com", "/root-private.txt", StatusNotFound, "Cannot open requested path"},
-		{"dot host", ".", "/root-private.txt", StatusNotFound, "Cannot open requested path"},
-		{"double dot host", "..", "/root-private.txt", StatusNotFound, "Cannot open requested path"},
-		{"encoded dot host", "%252e", "/root-private.txt", StatusNotFound, "Cannot open requested path"},
-		{"encoded parent path", "example.com", "/%252e%252e/root-private.txt", StatusNotFound, "Cannot open requested path"},
-		{"nested encoded parent path", "example.com", "/safe/%252e%252e/%252e%252e/root-private.txt", StatusNotFound, "Cannot open requested path"},
-		{"backslash parent path", "example.com", "/a/..%5c../root-private.txt", backslashStatus, backslashBody},
-		{"literal encoded name", "example.com", "/%252e%252e/literal-name.txt", StatusOK, "LITERAL-NAME-MARKER"},
+		{"normal vhost file", "example.com", "/public.txt", StatusOK, "PUBLIC-MARKER", false, ""},
+		{"root file is isolated", "example.com", "/root-private.txt", StatusNotFound, "Cannot open requested path", false, ""},
+		{"host names a root file", "root-private.txt", "/", StatusNotFound, "Cannot open requested path", false, ""},
+		{"slash after a public file", "example.com", "/public.txt/", StatusNotFound, "Cannot open requested path", false, ""},
+		{"dot host", ".", "/root-private.txt", StatusNotFound, "Cannot open requested path", false, ""},
+		{"double dot host", "..", "/root-private.txt", StatusNotFound, "Cannot open requested path", false, ""},
+		{"encoded dot host", "%252e", "/root-private.txt", StatusNotFound, "Cannot open requested path", false, ""},
+		{"encoded parent path", "example.com", "/%252e%252e/root-private.txt", StatusNotFound, "Cannot open requested path", false, ""},
+		{"nested encoded parent path", "example.com", "/safe/%252e%252e/%252e%252e/root-private.txt", StatusNotFound, "Cannot open requested path", false, ""},
+		{"backslash parent path", "example.com", "/a/..%5c../root-private.txt", StatusNotFound, "Cannot open requested path", false, ""},
+		{"literal encoded name", "example.com", "/%252e%252e/literal-name.txt", StatusOK, "LITERAL-NAME-MARKER", false, ""},
+		{"mount point without slash", "example.com", "/static?q=1", StatusFound, "", true, "http://example.com/static/?q=1"},
+		{"mount point with slash", "example.com", "/static/", StatusOK, "INDEX-MARKER", true, ""},
+		{"mount root", "example.com", "/", StatusOK, "INDEX-MARKER", true, ""},
+		{"cached mount point without slash", "example.com", "/static", StatusFound, "", true, "http://example.com/static/"},
+		{"mount host names a root file", "root-private.txt", "/static", StatusNotFound, "Cannot open requested path", true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rw := &readWriter{}
 			fmt.Fprintf(&rw.r, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", tc.path, tc.host)
-			if err := server.ServeConn(rw); err != nil {
+			s := server
+			if tc.mount {
+				s = mountServer
+			}
+			if err := s.ServeConn(rw); err != nil {
 				t.Fatalf("ServeConn() error: %v", err)
 			}
 
@@ -149,7 +172,10 @@ func TestNewVHostPathRewriterEndToEnd(t *testing.T) {
 			if got := response.StatusCode(); got != tc.wantStatus {
 				t.Fatalf("status = %d, want %d; body = %q", got, tc.wantStatus, response.Body())
 			}
-			if got := string(response.Body()); got != tc.wantBody {
+			if got := string(response.Header.Peek(HeaderLocation)); got != tc.wantLocation {
+				t.Fatalf("Location = %q, want %q", got, tc.wantLocation)
+			}
+			if got := string(response.Body()); tc.wantLocation == "" && got != tc.wantBody {
 				t.Fatalf("body = %q, want %q", got, tc.wantBody)
 			}
 		})
@@ -452,6 +478,61 @@ func TestFSSmallFileServedFromMemory(t *testing.T) {
 	if !bytes.Equal(resp.Body(), big) {
 		t.Fatalf("unexpected body of %d bytes. Expecting %d bytes", len(resp.Body()), len(big))
 	}
+}
+
+func TestFSBigFileIdleReaders(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	body := bytes.Repeat([]byte("x"), maxSmallFileSize+1)
+	if err := os.WriteFile(filepath.Join(dir, "big.txt"), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Run the cache sweep explicitly while two responses are still open.
+	cm := &inMemoryCacheManager{cache: make(map[string]*fsFile), cleanStop: make(chan struct{})}
+	defer cm.Close()
+	h := fsHandler{filesystem: os.DirFS(dir), cacheManager: cm}
+	readers := make([]*bigFileReader, maxIdleBigFileReaders+3)
+	for i := range readers {
+		var ctx RequestCtx
+		ctx.Request.SetRequestURI("/big.txt")
+		h.handleRequest(&ctx)
+		r, ok := ctx.Response.BodyStream().(*bigFileReader)
+		if !ok {
+			t.Fatalf("unexpected body stream %T", ctx.Response.BodyStream())
+		}
+		readers[i] = r
+	}
+	active, last := readers[0], readers[1]
+	for _, r := range readers[2:] {
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkClosed := func(f iofs.File) {
+		t.Helper()
+		var b [1]byte
+		if _, err := f.Read(b[:]); !errors.Is(err, os.ErrClosed) {
+			t.Errorf("Read after release: %v, want a closed file", err)
+		}
+	}
+	checkClosed(readers[len(readers)-1].f)
+
+	active.ff.t = time.Time{}
+	cm.cleanCache(false)
+	checkClosed(readers[2].f)
+	if err := last.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkClosed(last.f)
+	if got, err := io.ReadAll(active); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("active reader returned %d bytes, %v", len(got), err)
+	}
+	if err := active.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkClosed(active.f)
+	checkClosed(active.ff.f)
 }
 
 func TestFSBigFileGrownAfterCached(t *testing.T) {
@@ -761,42 +842,64 @@ func TestServeFileCompressed(t *testing.T) {
 func TestServeFileUncompressed(t *testing.T) {
 	// This test can't run parallel as files in / might be changed by other tests.
 
-	var ctx RequestCtx
-	ctx.Init(&Request{}, nil, nil)
-
-	var resp Response
-
 	expectedBody, err := getFileContents("/fs.go")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	ctx.Request.SetRequestURI("http://foobar.com/baz")
-	ctx.Request.Header.Set(HeaderAcceptEncoding, "gzip, zstd, br, wompwomp")
-	ServeFileUncompressed(&ctx, "fs.go")
+	for _, tc := range []struct {
+		name  string
+		setup func(*RequestHeader)
+	}{
+		{
+			name: "normalized",
+			setup: func(h *RequestHeader) {
+				h.Set(HeaderAcceptEncoding, "gzip, zstd, br, wompwomp")
+			},
+		},
+		{
+			name: "disable_normalizing",
+			setup: func(h *RequestHeader) {
+				h.DisableNormalizing()
+				h.Add("accept-encoding", "gzip, zstd")
+				h.Add("ACCEPT-ENCODING", "br")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ctx RequestCtx
+			ctx.Init(&Request{}, nil, nil)
 
-	s := ctx.Response.String()
-	br := bufio.NewReader(bytes.NewBufferString(s))
-	if err = resp.Read(br); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp.StatusCode() != StatusOK {
-		t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusOK)
-	}
+			var resp Response
 
-	ce := resp.Header.ContentEncoding()
-	if len(ce) > 0 {
-		t.Fatalf("unexpected 'Content-Encoding': %q. Expecting \"\"", string(ce))
-	}
+			ctx.Request.SetRequestURI("http://foobar.com/baz")
+			tc.setup(&ctx.Request.Header)
+			ServeFileUncompressed(&ctx, "fs.go")
 
-	vary := resp.Header.PeekBytes(strVary)
-	if len(vary) > 0 {
-		t.Fatalf("unexpected 'Vary': %q. Expecting \"\"", string(vary))
-	}
+			s := ctx.Response.String()
+			br := bufio.NewReader(bytes.NewBufferString(s))
+			if err := resp.Read(br); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if resp.StatusCode() != StatusOK {
+				t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusOK)
+			}
 
-	body := resp.Body()
-	if !bytes.Equal(body, expectedBody) {
-		t.Fatalf("unexpected body: len=%d. Expecting len=%d", len(body), len(expectedBody))
+			ce := resp.Header.ContentEncoding()
+			if len(ce) > 0 {
+				t.Fatalf("unexpected 'Content-Encoding': %q. Expecting \"\"", string(ce))
+			}
+
+			vary := resp.Header.PeekBytes(strVary)
+			if len(vary) > 0 {
+				t.Fatalf("unexpected 'Vary': %q. Expecting \"\"", string(vary))
+			}
+
+			body := resp.Body()
+			if !bytes.Equal(body, expectedBody) {
+				t.Fatalf("unexpected body: len=%d. Expecting len=%d", len(body), len(expectedBody))
+			}
+		})
 	}
 }
 
@@ -2223,8 +2326,10 @@ func TestFSDirectoryTrimmedSlash(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(dir, "docs", "index.html"), []byte("docs"), 0o644); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"docs/index.html", "notes.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(name)), []byte("docs"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	opened := &countingFS{FS: os.DirFS(dir)}
 	h := (&FS{
@@ -2253,6 +2358,9 @@ func TestFSDirectoryTrimmedSlash(t *testing.T) {
 		for _, uri := range []string{
 			"http://public.example/.attacker.example/?token=secret",
 			"http://public.example/docs/?token=secret",
+			// Cached under the slash as well, but a file: no redirect without it.
+			"http://public.example/notes.txt/",
+			"http://public.example/notes.txt",
 		} {
 			resp := get(uri)
 			if resp.StatusCode() != StatusOK {
@@ -2279,6 +2387,94 @@ func TestFSDirectoryTrimmedSlash(t *testing.T) {
 	if n := opened.opens.Load() - before; n != 0 {
 		t.Fatalf("a cached directory request opened the filesystem %d times", n)
 	}
+	resp = get("http://public.example/docs?token=secret")
+	if resp.StatusCode() != StatusFound {
+		t.Fatalf("unexpected status code %d. Expecting %d", resp.StatusCode(), StatusFound)
+	}
+	if n := opened.opens.Load() - before; n != 0 {
+		t.Fatalf("redirecting a cached directory opened the filesystem %d times", n)
+	}
+}
+
+// TestFSDirectoryRedirectInBothOrders checks that /docs is redirected whether
+// or not /docs/ was served first.
+func TestFSDirectoryRedirectInBothOrders(t *testing.T) {
+	t.Parallel()
+
+	gz := "docs" + FSCompressedFileSuffixes["gzip"]
+	for _, tc := range []struct {
+		name     string
+		stale    string
+		encoding string
+		link     bool
+		denied   bool
+	}{
+		{name: "stale compressed file", stale: gz, encoding: "gzip"},
+		{name: "compressed path is a directory", stale: gz + "/old.txt", encoding: "gzip"},
+		{name: "compressed path links out of Root", link: true, encoding: "gzip"},
+		{name: "directory that cannot be opened", denied: true},
+		{name: "gzip directory that cannot be opened", denied: true, encoding: "gzip"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if tc.link && runtime.GOOS == "windows" {
+				t.Skip("creating symlinks needs extra privileges on Windows")
+			}
+			dir := t.TempDir()
+			files := map[string][]byte{
+				"docs/index.html": []byte(strings.Repeat("<p>docs</p>", 200)),
+				"notes.txt":       []byte("notes"),
+			}
+			if tc.stale != "" {
+				files[tc.stale] = AppendGzipBytes(nil, []byte("old file"))
+			}
+			fsRootTestWriteFiles(t, dir, files)
+			// FS cannot open a link that leaves Root.
+			if tc.link {
+				if err := os.Symlink(t.TempDir(), filepath.Join(dir, gz)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fs := &FS{Root: dir, Compress: true, IndexNames: []string{"index.html"}}
+			if tc.denied {
+				dirFS, ok := os.DirFS(dir).(iofs.StatFS)
+				if !ok {
+					t.Fatal("os.DirFS does not implement fs.StatFS")
+				}
+				fs = &FS{FS: deniedFS{dirFS}, Compress: true, IndexNames: []string{"index.html"}}
+			}
+			h := fs.NewRequestHandler()
+			// A redirect caches nothing, so the last /docs sees /docs/ served first.
+			for _, path := range []string{"/docs", "/docs/", "/docs"} {
+				want := StatusFound
+				if strings.HasSuffix(path, "/") {
+					want = StatusOK
+				}
+				if resp := fsRootTestGet(t, h, path, tc.encoding, ""); resp.status != want {
+					t.Fatalf("%s: unexpected status code %d. Expecting %d", path, resp.status, want)
+				}
+			}
+			// A file that cannot be opened is not taken for a directory.
+			if tc.denied {
+				if resp := fsRootTestGet(t, h, "/notes.txt", tc.encoding, ""); resp.status != StatusNotFound {
+					t.Fatalf("/notes.txt: unexpected status code %d. Expecting %d", resp.status, StatusNotFound)
+				}
+			}
+		})
+	}
+}
+
+// deniedFS refuses to open docs and notes.txt but still stats them.
+type deniedFS struct {
+	iofs.StatFS
+}
+
+func (d deniedFS) Open(name string) (iofs.File, error) {
+	if name == "docs" || name == "notes.txt" {
+		return nil, &iofs.PathError{Op: "open", Path: name, Err: iofs.ErrPermission}
+	}
+	return d.StatFS.Open(name)
 }
 
 // countingFS counts Open calls, to tell a cache hit from a reopened file.
@@ -3750,5 +3946,126 @@ func TestFSSmallFileWriteToClearsReadAtEOF(t *testing.T) {
 	}
 	if r.startPos != 10 {
 		t.Errorf("startPos = %d, want 10", r.startPos)
+	}
+}
+
+func TestFSCompressedFileSuffixesWithoutZstd(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	original := []byte(strings.Repeat("original file content ", 100))
+	precompressed := []byte(strings.Repeat("precompressed sibling ", 100))
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt.gz"), AppendGzipBytes(nil, precompressed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A map written before zstd support was added.
+	fs := &FS{
+		Root:     dir,
+		Compress: true,
+		CompressedFileSuffixes: map[string]string{
+			"gzip": ".gz",
+			"br":   ".br",
+		},
+	}
+	h := fs.NewRequestHandler()
+
+	var ctx RequestCtx
+	ctx.Request.SetRequestURI("/a.txt")
+	ctx.Request.Header.Set(HeaderAcceptEncoding, "gzip")
+	h(&ctx)
+
+	if ce := string(ctx.Response.Header.ContentEncoding()); ce != "gzip" {
+		t.Fatalf("unexpected Content-Encoding %q", ce)
+	}
+	body, err := ctx.Response.BodyGunzip()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(body, precompressed) {
+		t.Fatalf("served %q..., want the a.txt.gz sibling", body[:22])
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a.txt"+FSCompressedFileSuffixes["gzip"])); err == nil {
+		t.Fatal("FS wrote its own compressed copy instead of using the .gz suffix")
+	}
+}
+
+func TestFSCompressedFileSuffixesGlobalWithoutZstd(t *testing.T) {
+	// Not parallel: it changes the global FSCompressedFileSuffixes.
+	saved := FSCompressedFileSuffixes
+	FSCompressedFileSuffixes = map[string]string{
+		"gzip": ".fasthttp.gz",
+		"br":   ".fasthttp.br",
+	}
+	defer func() { FSCompressedFileSuffixes = saved }()
+
+	dir := t.TempDir()
+	original := []byte(strings.Repeat("original file content ", 100))
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := &FS{
+		Root:         dir,
+		Compress:     true,
+		CompressZstd: true,
+		CompressedFileSuffixes: map[string]string{
+			"gzip": ".fasthttp.gz",
+			"br":   ".fasthttp.br",
+			"zstd": ".fasthttp.zst",
+		},
+	}
+	h := fs.NewRequestHandler()
+
+	var ctx RequestCtx
+	ctx.Request.SetRequestURI("/a.txt")
+	ctx.Request.Header.Set(HeaderAcceptEncoding, "zstd")
+	h(&ctx)
+
+	if ce := string(ctx.Response.Header.ContentEncoding()); ce != "zstd" {
+		t.Fatalf("unexpected Content-Encoding %q", ce)
+	}
+	body, err := ctx.Response.BodyUnzstd()
+	if err != nil {
+		t.Fatalf("cannot decompress the zstd response: %v", err)
+	}
+	if !bytes.Equal(body, original) {
+		t.Fatalf("decompressed body differs from a.txt")
+	}
+}
+
+func TestFSCompressedFileSuffixesCollisionDropsExtraKeys(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "document.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// gzip and br collide, so the defaults replace the whole map,
+	// including the unknown "other" key.
+	fs := &FS{
+		Root:               dir,
+		GenerateIndexPages: true,
+		CompressedFileSuffixes: map[string]string{
+			"gzip":  ".gz",
+			"br":    ".gz",
+			"other": ".txt",
+		},
+	}
+	h := fs.NewRequestHandler()
+
+	var ctx RequestCtx
+	ctx.Request.SetRequestURI("/")
+	h(&ctx)
+
+	if sc := ctx.Response.StatusCode(); sc != StatusOK {
+		t.Fatalf("unexpected status code %d", sc)
+	}
+	if !bytes.Contains(ctx.Response.Body(), []byte("document.txt")) {
+		t.Fatalf("document.txt missing from the directory index:\n%s", ctx.Response.Body())
 	}
 }

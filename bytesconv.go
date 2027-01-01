@@ -18,32 +18,29 @@ import (
 
 // AppendHTMLEscape appends html-escaped s to dst and returns the extended dst.
 func AppendHTMLEscape(dst []byte, s string) []byte {
-	var (
-		prev int
-		sub  string
-	)
-
-	for i, n := 0, len(s); i < n; i++ {
-		sub = ""
-		switch s[i] {
-		case '&':
-			sub = "&amp;"
-		case '<':
-			sub = "&lt;"
-		case '>':
-			sub = "&gt;"
-		case '"':
-			sub = "&#34;" // "&#34;" is shorter than "&quot;".
-		case '\'':
-			sub = "&#39;" // "&#39;" is shorter than "&apos;" and apos was not in HTML until HTML5.
+	prev := 0
+	for i := 0; i < len(s); i++ {
+		n := htmlEscapeIndex[s[i]]
+		if n == 0 {
+			continue
 		}
-		if sub != "" {
-			dst = append(dst, s[prev:i]...)
-			dst = append(dst, sub...)
-			prev = i + 1
-		}
+		dst = append(dst, s[prev:i]...)
+		dst = append(dst, htmlEscapes[n]...)
+		prev = i + 1
 	}
 	return append(dst, s[prev:]...)
+}
+
+// htmlEscapeIndex maps each byte that AppendHTMLEscape replaces
+// to its replacement in htmlEscapes.
+var htmlEscapeIndex = [256]uint8{'&': 1, '<': 2, '>': 3, '"': 4, '\'': 5}
+
+var htmlEscapes = [...]string{
+	1: "&amp;",
+	2: "&lt;",
+	3: "&gt;",
+	4: "&#34;", // "&#34;" is shorter than "&quot;".
+	5: "&#39;", // "&#39;" is shorter than "&apos;" and apos was not in HTML until HTML5.
 }
 
 // AppendHTMLEscapeBytes appends html-escaped s to dst and returns
@@ -300,6 +297,9 @@ func AppendUint(dst []byte, n int) []byte {
 // int on the current platform.
 func ParseUint(buf []byte) (int, error) {
 	v, n, err := parseUintBuf(buf)
+	if err != nil {
+		return -1, err
+	}
 	if n != len(buf) {
 		return -1, errUnexpectedTrailingChar
 	}
@@ -309,6 +309,7 @@ func ParseUint(buf []byte) (int, error) {
 var (
 	errEmptyInt               = errors.New("empty integer")
 	errIPv4PartTooLarge       = errors.New("ip part cannot exceed 255")
+	errIPv4LeadingZero        = errors.New("ip part cannot have a leading zero")
 	errUnexpectedFirstChar    = errors.New("unexpected first char found: expecting 0-9")
 	errUnexpectedTrailingChar = errors.New("unexpected trailing char found: expecting 0-9")
 	errTooLongInt             = errors.New("too long int")
@@ -361,6 +362,9 @@ func parseIPv4Octet(b []byte) (byte, int, error) {
 	if len(b) == 0 {
 		return 0, 0, errEmptyInt
 	}
+	if len(b) > 1 && b[0] == '0' {
+		return 0, 0, errIPv4LeadingZero
+	}
 
 	var (
 		octet  byte
@@ -402,6 +406,58 @@ func ParseUfloat(buf []byte) (float64, error) {
 		return -1, errors.New("NaN or infinity is invalid")
 	}
 	return res, nil
+}
+
+var errInvalidQvalue = errors.New("invalid qvalue: expecting 0 or 1 with at most three digits after the point")
+
+// ParseQvalue parses an HTTP quality value (the weight in a "q=0.8" parameter)
+// from buf.
+//
+// It accepts only the qvalue grammar of RFC 9110 section 12.4.2:
+//
+//	qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
+//
+// so the result is always in the range [0, 1]. Unlike ParseUfloat it rejects
+// values such as "1.5", "0.1234", "+0.5", "1_000" or "1e-1". On error it
+// returns -1.
+//
+// As a compatibility exception to the grammar, a leading point followed by one
+// to three digits (for example ".2") is accepted and read as 0.2, because some
+// clients send it: OpenJDK 8 sends "*/*; q=.2" in its default Accept header.
+func ParseQvalue(buf []byte) (float64, error) {
+	if len(buf) > 1 && buf[0] == '.' {
+		// ".d", ".dd" or ".ddd" is read as "0.d", "0.dd" or "0.ddd".
+		if len(buf) > 4 {
+			return -1, errInvalidQvalue
+		}
+		return parseQvalueFraction(buf[1:], 0)
+	}
+	if len(buf) == 0 || len(buf) > 5 || (buf[0] != '0' && buf[0] != '1') {
+		return -1, errInvalidQvalue
+	}
+	whole := int(buf[0] - '0')
+	if len(buf) == 1 {
+		return float64(whole), nil
+	}
+	if buf[1] != '.' {
+		return -1, errInvalidQvalue
+	}
+	return parseQvalueFraction(buf[2:], whole)
+}
+
+// parseQvalueFraction returns whole plus the digits in frac read as a decimal
+// fraction of at most three digits. A whole part of 1 allows only zeros.
+func parseQvalueFraction(frac []byte, whole int) (float64, error) {
+	val, scale := 0, 1000
+	for _, c := range frac {
+		scale /= 10
+		d := int(c) - '0'
+		if d < 0 || d > 9 || (whole == 1 && d != 0) {
+			return -1, errInvalidQvalue
+		}
+		val += d * scale
+	}
+	return float64(whole) + float64(val)/1000, nil
 }
 
 var (
