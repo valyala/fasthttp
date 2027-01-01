@@ -1986,6 +1986,129 @@ func TestHostClientClosesConnAfterAmbiguousResponse(t *testing.T) {
 	}
 }
 
+// A body at least as large as the read buffer is read directly into its
+// destination, so bytes after it never show up in the reader on their own.
+func TestHostClientClosesConnAfterSurplusLargeBody(t *testing.T) {
+	t.Parallel()
+
+	const (
+		surplus = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nINJECTED"
+		next    = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext"
+	)
+	for _, tt := range []struct {
+		name    string
+		size    int
+		surplus string
+		stream  bool
+		// spare is the room the caller's buffer has after a streamed body.
+		spare int
+		idle  int
+	}{
+		{name: "clean", size: 100000, idle: 1},
+		{name: "clean power of two", size: 1 << 16, idle: 1},
+		{name: "clean stream", size: 100000, stream: true, spare: 100, idle: 1},
+		{name: "clean stream without spare room", size: 100000, stream: true, idle: 1},
+		{name: "surplus", size: 100000, surplus: surplus},
+		{name: "surplus power of two", size: 1 << 16, surplus: surplus},
+		{name: "surplus stream", size: 100000, surplus: surplus, stream: true, spare: 100},
+		{name: "surplus stream without spare room", size: 100000, surplus: surplus, stream: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			want := strings.Repeat("a", tt.size)
+			ln := fasthttputil.NewInmemoryListener()
+			defer ln.Close()
+			var requests atomic.Int32
+			go func() {
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer conn.Close()
+						br := bufio.NewReader(conn)
+						for {
+							var req Request
+							if err := req.Read(br); err != nil {
+								return
+							}
+							response := next
+							if requests.Add(1) == 1 {
+								response = fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s%s", tt.size, want, tt.surplus)
+							}
+							if _, err := conn.Write([]byte(response)); err != nil {
+								return
+							}
+						}
+					}()
+				}
+			}()
+
+			c := &HostClient{
+				Addr:               "example.com",
+				Dial:               func(string) (net.Conn, error) { return ln.Dial() },
+				StreamResponseBody: tt.stream,
+			}
+			var req Request
+			var resp Response
+			req.SetRequestURI("http://example.com/")
+			if err := c.Do(&req, &resp); err != nil {
+				t.Fatal(err)
+			}
+			var got string
+			if tt.stream {
+				body := make([]byte, tt.size+tt.spare)
+				n, err := io.ReadFull(resp.BodyStream(), body[:tt.size+min(tt.spare, 1)])
+				if err != nil && err != io.ErrUnexpectedEOF {
+					t.Fatal(err)
+				}
+				got = string(body[:n])
+				if err := resp.CloseBodyStream(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				got = string(resp.Body())
+			}
+			if got != want {
+				t.Fatalf("unexpected body of %d bytes. Expecting %d", len(got), tt.size)
+			}
+			if n := c.IdleConnsCount(); n != tt.idle {
+				t.Errorf("unexpected idle connection count %d. Expecting %d", n, tt.idle)
+			}
+
+			var resp2 Response
+			if err := c.Do(&req, &resp2); err != nil {
+				t.Fatal(err)
+			}
+			if body := string(resp2.Body()); body != "next" {
+				t.Errorf("next request got %q. Expecting %q", body, "next")
+			}
+		})
+	}
+}
+
+// The byte read after a large body must stay available to the next read.
+func TestResponseReadLargeBodyKeepsNextResponse(t *testing.T) {
+	t.Parallel()
+
+	for _, size := range []int{5000, 1 << 16, 100000} {
+		body := strings.Repeat("a", size)
+		one := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", size, body)
+		br := bufio.NewReader(strings.NewReader(one + one))
+		for i := range 2 {
+			var resp Response
+			if err := resp.Read(br); err != nil {
+				t.Fatalf("size %d, response %d: %v", size, i, err)
+			}
+			if string(resp.Body()) != body {
+				t.Fatalf("size %d, response %d: unexpected body of %d bytes", size, i, len(resp.Body()))
+			}
+		}
+	}
+}
+
 func TestPipelineClientSkipBodyDoesNotBufferBody(t *testing.T) {
 	t.Parallel()
 

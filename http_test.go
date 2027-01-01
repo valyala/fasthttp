@@ -8323,3 +8323,57 @@ func TestRequestBodyStreamWarning(t *testing.T) {
 		t.Fatalf("unexpected log message: got %q, want %q", out, expectedWarning)
 	}
 }
+
+// TestRequestBodyReadCount makes sure that looking for bytes after a response
+// body doesn't cost the server extra reads.
+func TestRequestBodyReadCount(t *testing.T) {
+	t.Parallel()
+
+	const bodySize = 64 * 1024
+	body := strings.Repeat("x", bodySize)
+	raw := fmt.Sprintf("POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n\r\n%s", bodySize, body)
+
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			t.Parallel()
+
+			reads := 0
+			src := strings.NewReader(raw)
+			br := bufio.NewReaderSize(readerFunc(func(p []byte) (int, error) {
+				reads++
+				return src.Read(p)
+			}), 4096)
+
+			var req Request
+			got := make([]byte, bodySize)
+			if stream {
+				if err := req.Header.Read(br); err != nil {
+					t.Fatal(err)
+				}
+				if err := req.ContinueReadBodyStream(br, 0); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.ReadFull(req.BodyStream(), got); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := req.Read(br); err != nil {
+					t.Fatal(err)
+				}
+				got = req.Body()
+			}
+
+			if string(got) != body {
+				t.Fatal("unexpected body")
+			}
+			// one that fills the buffer, and one for the rest of the body
+			if reads != 2 {
+				t.Fatalf("got %d reads, want 2", reads)
+			}
+		})
+	}
+}
+
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
