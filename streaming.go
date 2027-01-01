@@ -159,6 +159,12 @@ func (rs *requestStream) bodyOverflows(limit int) bool {
 // discard reports whether the unread body fits the server's drain limit
 // and has been consumed, leaving the reader at the next request.
 func (rs *requestStream) discard() bool {
+	// A handler or a streamed response may already have read the body
+	// through its trailers. A read error rules out reuse even after EOF.
+	return !rs.failed && (rs.eof || rs.discardUnread())
+}
+
+func (rs *requestStream) discardUnread() bool {
 	if rs.bodyOverflows(maxUnreadStreamBodySize) {
 		return false
 	}

@@ -497,11 +497,13 @@ func TestRequestStreamDiscard(t *testing.T) {
 		chunked, detached      bool
 	}{
 		{"prefetched", 4, 4, 1, false, false},
+		{"fully read", 4, 4, 4, false, false},
 		{"partly prefetched", 8, 4, 1, false, false},
 		{"detached prefix", 8, 4, 1, false, true},
 		{"beyond prefetch", 8, 4, 5, false, false},
 		{"fixed at limit", limit + 1, 4, 1, false, false},
 		{"fixed over limit", limit + 1, 4, 0, false, false},
+		{"chunk data read, trailers pending", 4, 0, 4, true, false},
 		{"chunked at limit", limit, 0, 0, true, false},
 		{"chunked over limit", limit + 2, 0, 0, true, false},
 	} {
@@ -542,6 +544,9 @@ func TestRequestStreamDiscard(t *testing.T) {
 			if !rs.discard() || rs.totalBytesRead != tc.size || !rs.eof {
 				t.Fatalf("did not finish the body: read %d bytes, EOF %t", rs.totalBytesRead, rs.eof)
 			}
+			if !rs.discard() {
+				t.Fatal("discard rejected a completed body")
+			}
 			if tc.chunked && string(h.PeekTrailer("X-End")) != "done" {
 				t.Fatal("missing trailer")
 			}
@@ -572,5 +577,8 @@ func TestRequestStreamDiscardPendingError(t *testing.T) {
 	}
 	if rs.discard() || !rs.failed || reads != 1 {
 		t.Fatalf("missed pending read error, failed=%t, reads=%d", rs.failed, reads)
+	}
+	if rs.discard() || reads != 1 {
+		t.Fatalf("retried a failed stream, reads=%d", reads)
 	}
 }
