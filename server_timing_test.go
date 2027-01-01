@@ -17,6 +17,37 @@ import (
 
 var defaultClientsCount = runtime.NumCPU()
 
+func BenchmarkNetHttpFormValueFunc(b *testing.B) {
+	var args Args
+	for i := range 16 {
+		args.Set(fmt.Sprintf("field%d", i), "value")
+	}
+	encoded := args.String()
+	for _, source := range []string{"body", "query"} {
+		b.Run(source, func(b *testing.B) {
+			var ctx RequestCtx
+			defer ctx.Request.Reset()
+			ctx.Request.Header.SetMethod(MethodPost)
+			ctx.Request.Header.SetContentType("application/x-www-form-urlencoded")
+			if source == "body" {
+				ctx.Request.SetBodyString(encoded)
+			} else {
+				ctx.Request.SetRequestURI("/?" + encoded)
+			}
+			ctx.formValueFunc = NetHttpFormValueFunc
+			if got := ctx.FormValue("field15"); string(got) != "value" {
+				b.Fatalf("FormValue(field15) = %q; want value", got)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := ctx.FormValue("field15"); string(got) != "value" {
+					b.Fatalf("FormValue(field15) = %q; want value", got)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkRequestCtxRedirect(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		var ctx RequestCtx

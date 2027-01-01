@@ -1476,17 +1476,22 @@ var (
 		return nil
 	}
 
-	// NetHttpFormValueFunc gives consistent behavior with net/http.
-	// It checks the URL-encoded form body, the URL query string, and the multipart
-	// form body in that order. A present key with an empty value still takes precedence.
+	// NetHttpFormValueFunc matches net/http's lookup order for fields fasthttp accepts.
+	// It checks the application/x-www-form-urlencoded body for POST, PUT and PATCH,
+	// the URL query string, and the multipart form body in that order.
+	// Media type parameters are allowed. A present key with an empty value still
+	// takes precedence. Query parsing follows fasthttp's rules, so an unescaped
+	// semicolon is accepted where net/http would skip the query field.
 	//
 	//nolint:staticcheck // backwards compatibility
 	NetHttpFormValueFunc = func(ctx *RequestCtx, key string) []byte {
-		if args := ctx.PostArgs(); args.Has(key) {
-			return args.Peek(key)
+		if (ctx.IsPost() || ctx.IsPut() || ctx.IsPatch()) && hasMediaType(ctx.Request.Header.ContentType(), strPostArgsContentType) {
+			if v, found := peekArgStrExists(ctx.PostArgs().args, key); found {
+				return v
+			}
 		}
-		if args := ctx.QueryArgs(); args.Has(key) {
-			return args.Peek(key)
+		if v, found := peekArgStrExists(ctx.QueryArgs().args, key); found {
+			return v
 		}
 		mf, err := ctx.MultipartForm()
 		if err == nil && mf.Value != nil {

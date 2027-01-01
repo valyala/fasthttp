@@ -564,6 +564,16 @@ func peekArgStr(h []argsKV, k string) []byte {
 	return nil
 }
 
+func peekArgStrExists(h []argsKV, k string) ([]byte, bool) {
+	for i, n := 0, len(h); i < n; i++ {
+		kv := &h[i]
+		if string(kv.key) == k {
+			return kv.value, true
+		}
+	}
+	return nil, false
+}
+
 type argsScanner struct {
 	b []byte
 }
