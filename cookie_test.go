@@ -936,6 +936,64 @@ func TestCookieParseExpiresTwoDigitYear(t *testing.T) {
 	}
 }
 
+func TestCookieParseExpiresRFC6265(t *testing.T) {
+	t.Parallel()
+
+	valid := []struct {
+		name   string
+		expiry string
+		want   time.Time
+	}{
+		{"two-digit year with non-GMT zone", "Thu, 01-Jan-69 00:00:00 UTC", time.Date(2069, time.January, 1, 0, 0, 0, 0, time.UTC)},
+		{"two-digit year 70 with space separator", "Thu, 01 Jan 70 00:00:00 GMT", time.Date(1970, time.January, 1, 0, 0, 0, 0, time.UTC)},
+		{"full weekday name RFC 850", "Sunday, 06-Nov-94 08:49:37 GMT", time.Date(1994, time.November, 6, 8, 49, 37, 0, time.UTC)},
+		{"full weekday name asctime", "Sunday Nov  6 08:49:37 1994", time.Date(1994, time.November, 6, 8, 49, 37, 0, time.UTC)},
+		{"single-digit day and time", "Sun, 6 Nov 1994 8:4:5 GMT", time.Date(1994, time.November, 6, 8, 4, 5, 0, time.UTC)},
+		{"uppercase month", "Sun, 06 NOV 1994 08:49:37 GMT", time.Date(1994, time.November, 6, 8, 49, 37, 0, time.UTC)},
+		{"UTC timezone ignored per RFC 6265", "Tue, 10 Nov 2009 23:00:00 +0200", time.Date(2009, time.November, 10, 23, 0, 0, 0, time.UTC)},
+		{"day after month asctime", "Nov 6 08:49:37 1994", time.Date(1994, time.November, 6, 8, 49, 37, 0, time.UTC)},
+		{"month name with suffix", "Wed, 09-June-21 10:18:14 GMT", time.Date(2021, time.June, 9, 10, 18, 14, 0, time.UTC)},
+		{"year with non-digit suffix", "Mon, 01 Jan 20x0 00:00:00 GMT", time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC)},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			var c Cookie
+			if err := c.Parse("foo=bar; expires=" + tc.expiry); err != nil {
+				t.Fatalf("unexpected parse error for %q: %v", tc.expiry, err)
+			}
+			if got := c.Expire(); !got.Equal(tc.want) {
+				t.Errorf("expires=%q: got %v, want %v", tc.expiry, got.UTC(), tc.want)
+			}
+		})
+	}
+
+	invalid := []string{
+		"Mon, 01 Jan 1500 00:00:00 GMT", // RFC 6265 section 5.1.1 step 5: year must be >= 1601
+		"Mon, 01 Jan 1600 00:00:00 GMT",
+		"Mon, 32 Jan 2020 00:00:00 GMT",
+		"Mon, 30 Feb 2020 00:00:00 GMT",
+		"Mon, 00 Jan 2020 00:00:00 GMT",
+		"Mon, 01 Jan 2020 24:00:00 GMT",
+		"Mon, 01 Jan 2020 00:60:00 GMT",
+		"Mon, 01 Jan 2020 00:00:60 GMT",
+		"Mon, 01 Foo 2020 00:00:00 GMT",
+	}
+	for _, expiry := range invalid {
+		t.Run("invalid "+expiry, func(t *testing.T) {
+			var c Cookie
+			if err := c.Parse("foo=bar; expires=" + expiry + "; path=/"); err != nil {
+				t.Fatalf("unexpected error parsing cookie: %v", err)
+			}
+			if got := c.Expire(); !got.Equal(CookieExpireUnlimited) {
+				t.Errorf("invalid expires=%q was accepted as %v, want CookieExpireUnlimited", expiry, got)
+			}
+			if string(c.Path()) != "/" {
+				t.Errorf("attributes after invalid expires were lost: path=%q", c.Path())
+			}
+		})
+	}
+}
+
 func TestCookieParseZeroMaxAge(t *testing.T) {
 	t.Parallel()
 
