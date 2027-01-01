@@ -5205,6 +5205,48 @@ func TestRequestMultipartFormAfterBodyChange(t *testing.T) {
 	}
 }
 
+func TestRequestBodyChangeRetiresFormAndStream(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		change func(*Request)
+		want   string
+	}{
+		{"set", func(r *Request) { r.SetBodyString("new") }, "new"},
+		{"append", func(r *Request) { r.AppendBodyString("!") }, "old!"},
+		{"empty append", func(r *Request) { r.AppendBody(nil) }, "old"},
+		{"reset", (*Request).ResetBody, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req Request
+			defer req.Reset()
+			req.Header.SetMultipartFormBoundary("x")
+			req.SetBodyString("old")
+			if _, err := req.MultipartForm(); err == nil {
+				t.Fatal("expected an invalid form")
+			}
+			tc.change(&req)
+			if req.multipartFormBoundary != "" {
+				t.Fatal("retained the boundary of a failed multipart parse")
+			}
+			if got := string(req.Body()); got != tc.want {
+				t.Fatalf("body = %q, want %q", got, tc.want)
+			}
+
+			var closes int
+			req.SetBodyStream(&closeHookReader{
+				Reader: strings.NewReader("old"),
+				close:  func() { closes++ },
+			}, 3)
+			tc.change(&req)
+			if req.IsBodyStream() || closes != 1 {
+				t.Fatalf("stream still attached = %t, stream closed %d times", req.IsBodyStream(), closes)
+			}
+		})
+	}
+}
+
 func TestRequestResetPostArgsBuffers(t *testing.T) {
 	t.Parallel()
 

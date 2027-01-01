@@ -1194,6 +1194,11 @@ func (req *Request) Body() []byte {
 	return body
 }
 
+// A previous multipart lookup may have retained a boundary even if parsing failed.
+func (req *Request) hasStreamOrForm() bool {
+	return req.bodyStream != nil || req.multipartForm != nil || req.multipartFormBoundary != ""
+}
+
 // prepareBodyAppend preserves the raw bytes before writing into the buffer.
 // An empty append keeps manually supplied PostArgs, but still retires the
 // old multipart form and closes the stream.
@@ -1201,11 +1206,13 @@ func (req *Request) prepareBodyAppend(n int) *bytebufferpool.ByteBuffer {
 	if n > 0 {
 		req.resetPostArgs()
 	}
-	req.RemoveMultipartFormFiles()
-	if req.bodyRaw != nil {
-		req.bufferBodyRaw(n)
+	if req.bodyRaw != nil || req.hasStreamOrForm() {
+		req.RemoveMultipartFormFiles()
+		if req.bodyRaw != nil {
+			req.bufferBodyRaw(n)
+		}
+		req.closeBodyStream() //nolint:errcheck
 	}
-	req.closeBodyStream() //nolint:errcheck
 	return req.bodyBuffer()
 }
 
@@ -1224,8 +1231,10 @@ func (req *Request) AppendBodyString(s string) {
 // Replacing the body invalidates both forms even when the new body is empty.
 func (req *Request) prepareBodySet() *bytebufferpool.ByteBuffer {
 	req.resetPostArgs()
-	req.RemoveMultipartFormFiles()
-	req.closeBodyStream() //nolint:errcheck
+	if req.hasStreamOrForm() {
+		req.RemoveMultipartFormFiles()
+		req.closeBodyStream() //nolint:errcheck
+	}
 	return req.bodyBuffer()
 }
 
@@ -1251,8 +1260,10 @@ func (req *Request) ResetBody() {
 // resetBody leaves bodyExposed for the caller to clear with the other flags.
 func (req *Request) resetBody() {
 	req.bodyRaw = nil
-	req.RemoveMultipartFormFiles()
-	req.closeBodyStream() //nolint:errcheck
+	if req.hasStreamOrForm() {
+		req.RemoveMultipartFormFiles()
+		req.closeBodyStream() //nolint:errcheck
+	}
 	// Not req.bodyStream: the handler may have closed the stream already,
 	// which takes it off the request while the server still drains it.
 	rs := req.serverStream
