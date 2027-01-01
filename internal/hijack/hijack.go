@@ -1,8 +1,11 @@
-// Package hijack lets fasthttpadaptor reach a part of RequestCtx.Hijack that
-// isn't public.
+// Package hijack lets fasthttpadaptor and websocket reach a part of
+// RequestCtx.Hijack that isn't public.
 package hijack
 
-import "errors"
+import (
+	"errors"
+	"net"
+)
 
 // ErrTimedOut is returned by TakeDeadlines if the request timed out. The
 // server goes on using the connection then.
@@ -29,3 +32,18 @@ var TakeDeadlines func(ctx any) error
 //
 // It is set by the fasthttp package.
 var Buffered func(ctx any) []byte
+
+// Unbuffered reports whether each Read of c, the connection given to a
+// fasthttp.HijackHandler, is one from the network, because the server had
+// released its read buffer, as it does with ReduceMemoryUsage.
+//
+// It is set by the fasthttp package.
+var Unbuffered func(c net.Conn) bool
+
+// TakeClose leaves it to the caller to close c, the connection given to a
+// fasthttp.HijackHandler: c.Close closes it at once from then on, and the
+// server doesn't when the handler returns. TakeClose must not be called
+// concurrently with c.Close.
+//
+// It is set by the fasthttp package.
+var TakeClose func(c net.Conn)

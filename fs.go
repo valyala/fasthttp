@@ -279,7 +279,7 @@ type PathRewriteFunc func(ctx *RequestCtx) []byte
 func NewVHostPathRewriter(slashesCount int) PathRewriteFunc {
 	return func(ctx *RequestCtx) []byte {
 		path := ctx.Path()
-		clientSlash := len(path) > 0 && path[len(path)-1] == '/'
+		clientSlash := pathEndsInSlash(path)
 		path = stripLeadingSlashes(path, slashesCount)
 		if len(path) == 0 {
 			// Only a directory may be served for the host itself. Tell FS
@@ -815,14 +815,20 @@ type fsFile struct {
 	servesDir bool
 }
 
-func (ff *fsFile) NewReader() (io.Reader, error) {
+type fsFileReader interface {
+	io.ReadCloser
+	io.WriterTo
+	UpdateByteRange(startPos, endPos int) error
+}
+
+func (ff *fsFile) NewReader() (fsFileReader, error) {
 	if ff.isBig() {
 		return ff.bigFileReader()
 	}
 	return ff.smallFileReader(), nil
 }
 
-func (ff *fsFile) smallFileReader() io.Reader {
+func (ff *fsFile) smallFileReader() *fsSmallFileReader {
 	v := ff.h.smallFileReaderPool.Get()
 	if v == nil {
 		v = &fsSmallFileReader{}
@@ -857,7 +863,7 @@ func (ff *fsFile) isBig() bool {
 // for every request in the largest burst until the file expires.
 const maxIdleBigFileReaders = 16
 
-func (ff *fsFile) bigFileReader() (io.Reader, error) {
+func (ff *fsFile) bigFileReader() (fsFileReader, error) {
 	if ff.f == nil {
 		return nil, errors.New("bug: ff.f must be non-nil in big file reader")
 	}
@@ -1443,6 +1449,21 @@ func (h *fsHandler) filePathToCompressed(filePath string) string {
 	return filepath.FromSlash(h.compressRoot + relative)
 }
 
+// selectEncoding pairs the preferred encoding with its cache. The selected
+// cache can also hold an uncompressed file if compression wasn't possible.
+func (h *fsHandler) selectEncoding(header *RequestHeader) (CacheKind, string) {
+	switch {
+	case h.compressBrotli && header.HasAcceptEncodingBytes(strBr):
+		return brotliCacheKind, "br"
+	case h.compressZstd && header.HasAcceptEncodingBytes(strZstd):
+		return zstdCacheKind, "zstd"
+	case header.HasAcceptEncodingBytes(strGzip):
+		return gzipCacheKind, "gzip"
+	default:
+		return defaultCacheKind, ""
+	}
+}
+
 func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	// uriSchemeHost, uriPath and uriQuery are the parts of ctx.URI() as FS
 	// got it, for a redirect. They stay nil while ctx.URI() keeps them.
@@ -1470,7 +1491,7 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		path = h.pathRewrite(ctx)
 		addedSlash = ctx.pathRewriteAddedSlash
 	}
-	hasTrailingSlash := len(path) > 0 && path[len(path)-1] == '/'
+	hasTrailingSlash := pathEndsInSlash(path)
 
 	if n := bytes.IndexByte(path, 0); n >= 0 {
 		ctx.Logger().Printf("cannot serve path with nil byte at position %d: %q", n, path)
@@ -1496,35 +1517,17 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		}
 	}
 
-	mustCompress := false
-	fileCacheKind := defaultCacheKind
-	fileEncoding := ""
 	var byteRange []byte
 	if ctx.IsGet() || ctx.IsHead() {
 		// Range handling is only defined for GET, and HEAD gets the same
 		// headers as GET. See https://www.rfc-editor.org/rfc/rfc9110#section-14.2
 		byteRange = fsHeader(&ctx.Request.Header, strRange)
 	}
+	fileCacheKind, fileEncoding := defaultCacheKind, ""
 	if len(byteRange) == 0 && h.compress {
-		switch {
-		case h.compressBrotli && ctx.Request.Header.HasAcceptEncodingBytes(strBr):
-			mustCompress = true
-			fileCacheKind = brotliCacheKind
-			fileEncoding = "br"
-		case h.compressZstd && ctx.Request.Header.HasAcceptEncodingBytes(strZstd):
-			mustCompress = true
-			fileCacheKind = zstdCacheKind
-			fileEncoding = "zstd"
-		case ctx.Request.Header.HasAcceptEncodingBytes(strGzip):
-			mustCompress = true
-			fileCacheKind = gzipCacheKind
-			fileEncoding = "gzip"
-		}
+		fileCacheKind, fileEncoding = h.selectEncoding(&ctx.Request.Header)
 	}
 
-	// PathRewrite may take off the slash the client sent. Such a request asks
-	// for the directory, so it is cached under the path with the slash: a
-	// request without one never finds it and is still redirected.
 	cacheKey := path
 	clientSlash := hasTrailingSlash
 	// Only a rewriter can drop the client's slash; the built-in strippers do so
@@ -1534,12 +1537,12 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		if reqPath == nil {
 			reqPath = ctx.Path()
 		}
-		if len(reqPath) > 0 && reqPath[len(reqPath)-1] == '/' {
+		if pathEndsInSlash(reqPath) {
+			// Restore the slash in the cache key so requests without it
+			// still get a redirect. The cache copies the key on insertion.
 			clientSlash = true
-			// Pooled: the cache copies the key only when it stores an entry.
-			kb := bytebufferpool.Get()
+			kb := acquireDirCacheKey(path)
 			defer bytebufferpool.Put(kb)
-			kb.B = append(append(kb.B[:0], path...), '/')
 			cacheKey = kb.B
 		}
 	}
@@ -1552,73 +1555,27 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	} else {
 		ff, ok = h.cacheManager.GetFileFromCache(fileCacheKind, cacheKey)
 	}
-	// A directory whose index is cached is redirected without opening it again.
-	if !ok && !hasTrailingSlash && !clientSlash && len(path) > 0 {
-		kb := bytebufferpool.Get()
-		kb.B = append(append(kb.B[:0], path...), '/')
-		dir, cached := h.cacheManager.GetFileFromCache(fileCacheKind, kb.B)
-		bytebufferpool.Put(kb)
-		if cached {
-			isDir := dir.servesDir
-			dir.decReadersCount()
-			if isDir {
-				redirectToDir(ctx, uriSchemeHost, uriPath, uriQuery)
-				return
-			}
-		}
-	}
 	if !ok {
-		filePath := h.pathToFilePath(path, hasTrailingSlash)
-
-		var err error
-		if hasTrailingSlash && len(path) > 1 {
-			// A slash after a name requires a directory, even if a compressed
-			// copy of a regular file exists. FS.Root itself may be a file.
-			var info fs.FileInfo
-			info, err = fs.Stat(h.filesystem, filePath)
-			if err == nil {
-				if info.IsDir() {
-					err = errDirIndexRequired
-				} else {
-					err = fs.ErrNotExist
-				}
-			}
-		} else {
-			ff, err = h.openFSFile(filePath, mustCompress, fileEncoding)
-			if mustCompress && err == errNoCreatePermission {
-				ctx.Logger().Printf("insufficient permissions for saving compressed file for %q. Serving uncompressed file. "+
-					"Allow write access to the directory with this file in order to improve fasthttp performance", filePath)
-				mustCompress = false
-				ff, err = h.openFSFile(filePath, mustCompress, fileEncoding)
-			}
-			// A directory Open refuses is still one: ask Stat like the slash branch.
-			if err != nil && !errors.Is(err, errDirIndexRequired) && !errors.Is(err, fs.ErrNotExist) {
-				if info, statErr := fs.Stat(h.filesystem, filePath); statErr == nil && info.IsDir() {
-					err = errDirIndexRequired
-				}
-			}
+		// Redirect a cached directory without opening it again.
+		if !hasTrailingSlash && !clientSlash && len(path) > 0 && h.hasCachedDir(fileCacheKind, path) {
+			redirectToDir(ctx, uriSchemeHost, uriPath, uriQuery)
+			return
 		}
+		filePath := h.pathToFilePath(path, hasTrailingSlash)
+		mustCompress := fileEncoding != ""
 
-		if errors.Is(err, errDirIndexRequired) {
-			if !clientSlash {
-				redirectToDir(ctx, uriSchemeHost, uriPath, uriQuery)
-				return
-			}
-			ff, err = h.openIndexFile(ctx, filePath, mustCompress, fileEncoding)
-			if err != nil {
-				ctx.Logger().Printf("cannot open dir index %q: %v", filePath, err)
-				h.sendError(ctx, "Directory index is forbidden", StatusForbidden)
-				return
-			}
-			ff.servesDir = true
-		} else if err != nil {
-			ctx.Logger().Printf("cannot open file %q: %v", filePath, err)
-			if h.pathNotFound == nil {
-				h.sendError(ctx, "Cannot open requested path", StatusNotFound)
-			} else {
-				ctx.SetStatusCode(StatusNotFound)
-				h.pathNotFound(ctx)
-			}
+		var redirect bool
+		ff, redirect = h.openForRequest(ctx, filePath, fsOpenOptions{
+			compress:    mustCompress,
+			encoding:    fileEncoding,
+			requireDir:  hasTrailingSlash && len(path) > 1,
+			clientSlash: clientSlash,
+		})
+		if redirect {
+			redirectToDir(ctx, uriSchemeHost, uriPath, uriQuery)
+			return
+		}
+		if ff == nil {
 			return
 		}
 
@@ -1629,36 +1586,13 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		ff = h.cacheManager.SetFileToCache(fileCacheKind, cacheKey, ff)
 	}
 
-	if !fsFileUnchanged(ctx, ff) {
+	switch h.checkPreconditions(ctx, ff) {
+	case StatusPreconditionFailed:
 		ff.decReadersCount()
 		h.resetResponse(ctx)
 		ctx.SetStatusCode(StatusPreconditionFailed)
 		return
-	}
-
-	var notModified bool
-	ifNoneMatch, ifModifiedSince := fsConditions(&ctx.Request.Header, strIfNoneMatch, strIfModifiedSince)
-	if h.generateETag && len(ifNoneMatch) > 0 {
-		// If-Modified-Since is ignored when If-None-Match is present.
-		// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3
-		if fsETagMatch(ifNoneMatch, ff.etag, false) {
-			// Only GET and HEAD get 304, other methods get 412.
-			// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.2
-			if !ctx.IsGet() && !ctx.IsHead() {
-				ff.decReadersCount()
-				h.resetResponse(ctx)
-				ctx.SetStatusCode(StatusPreconditionFailed)
-				return
-			}
-			notModified = true
-		}
-	} else if len(ifModifiedSince) > 0 && (ctx.IsGet() || ctx.IsHead()) && fsModTimeKnown(ff.lastModified) {
-		// If-Modified-Since only applies to GET and HEAD.
-		// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3
-		t, err := ParseHTTPDate(ifModifiedSince)
-		notModified = err == nil && !ff.lastModified.Truncate(time.Second).After(t)
-	}
-	if notModified {
+	case StatusNotModified:
 		ctx.NotModified()
 		// The 200 response sets its Vary and ETag below, so add them
 		// here as well.
@@ -1682,28 +1616,21 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	}
 
 	hdr := &ctx.Response.Header
-	if ff.compressed {
-		switch fileEncoding {
-		case "br":
-			hdr.SetContentEncodingBytes(strBr)
-			hdr.addVaryBytes(strAcceptEncoding)
-		case "gzip":
-			hdr.SetContentEncodingBytes(strGzip)
-			hdr.addVaryBytes(strAcceptEncoding)
-		case "zstd":
-			hdr.SetContentEncodingBytes(strZstd)
-			hdr.addVaryBytes(strAcceptEncoding)
-		}
+	if ff.compressed && fileEncoding != "" {
+		hdr.SetContentEncoding(fileEncoding)
+		hdr.addVaryBytes(strAcceptEncoding)
 	}
 
 	statusCode := StatusOK
 	contentLength := ff.contentLength
 	if h.acceptByteRange {
 		hdr.setNonSpecial(strAcceptRanges, strBytes)
-		if isSingleByteRange(byteRange) && fsIfRangeMatch(ctx, ff) {
+		// An empty file has no byte that a Content-Range could name, so Range
+		// is ignored for it: some clients send one with every request.
+		if contentLength > 0 && isSingleByteRange(byteRange) && fsIfRangeMatch(ctx, ff) {
 			startPos, endPos, err := ParseByteRange(byteRange, contentLength)
 			if err != nil {
-				_ = r.(io.Closer).Close() //nolint:forcetypeassert
+				_ = r.Close()
 				ctx.Logger().Printf("cannot parse byte range %q for path=%q: %v", byteRange, path, err)
 				h.sendError(ctx, "Range Not Satisfiable", StatusRequestedRangeNotSatisfiable)
 				// Tell the client the current length, as RFC 9110 section 15.5.17 asks.
@@ -1711,8 +1638,8 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 				return
 			}
 
-			if err = r.(byteRangeUpdater).UpdateByteRange(startPos, endPos); err != nil { //nolint:forcetypeassert
-				_ = r.(io.Closer).Close() //nolint:forcetypeassert
+			if err = r.UpdateByteRange(startPos, endPos); err != nil {
+				_ = r.Close()
 				ctx.Logger().Printf("cannot seek byte range %q for path=%q: %v", byteRange, path, err)
 				h.sendError(ctx, "Internal Server Error", StatusInternalServerError)
 				return
@@ -1733,12 +1660,10 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 	if !ctx.IsHead() {
 		ctx.SetBodyStream(r, contentLength)
 	} else {
-		if rc, ok := r.(io.Closer); ok {
-			if err := rc.Close(); err != nil {
-				ctx.Logger().Printf("cannot close file reader: %v", err)
-				h.sendError(ctx, "Internal Server Error", StatusInternalServerError)
-				return
-			}
+		if err := r.Close(); err != nil {
+			ctx.Logger().Printf("cannot close file reader: %v", err)
+			h.sendError(ctx, "Internal Server Error", StatusInternalServerError)
+			return
 		}
 		ctx.Response.ResetBody()
 		ctx.Response.SkipBody = true
@@ -1763,30 +1688,19 @@ func (h *fsHandler) sendError(ctx *RequestCtx, msg string, statusCode int) {
 	ctx.SetBodyString(msg)
 }
 
-// resetResponse resets the response for an error. With KeepHeadersOnError
-// it removes only the body, the fields describing it, the status line and
-// what Reset clears outside the header; Connection: close stays, whoever set it.
+// With KeepHeadersOnError, clear the status line and the fields describing
+// the old body. Connection: close stays, whoever set it.
 func (h *fsHandler) resetResponse(ctx *RequestCtx) {
 	resp := &ctx.Response
 	if !h.keepHeadersOnError {
 		resp.Reset()
 		return
 	}
-	// The size check of Reset: ResetBody alone pools a buffer of any size.
-	if !resp.preserveBodyBuffer && !resp.KeepBodyBuffer {
-		if limit := int(atomic.LoadInt64(&responseBodyPoolSizeLimit)); limit >= 0 {
-			resp.ReleaseBody(limit)
-		}
-	}
+	// Leave the completion callback for the next full Reset.
+	resp.releaseBodyOverPoolLimit()
 	resp.ResetBody()
-	resp.SkipBody = false
-	resp.headResponse = false
-	resp.connectResponse = false
-	resp.raddr = nil
-	resp.laddr = nil
-	resp.ImmediateHeaderFlush = false
-	resp.StreamBody = false
-	resp.StreamBodyIf = nil
+	resp.resetOptionsAndAddrs()
+
 	hdr := &resp.Header
 	hdr.statusMessage = hdr.statusMessage[:0]
 	hdr.protocol = hdr.protocol[:0]
@@ -1840,6 +1754,31 @@ func describesBody(key []byte) bool {
 		caseInsensitiveCompare(key, s2b("Content-MD5"))
 }
 
+func pathEndsInSlash(path []byte) bool {
+	return len(path) > 0 && path[len(path)-1] == '/'
+}
+
+// acquireDirCacheKey builds the same key for a stripped slash and for
+// looking up a cached index. The caller returns it after the last cache use.
+func acquireDirCacheKey(path []byte) *bytebufferpool.ByteBuffer {
+	b := bytebufferpool.Get()
+	b.B = append(append(b.B[:0], path...), '/')
+	return b
+}
+
+func (h *fsHandler) hasCachedDir(kind CacheKind, path []byte) bool {
+	key := acquireDirCacheKey(path)
+	ff, ok := h.cacheManager.GetFileFromCache(kind, key.B)
+	bytebufferpool.Put(key)
+	if !ok {
+		return false
+	}
+	// A rewriter may also have cached a regular file under this key.
+	isDir := ff.servesDir
+	ff.decReadersCount()
+	return isDir
+}
+
 // redirectToDir redirects the request for a directory to the same path with
 // a trailing slash. uriSchemeHost, uriPath and uriQuery are the parts of
 // the request uri FS got, before PathRewrite, or nil if they are still in
@@ -1870,6 +1809,9 @@ func redirectToDir(ctx *RequestCtx, uriSchemeHost, uriPath, uriQuery []byte) {
 // fsHeader returns the first matching request field in any spelling,
 // skipping received trailers as RequestHeader.Peek does.
 func fsHeader(h *RequestHeader, key []byte) []byte {
+	if len(h.h) == 0 && len(h.trailerH) == 0 {
+		return nil
+	}
 	for _, fields := range [2][]argsKV{h.h, h.trailerH} {
 		for i := range fields {
 			kv := &fields[i]
@@ -1885,6 +1827,9 @@ func fsHeader(h *RequestHeader, key []byte) []byte {
 // date field in one pass, regardless of header normalization.
 func fsConditions(h *RequestHeader, tagKey, dateKey []byte) ([][]byte, []byte) {
 	h.mulHeader = h.mulHeader[:0]
+	if len(h.h) == 0 && len(h.trailerH) == 0 {
+		return h.mulHeader, nil
+	}
 	var date *argsKV
 	for _, fields := range [2][]argsKV{h.h, h.trailerH} {
 		for i := range fields {
@@ -1903,6 +1848,37 @@ func fsConditions(h *RequestHeader, tagKey, dateKey []byte) ([][]byte, []byte) {
 		return h.mulHeader, date.value
 	}
 	return h.mulHeader, nil
+}
+
+// checkPreconditions returns StatusOK to continue serving the file, including
+// any range request, or the status to send without opening a reader.
+// See https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2
+func (h *fsHandler) checkPreconditions(ctx *RequestCtx, ff *fsFile) int {
+	if !fsFileUnchanged(ctx, ff) {
+		return StatusPreconditionFailed
+	}
+
+	ifNoneMatch, ifModifiedSince := fsConditions(&ctx.Request.Header, strIfNoneMatch, strIfModifiedSince)
+	if h.generateETag && len(ifNoneMatch) > 0 {
+		// If-Modified-Since is ignored even when If-None-Match doesn't match.
+		// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3
+		if !fsETagMatch(ifNoneMatch, ff.etag, false) {
+			return StatusOK
+		}
+		// Only GET and HEAD get 304, other methods get 412.
+		// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.2
+		if !ctx.IsGet() && !ctx.IsHead() {
+			return StatusPreconditionFailed
+		}
+		return StatusNotModified
+	}
+	if len(ifModifiedSince) > 0 && (ctx.IsGet() || ctx.IsHead()) && fsModTimeKnown(ff.lastModified) {
+		t, err := ParseHTTPDate(ifModifiedSince)
+		if err == nil && !ff.lastModified.Truncate(time.Second).After(t) {
+			return StatusNotModified
+		}
+	}
+	return StatusOK
 }
 
 // fsFileUnchanged reports whether ff meets the If-Match and If-Unmodified-Since
@@ -1984,6 +1960,15 @@ func appendFSETag(dst []byte, lastModified time.Time, size int) []byte {
 	return append(dst, '"')
 }
 
+// trimETagLeft skips optional whitespace. Commas may be skipped only
+// while looking for the next list element, not when checking its separator.
+func trimETagLeft(b []byte, skipCommas bool) []byte {
+	for len(b) > 0 && (b[0] == ' ' || b[0] == '\t' || (skipCommas && b[0] == ',')) {
+		b = b[1:]
+	}
+	return b
+}
+
 // fsETagMatch reports whether the given If-Match or If-None-Match header values
 // match etag using the strong or the weak comparison. Multiple header lines are
 // treated the same as a single comma-separated list. The combined field value
@@ -2001,7 +1986,7 @@ func fsETagMatch(values [][]byte, etag []byte, strong bool) bool {
 		for {
 			// Empty list elements are allowed.
 			// See https://www.rfc-editor.org/rfc/rfc9110#section-5.6.1.2
-			v = bytes.TrimLeft(v, " \t,")
+			v = trimETagLeft(v, true)
 			if len(v) == 0 {
 				break
 			}
@@ -2022,7 +2007,7 @@ func fsETagMatch(values [][]byte, etag []byte, strong bool) bool {
 				v = rest
 			}
 			// Elements must be separated by a comma.
-			v = bytes.TrimLeft(v, " \t")
+			v = trimETagLeft(v, false)
 			if len(v) > 0 && v[0] != ',' {
 				return false
 			}
@@ -2069,10 +2054,6 @@ func trimWeakETagPrefix(etag []byte) []byte {
 		return etag[2:]
 	}
 	return etag
-}
-
-type byteRangeUpdater interface {
-	UpdateByteRange(startPos, endPos int) error
 }
 
 // isSingleByteRange reports whether byteRange asks for a single range in
@@ -2145,6 +2126,81 @@ func ParseByteRange(byteRange []byte, contentLength int) (startPos, endPos int, 
 	return startPos, endPos, nil
 }
 
+type fsOpenOptions struct {
+	encoding string
+	compress bool
+
+	// A rewrite can add or remove a slash. The rewritten path determines
+	// what we may open, and the original path determines whether to redirect.
+	requireDir  bool
+	clientSlash bool
+}
+
+// openForRequest opens a file or directory index on a cache miss. A directory
+// requested without a slash needs a redirect to the original public URI.
+// On other failures the error response has already been written to ctx.
+func (h *fsHandler) openForRequest(ctx *RequestCtx, filePath string, opts fsOpenOptions) (ff *fsFile, redirect bool) {
+	var err error
+	if opts.requireDir {
+		// A slash after a name requires a directory even when a compressed
+		// copy of a regular file exists. FS.Root itself may be a file.
+		var info fs.FileInfo
+		info, err = fs.Stat(h.filesystem, filePath)
+		if err == nil {
+			if info.IsDir() {
+				err = errDirIndexRequired
+			} else {
+				err = fs.ErrNotExist
+			}
+		}
+	} else {
+		ff, err = h.openFSFile(filePath, opts.compress, opts.encoding)
+		if opts.compress && err == errNoCreatePermission {
+			opts.compress = false
+			ff, err = h.openUncompressed(ctx, filePath, opts.encoding)
+		}
+		// A directory Open refuses is still one: ask Stat like the slash branch.
+		if err != nil && !errors.Is(err, errDirIndexRequired) && !errors.Is(err, fs.ErrNotExist) {
+			if info, statErr := fs.Stat(h.filesystem, filePath); statErr == nil && info.IsDir() {
+				err = errDirIndexRequired
+			}
+		}
+	}
+
+	if err == nil {
+		return ff, false
+	}
+	if errors.Is(err, errDirIndexRequired) {
+		if !opts.clientSlash {
+			return nil, true
+		}
+		ff, err = h.openIndexFile(ctx, filePath, opts.compress, opts.encoding)
+		if err != nil {
+			ctx.Logger().Printf("cannot open dir index %q: %v", filePath, err)
+			h.sendError(ctx, "Directory index is forbidden", StatusForbidden)
+			return nil, false
+		}
+		ff.servesDir = true
+		return ff, false
+	}
+
+	ctx.Logger().Printf("cannot open file %q: %v", filePath, err)
+	if h.pathNotFound == nil {
+		h.sendError(ctx, "Cannot open requested path", StatusNotFound)
+	} else {
+		ctx.SetStatusCode(StatusNotFound)
+		h.pathNotFound(ctx)
+	}
+	return nil, false
+}
+
+// Retry without compression when the compressed copy can't be created.
+func (h *fsHandler) openUncompressed(ctx *RequestCtx, filePath, fileEncoding string) (*fsFile, error) {
+	ctx.Logger().Printf("insufficient permissions for saving compressed file for %q. Serving uncompressed file. "+
+		"Allow write access to the directory with this file in order to improve fasthttp performance", filePath)
+	return h.openFSFile(filePath, false, fileEncoding)
+}
+
 func (h *fsHandler) openIndexFile(ctx *RequestCtx, dirPath string, mustCompress bool, fileEncoding string) (*fsFile, error) {
 	indexDir := dirPath
 	if _, ok := h.filesystem.(*osFS); ok {
@@ -2162,10 +2218,7 @@ func (h *fsHandler) openIndexFile(ctx *RequestCtx, dirPath string, mustCompress 
 			return ff, nil
 		}
 		if mustCompress && err == errNoCreatePermission {
-			ctx.Logger().Printf("insufficient permissions for saving compressed file for %q. Serving uncompressed file. "+
-				"Allow write access to the directory with this file in order to improve fasthttp performance", indexFilePath)
-			mustCompress = false
-			return h.openFSFile(indexFilePath, mustCompress, fileEncoding)
+			return h.openUncompressed(ctx, indexFilePath, fileEncoding)
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("cannot open file %q: %w", indexFilePath, err)

@@ -112,8 +112,11 @@ func (c *Conn) readInflated(ctx context.Context, buf *buffer) (*buffer, error) {
 		if full {
 			p = c.inf.one[:] // A byte more tells a message that ends here from one that needs room.
 		}
-		n, err := c.inflate(ctx, p)
+		n, err := c.inflate(ctx, p, buf.b)
 		if err == io.EOF {
+			if c.cfg.deflate.readContext {
+				c.inf.remember(buf.b[c.inf.remembered:])
+			}
 			return buf, nil
 		}
 		if err != nil {
@@ -176,7 +179,7 @@ func (r *msgReader) Read(p []byte) (int, error) {
 	}
 	defer c.rdWatch.end()
 	if rd.compressed {
-		n, err := c.inflate(r.ctx, p)
+		n, err := c.inflateNext(r.ctx, p)
 		if err == io.EOF {
 			rd.open = false
 			if err := c.endMessage(r.ctx); err != nil {
@@ -269,7 +272,7 @@ func (c *Conn) discardMessage(ctx context.Context) error {
 		buf := getBuf(readChunkSize)
 		defer putBuf(buf)
 		for {
-			if _, err := c.inflate(ctx, buf.b[:cap(buf.b)]); err != nil {
+			if _, err := c.inflateNext(ctx, buf.b[:cap(buf.b)]); err != nil {
 				if err == io.EOF {
 					return c.endMessage(ctx)
 				}
@@ -475,17 +478,69 @@ func (c *Conn) handleClose(ctx context.Context, p []byte) error {
 		ce.Reason = string(p[2:])
 		p = p[:2]
 	}
+	c.reason.Store(&ce) // It explains whatever fails while the answer waits for a write.
 	_ = c.reply(ctx, opClose, p)
-	c.closeWith(ce)
+	c.cancel(ce)
+	c.hangUp()
 	return c.closedErr()
 }
 
 // fail closes the connection after a violation by the peer, telling it why.
+//
+// Closing a socket with data unread resets the connection, which fails the write
+// of a peer that is still sending and can discard the Close frame. So what
+// arrives is dropped until the peer ends its side or falls silent. That starts
+// before the frame is out: it can have to wait for a write that is stalled since
+// the peer reads nothing while it sends.
 func (c *Conn) fail(ctx context.Context, code StatusCode, reason string) error {
-	var buf [maxControlPayload]byte
-	_ = c.reply(ctx, opClose, appendClosePayload(buf[:0], code, reason))
-	c.closeWith(CloseError{Code: code, Reason: reason})
+	ce := CloseError{Code: code, Reason: reason}
+	c.reason.Store(&ce)
+	defer c.hangUp()
+	end := earliest(c.rd.deadline, time.Now().Add(closeTimeout))
+	// Once the peer was told, nothing else closes the transport, which may not
+	// honor deadlines.
+	timer := time.AfterFunc(time.Until(end), c.hangUp)
+	defer timer.Stop()
+	allowSilence := func() { timer.Reset(min(time.Until(end), lingerTimeout)) }
+	c.rdWatch.detach(end)
+
+	told := make(chan struct{})
+	go func() {
+		defer close(told)
+		var buf [maxControlPayload]byte
+		err := c.reply(ctx, opClose, appendClosePayload(buf[:0], code, reason))
+		c.cancel(ce) // The connection is over for every other call.
+		if err == nil {
+			allowSilence()
+			err = c.endWrites()
+		}
+		if err != nil {
+			c.hangUp()
+		}
+	}()
+
+	buf := getBuf(readChunkSize)
+	defer putBuf(buf)
+	for {
+		if _, err := c.r.Read(buf.b[:cap(buf.b)]); err != nil {
+			break
+		}
+		if c.closeSent.Load() {
+			allowSilence()
+		}
+	}
+	<-told
 	return c.closedErr()
+}
+
+// endWrites ends our direction of the transport, which asks the peer to end its
+// own, if the transport can do that. TLS sends an alert for it, which stalls if
+// the peer does not read.
+func (c *Conn) endWrites() error {
+	if cw, ok := rawConn(c.nc).(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }
 
 // utf8State validates UTF-8 across frame boundaries; pending holds the
