@@ -4712,7 +4712,7 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 		closeConn = true
 	}
 	if customStreamBody && resp.bodyStream != nil {
-		hc.streamResponse(cc, br, resp, closeConn, req.ctx, watcher)
+		hc.streamResponse(cc, br, resp, closeConn, watcher, contextErrFunc(req.ctx))
 		return false, nil
 	}
 	if watcher != nil && watcher.stop() {
@@ -4768,20 +4768,23 @@ func clientReadError(err error) error {
 	return err
 }
 
+func contextErrFunc(ctx context.Context) func() error {
+	if ctx == nil {
+		return nil
+	}
+	return func() error {
+		return contextErr(ctx)
+	}
+}
+
 // streamResponse keeps the reader and connection until the caller closes
 // the stream. A body that StreamBodyIf kept buffered never comes here.
 func (c *HostClient) streamResponse(
 	cc *clientConn, br *bufio.Reader, resp *Response,
-	closeConn bool, reqCtx context.Context, watcher *contextWatcher,
+	closeConn bool, watcher *contextWatcher, bodyCtxErr func() error,
 ) {
 	rs := resp.bodyStream.(*requestStream) //nolint:forcetypeassert
 	conn := cc.c
-	var bodyCtxErr func() error
-	if reqCtx != nil {
-		bodyCtxErr = func() error {
-			return contextErr(reqCtx)
-		}
-	}
 	resp.bodyStream = &clientStreamBody{
 		reader:         rs,
 		ctxErr:         bodyCtxErr,
