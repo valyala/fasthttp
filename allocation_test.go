@@ -41,6 +41,40 @@ func TestAllocationServeConn(t *testing.T) {
 	}
 }
 
+func TestAllocationServeConnReduceMemoryUsage(t *testing.T) {
+	// Deliver just one byte at a time so each new request starts with
+	// an empty reader, even though the connection stays open.
+	c := &oneByteReadWriter{}
+	c.r.Grow(1024)
+	c.w.Grow(1024)
+	var calls int
+	s := &Server{
+		ReduceMemoryUsage: true,
+		Handler: func(ctx *RequestCtx) {
+			calls++
+			ctx.SetBodyString("ok")
+		},
+	}
+
+	const requests = 4
+	n := testing.AllocsPerRun(100, func() {
+		calls = 0
+		for range requests {
+			c.r.WriteString("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		}
+		if err := s.ServeConn(c); err != nil {
+			t.Fatal(err)
+		}
+		if calls != requests {
+			t.Fatalf("handled %d requests, want %d", calls, requests)
+		}
+		c.w.Reset()
+	})
+	if n > 1 {
+		t.Fatalf("expected at most one first-byte allocation per connection, got %v", n)
+	}
+}
+
 func TestAllocationClient(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
