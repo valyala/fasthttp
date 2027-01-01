@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -5480,6 +5481,12 @@ func TestServeConnBodyStreamHTTP10(t *testing.T) {
 		}
 	}
 
+	// The size doesn't fit in an int on 32-bit platforms, so it is unknown there.
+	largeHeader := "Content-Length: 2147483648\r\nConnection: keep-alive\r\n"
+	if strconv.IntSize == 32 {
+		largeHeader = "Connection: close\r\n"
+	}
+
 	for _, tc := range []struct {
 		name    string
 		req     string
@@ -5513,6 +5520,9 @@ func TestServeConnBodyStreamHTTP10(t *testing.T) {
 		{"limited reader", "GET / HTTP/1.0\r\nConnection: keep-alive\r\n", func(ctx *RequestCtx) {
 			ctx.SetBodyStream(io.LimitReader(strings.NewReader("data"), 4), -1)
 		}, "Content-Length: 4\r\nConnection: keep-alive\r\n", "data"},
+		{"large limited reader", "HEAD / HTTP/1.0\r\nConnection: keep-alive\r\n", func(ctx *RequestCtx) {
+			ctx.SetBodyStream(io.LimitReader(strings.NewReader("data"), 1<<31), -1)
+		}, largeHeader, ""},
 		{"HTTP/1.1", "GET / HTTP/1.1\r\nHost: a\r\n", setStream(-1), "Transfer-Encoding: chunked\r\n", "4\r\ndata\r\n0\r\n\r\n"},
 		{"proxied HTTP/1.0 response sent as HTTP/1.1", "GET / HTTP/1.1\r\nHost: a\r\n", func(ctx *RequestCtx) {
 			br := bufio.NewReader(strings.NewReader("HTTP/1.0 200 OK\r\n\r\n"))

@@ -3348,15 +3348,9 @@ func (req *Request) writeBodyStream(w *bufio.Writer) error {
 		contentLength = req.Header.contentLength
 	}
 	if contentLength < 0 && !req.Header.disableSpecialHeader {
-		lrSize := limitedReaderSize(req.bodyStream)
-		if lrSize >= 0 {
-			contentLength = int(lrSize)
-			if int64(contentLength) != lrSize {
-				contentLength = -1
-			}
-			if contentLength >= 0 {
-				req.Header.SetContentLength(contentLength)
-			}
+		if size := limitedReaderSize(req.bodyStream); size >= 0 {
+			contentLength = size
+			req.Header.SetContentLength(contentLength)
 		}
 	}
 	if req.Header.disableSpecialHeader {
@@ -3405,15 +3399,9 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 
 	contentLength := resp.Header.ContentLength()
 	if contentLength < 0 {
-		lrSize := limitedReaderSize(resp.bodyStream)
-		if lrSize >= 0 {
-			contentLength = int(lrSize)
-			if int64(contentLength) != lrSize {
-				contentLength = -1
-			}
-			if contentLength >= 0 {
-				resp.Header.SetContentLength(contentLength)
-			}
+		if size := limitedReaderSize(resp.bodyStream); size >= 0 {
+			contentLength = size
+			resp.Header.SetContentLength(contentLength)
 		}
 	}
 	if contentLength >= 0 {
@@ -3713,12 +3701,19 @@ func (resp *Response) hasUnknownBodySize() bool {
 	return resp.bodyStream != nil && resp.Header.ContentLength() < 0 && limitedReaderSize(resp.bodyStream) < 0
 }
 
-func limitedReaderSize(r io.Reader) int64 {
+// limitedReaderSize returns the number of bytes left in an io.LimitedReader.
+// It returns a negative size for other readers, and if the size doesn't fit in
+// an int.
+func limitedReaderSize(r io.Reader) int {
 	lr, ok := r.(*io.LimitedReader)
 	if !ok {
 		return -1
 	}
-	return lr.N
+	size := int(lr.N)
+	if int64(size) != lr.N {
+		return -1
+	}
+	return size
 }
 
 func writeBodyFixedSize(w *bufio.Writer, r io.Reader, size int64, bodyWriter **fixedSizeBodyWriter) error {
