@@ -595,6 +595,25 @@ func BenchmarkRequestHeaderSetRequestURILong(b *testing.B) {
 	}
 }
 
+func BenchmarkRequestHeaderSet(b *testing.B) {
+	for _, tc := range []struct{ name, key, value string }{
+		{"Cache-Control", HeaderCacheControl, "no-cache"},
+		{"Content-Encoding", HeaderContentEncoding, "gzip"},
+		{"Content-Length", HeaderContentLength, "42"},
+		{"InvalidContentLength", HeaderContentLength, "invalid"},
+		{"Connection", HeaderConnection, "keep-alive"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var h RequestHeader
+			h.Set(tc.key, tc.value)
+			b.ReportAllocs()
+			for b.Loop() {
+				h.Set(tc.key, tc.value)
+			}
+		})
+	}
+}
+
 func BenchmarkRequestHeaderSetLongValue(b *testing.B) {
 	var h RequestHeader
 	value := strings.Repeat("a", 1000)
