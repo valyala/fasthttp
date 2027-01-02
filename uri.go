@@ -1189,7 +1189,13 @@ func splitHostURI(host, uri []byte) ([]byte, []byte, []byte) {
 	if bytes.IndexByte(scheme, '/') >= 0 {
 		return strHTTP, host, uri
 	}
-	if len(scheme) > 0 && scheme[len(scheme)-1] == ':' {
+	if len(scheme) > 0 {
+		if scheme[len(scheme)-1] != ':' {
+			// Without a colon "a//b" is a relative path, see
+			// isAuthorityDelimiter. An invalid scheme is left to the caller,
+			// and "://host" is accepted as a uri without a scheme.
+			return strHTTP, host, uri
+		}
 		scheme = scheme[:len(scheme)-1]
 	}
 	n += len(strSlashSlash)

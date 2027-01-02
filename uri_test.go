@@ -809,6 +809,32 @@ func TestURIParseNilHost(t *testing.T) {
 	testURIParseScheme(t, "http://example.com?111/222/xyz", "http", "example.com", "/?111/222/xyz", "")
 }
 
+func TestURIParseDoubleSlashWithoutColon(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		host, uri, wantHost, wantRequestURI string
+	}{
+		{"", "http//evil.example/x", "", "/http/evil.example/x"},
+		{"", "a//b", "", "/a/b"},
+		{"good.example", "http//evil.example/x", "good.example", "/http/evil.example/x"},
+		// The "://" is in the query.
+		{"good.example", "http//evil.example/?://", "good.example", "/http/evil.example/?://"},
+		{"good.example", "http://other.example/x", "other.example", "/x"},
+		{"good.example", "://other.example/x", "other.example", "/x"},
+	} {
+		var u URI
+		if err := u.Parse([]byte(tc.host), []byte(tc.uri)); err != nil {
+			t.Errorf("host %q, uri %q: unexpected error: %v", tc.host, tc.uri, err)
+			continue
+		}
+		if string(u.Host()) != tc.wantHost || string(u.RequestURI()) != tc.wantRequestURI {
+			t.Errorf("host %q, uri %q: got host %q and request uri %q, want %q and %q",
+				tc.host, tc.uri, u.Host(), u.RequestURI(), tc.wantHost, tc.wantRequestURI)
+		}
+	}
+}
+
 func testURIParseScheme(t *testing.T, uri, expectedScheme, expectedHost, expectedRequestURI, expectedHash string) {
 	var u URI
 	u.Parse(nil, []byte(uri)) //nolint:errcheck
