@@ -2,9 +2,11 @@ package fasthttp
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"iter"
+	"math/bits"
 	"slices"
 	"sync"
 )
@@ -653,58 +655,193 @@ func (s *argsScanner) next(kv *argsKV) bool {
 }
 
 func decodeArgAppend(dst, src []byte) []byte {
-	idxPercent := bytes.IndexByte(src, '%')
-	idxPlus := bytes.IndexByte(src, '+')
-
-	var idx int
-	switch {
-	case idxPercent == -1:
-		idx = idxPlus
-	case idxPlus == -1:
-		idx = idxPercent
-	case idxPercent > idxPlus:
-		idx = idxPlus
-	default:
-		idx = idxPercent
+	if len(src) < 8 {
+		for i, c := range src {
+			if c == '%' || c == '+' {
+				return decodeArgAppendSlow(dst, src, i)
+			}
+		}
+		return append(dst, src...)
 	}
-	return decodeArgAppendAt(dst, src, idx)
+	if len(src) < 32 {
+		last := len(src) - 8
+		i := 0
+		// Test the first two words together, but keep their positions
+		// separate so the first escape in src wins.
+		if len(src) > 16 {
+			a := argEscapeMask(loadWord(src))
+			b := argEscapeMask(loadWord(src[8:]))
+			if a|b != 0 {
+				if a != 0 {
+					return decodeArgAppendSlow(dst, src, bits.TrailingZeros64(a)>>3)
+				}
+				return decodeArgAppendSlow(dst, src, 8+(bits.TrailingZeros64(b)>>3))
+			}
+			i = 16
+		}
+		if i < last {
+			if m := argEscapeMask(loadWord(src[i:])); m != 0 {
+				return decodeArgAppendSlow(dst, src, i+(bits.TrailingZeros64(m)>>3))
+			}
+		}
+		// Overlapping bytes were checked above and contain neither escape.
+		if m := argEscapeMask(loadWord(src[last:])); m != 0 {
+			return decodeArgAppendSlow(dst, src, last+(bits.TrailingZeros64(m)>>3))
+		}
+		return append(dst, src...)
+	}
+
+	idxPercent := bytes.IndexByte(src, '%')
+	if idxPercent < 0 {
+		if idxPlus := bytes.IndexByte(src, '+'); idxPlus >= 0 {
+			return decodeArgAppendSlow(dst, src, idxPlus)
+		}
+		return append(dst, src...)
+	}
+	if idxPercent > 0 {
+		if idxPercent <= 8 {
+			if m := matchByteMask(loadWord(src), '+'); m != 0 {
+				if idxPlus := bits.TrailingZeros64(m) >> 3; idxPlus < idxPercent {
+					return decodeArgAppendSlow(dst, src, idxPlus)
+				}
+			}
+		} else if idxPlus := bytes.IndexByte(src[:idxPercent], '+'); idxPlus >= 0 {
+			return decodeArgAppendSlow(dst, src, idxPlus)
+		}
+	}
+	return decodeArgAppendSlow(dst, src, idxPercent)
 }
 
 // decodeArgAppendAt is decodeArgAppend for a src whose first '%' or '+' is
 // known to be at idx, or which has none if idx is negative.
+// The slow path is kept out of line so the plain-text fast path inlines into
+// argsScanner.next.
 func decodeArgAppendAt(dst, src []byte, idx int) []byte {
-	if idx < 0 {
+	if idx < 0 || idx >= len(src) {
 		// fast path: src doesn't contain encoded chars
 		return append(dst, src...)
 	}
+	return decodeArgAppendSlow(dst, src, idx)
+}
 
-	dst = append(dst, src[:idx]...)
-
-	// slow path
-	for i := uint(idx); i < uint(len(src)); i++ {
-		c := src[i]
-		switch c {
-		case '%':
-			end := i + 3
-			if end > uint(len(src)) {
-				return append(dst, src[i:]...)
-			}
-			chunk := src[i:end]
-			x2 := hex2intTable[chunk[2]]
-			x1 := hex2intTable[chunk[1]]
-			if x1 == 16 || x2 == 16 {
-				dst = append(dst, '%')
-			} else {
-				dst = append(dst, x1<<4|x2)
-				i += 2
-			}
-		case '+':
-			dst = append(dst, ' ')
-		default:
-			dst = append(dst, c)
-		}
+// decodeArgAppendSlow decodes src starting at idx (0 <= idx < len(src)),
+// reusing dst without growing it unless the decoded output exceeds cap(dst).
+func decodeArgAppendSlow(dst, src []byte, idx int) []byte {
+	if idx > 0 {
+		dst = append(dst, src[:idx]...)
 	}
-	return dst
+	n := uint(len(src))
+	i := uint(idx)
+	for {
+		out := dst[:cap(dst)]
+		w := uint(len(dst))
+		lim := uint(len(out))
+		for i < n && w < lim {
+			stop := n
+			if rem := lim - w; rem < n-i {
+				stop = i + rem
+			}
+		decode:
+			for i < stop {
+				c := src[i]
+				// Consume consecutive escapes without entering the literal loop.
+				for c == '%' {
+					if i+2 >= n {
+						return append(out[:w], src[i:]...)
+					}
+					x2 := hex2intTable[src[i+2]]
+					x1 := hex2intTable[src[i+1]]
+					if x1|x2 >= 16 {
+						out[w] = '%'
+						w++
+						i++
+					} else {
+						out[w] = x1<<4 | x2
+						w++
+						i += 3
+					}
+
+					if i >= stop {
+						continue decode
+					}
+					c = src[i]
+				}
+				if i+8 > stop || src[i+1] == '%' {
+					out[w] = unquotePlus(c)
+					w++
+					i++
+					continue
+				}
+				// For short runs avoid the word scan. The first two bytes are literal.
+				if src[i+2] == '%' || src[i+3] == '%' {
+					out[w] = unquotePlus(c)
+					out[w+1] = unquotePlus(src[i+1])
+					w += 2
+					i += 2
+					if src[i] != '%' {
+						out[w] = unquotePlus(src[i])
+						w++
+						i++
+					}
+					continue
+				}
+				if src[i+4] == '%' || src[i+5] == '%' {
+					out[w] = unquotePlus(c)
+					out[w+1] = unquotePlus(src[i+1])
+					out[w+2] = unquotePlus(src[i+2])
+					out[w+3] = unquotePlus(src[i+3])
+					i += 4
+					w += 4
+					if src[i] != '%' {
+						out[w] = unquotePlus(src[i])
+						w++
+						i++
+					}
+					continue
+				}
+				for i+8 <= stop {
+					word := loadWord(src[i:])
+					m := matchByteMask(word, '%')
+					if m != 0 {
+						// Copy only the prefix before the first '%'. In-place
+						// decoding must leave the rest of the input untouched.
+						size := uint(bits.TrailingZeros64(m) >> 3)
+						word = replacePlusWord(word)
+						if size >= 4 {
+							// Two overlapping stores cover exactly the 4–7 literal bytes.
+							shift := (size - 4) * 8
+							binary.LittleEndian.PutUint32(out[w:], uint32(word&0xffffffff))
+							binary.LittleEndian.PutUint32(out[w+size-4:], uint32(word>>shift&0xffffffff))
+						} else {
+							for j := range size {
+								out[w+j] = byte(word & 255)
+								word >>= 8
+							}
+						}
+						i += size
+						w += size
+						break
+					}
+					storeWord(out[w:], replacePlusWord(word))
+					i += 8
+					w += 8
+				}
+			}
+		}
+		dst = out[:w]
+		if i >= n {
+			return dst
+		}
+		// At least ceil((n-i)/3) decoded bytes remain since every '%XX' yields 1 byte.
+		dst = slices.Grow(dst, int((n-i+2)/3))
+	}
+}
+
+func unquotePlus(c byte) byte {
+	if c == '+' {
+		return ' '
+	}
+	return c
 }
 
 // decodeArgAppendNoPlus is almost identical to decodeArgAppend, but it doesn't

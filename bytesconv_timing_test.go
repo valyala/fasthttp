@@ -2,8 +2,10 @@ package fasthttp
 
 import (
 	"bufio"
+	"bytes"
 	"html"
 	"net"
+	"strconv"
 	"testing"
 
 	"github.com/valyala/bytebufferpool"
@@ -152,6 +154,19 @@ func BenchmarkAppendUnquotedArgFastPath(b *testing.B) {
 			dst = AppendUnquotedArg(dst[:0], src)
 		}
 	})
+}
+
+func BenchmarkAppendUnquotedArgUnescaped(b *testing.B) {
+	for _, n := range []int{7, 8, 9, 15, 16, 17, 23, 24, 25, 30, 31, 32, 33} {
+		b.Run("bytes="+strconv.Itoa(n), func(b *testing.B) {
+			src := bytes.Repeat([]byte("a"), n)
+			dst := make([]byte, 0, n)
+			b.ReportAllocs()
+			for b.Loop() {
+				dst = AppendUnquotedArg(dst[:0], src)
+			}
+		})
+	}
 }
 
 func BenchmarkAppendUnquotedArgSlowPath(b *testing.B) {
