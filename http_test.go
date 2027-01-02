@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -5562,6 +5563,93 @@ func TestWriteMultipartFormBoundaryInContent(t *testing.T) {
 	form := &multipart.Form{Value: map[string][]string{"comment": {"--foo--"}}}
 	if err := WriteMultipartForm(io.Discard, form, "foo"); err == nil {
 		t.Error("accepted boundary at start of value")
+	}
+}
+
+// readPartHeaderForm reads a request with one uploaded file whose filename
+// decodes to the given bytes.
+func readPartHeaderForm(t *testing.T, filename string) (*Request, *multipart.FileHeader) {
+	t.Helper()
+
+	body := "--foo\r\nContent-Disposition: form-data; name=\"file\"; filename*=UTF-8''" +
+		strings.ReplaceAll(url.QueryEscape(filename), "+", "%20") + "\r\nContent-Type: text/plain\r\n\r\nhello\r\n--foo--\r\n"
+	req := &Request{}
+	t.Cleanup(req.Reset)
+	err := req.Read(bufio.NewReader(strings.NewReader(fmt.Sprintf(
+		"POST / HTTP/1.1\r\nHost: a\r\nContent-Type: multipart/form-data; boundary=foo\r\nContent-Length: %d\r\n\r\n%s",
+		len(body), body))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	form, err := req.MultipartForm()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fh := form.File["file"][0]
+	if fh.Filename != filename {
+		t.Fatalf("unexpected filename %q, want %q", fh.Filename, filename)
+	}
+	return req, fh
+}
+
+func TestWriteMultipartFormControlBytesInPartHeader(t *testing.T) {
+	t.Parallel()
+
+	const role = "Content-Disposition: form-data; name=role"
+	for _, filename := range []string{
+		"a\r\n\r\nx\r\n--foo\r\n" + role + "\r\n\r\nadmin\r\n--foo\r\nX: ",
+		"a\n\nx\n--foo\n" + role + "\n\nadmin\n--foo\nX: ",
+		"a\r\nX-Added: 1",
+		"a\x00b\x7f",
+	} {
+		req, fh := readPartHeaderForm(t, filename)
+		// A proxy that renames the field and keeps the name of the file.
+		disposition := `form-data; name=upload; filename="` + fh.Filename + `"`
+		fh.Header.Set(HeaderContentDisposition, disposition)
+
+		var w bytes.Buffer
+		if _, err := req.WriteTo(&w); err != nil {
+			t.Fatalf("%q: %v", filename, err)
+		}
+		if got := fh.Header.Get(HeaderContentDisposition); got != disposition {
+			t.Errorf("the header of the form changed to %q", got)
+		}
+
+		var received Request
+		if err := received.Read(bufio.NewReader(&w)); err != nil {
+			t.Fatalf("%q: %v", filename, err)
+		}
+		form, err := received.MultipartForm()
+		if err != nil {
+			t.Fatalf("%q: %v", filename, err)
+		}
+		if len(form.Value) != 0 || len(form.File) != 1 || len(form.File["upload"]) != 1 {
+			t.Fatalf("%q: unexpected values %q and files %v", filename, form.Value, form.File)
+		}
+		if h := form.File["upload"][0].Header; len(h) != 2 || h.Get(HeaderContentType) != "text/plain" {
+			t.Errorf("%q: unexpected part header %q", filename, h)
+		}
+		received.Reset()
+	}
+}
+
+func TestWriteMultipartFormControlBytesInPartHeaderName(t *testing.T) {
+	t.Parallel()
+
+	req, fh := readPartHeaderForm(t, "a")
+	fh.Header["X-A: 1\r\nX-B"] = []string{"2"}
+	if body := string(req.Body()); strings.Contains(body, "\nX-B") || !strings.Contains(body, "X-A: 1  X-B: 2\r\n") {
+		t.Errorf("unexpected body %q", body)
+	}
+}
+
+func TestWriteMultipartFormKeepsValidPartHeader(t *testing.T) {
+	t.Parallel()
+
+	req, fh := readPartHeaderForm(t, "a")
+	fh.Header.Set(HeaderContentDisposition, "form-data; name=file;\tfilename=\"b\u00e9\xff\"")
+	if body := string(req.Body()); !strings.Contains(body, "; name=file;\tfilename=\"b\u00e9\xff\"\r\n") {
+		t.Errorf("unexpected body %q", body)
 	}
 }
 

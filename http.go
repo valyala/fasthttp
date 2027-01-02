@@ -11,7 +11,9 @@ import (
 	"math"
 	"mime/multipart"
 	"net"
+	"net/textproto"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1744,7 +1746,8 @@ func (req *Request) preReadMultipartForm(r *bufio.Reader, contentLength int) (re
 
 // WriteMultipartForm writes the given multipart form f with the given
 // boundary to w. It returns an error if a line in a field or file starts
-// with the boundary delimiter.
+// with the boundary delimiter. Control bytes in the header of a file are
+// replaced with spaces, as the setters of RequestHeader do.
 func WriteMultipartForm(w io.Writer, f *multipart.Form, boundary string) error {
 	// Do not care about memory allocations here, since multipart
 	// form processing is slow.
@@ -1775,7 +1778,7 @@ func WriteMultipartForm(w io.Writer, f *multipart.Form, boundary string) error {
 	// marshal files
 	for k, fvv := range f.File {
 		for _, fv := range fvv {
-			vw, err := mw.CreatePart(fv.Header)
+			vw, err := mw.CreatePart(safePartHeader(fv.Header))
 			if err != nil {
 				return fmt.Errorf("cannot create form file %q (%q): %w", k, fv.Filename, err)
 			}
@@ -1799,6 +1802,38 @@ func WriteMultipartForm(w io.Writer, f *multipart.Form, boundary string) error {
 	}
 
 	return nil
+}
+
+// safePartHeader returns h with the bytes that cannot appear in a header field
+// replaced with spaces. mime/multipart writes the names and values as they are,
+// so a line break in one of them, such as from a decoded FileHeader.Filename,
+// would add header fields, end the header or start another part.
+//
+// The caller's header is left unchanged, and only copied if it needs a change.
+func safePartHeader(h textproto.MIMEHeader) textproto.MIMEHeader {
+	clean := true
+	for k, vv := range h {
+		if hasInvalidHeaderByte(k) || slices.ContainsFunc(vv, hasInvalidHeaderByte) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return h
+	}
+	safe := make(textproto.MIMEHeader, len(h))
+	for k, vv := range h {
+		k = string(removeNewLines([]byte(k)))
+		for _, v := range vv {
+			safe[k] = append(safe[k], string(removeNewLines([]byte(v))))
+		}
+	}
+	return safe
+}
+
+// hasInvalidHeaderByte reports whether s has a byte removeNewLines replaces.
+func hasInvalidHeaderByte(s string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool { return (r < ' ' && r != '\t') || r == 0x7f })
 }
 
 func readMultipartForm(r io.Reader, boundary string, size, maxInMemoryFileSize int) (*multipart.Form, error) {
