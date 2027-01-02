@@ -515,11 +515,16 @@ func ConvertNetHTTPRequestToFastHTTPRequest(r *http.Request, req *fasthttp.Reque
 	case r.RequestURI != "":
 		target = r.RequestURI
 		if r.Method == http.MethodConnect && target[0] != '/' && !targetIsAbsoluteForm(target) {
-			if at := strings.LastIndexByte(target, '@'); at >= 0 {
+			// Like in net/http, an '@' after the authority is no userinfo.
+			end := strings.IndexAny(target, "/?#")
+			if end < 0 {
+				end = len(target)
+			}
+			if at := strings.LastIndexByte(target[:end], '@'); at >= 0 {
 				target = target[at+1:]
 			}
 		}
-	case r.URL == nil || setPathAndQuery(req, r.URL):
+	case r.URL == nil || setPathAndQuery(req, r.URL, host):
 		// No target, or one that is set already.
 	default:
 		target = r.URL.RequestURI()
@@ -530,6 +535,11 @@ func ConvertNetHTTPRequestToFastHTTPRequest(r *http.Request, req *fasthttp.Reque
 				target = host
 			}
 		}
+	}
+	if host == "" && strings.HasPrefix(target, "//") && (r.RequestURI != "" || r.URL.Opaque == "") {
+		// net/http takes this as a path. Without a host fasthttp would take
+		// its first segment as one.
+		target = "/" + strings.TrimLeft(target, "/")
 	}
 	// net/http treats a raw # in a request target as path or query data.
 	target = strings.ReplaceAll(target, "#", "%23")
@@ -652,7 +662,7 @@ func isFramingHeader(k string) bool {
 // string RequestURI builds of the two; the caller calls RequestURI for any
 // other URL, which for a path that stands alone returns the path itself, and
 // for a target that is too long for the stack allocates it once.
-func setPathAndQuery(req *fasthttp.Request, u *url.URL) bool {
+func setPathAndQuery(req *fasthttp.Request, u *url.URL, host string) bool {
 	if u.RawQuery == "" || u.Opaque != "" || u.RawPath != "" ||
 		len(u.Path)+len("?")+len(u.RawQuery) > maxStackTarget {
 		return false
@@ -662,6 +672,10 @@ func setPathAndQuery(req *fasthttp.Request, u *url.URL) bool {
 	}
 	if strings.IndexByte(u.RawQuery, '#') >= 0 {
 		// Escaped by the caller.
+		return false
+	}
+	if host == "" && strings.HasPrefix(u.Path, "//") {
+		// Rewritten by the caller.
 		return false
 	}
 	var scratch [maxStackTarget]byte
