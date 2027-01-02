@@ -13663,58 +13663,63 @@ func (rw *idleReadWriter) Read(b []byte) (int, error) {
 func TestServerSetsBufferOfCompressedBodyAside(t *testing.T) {
 	t.Parallel()
 
-	for _, exposed := range []bool{false, true} {
-		for _, reduce := range []bool{false, true} {
-			t.Run(fmt.Sprintf("Body called: %v, ReduceMemoryUsage=%v", exposed, reduce), func(t *testing.T) {
-				t.Parallel()
+	for i := range 8 {
+		exposed, keep, reduce := i&1 != 0, i&2 != 0, i&4 != 0
+		t.Run(fmt.Sprintf("Body called: %v, KeepBodyBuffer=%v, ReduceMemoryUsage=%v", exposed, keep, reduce), func(t *testing.T) {
+			t.Parallel()
 
-				var ctx *RequestCtx
-				check := func(when string) {
-					if ctx.Response.replacedBody != nil {
-						t.Errorf("%s: the buffer that was set aside is still there", when)
-					}
-					if ctx.Response.bodyExposed.Load() {
-						t.Errorf("%s: the next response counts as read by its handler before it is there", when)
-					}
+			var ctx *RequestCtx
+			check := func(when string) {
+				if ctx.Response.replacedBody != nil {
+					t.Errorf("%s: the buffer that was set aside is still there", when)
 				}
-				s := &Server{ReduceMemoryUsage: reduce, Handler: func(c *RequestCtx) {
-					ctx = c
-					ctx.SetContentType("text/plain")
-					ctx.SetBodyString(strings.Repeat("text to compress;", 100))
-					if exposed {
-						ctx.Response.Body()
-					}
-					buf := ctx.Response.body
-					ctx.Response.WriteGzip(bufio.NewWriter(io.Discard)) //nolint:errcheck
-					if ctx.Response.body == buf {
-						t.Error("the compressed body is in the buffer of the old one")
-					}
-					if !exposed {
-						buf = nil
-					}
-					if ctx.Response.replacedBody != buf {
-						t.Errorf("the buffer set aside is %p. Expecting %p", ctx.Response.replacedBody, buf)
-					}
-					// The compressed body counts as read as well now.
+				if ctx.Response.bodyExposed.Load() {
+					t.Errorf("%s: the next response counts as read by its handler before it is there", when)
+				}
+			}
+			s := &Server{ReduceMemoryUsage: reduce, Handler: func(c *RequestCtx) {
+				ctx = c
+				ctx.Response.KeepBodyBuffer = keep
+				ctx.SetContentType("text/plain")
+				ctx.SetBodyString(strings.Repeat("text to compress;", 100))
+				if exposed {
 					ctx.Response.Body()
-				}}
-				waited := 0
-				rw := &idleReadWriter{idle: func() {
-					waited++
-					check("idle connection")
-				}}
-				for _, header := range []string{"", "Connection: close\r\n"} {
-					rw.r.WriteString("GET / HTTP/1.1\r\nHost: example.com\r\n" + header + "\r\n")
-					if err := s.ServeConn(rw); err != nil {
-						t.Fatalf("unexpected error: %v", err)
-					}
-					check("released context")
 				}
-				if waited != 1 {
-					t.Fatalf("the server waited %d times for another request. Expecting once", waited)
+				buf := ctx.Response.body
+				ctx.Response.WriteGzip(bufio.NewWriter(io.Discard)) //nolint:errcheck
+				if ctx.Response.body == buf {
+					t.Error("the compressed body is in the buffer of the old one")
 				}
-			})
-		}
+				if !exposed {
+					buf = nil
+				}
+				if ctx.Response.replacedBody != buf {
+					t.Errorf("the buffer set aside is %p. Expecting %p", ctx.Response.replacedBody, buf)
+				}
+				// The handler may still read it after a reset.
+				ctx.Response.ResetBody()
+				if ctx.Response.replacedBody != buf {
+					t.Errorf("the buffer set aside is %p after a reset. Expecting %p", ctx.Response.replacedBody, buf)
+				}
+				// The compressed body counts as read as well now.
+				ctx.Response.Body()
+			}}
+			waited := 0
+			rw := &idleReadWriter{idle: func() {
+				waited++
+				check("idle connection")
+			}}
+			for _, header := range []string{"", "Connection: close\r\n"} {
+				rw.r.WriteString("GET / HTTP/1.1\r\nHost: example.com\r\n" + header + "\r\n")
+				if err := s.ServeConn(rw); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				check("released context")
+			}
+			if waited != 1 {
+				t.Fatalf("the server waited %d times for another request. Expecting once", waited)
+			}
+		})
 	}
 }
 
