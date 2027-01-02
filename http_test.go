@@ -2289,6 +2289,29 @@ func TestRequestWriteTo(t *testing.T) {
 	}
 }
 
+func TestWriteToAfterShortWrite(t *testing.T) {
+	t.Parallel()
+
+	// A small message fails at Flush, a large one during Write.
+	var resp Response
+	if n, err := resp.WriteTo(&shortWriter{n: 3}); n != 3 || !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short flush returned (%d, %v), want (3, io.ErrShortWrite)", n, err)
+	}
+	resp.SetBodyRaw(make([]byte, 8192))
+	if n, err := resp.WriteTo(&errorWriter{n: 5, err: io.ErrClosedPipe}); n != 5 || !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("failed write returned (%d, %v), want (5, io.ErrClosedPipe)", n, err)
+	}
+
+	// A subsequent request must start with a clean buffer and byte count.
+	var req Request
+	req.SetRequestURI("http://example.com/")
+	var dst bytes.Buffer
+	n, err := req.WriteTo(&dst)
+	if err != nil || n != int64(dst.Len()) || dst.String() != req.String() {
+		t.Fatalf("unexpected request after failed writes: (%d, %v), %q", n, err, dst.Bytes())
+	}
+}
+
 // A response without a body has no trailer section either.
 func TestResponseWriteSkipBodyOmitsTrailer(t *testing.T) {
 	t.Parallel()
