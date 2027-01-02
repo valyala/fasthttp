@@ -1134,9 +1134,29 @@ func (u *URI) appendSchemeHost(dst []byte) []byte {
 	dst = append(dst, strColonSlashSlash...)
 	host := u.Host()
 	if len(host) == 0 || host[0] != '[' {
-		return append(dst, host...)
+		return appendRegisteredHost(dst, host)
 	}
 	return appendHost(dst, host)
+}
+
+// appendRegisteredHost appends a host that isn't an IPv6 literal as Parse
+// reads it back. Parse unescapes the host, so a "%25" in it becomes a "%",
+// and writing that "%" as is would make Parse read it as the start of an
+// escape: FullURI() could no longer be parsed, and a relative reference
+// resolved against it would fail. The "%" is written as "%25" instead.
+// Other bytes, non-ASCII ones included, are written as they are.
+func appendRegisteredHost(dst, host []byte) []byte {
+	if bytes.IndexByte(host, '%') < 0 {
+		return append(dst, host...)
+	}
+	for _, c := range host {
+		if c == '%' {
+			dst = append(dst, "%25"...)
+		} else {
+			dst = append(dst, c)
+		}
+	}
+	return dst
 }
 
 // appendHost appends host to dst as Parse reads it back. Host holds the zone
