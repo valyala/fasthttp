@@ -5057,7 +5057,7 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 				if contentTypeSeen {
 					prevType, prevParams, prevHasParams := bytes.Cut(h.contentType, []byte(";"))
 					curType, curParams, curHasParams := bytes.Cut(s.value, []byte(";"))
-					if !bytes.EqualFold(prevType, curType) || prevHasParams != curHasParams || !bytes.Equal(prevParams, curParams) {
+					if !caseInsensitiveCompare(prevType, curType) || prevHasParams != curHasParams || !bytes.Equal(prevParams, curParams) {
 						h.connectionClose = true
 						return 0, 0, errors.New("conflicting content-type headers")
 					}

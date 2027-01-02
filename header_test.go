@@ -8968,4 +8968,11 @@ func TestRequestHeaderDuplicateContentTypeCaseInsensitive(t *testing.T) {
 	if err := h.Read(bufio.NewReader(strings.NewReader(rawBoundary))); err == nil {
 		t.Fatal("expected error for conflicting case-sensitive boundary parameter")
 	}
+
+	// Non-ASCII Unicode case folding (e.g. long s U+017F) must still be rejected.
+	h.Reset()
+	rawUnicode := "POST / HTTP/1.1\r\nHost: aa\r\nContent-Type: application/json\r\nContent-Type: application/j\u017fon\r\n\r\n"
+	if err := h.Read(bufio.NewReader(strings.NewReader(rawUnicode))); err == nil {
+		t.Fatal("expected error for conflicting non-ASCII Unicode-folded Content-Type headers")
+	}
 }
