@@ -4822,7 +4822,7 @@ func (f *headerFraming) readTransferEncoding(h *header, value []byte) error {
 		return classifiedErrorf(ErrUnsupportedTransferEncoding, "too many transfer-encoding headers")
 	}
 	f.transferEncodingSeen = true
-	if f.raw || (f.request && caseInsensitiveCompare(value, strIdentity)) {
+	if f.request && caseInsensitiveCompare(value, strIdentity) {
 		return nil
 	}
 	if !caseInsensitiveCompare(value, strChunked) {
@@ -4831,6 +4831,9 @@ func (f *headerFraming) readTransferEncoding(h *header, value []byte) error {
 			return ErrUnsupportedTransferEncoding
 		}
 		return classifiedErrorf(ErrUnsupportedTransferEncoding, "unsupported transfer-encoding: %q", value)
+	}
+	if f.raw {
+		return nil
 	}
 	h.contentLength = -1
 	h.h = setArgBytes(h.h, strTransferEncoding, strChunked, argsHasValue)

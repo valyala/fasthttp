@@ -883,6 +883,8 @@ func TestRequestHeaderRawFraming(t *testing.T) {
 		{"encoding first", chunked + length, nil},
 		{"duplicate length", length + length, ErrDuplicateContentLength},
 		{"duplicate encoding", chunked + chunked, ErrUnsupportedTransferEncoding},
+		{"unsupported encoding", "transfer-encoding: gzip, chunked\r\n", ErrUnsupportedTransferEncoding},
+		{"unsupported encoding with length", "transfer-encoding: gzip, chunked\r\n" + length, ErrUnsupportedTransferEncoding},
 		{"invalid length after encoding", chunked + "content-length: 3x\r\n", ErrNonNumericChars},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -904,6 +906,39 @@ func TestRequestHeaderRawFraming(t *testing.T) {
 				t.Fatalf("length %d, close %t, fields %q", h.ContentLength(), h.ConnectionClose(), h.RawHeaders())
 			}
 		})
+	}
+}
+
+func TestRequestDisableSpecialHeaderUnsupportedTransferEncoding(t *testing.T) {
+	t.Parallel()
+
+	wire := "POST /first HTTP/1.1\r\n" +
+		"Host: example.com\r\n" +
+		"Transfer-Encoding: gzip, chunked\r\n" +
+		"\r\n" +
+		"GET /smuggled HTTP/1.1\r\n" +
+		"Host: example.com\r\n" +
+		"\r\n"
+
+	br := bufio.NewReader(strings.NewReader(wire))
+	var req Request
+	req.Header.DisableSpecialHeader()
+	if err := req.Read(br); !errors.Is(err, ErrUnsupportedTransferEncoding) {
+		t.Fatalf("req.Read() = %v (ConnectionClose=%v), want ErrUnsupportedTransferEncoding",
+			err, req.Header.ConnectionClose())
+	}
+
+	teCL := "POST /desync HTTP/1.1\r\n" +
+		"Host: example.com\r\n" +
+		"Transfer-Encoding: gzip, chunked\r\n" +
+		"Content-Length: 5\r\n" +
+		"\r\n" +
+		"hello"
+	var req2 Request
+	req2.Header.DisableSpecialHeader()
+	if err := req2.Read(bufio.NewReader(strings.NewReader(teCL))); !errors.Is(err, ErrUnsupportedTransferEncoding) {
+		t.Fatalf("TE+CL req2.Read() = %v (ContentLength=%d), want ErrUnsupportedTransferEncoding",
+			err, req2.Header.ContentLength())
 	}
 }
 
