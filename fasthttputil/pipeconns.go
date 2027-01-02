@@ -119,7 +119,7 @@ func (c *pipeConn) Write(p []byte) (int, error) {
 	}
 
 	b := byteBufferPool(len(p)).Get().(*byteBuffer) //nolint:forcetypeassert
-	b.b = append(b.b[:0], p...)
+	b.set(p)
 
 	select {
 	case <-c.pc.stopCh:
@@ -367,13 +367,22 @@ type byteBuffer struct {
 // writes. A standard io.Copy chunk fits in the small pool.
 const maxSmallBufferSize = 32 << 10
 
-var smallByteBufferPool = sync.Pool{
-	New: func() any { return &byteBuffer{b: make([]byte, 0, 1024)} },
+func (b *byteBuffer) set(p []byte) {
+	if len(p) > cap(b.b) && len(p) <= maxSmallBufferSize {
+		// append can grow a small buffer past the cutoff. Returning it
+		// to the large pool would leave the next small write without it.
+		size := min(maxSmallBufferSize, max(1024, len(p), 2*cap(b.b)))
+		b.b = make([]byte, 0, size)
+	}
+	b.b = append(b.b[:0], p...)
 }
 
-var largeByteBufferPool = sync.Pool{
-	New: func() any { return new(byteBuffer) },
-}
+func newByteBuffer() any { return new(byteBuffer) }
+
+var (
+	smallByteBufferPool = sync.Pool{New: newByteBuffer}
+	largeByteBufferPool = sync.Pool{New: newByteBuffer}
+)
 
 func byteBufferPool(size int) *sync.Pool {
 	if size > maxSmallBufferSize {

@@ -92,6 +92,27 @@ func TestPipeConnsReleaseConsumedBuffer(t *testing.T) {
 	}
 }
 
+func TestPipeBufferAlternatingSizes(t *testing.T) {
+	t.Parallel()
+
+	// Exercise the same buffer on each write without relying on pool hits.
+	const small = 28 << 10
+	b := byteBuffer{b: make([]byte, 0, small)}
+	src := bytes.Repeat([]byte("x"), maxSmallBufferSize)
+	b.set(src[:small])
+	b.set(src)
+	if n := cap(b.b); n != maxSmallBufferSize {
+		t.Fatalf("grew from %d to capacity %d, want %d", small, n, maxSmallBufferSize)
+	}
+	first := &b.b[0]
+	for _, n := range []int{small, maxSmallBufferSize, small, maxSmallBufferSize} {
+		b.set(src[:n])
+		if !bytes.Equal(b.b, src[:n]) || &b.b[0] != first {
+			t.Fatalf("write of %d bytes did not reuse the buffer", n)
+		}
+	}
+}
+
 func TestPipeConnsWriteTimeout(t *testing.T) {
 	t.Parallel()
 
