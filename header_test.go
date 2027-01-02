@@ -8949,3 +8949,171 @@ func TestHeaderSetConnectionDisableNormalizing(t *testing.T) {
 		})
 	}
 }
+
+func TestHeaderDelSpecialDisableNormalizing(t *testing.T) {
+	t.Parallel()
+
+	t.Run("request", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("special_headers_case_insensitive", func(t *testing.T) {
+			t.Parallel()
+
+			var h RequestHeader
+			h.DisableNormalizing()
+			h.Set("HOST", "example.com")
+			h.Set("content-type", "text/plain")
+			h.Set("USER-AGENT", "bot/1")
+			h.Set("cookie", "sid=1")
+			h.Set("content-length", "5")
+			h.Set("connection", "close, X-Hop")
+			if err := h.AddTrailer("X-Trail"); err != nil {
+				t.Fatal(err)
+			}
+			// Non-special header with different casing must stay untouched.
+			h.Set("x-custom", "keep")
+
+			h.Del("host")
+			h.Del("CONTENT-TYPE")
+			h.Del("user-agent")
+			h.Del("COOKIE")
+			h.Del("CONTENT-LENGTH")
+			h.Del("Connection")
+			h.Del("trailer")
+			h.Del("X-Custom")
+
+			if got := h.Host(); len(got) != 0 {
+				t.Fatalf("Host() = %q, want empty", got)
+			}
+			if got := h.ContentType(); len(got) != 0 {
+				t.Fatalf("ContentType() = %q, want empty", got)
+			}
+			if got := h.UserAgent(); len(got) != 0 {
+				t.Fatalf("UserAgent() = %q, want empty", got)
+			}
+			if got := h.Cookie("sid"); len(got) != 0 {
+				t.Fatalf("Cookie(sid) = %q, want empty", got)
+			}
+			if got := h.ContentLength(); got != 0 {
+				t.Fatalf("ContentLength() = %d, want 0", got)
+			}
+			if h.ConnectionClose() {
+				t.Fatalf("ConnectionClose() = true, want false")
+			}
+			if got := h.Peek("connection"); got != nil {
+				t.Fatalf("Peek(connection) = %q, want nil", got)
+			}
+			if got := h.Peek("Trailer"); got != nil {
+				t.Fatalf("Peek(Trailer) = %q, want nil", got)
+			}
+			if got := string(h.Peek("x-custom")); got != "keep" {
+				t.Fatalf("Peek(x-custom) = %q, want %q", got, "keep")
+			}
+		})
+
+		t.Run("local_trailer_delete_preserves_header", func(t *testing.T) {
+			t.Parallel()
+
+			var h RequestHeader
+			h.DisableNormalizing()
+			h.Set("User-Agent", "header-ua")
+			if err := h.AddTrailer("user-agent"); err != nil {
+				t.Fatal(err)
+			}
+			h.Add("user-agent", "trailer-ua")
+			h.Del("user-agent")
+			if got := string(h.UserAgent()); got != "header-ua" {
+				t.Fatalf("UserAgent() = %q, want %q", got, "header-ua")
+			}
+			if got := h.PeekTrailer("user-agent"); got != nil {
+				t.Fatalf("PeekTrailer(user-agent) = %q, want nil", got)
+			}
+		})
+	})
+
+	t.Run("response", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("special_headers_case_insensitive", func(t *testing.T) {
+			t.Parallel()
+
+			var h ResponseHeader
+			h.DisableNormalizing()
+			h.noDefaultDate = true
+			h.Set("content-type", "text/plain")
+			h.Set("CONTENT-ENCODING", "gzip")
+			h.Set("server", "srv/1")
+			h.Set("set-cookie", "sid=1")
+			h.Set("content-length", "5")
+			h.Set("connection", "close, X-Hop")
+			h.Set("DATE", "Sun, 01 Nov 2026 10:00:00 GMT")
+			if err := h.AddTrailer("X-Trail"); err != nil {
+				t.Fatal(err)
+			}
+			// Non-special header with different casing must stay untouched.
+			h.Set("x-custom", "keep")
+
+			h.Del("CONTENT-TYPE")
+			h.Del("content-encoding")
+			h.Del("SERVER")
+			h.Del("SET-COOKIE")
+			h.Del("CONTENT-LENGTH")
+			h.Del("Connection")
+			h.Del("date")
+			h.Del("TRAILER")
+			h.Del("X-Custom")
+
+			if got := h.ContentType(); !bytes.Equal(got, defaultContentType) {
+				t.Fatalf("ContentType() = %q, want %q", got, defaultContentType)
+			}
+			if got := h.ContentEncoding(); len(got) != 0 {
+				t.Fatalf("ContentEncoding() = %q, want empty", got)
+			}
+			if got := h.Server(); len(got) != 0 {
+				t.Fatalf("Server() = %q, want empty", got)
+			}
+			if got := h.PeekCookie("sid"); got != nil {
+				t.Fatalf("PeekCookie(sid) = %q, want nil", got)
+			}
+			if got := h.ContentLength(); got != 0 {
+				t.Fatalf("ContentLength() = %d, want 0", got)
+			}
+			if h.ConnectionClose() {
+				t.Fatalf("ConnectionClose() = true, want false")
+			}
+			if got := h.Peek("connection"); got != nil {
+				t.Fatalf("Peek(connection) = %q, want nil", got)
+			}
+			if got := h.Peek("DATE"); got != nil {
+				t.Fatalf("Peek(DATE) = %q, want nil", got)
+			}
+			if got := h.Peek("Trailer"); got != nil {
+				t.Fatalf("Peek(Trailer) = %q, want nil", got)
+			}
+			if got := string(h.Peek("x-custom")); got != "keep" {
+				t.Fatalf("Peek(x-custom) = %q, want %q", got, "keep")
+			}
+		})
+
+		t.Run("local_trailer_delete_preserves_header", func(t *testing.T) {
+			t.Parallel()
+
+			var h ResponseHeader
+			h.DisableNormalizing()
+			h.noDefaultDate = true
+			const date = "Sun, 01 Nov 2026 10:00:00 GMT"
+			h.Set("Date", date)
+			if err := h.AddTrailer("date"); err != nil {
+				t.Fatal(err)
+			}
+			h.Add("date", "Mon, 02 Nov 2026 11:00:00 GMT")
+			h.Del("date")
+			if got := string(h.Peek("Date")); got != date {
+				t.Fatalf("Peek(Date) = %q, want %q", got, date)
+			}
+			if got := h.PeekTrailer("date"); got != nil {
+				t.Fatalf("PeekTrailer(date) = %q, want nil", got)
+			}
+		})
+	})
+}
