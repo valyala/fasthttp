@@ -1648,6 +1648,10 @@ func isDomainOrSubdomainBytes(sub, parent []byte) bool {
 	if bytes.EqualFold(sub, parent) {
 		return true
 	}
+	// Without an initial host there is no domain to trust.
+	if len(parent) == 0 {
+		return false
+	}
 	if len(sub) <= len(parent) || bytes.IndexByte(sub, ':') >= 0 || bytes.IndexByte(sub, '%') >= 0 {
 		return false
 	}
