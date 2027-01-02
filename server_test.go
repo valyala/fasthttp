@@ -12367,8 +12367,8 @@ func TestServerTimeoutHandlerConcurrentAddressesAndDeadlines(t *testing.T) {
 }
 
 func TestServerKeepBodyBufferWithPoolSizeLimit(t *testing.T) {
-	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
-	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
 	SetBodySizePoolLimit(1024, 1024)
 	t.Cleanup(func() {
 		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
@@ -12499,8 +12499,8 @@ func TestServerBodyBufferOverridesEndWithRequest(t *testing.T) {
 }
 
 func TestServerKeepBodyBufferClearedBetweenRequests(t *testing.T) {
-	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
-	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
 	SetBodySizePoolLimit(1024, 1024)
 	t.Cleanup(func() {
 		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))

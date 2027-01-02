@@ -23,16 +23,11 @@ import (
 	"github.com/valyala/bytebufferpool"
 )
 
-var (
-	requestBodyPoolSizeLimit  int64 = -1
-	responseBodyPoolSizeLimit int64 = -1
-)
-
-// SetBodySizePoolLimit set the max body size for bodies to be returned to the pool.
-// If the body size is larger it will be released instead of put back into the pool for reuse.
+// SetBodySizePoolLimit sets the maximum capacity of request and response body
+// buffers returned to their pools. A negative limit disables the corresponding check.
 func SetBodySizePoolLimit(reqBodyLimit, respBodyLimit int) {
-	atomic.StoreInt64(&requestBodyPoolSizeLimit, int64(reqBodyLimit))
-	atomic.StoreInt64(&responseBodyPoolSizeLimit, int64(respBodyLimit))
+	atomic.StoreInt64(&requestBodyPool.limit, int64(reqBodyLimit))
+	atomic.StoreInt64(&responseBodyPool.limit, int64(respBodyLimit))
 }
 
 // Request represents HTTP request.
@@ -679,9 +674,42 @@ func copyBodyRaw(bb *bytebufferpool.ByteBuffer, bodyRaw []byte, extra int) {
 }
 
 var (
-	responseBodyPool bytebufferpool.Pool
-	requestBodyPool  bytebufferpool.Pool
+	responseBodyPool = bodyPool{limit: -1}
+	requestBodyPool  = bodyPool{limit: -1}
 )
+
+// Check the limit on return. Compression can replace a response body without
+// resetting the response, and a request stream can outlive the request.
+type bodyPool struct {
+	// Keep the 64-bit atomic aligned on 32-bit platforms.
+	limit int64
+	pool  bytebufferpool.Pool
+}
+
+func (p *bodyPool) Get() *bytebufferpool.ByteBuffer {
+	return p.pool.Get()
+}
+
+func (p *bodyPool) accepts(b *bytebufferpool.ByteBuffer) bool {
+	// A negative limit converted to unsigned is larger than any capacity.
+	return uint64(cap(b.B)) <= uint64(atomic.LoadInt64(&p.limit)) // #nosec G115
+}
+
+func (p *bodyPool) Put(b *bytebufferpool.ByteBuffer) {
+	if p.accepts(b) {
+		p.pool.Put(b)
+	}
+}
+
+// keep applies the same limit when the server reuses a buffer on the
+// message instead of returning it to the shared pool.
+func (p *bodyPool) keep(b *bytebufferpool.ByteBuffer) *bytebufferpool.ByteBuffer {
+	if !p.accepts(b) {
+		return nil
+	}
+	b.Reset()
+	return b
+}
 
 // BodyGunzip returns un-gzipped body data.
 //
@@ -1045,12 +1073,17 @@ func (resp *Response) SetBodyString(body string) {
 // ResetBody resets response body.
 func (resp *Response) ResetBody() {
 	resp.bodyRaw = nil
-	resp.closeBodyStream(nil) //nolint:errcheck
-	if resp.body != nil {
-		if resp.KeepBodyBuffer || resp.keepBodyBuffer {
-			resp.body.Reset()
-		} else {
-			responseBodyPool.Put(resp.body)
+	if resp.bodyStream != nil {
+		resp.closeBodyStream(nil) //nolint:errcheck
+	}
+	if b := resp.body; b != nil {
+		switch {
+		case resp.KeepBodyBuffer || resp.preserveBodyBuffer:
+			b.Reset()
+		case resp.keepBodyBuffer:
+			resp.body = responseBodyPool.keep(b)
+		default:
+			responseBodyPool.Put(b)
 			resp.body = nil
 		}
 	}
@@ -1269,19 +1302,22 @@ func (req *Request) resetBody() {
 	// Not req.bodyStream: the handler may have closed the stream already,
 	// which takes it off the request while the server still drains it.
 	rs := req.serverStream
-	req.serverStream = nil
-	if req.body != nil {
+	if rs != nil {
+		req.serverStream = nil
+	}
+	if b := req.body; b != nil {
 		switch {
-		case req.KeepBodyBuffer || req.keepBodyBuffer:
-			req.body.Reset()
+		case req.KeepBodyBuffer:
+			b.Reset()
+		case req.keepBodyBuffer:
+			req.body = requestBodyPool.keep(b)
 		case rs != nil:
-			// The server still drains rs after the handler returns, and it
-			// reads its prefetched bytes from this buffer, so leave the buffer
-			// to be pooled when the stream is released rather than now.
-			rs.body = req.body
+			// The server still reads the prefetched bytes from this buffer.
+			// Check its capacity when the stream releases it.
+			rs.body = b
 			req.body = nil
 		default:
-			requestBodyPool.Put(req.body)
+			requestBodyPool.Put(b)
 			req.body = nil
 		}
 	}
@@ -1868,7 +1904,6 @@ func readMultipartForm(r io.Reader, boundary string, size, maxInMemoryFileSize i
 // Reset clears request contents.
 func (req *Request) Reset() {
 	req.userValues.Reset() // it should be at the top, since some values might implement io.Closer interface
-	req.releaseBodyOverPoolLimit()
 	req.Header.Reset()
 	req.resetSkipHeader()
 	req.timeout = 0
@@ -1878,21 +1913,9 @@ func (req *Request) Reset() {
 	req.DisableRedirectPathNormalizing = false
 }
 
-// releaseBodyOverPoolLimit releases a body buffer over the SetBodySizePoolLimit
-// limit, unless KeepBodyBuffer is set.
-func (req *Request) releaseBodyOverPoolLimit() {
-	if req.KeepBodyBuffer || req.body == nil {
-		return
-	}
-	if bodyPoolSizeLimit := int(atomic.LoadInt64(&requestBodyPoolSizeLimit)); bodyPoolSizeLimit >= 0 {
-		req.ReleaseBody(bodyPoolSizeLimit)
-	}
-}
-
 // resetFailedBody keeps the header, so that the server's ErrorHandler can tell
 // which request failed.
 func (req *Request) resetFailedBody() {
-	req.releaseBodyOverPoolLimit()
 	req.ResetBody()
 }
 
@@ -1922,7 +1945,6 @@ func (req *Request) RemoveMultipartFormFiles() {
 
 // Reset clears response contents.
 func (resp *Response) Reset() {
-	resp.releaseBodyOverPoolLimit()
 	resp.ResetBody()
 	resp.Header.Reset()
 	resp.resetOptionsAndAddrs()
@@ -1941,15 +1963,6 @@ func (resp *Response) resetOptionsAndAddrs() {
 	resp.ImmediateHeaderFlush = false
 	resp.StreamBody = false
 	resp.StreamBodyIf = nil
-}
-
-func (resp *Response) releaseBodyOverPoolLimit() {
-	if resp.preserveBodyBuffer || resp.KeepBodyBuffer {
-		return
-	}
-	if limit := int(atomic.LoadInt64(&responseBodyPoolSizeLimit)); limit >= 0 {
-		resp.ReleaseBody(limit)
-	}
 }
 
 // SetCompletionCallback sets a function to call once the response is done

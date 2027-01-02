@@ -223,21 +223,11 @@ func acquireResponseStream(b *bytebufferpool.ByteBuffer, r *bufio.Reader, h body
 }
 
 func releaseRequestStream(rs *requestStream) {
-	rs.prefetchedBytes.Reset(nil)
-	if rs.body != nil {
-		requestBodyPool.Put(rs.body)
-		rs.body = nil
+	b := rs.body
+	*rs = requestStream{}
+	if b != nil {
+		requestBodyPool.Put(b)
 	}
-	rs.totalBytesRead = 0
-	rs.chunkLeft = 0
-	rs.chunkOverhead = 0
-	rs.reader = nil
-	rs.failed = false
-	rs.header = nil
-	rs.contentLength = 0
-	rs.eof = false
-	rs.serverOwned = false
-	rs.releaseOnClose = false
 	requestStreamPool.Put(rs)
 }
 

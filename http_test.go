@@ -2676,8 +2676,8 @@ func TestRequestBodyFailureResetsPostArgs(t *testing.T) {
 
 // Not parallel: SetBodySizePoolLimit is global.
 func TestRequestBodyFailureAppliesPoolSizeLimit(t *testing.T) {
-	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
-	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
 	SetBodySizePoolLimit(1024, int(oldResponseLimit))
 	t.Cleanup(func() {
 		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
@@ -5985,9 +5985,71 @@ func TestKeepBodyBufferCopyTo(t *testing.T) {
 	}
 }
 
+// Not parallel: SetBodySizePoolLimit is global.
+func TestBodySizePoolLimitOnPut(t *testing.T) {
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
+	t.Cleanup(func() {
+		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
+	})
+
+	// The short body still holds a buffer larger than the limit.
+	newBody := func() *bytebufferpool.ByteBuffer {
+		return &bytebufferpool.ByteBuffer{B: make([]byte, minCompressLen, 2*minCompressLen)}
+	}
+
+	t.Run("request", func(t *testing.T) {
+		SetBodySizePoolLimit(minCompressLen, -1)
+		b := newBody()
+		req := Request{body: b}
+		req.ResetBody()
+		if req.body != nil || requestBodyPool.Get() == b {
+			t.Fatal("ResetBody retained an oversized request buffer")
+		}
+	})
+
+	t.Run("response", func(t *testing.T) {
+		SetBodySizePoolLimit(-1, minCompressLen)
+		b := newBody()
+		resp := Response{body: b}
+		resp.SetBodyRaw([]byte("new"))
+		if resp.body != nil || responseBodyPool.Get() == b {
+			t.Fatal("SetBodyRaw retained an oversized response buffer")
+		}
+	})
+
+	t.Run("stream", func(t *testing.T) {
+		SetBodySizePoolLimit(-1, -1)
+		b := newBody()
+		req := Request{body: b}
+		rs := acquireRequestStream(b, nil, &req.Header)
+		req.serverStream = rs
+		req.ResetBody()
+		if rs.body != b {
+			t.Fatal("ResetBody did not leave the prefetched buffer with the stream")
+		}
+		// The limit may change while the server drains the stream.
+		SetBodySizePoolLimit(minCompressLen, -1)
+		releaseRequestStream(rs)
+		if requestBodyPool.Get() == b {
+			t.Fatal("releaseRequestStream pooled an oversized request buffer")
+		}
+	})
+
+	t.Run("compression", func(t *testing.T) {
+		SetBodySizePoolLimit(-1, minCompressLen)
+		b := newBody()
+		resp := Response{body: b}
+		resp.gzipBody(CompressBestSpeed)
+		if resp.body == b || responseBodyPool.Get() == b {
+			t.Fatal("gzipBody retained an oversized response buffer")
+		}
+	})
+}
+
 func TestKeepBodyBufferWithPoolSizeLimit(t *testing.T) {
-	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
-	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
 	SetBodySizePoolLimit(1024, 1024)
 	t.Cleanup(func() {
 		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
