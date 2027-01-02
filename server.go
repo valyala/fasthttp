@@ -1485,7 +1485,7 @@ var (
 	//
 	//nolint:staticcheck // backwards compatibility
 	NetHttpFormValueFunc = func(ctx *RequestCtx, key string) []byte {
-		if (ctx.IsPost() || ctx.IsPut() || ctx.IsPatch()) && hasMediaType(ctx.Request.Header.ContentType(), strPostArgsContentType) {
+		if ctx.IsPost() || ctx.IsPut() || ctx.IsPatch() {
 			if v, found := peekArgStrExists(ctx.PostArgs().args, key); found {
 				return v
 			}
