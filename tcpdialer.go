@@ -39,6 +39,7 @@ func Dial(addr string) (net.Conn, error) {
 }
 
 // DialTimeout dials the given TCP addr using tcp4 using the given timeout.
+// DefaultDialTimeout is used if timeout is zero.
 //
 // This function has the following additional features comparing to net.Dial:
 //
@@ -92,7 +93,7 @@ func DialDualStack(addr string) (net.Conn, error) {
 }
 
 // DialDualStackTimeout dials the given TCP addr using both tcp4 and tcp6
-// using the given timeout.
+// using the given timeout. DefaultDialTimeout is used if timeout is zero.
 //
 // This function has the following additional features comparing to net.Dial:
 //
@@ -203,6 +204,7 @@ func (d *TCPDialer) Dial(addr string) (net.Conn, error) {
 }
 
 // DialTimeout dials the given TCP addr using tcp4 using the given timeout.
+// DefaultDialTimeout is used if timeout is zero.
 //
 // This function has the following additional features comparing to net.Dial:
 //
@@ -256,7 +258,7 @@ func (d *TCPDialer) DialDualStack(addr string) (net.Conn, error) {
 }
 
 // DialDualStackTimeout dials the given TCP addr using both tcp4 and tcp6
-// using the given timeout.
+// using the given timeout. DefaultDialTimeout is used if timeout is zero.
 //
 // This function has the following additional features comparing to net.Dial:
 //
@@ -307,6 +309,10 @@ func (d *TCPDialer) dial(addr string, dualStack bool, timeout time.Duration) (ne
 			d.DNSCacheDuration = DefaultDNSCacheDuration
 		}
 	})
+	if timeout == 0 {
+		// The clients pass zero to DialTimeout for a request without a timeout.
+		timeout = DefaultDialTimeout
+	}
 	deadline := time.Now().Add(timeout)
 	network := "tcp4"
 	if dualStack {
