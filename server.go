@@ -2975,8 +2975,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 	// The grace period covers the TLS handshake and first request headers.
 	// Like net/http.Server, track new connections in whole seconds.
 	// https://github.com/golang/go/blob/85d7bab91d9a3ed1f76842e4328973ea75efef54/src/net/http/server.go#L2834-L2836
-	firstRequestDeadline := connTime.Add(time.Second * 5).Unix()
-	idleConnTime.Store(firstRequestDeadline)
+	grace := startFirstRequestGrace(idleConnTime, connTime.Add(5*time.Second).Unix())
 	s.idleConnsMu.Unlock()
 
 	proto, err := s.getNextProto(c)
@@ -3074,13 +3073,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 
 		if err == nil {
 			if connRequestNum == 1 {
-				// The connection went active. A CAS is used so that a
-				// connection Shutdown has already claimed while its first
-				// byte was being read is not resurrected: if it fails,
-				// Shutdown has claimed and closed the connection
-				// already, so the StateActive hook must not run for a
-				// request that will never be answered.
-				if !idleConnTime.CompareAndSwap(firstRequestDeadline, 0) {
+				if !grace.activate() {
 					break
 				}
 			} else if idleConnTime.Swap(0) == idleConnClaimedByShutdown {
@@ -3110,19 +3103,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			}
 
 			if connRequestNum == 1 {
-				// While the first request's headers are being read the
-				// connection stays closable by Shutdown once the
-				// accept-time grace has passed, even though it is
-				// active: a client that stalls mid-headers must not
-				// block Shutdown when no ReadTimeout is set. The
-				// negated deadline marks this state in idleConnTime.
-				// Once the headers are read the connection is waited
-				// for like any other, even while its body is still
-				// arriving. A plain store is enough here: the claim
-				// check above already set the timestamp to zero, and
-				// closeIdleConns skips zero, so Shutdown cannot have
-				// claimed the connection in between.
-				idleConnTime.Store(-firstRequestDeadline)
+				grace.beginHeader()
 			}
 
 			if err == nil {
@@ -3150,16 +3131,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			}
 
 			if connRequestNum == 1 {
-				// The first header read has returned, successfully or
-				// with a parse error: from here on the connection is
-				// waited for like any other active connection, even
-				// while its body is still being read or while the
-				// error response is being written. If Shutdown claimed
-				// the connection while the headers were being read,
-				// reading them still succeeded from the buffer, so the
-				// claim is detected here and the handler (or the error
-				// response) is not run for this request.
-				if !idleConnTime.CompareAndSwap(-firstRequestDeadline, 0) {
+				if !grace.finishHeader() {
 					err = net.ErrClosed
 				}
 			}
@@ -3489,6 +3461,38 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 
 	s.removeIdleConn(c)
 	return err
+}
+
+// firstRequestGrace keeps a new connection closable during the TLS
+// handshake and first header read. Its deadline is fixed at accept time,
+// even when a handshake changes the handler's ConnTime.
+type firstRequestGrace struct {
+	stamp    *atomic.Int64
+	deadline int64
+}
+
+func startFirstRequestGrace(stamp *atomic.Int64, deadline int64) firstRequestGrace {
+	stamp.Store(deadline)
+	return firstRequestGrace{stamp: stamp, deadline: deadline}
+}
+
+// Do not call StateActive if Shutdown already claimed the connection
+// while we were waiting for the first byte.
+func (g firstRequestGrace) activate() bool {
+	return g.stamp.CompareAndSwap(g.deadline, 0)
+}
+
+// A client that stalls in its first header must not block Shutdown.
+// It is safe to store the negative deadline because activate set the
+// timestamp to zero, which the shutdown sweep skips.
+func (g firstRequestGrace) beginHeader() {
+	g.stamp.Store(-g.deadline)
+}
+
+// Even a successful buffered read can race with Shutdown. Once this CAS
+// succeeds, Shutdown waits for the body or the error response.
+func (g firstRequestGrace) finishHeader() bool {
+	return g.stamp.CompareAndSwap(-g.deadline, 0)
 }
 
 // idleConnTimeLocked returns the timestamp shared with closeIdleConns.

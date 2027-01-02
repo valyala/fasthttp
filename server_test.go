@@ -8511,6 +8511,56 @@ func TestServerShutdownWaitsForFirstRequestBodyUpload(t *testing.T) {
 	}
 }
 
+// The first byte makes the connection active before the hook runs. A
+// stalled header is still subject to the original grace period afterwards.
+func TestServerFirstHeaderGraceAcrossStateActive(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		conn := newNextRequestOnCloseConn("GET / HTTP/1.1\r\nHost: a\r\n", "\r\n")
+		s := &Server{
+			// Keep the date updater out of the test if the handler runs.
+			NoDefaultDate: true,
+			Handler: func(*RequestCtx) {
+				t.Error("handled a request after Shutdown claimed its connection")
+			},
+		}
+		s.ConnState = func(_ net.Conn, state ConnState) {
+			if state != StateActive {
+				return
+			}
+			time.Sleep(6 * time.Second)
+			s.closeIdleConns()
+			select {
+			case <-conn.closed:
+				t.Error("closed the connection during StateActive")
+			default:
+			}
+		}
+
+		served := make(chan error, 1)
+		go func() { served <- s.ServeConn(conn) }()
+		select {
+		case <-conn.waitingForNextRequest:
+		case err := <-served:
+			t.Fatalf("connection ended before the first header read: %v", err)
+		}
+
+		// The original grace period has passed. Close supplies the final
+		// CRLF, so the header can still parse successfully.
+		s.closeIdleConns()
+		select {
+		case <-conn.closed:
+		default:
+			t.Error("first header read started a new grace period")
+			_ = conn.Close()
+		}
+		if err := <-served; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 // If Shutdown claims and closes a connection while its first request is
 // still being read, the serving goroutine must not call the handler for
 // that request afterwards: the client already saw the connection close,
