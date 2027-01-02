@@ -639,6 +639,12 @@ func newCompressWriterPoolMap() []*sync.Pool {
 }
 
 func isFileCompressible(f fs.File, minCompressRatio float64) bool {
+	// Without Seek the bytes read below would be lost to the caller.
+	seeker, ok := f.(io.Seeker)
+	if !ok {
+		return false
+	}
+
 	// Try compressing the first 4kb of the file
 	// and see if it can be compressed by more than
 	// the given minCompressRatio.
@@ -650,10 +656,6 @@ func isFileCompressible(f fs.File, minCompressRatio float64) bool {
 	}
 	_, err := copyZeroAlloc(zw, lr)
 	_ = releaseStacklessGzipWriter(zw, CompressDefaultCompression)
-	seeker, ok := f.(io.Seeker)
-	if !ok {
-		return false
-	}
 	seeker.Seek(0, io.SeekStart) //nolint:errcheck
 	if err != nil {
 		return false
