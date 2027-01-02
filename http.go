@@ -21,6 +21,7 @@ import (
 	"unsafe"
 
 	"github.com/valyala/bytebufferpool"
+	"github.com/valyala/fasthttp/internal/reqbody"
 )
 
 // SetBodySizePoolLimit sets the maximum capacity of request and response body
@@ -1460,8 +1461,7 @@ func (req *Request) SwapBody(body []byte) []byte {
 // Use BodyStream to read it incrementally.
 func (req *Request) Body() []byte {
 	if req.bodyStream != nil && req.logger != nil {
-		req.logger.Printf("WARNING: Request.Body() reads the entire stream into memory. " +
-			"Use Request.BodyStream() or Request.BodyWriteTo() instead to avoid out-of-memory errors.")
+		req.warnBodyStream()
 	}
 	if req.bodyRaw != nil {
 		return req.bodyRaw
@@ -1475,6 +1475,30 @@ func (req *Request) Body() []byte {
 	body := req.bodyBytes()
 	req.bodyExposed = body != nil
 	return body
+}
+
+func (req *Request) warnBodyStream() {
+	req.logger.Printf("WARNING: Request.Body() reads the entire stream into memory. " +
+		"Use Request.BodyStream() or Request.BodyWriteTo() instead to avoid out-of-memory errors.")
+}
+
+func init() { //nolint:gochecknoinits // fasthttpadaptor needs the hook
+	reqbody.Buffer = func(r any) ([]byte, error) {
+		req := r.(*Request) //nolint:forcetypeassert
+		if req.bodyRaw != nil || req.bodyStream == nil {
+			return req.Body(), nil
+		}
+		if req.logger != nil {
+			req.warnBodyStream()
+		}
+		rs, ok := req.bodyStream.(*requestStream)
+		err := req.bufferBodyStream(0)
+		if err != nil && (!ok || rs.releaseOnClose || !rs.truncated()) {
+			// The buffer holds the text of the error.
+			return nil, err
+		}
+		return req.Body(), err
+	}
 }
 
 // A previous multipart lookup may have retained a boundary even if parsing failed.

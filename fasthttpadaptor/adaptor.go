@@ -853,6 +853,9 @@ func (c *handlerContext) detach(ctx *fasthttp.RequestCtx) {
 type requestBody struct {
 	mu   sync.Mutex
 	data []byte
+	// err is what reading the body ends with if the client didn't send all
+	// of it, and nil for io.EOF. It isn't changed once the handler runs.
+	err error
 	// own is set once data is a copy, and no longer the RequestCtx's.
 	own bool
 	// ended is set once the connection is the handler's, or ServeHTTP has
@@ -871,6 +874,9 @@ func (b *requestBody) Read(p []byte) (int, error) {
 		return 0, http.ErrBodyReadAfterClose
 	}
 	if len(b.data) == 0 {
+		if b.err != nil {
+			return 0, b.err
+		}
 		return 0, io.EOF
 	}
 	n := copy(p, b.data)
@@ -921,7 +927,7 @@ func (b *requestBody) WriteTo(w io.Writer) (int64, error) {
 		last := len(chunk) == len(b.data)
 		b.mu.Unlock()
 		if len(chunk) == 0 {
-			return written, nil
+			return written, b.err
 		}
 		n, err := w.Write(chunk)
 		if n < 0 || n > len(chunk) {
@@ -948,7 +954,7 @@ func (b *requestBody) WriteTo(w io.Writer) (int64, error) {
 			// All of it is written, whatever that Write did to the body:
 			// the copy of a destination that hijacks the connection as it
 			// takes the last of the body has succeeded.
-			return written, nil
+			return written, b.err
 		}
 	}
 }
@@ -986,10 +992,13 @@ func (b *requestBody) writeDirectly(dst io.Writer) (written int64, done bool, er
 	}
 	if len(b.data) == 0 {
 		// No Write: one of nothing commits the response's header.
-		return 0, true, nil
+		return 0, true, b.err
 	}
 	n, err := dst.Write(b.data)
 	b.data = b.data[n:]
+	if err == nil {
+		err = b.err
+	}
 	return int64(n), true, err
 }
 
