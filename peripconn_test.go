@@ -85,7 +85,7 @@ func TestPerIPConnNoPeerIP(t *testing.T) {
 		if ip := getConnIP(conn); ip != nil {
 			t.Fatalf("%s: expected nil IP, got %v", tt.name, ip)
 		}
-		if _, ok := getPerIPKey(conn); ok {
+		if _, ok := getPerIPKey(conn, 0); ok {
 			t.Fatalf("%s: expected ok=false for connection with no IP", tt.name)
 		}
 
@@ -128,6 +128,56 @@ func TestPerIPConnCounterIPv6(t *testing.T) {
 	}
 	if c := wrapPerIPConn(s, perIPTestDial(t, "[::ffff:1.2.3.4]:2222")); c != nil {
 		t.Fatal("::ffff:1.2.3.4 counted apart from 1.2.3.4")
+	}
+}
+
+func TestPerIPConnCounterIPv6Prefix(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		prefixLen     int
+		first, second string
+		sameClient    bool
+	}{
+		{0, "2001:db8::1", "2001:db8::2", false},
+		{-1, "2001:db8::1", "2001:db8::2", false},
+		{128, "2001:db8::1", "2001:db8::2", false},
+		{1000, "2001:db8::1", "2001:db8::2", false},
+		{127, "2001:db8::2", "2001:db8::3", true},
+		{127, "2001:db8::1", "2001:db8::2", false},
+		{64, "2001:db8::1", "2001:db8::ffff:ffff:ffff:ffff", true},
+		{64, "2001:db8:0:1::1", "2001:db8:0:2::1", false},
+		{60, "2001:db8:0:1f::1", "2001:db8:0:10::1", true},
+		{60, "2001:db8:0:1f::1", "2001:db8:0:20::1", false},
+		{56, "2001:db8:0:1ff::1", "2001:db8:0:100::1", true},
+		{56, "2001:db8:0:1ff::1", "2001:db8:0:200::1", false},
+		{1, "2001:db8::1", "4001:db8::1", true},
+		{1, "2001:db8::1", "fe80::1", false},
+		// The length is for IPv6 only.
+		{64, "1.2.3.4", "1.2.3.5", false},
+		{64, "::ffff:1.2.3.4", "::ffff:1.2.3.5", false},
+		{64, "::ffff:1.2.3.4", "1.2.3.4", true},
+		{64, "::1", "0.0.0.1", false},
+	} {
+		s := &Server{MaxConnsPerIP: 1, PerIPv6PrefixLen: tt.prefixLen, Logger: &testLogger{}}
+		first := wrapPerIPConn(s, perIPTestDial(t, net.JoinHostPort(tt.first, "1111")))
+		if first == nil {
+			t.Fatalf("/%d: first connection from %s refused", tt.prefixLen, tt.first)
+		}
+		second := wrapPerIPConn(s, perIPTestDial(t, net.JoinHostPort(tt.second, "2222")))
+		if sameClient := second == nil; sameClient != tt.sameClient {
+			t.Fatalf("/%d: %s and %s are one client: %v, want %v",
+				tt.prefixLen, tt.first, tt.second, sameClient, tt.sameClient)
+		}
+
+		// The place is given back under the same key.
+		first.Close()
+		if second != nil {
+			second.Close()
+		}
+		if n := len(s.perIPConnCounter.m); n != 0 {
+			t.Fatalf("/%d: %d clients counted after all connections were closed", tt.prefixLen, n)
+		}
 	}
 }
 
