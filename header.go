@@ -2482,13 +2482,30 @@ func (h *RequestHeader) VisitAll(f func(key, value []byte)) {
 //
 // Making modifications to the RequestHeader during the iteration loop leads to undefined
 // behavior and can cause panics.
+func hasFoldedHeader(b []byte) bool {
+	for {
+		n := bytes.IndexByte(b, '\n')
+		if n < 0 || n+1 >= len(b) {
+			return false
+		}
+		if b[n+1] == ' ' || b[n+1] == '\t' {
+			return true
+		}
+		b = b[n+1:]
+	}
+}
+
 func (h *RequestHeader) AllInOrder() iter.Seq2[[]byte, []byte] {
 	return func(yield func([]byte, []byte) bool) {
 		var s headerScanner
 		s.b = h.rawHeaders
+		s.request = true
+		if hasFoldedHeader(s.b) {
+			s.b = bytes.Clone(s.b)
+		}
 		for s.next() {
 			s.key = trimTrailingSpace(s.key)
-			normalizeHeaderKey(s.key, h.disableNormalizing)
+			normalizeHeaderKey(s.key, h.disableNormalizing || s.keyHasSpace)
 			if len(s.key) > 0 {
 				if !yield(s.key, s.value) {
 					break
