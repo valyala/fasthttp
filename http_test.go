@@ -5985,6 +5985,27 @@ func TestKeepBodyBufferCopyTo(t *testing.T) {
 	}
 }
 
+func TestBodyPoolAccepts(t *testing.T) {
+	t.Parallel()
+
+	b := &bytebufferpool.ByteBuffer{B: make([]byte, 1, 8)}
+	for _, tc := range []struct {
+		limit int64
+		want  bool
+	}{
+		{-1, true},
+		{0, false},
+		{7, false},
+		{8, true},
+		{9, true},
+	} {
+		p := bodyPool{limit: tc.limit}
+		if got := p.accepts(b); got != tc.want {
+			t.Errorf("limit %d, capacity %d: accepts = %t, want %t", tc.limit, cap(b.B), got, tc.want)
+		}
+	}
+}
+
 // Not parallel: SetBodySizePoolLimit is global.
 func TestBodySizePoolLimitOnPut(t *testing.T) {
 	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
@@ -5993,6 +6014,9 @@ func TestBodySizePoolLimitOnPut(t *testing.T) {
 		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
 	})
 
+	// A single Get can miss a wrongly returned buffer, particularly under
+	// -race where sync.Pool randomly drops puts. Try fresh buffers each time.
+	const attempts = 8
 	// The short body still holds a buffer larger than the limit.
 	newBody := func() *bytebufferpool.ByteBuffer {
 		return &bytebufferpool.ByteBuffer{B: make([]byte, minCompressLen, 2*minCompressLen)}
@@ -6000,49 +6024,57 @@ func TestBodySizePoolLimitOnPut(t *testing.T) {
 
 	t.Run("request", func(t *testing.T) {
 		SetBodySizePoolLimit(minCompressLen, -1)
-		b := newBody()
-		req := Request{body: b}
-		req.ResetBody()
-		if req.body != nil || requestBodyPool.Get() == b {
-			t.Fatal("ResetBody retained an oversized request buffer")
+		for range attempts {
+			b := newBody()
+			req := Request{body: b}
+			req.ResetBody()
+			if req.body != nil || requestBodyPool.Get() == b {
+				t.Fatal("ResetBody retained an oversized request buffer")
+			}
 		}
 	})
 
 	t.Run("response", func(t *testing.T) {
 		SetBodySizePoolLimit(-1, minCompressLen)
-		b := newBody()
-		resp := Response{body: b}
-		resp.SetBodyRaw([]byte("new"))
-		if resp.body != nil || responseBodyPool.Get() == b {
-			t.Fatal("SetBodyRaw retained an oversized response buffer")
+		for range attempts {
+			b := newBody()
+			resp := Response{body: b}
+			resp.SetBodyRaw([]byte("new"))
+			if resp.body != nil || responseBodyPool.Get() == b {
+				t.Fatal("SetBodyRaw retained an oversized response buffer")
+			}
 		}
 	})
 
 	t.Run("stream", func(t *testing.T) {
-		SetBodySizePoolLimit(-1, -1)
-		b := newBody()
-		req := Request{body: b}
-		rs := acquireRequestStream(b, nil, &req.Header)
-		req.serverStream = rs
-		req.ResetBody()
-		if rs.body != b {
-			t.Fatal("ResetBody did not leave the prefetched buffer with the stream")
-		}
-		// The limit may change while the server drains the stream.
-		SetBodySizePoolLimit(minCompressLen, -1)
-		releaseRequestStream(rs)
-		if requestBodyPool.Get() == b {
-			t.Fatal("releaseRequestStream pooled an oversized request buffer")
+		for range attempts {
+			SetBodySizePoolLimit(-1, -1)
+			b := newBody()
+			req := Request{body: b}
+			rs := acquireRequestStream(b, nil, &req.Header)
+			req.serverStream = rs
+			req.ResetBody()
+			if rs.body != b {
+				t.Fatal("ResetBody did not leave the prefetched buffer with the stream")
+			}
+			// The limit may change while the server drains the stream.
+			SetBodySizePoolLimit(minCompressLen, -1)
+			releaseRequestStream(rs)
+			if requestBodyPool.Get() == b {
+				t.Fatal("releaseRequestStream pooled an oversized request buffer")
+			}
 		}
 	})
 
 	t.Run("compression", func(t *testing.T) {
 		SetBodySizePoolLimit(-1, minCompressLen)
-		b := newBody()
-		resp := Response{body: b}
-		resp.gzipBody(CompressBestSpeed)
-		if resp.body == b || responseBodyPool.Get() == b {
-			t.Fatal("gzipBody retained an oversized response buffer")
+		for range attempts {
+			b := newBody()
+			resp := Response{body: b}
+			resp.gzipBody(CompressBestSpeed)
+			if resp.body == b || responseBodyPool.Get() == b {
+				t.Fatal("gzipBody retained an oversized response buffer")
+			}
 		}
 	})
 }
