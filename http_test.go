@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -1219,6 +1220,78 @@ func TestBodyDecodeWithLimitTooLarge(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 		})
+	}
+}
+
+func TestBodyDecodeWithLimitStream(t *testing.T) {
+	t.Parallel()
+
+	type message interface {
+		SetBodyStream(bodyStream io.Reader, bodySize int)
+		IsBodyStream() bool
+		BodyGunzipWithLimit(maxBodySize int) ([]byte, error)
+		BodyInflateWithLimit(maxBodySize int) ([]byte, error)
+		BodyUnbrotliWithLimit(maxBodySize int) ([]byte, error)
+		BodyUnzstdWithLimit(maxBodySize int) ([]byte, error)
+		BodyUncompressedWithLimit(maxBodySize int) ([]byte, error)
+	}
+	// Random data doesn't compress, so the compressed body exceeds the limit.
+	body := make([]byte, 200<<10)
+	rand.New(rand.NewSource(1)).Read(body)
+
+	for _, tc := range []struct {
+		encoding string
+		encode   func(dst, src []byte) []byte
+		decode   func(m message) func(int) ([]byte, error)
+	}{
+		{"gzip", AppendGzipBytes, func(m message) func(int) ([]byte, error) { return m.BodyGunzipWithLimit }},
+		{"deflate", AppendDeflateBytes, func(m message) func(int) ([]byte, error) { return m.BodyInflateWithLimit }},
+		{"br", AppendBrotliBytes, func(m message) func(int) ([]byte, error) { return m.BodyUnbrotliWithLimit }},
+		{"zstd", AppendZstdBytes, func(m message) func(int) ([]byte, error) { return m.BodyUnzstdWithLimit }},
+	} {
+		for _, kind := range []string{"request", "response"} {
+			for _, uncompressed := range []bool{false, true} {
+				newMessage := func() (message, func(int) ([]byte, error)) {
+					var m message
+					if kind == "request" {
+						req := new(Request)
+						req.Header.SetContentEncoding(tc.encoding)
+						m = req
+					} else {
+						resp := new(Response)
+						resp.Header.SetContentEncoding(tc.encoding)
+						m = resp
+					}
+					if uncompressed {
+						return m, m.BodyUncompressedWithLimit
+					}
+					return m, tc.decode(m)
+				}
+				name := fmt.Sprintf("%s %s, BodyUncompressedWithLimit %v", tc.encoding, kind, uncompressed)
+
+				m, decode := newMessage()
+				m.SetBodyStream(bytes.NewReader(tc.encode(nil, body)), -1)
+				// The second call decodes the buffered body again.
+				for range 2 {
+					if got, err := decode(len(body)); err != nil || !bytes.Equal(got, body) {
+						t.Errorf("%s: got %d bytes and %v, want the body", name, len(got), err)
+					}
+				}
+
+				m, decode = newMessage()
+				endless := &io.LimitedReader{R: bodyReadFunc(func(p []byte) (int, error) { return len(p), nil }), N: 8 << 20}
+				m.SetBodyStream(endless, -1)
+				if got, err := decode(1024); !errors.Is(err, ErrBodyTooLarge) || got != nil {
+					t.Errorf("%s: got %d bytes and %v, want ErrBodyTooLarge", name, len(got), err)
+				}
+				if read := 8<<20 - endless.N; read > 256<<10 {
+					t.Errorf("%s: read %d bytes of a body limited to 1024", name, read)
+				}
+				if m.IsBodyStream() {
+					t.Errorf("%s: the stream is still open", name)
+				}
+			}
+		}
 	}
 }
 
