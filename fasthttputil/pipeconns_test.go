@@ -55,6 +55,64 @@ func TestPipeConnsEmptyWrite(t *testing.T) {
 	}
 }
 
+func TestPipeConnsReleaseConsumedBuffer(t *testing.T) {
+	t.Parallel()
+
+	pc := NewPipeConns()
+	defer pc.Close()
+
+	p := bytes.Repeat([]byte("x"), 128<<10)
+	if _, err := pc.Conn1().Write(p); err != nil {
+		t.Fatal(err)
+	}
+	r := pc.Conn2()
+	dst := make([]byte, len(p))
+	if _, err := io.ReadFull(r, dst[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(r, dst[1:]); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(dst, p) {
+		t.Fatal("unexpected data after a partial read")
+	}
+	if pc.c2.b != nil || pc.c2.bb != nil {
+		t.Fatal("reader still holds the consumed buffer")
+	}
+
+	// A small write must not keep a large backing array in the pipe.
+	if _, err := pc.Conn1().Write(p[:2]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(r, dst[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if n := cap(pc.c2.bb); n > maxSmallBufferSize {
+		t.Fatalf("small write held a buffer of capacity %d", n)
+	}
+}
+
+func TestPipeBufferAlternatingSizes(t *testing.T) {
+	t.Parallel()
+
+	// Exercise the same buffer on each write without relying on pool hits.
+	const small = 28 << 10
+	b := byteBuffer{b: make([]byte, 0, small)}
+	src := bytes.Repeat([]byte("x"), maxSmallBufferSize)
+	b.set(src[:small])
+	b.set(src)
+	if n := cap(b.b); n != maxSmallBufferSize {
+		t.Fatalf("grew from %d to capacity %d, want %d", small, n, maxSmallBufferSize)
+	}
+	first := &b.b[0]
+	for _, n := range []int{small, maxSmallBufferSize, small, maxSmallBufferSize} {
+		b.set(src[:n])
+		if !bytes.Equal(b.b, src[:n]) || &b.b[0] != first {
+			t.Fatalf("write of %d bytes did not reuse the buffer", n)
+		}
+	}
+}
+
 func TestPipeConnsWriteTimeout(t *testing.T) {
 	t.Parallel()
 

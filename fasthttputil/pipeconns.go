@@ -118,8 +118,8 @@ func (c *pipeConn) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 
-	b := acquireByteBuffer()
-	b.b = append(b.b[:0], p...)
+	b := byteBufferPool(len(p)).Get().(*byteBuffer) //nolint:forcetypeassert
+	b.set(p)
 
 	select {
 	case <-c.pc.stopCh:
@@ -150,40 +150,30 @@ func (c *pipeConn) WriteString(s string) (int, error) {
 }
 
 func (c *pipeConn) Read(p []byte) (int, error) {
-	mayBlock := true
-	nn := 0
-	for len(p) > 0 {
-		n, err := c.read(p, mayBlock)
-		nn += n
-		if err != nil {
-			if !mayBlock && err == errWouldBlock {
-				err = nil
+	n := 0
+	for n < len(p) {
+		if len(c.bb) == 0 {
+			if err := c.readNextByteBuffer(n == 0); err != nil {
+				if n > 0 && err == errWouldBlock {
+					break
+				}
+				return n, err
 			}
-			return nn, err
 		}
-		p = p[n:]
-		mayBlock = false
-	}
-
-	return nn, nil
-}
-
-func (c *pipeConn) read(p []byte, mayBlock bool) (int, error) {
-	if len(c.bb) == 0 {
-		if err := c.readNextByteBuffer(mayBlock); err != nil {
-			return 0, err
+		m := copy(p[n:], c.bb)
+		n += m
+		if m < len(c.bb) {
+			c.bb = c.bb[m:]
+			break
 		}
+		releaseByteBuffer(c.b)
+		c.b = nil
+		c.bb = nil
 	}
-	n := copy(p, c.bb)
-	c.bb = c.bb[n:]
-
 	return n, nil
 }
 
 func (c *pipeConn) readNextByteBuffer(mayBlock bool) error {
-	releaseByteBuffer(c.b)
-	c.b = nil
-
 	select {
 	case c.b = <-c.rCh:
 	default:
@@ -373,20 +363,34 @@ type byteBuffer struct {
 	b []byte
 }
 
-func acquireByteBuffer() *byteBuffer {
-	return byteBufferPool.Get().(*byteBuffer) //nolint:forcetypeassert
+// Keep large writes reusable without lending their buffers to small
+// writes. A standard io.Copy chunk fits in the small pool.
+const maxSmallBufferSize = 32 << 10
+
+func (b *byteBuffer) set(p []byte) {
+	if len(p) > cap(b.b) && len(p) <= maxSmallBufferSize {
+		// append can grow a small buffer past the cutoff. Returning it
+		// to the large pool would leave the next small write without it.
+		size := min(maxSmallBufferSize, max(1024, len(p), 2*cap(b.b)))
+		b.b = make([]byte, 0, size)
+	}
+	b.b = append(b.b[:0], p...)
+}
+
+func newByteBuffer() any { return new(byteBuffer) }
+
+var (
+	smallByteBufferPool = sync.Pool{New: newByteBuffer}
+	largeByteBufferPool = sync.Pool{New: newByteBuffer}
+)
+
+func byteBufferPool(size int) *sync.Pool {
+	if size > maxSmallBufferSize {
+		return &largeByteBufferPool
+	}
+	return &smallByteBufferPool
 }
 
 func releaseByteBuffer(b *byteBuffer) {
-	if b != nil {
-		byteBufferPool.Put(b)
-	}
-}
-
-var byteBufferPool = &sync.Pool{
-	New: func() any {
-		return &byteBuffer{
-			b: make([]byte, 1024),
-		}
-	},
+	byteBufferPool(cap(b.b)).Put(b)
 }
