@@ -2505,22 +2505,24 @@ func (resp *Response) WriteTo(w io.Writer) (int64, error) {
 }
 
 func writeBufio(hw httpWriter, w io.Writer) (int64, error) {
-	sw := acquireStatsWriter(w)
-	bw := acquireBufioWriter(sw)
-	errw := hw.Write(bw)
-	errf := bw.Flush()
-	releaseBufioWriter(bw)
-	n := sw.bytesWritten
-	releaseStatsWriter(sw)
-
-	err := errw
-	if err == nil {
-		err = errf
+	sw := statsWriterPool.Get().(*statsWriter) //nolint:forcetypeassert
+	sw.w = w
+	err := hw.Write(&sw.bw)
+	if flushErr := sw.bw.Flush(); err == nil {
+		err = flushErr
 	}
+	n := sw.bytesWritten
+
+	sw.bw.Reset(sw)
+	sw.w = nil
+	sw.bytesWritten = 0
+	statsWriterPool.Put(sw)
 	return n, err
 }
 
+// WriteTo always uses the buffered writer and its byte counter together.
 type statsWriter struct {
+	bw           bufio.Writer
 	w            io.Writer
 	bytesWritten int64
 }
@@ -2537,41 +2539,13 @@ func (w *statsWriter) WriteString(s string) (int, error) {
 	return n, err
 }
 
-func acquireStatsWriter(w io.Writer) *statsWriter {
-	v := statsWriterPool.Get()
-	if v == nil {
-		return &statsWriter{
-			w: w,
-		}
-	}
-	sw := v.(*statsWriter) //nolint:forcetypeassert
-	sw.w = w
-	return sw
+var statsWriterPool = sync.Pool{
+	New: func() any {
+		sw := new(statsWriter)
+		sw.bw.Reset(sw)
+		return sw
+	},
 }
-
-func releaseStatsWriter(sw *statsWriter) {
-	sw.w = nil
-	sw.bytesWritten = 0
-	statsWriterPool.Put(sw)
-}
-
-var statsWriterPool sync.Pool
-
-func acquireBufioWriter(w io.Writer) *bufio.Writer {
-	v := bufioWriterPool.Get()
-	if v == nil {
-		return bufio.NewWriter(w)
-	}
-	bw := v.(*bufio.Writer) //nolint:forcetypeassert
-	bw.Reset(w)
-	return bw
-}
-
-func releaseBufioWriter(bw *bufio.Writer) {
-	bufioWriterPool.Put(bw)
-}
-
-var bufioWriterPool sync.Pool
 
 // onlyMultipartForm reports whether the parsed multipart form is all the
 // request has for a body, so that the body is marshaled from the form.
