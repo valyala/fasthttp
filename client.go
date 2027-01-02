@@ -1645,12 +1645,13 @@ func hostnameFromHostPortBytes(hostPort []byte) []byte {
 }
 
 func isDomainOrSubdomainBytes(sub, parent []byte) bool {
-	if bytes.EqualFold(sub, parent) {
-		return true
-	}
-	// Without an initial host there is no domain to trust.
+	// Without an initial host there is no domain to trust, not even an
+	// equally empty redirect host.
 	if len(parent) == 0 {
 		return false
+	}
+	if bytes.EqualFold(sub, parent) {
+		return true
 	}
 	if len(sub) <= len(parent) || bytes.IndexByte(sub, ':') >= 0 || bytes.IndexByte(sub, '%') >= 0 {
 		return false

@@ -6917,6 +6917,12 @@ func TestShouldStripSensitiveHeadersOnRedirect(t *testing.T) {
 			expected:   true,
 		},
 		{
+			name:        "empty initial host strips headers to empty redirect host",
+			initialURL:  "http:///foo",
+			redirectURL: "http:///bar",
+			expected:    true,
+		},
+		{
 			name:        "same host keeps headers",
 			initialURL:  "http://example.com/foo",
 			redirectURL: "http://example.com/bar",
