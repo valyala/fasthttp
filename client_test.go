@@ -10624,3 +10624,1172 @@ func TestClientHostClientConfigureErrorDoesNotLeak(t *testing.T) {
 		}
 	})
 }
+
+func TestPipelineClientClosesOnConnectionCloseAndSurplus(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		reqMethod string
+		reqClose  bool
+		firstResp string
+	}{
+		{
+			name:      "cl_and_te_with_smuggled_response",
+			reqMethod: MethodGet,
+			firstResp: "HTTP/1.1 200 OK\r\nContent-Length: 44\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" +
+				"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nPOISON",
+		},
+		{
+			name:      "head_with_surplus_smuggled_response",
+			reqMethod: MethodHead,
+			firstResp: "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n" +
+				"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nPOISON",
+		},
+		{
+			name:      "response_with_surplus_smuggled_response",
+			reqMethod: MethodGet,
+			firstResp: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" +
+				"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nPOISON",
+		},
+		{
+			name:      "response_with_lone_cr_surplus",
+			reqMethod: MethodGet,
+			firstResp: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok\r",
+		},
+		{
+			name:      "response_connection_close_with_trailing_bytes",
+			reqMethod: MethodGet,
+			firstResp: "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok" +
+				"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nPOISON",
+		},
+		{
+			name:      "request_connection_close",
+			reqMethod: MethodGet,
+			reqClose:  true,
+			firstResp: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ln := fasthttputil.NewInmemoryListener()
+			defer ln.Close()
+
+			var conns atomic.Int32
+			go func() {
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					id := conns.Add(1)
+					go func(c net.Conn, connID int32) {
+						defer c.Close()
+						br := bufio.NewReader(c)
+						var req Request
+						if err := req.Read(br); err != nil {
+							return
+						}
+						if connID == 1 {
+							_, _ = c.Write([]byte(tc.firstResp))
+							return
+						}
+						_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nREAL"))
+					}(conn, id)
+				}
+			}()
+
+			pc := &PipelineClient{
+				Addr:     "example.com",
+				MaxConns: 1,
+				Dial: func(string) (net.Conn, error) {
+					return ln.Dial()
+				},
+				ReadTimeout:  2 * time.Second,
+				WriteTimeout: 2 * time.Second,
+			}
+
+			var req1, req2 Request
+			var resp1, resp2 Response
+			req1.Header.SetMethod(tc.reqMethod)
+			req1.SetRequestURI("http://example.com/first")
+			if tc.reqClose {
+				req1.SetConnectionClose()
+			}
+			if err := pc.Do(&req1, &resp1); err != nil {
+				t.Fatalf("first request failed: %v", err)
+			}
+
+			req2.Header.SetMethod(MethodGet)
+			req2.SetRequestURI("http://example.com/second")
+			if err := pc.Do(&req2, &resp2); err != nil {
+				t.Fatalf("second request failed: %v", err)
+			}
+			if got := string(resp2.Body()); got != "REAL" {
+				t.Fatalf("second request got %q, want %q (conns=%d)", got, "REAL", conns.Load())
+			}
+			if got := conns.Load(); got < 2 {
+				t.Fatalf("expected second request on a fresh connection, got %d total connections", got)
+			}
+		})
+	}
+}
+
+func TestPipelineClientSequentialConnectionClose(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		reqClose bool
+		resp     string
+	}{
+		{
+			name: "response_connection_close",
+			resp: "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+		},
+		{
+			name:     "request_connection_close",
+			reqClose: true,
+			resp:     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+		},
+	}
+
+	const iterations = 2000
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ln := fasthttputil.NewInmemoryListener()
+			defer ln.Close()
+
+			var conns atomic.Int32
+			go func() {
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					conns.Add(1)
+					go func(c net.Conn) {
+						defer c.Close()
+						br := bufio.NewReader(c)
+						var req Request
+						if err := req.Read(br); err != nil {
+							return
+						}
+						_, _ = c.Write([]byte(tc.resp))
+					}(conn)
+				}
+			}()
+
+			pc := &PipelineClient{
+				Addr:     "example.com",
+				MaxConns: 1,
+				Dial: func(string) (net.Conn, error) {
+					return ln.Dial()
+				},
+				ReadTimeout:  2 * time.Second,
+				WriteTimeout: 2 * time.Second,
+			}
+
+			var req Request
+			var resp Response
+			for i := range iterations {
+				req.Reset()
+				resp.Reset()
+				req.Header.SetMethod(MethodGet)
+				req.SetRequestURI("http://example.com/")
+				if tc.reqClose {
+					req.SetConnectionClose()
+				}
+				if err := pc.Do(&req, &resp); err != nil {
+					t.Fatalf("iteration %d failed: %v", i, err)
+				}
+				if got := string(resp.Body()); got != "ok" {
+					t.Fatalf("iteration %d got body %q, want %q", i, got, "ok")
+				}
+			}
+			if got := conns.Load(); got != iterations {
+				t.Fatalf("expected %d connections, got %d", iterations, got)
+			}
+		})
+	}
+}
+
+type notifyPipeReader struct {
+	pr          *io.PipeReader
+	startedOnce sync.Once
+	started     chan struct{}
+}
+
+func (r *notifyPipeReader) Read(p []byte) (int, error) {
+	r.startedOnce.Do(func() { close(r.started) })
+	return r.pr.Read(p)
+}
+
+func (r *notifyPipeReader) Close() error {
+	return r.pr.Close()
+}
+
+func TestPipelineClientConnectionCloseDoesNotBlockOnPipelinedBodyStream(t *testing.T) {
+	t.Parallel()
+
+	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
+
+	firstReqRead := make(chan struct{})
+	sendFirstResp := make(chan struct{})
+	var conns atomic.Int32
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			id := conns.Add(1)
+			go func(c net.Conn, connID int32) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				var req Request
+				if err := req.Read(br); err != nil {
+					return
+				}
+				if connID == 1 {
+					close(firstReqRead)
+					<-sendFirstResp
+					_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nfirst"))
+					return
+				}
+				_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nthird"))
+			}(conn, id)
+		}
+	}()
+
+	pc := &PipelineClient{
+		Addr:     "example.com",
+		MaxConns: 1,
+		Logger:   log.New(io.Discard, "", 0),
+		Dial: func(string) (net.Conn, error) {
+			return ln.Dial()
+		},
+	}
+
+	var req1 Request
+	var resp1 Response
+	req1.Header.SetMethod(MethodGet)
+	req1.SetRequestURI("http://example.com/first")
+	req1Done := make(chan error, 1)
+	go func() {
+		req1Done <- pc.Do(&req1, &resp1)
+	}()
+
+	select {
+	case <-firstReqRead:
+	case <-time.After(testTimeout(3 * time.Second)):
+		t.Fatal("timed out waiting for first request")
+	}
+
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	bodyStream := &notifyPipeReader{
+		pr:      pr,
+		started: make(chan struct{}),
+	}
+
+	var req2 Request
+	var resp2 Response
+	req2.Header.SetMethod(MethodPost)
+	req2.SetRequestURI("http://example.com/second")
+	req2.SetBodyStream(bodyStream, 4)
+	req2Done := make(chan error, 1)
+	go func() {
+		req2Done <- pc.Do(&req2, &resp2)
+	}()
+
+	select {
+	case <-bodyStream.started:
+	case <-time.After(testTimeout(3 * time.Second)):
+		t.Fatal("timed out waiting for writer to read pipelined body stream")
+	}
+
+	close(sendFirstResp)
+
+	// Request 1 must complete promptly even while writer is blocked in
+	// PipeReader.Read for request 2 (whose PipeWriter depends on request 1).
+	select {
+	case err := <-req1Done:
+		if err != nil {
+			t.Fatalf("first request failed: %v", err)
+		}
+	case <-time.After(testTimeout(2 * time.Second)):
+		_ = pw.CloseWithError(errors.New("unblock deadlock"))
+		t.Fatal("first request deadlocked behind pipelined PipeReader body stream")
+	}
+	if got := string(resp1.Body()); got != "first" {
+		t.Fatalf("first response body = %q, want %q", got, "first")
+	}
+
+	_, _ = pw.Write([]byte("body"))
+	_ = pw.Close()
+
+	select {
+	case err := <-req2Done:
+		if !errors.Is(err, errPipelineConnStopped) {
+			t.Fatalf("second request error = %v, want %v", err, errPipelineConnStopped)
+		}
+	case <-time.After(testTimeout(3 * time.Second)):
+		t.Fatal("second request did not finish after pipe closed")
+	}
+
+	var req3 Request
+	var resp3 Response
+	req3.Header.SetMethod(MethodGet)
+	req3.SetRequestURI("http://example.com/third")
+	if err := pc.DoTimeout(&req3, &resp3, testTimeout(3*time.Second)); err != nil {
+		t.Fatalf("third request on reconnected socket failed: %v", err)
+	}
+	if got := string(resp3.Body()); got != "third" {
+		t.Fatalf("third response body = %q, want %q", got, "third")
+	}
+	if got := conns.Load(); got != 2 {
+		t.Fatalf("connections = %d, want 2", got)
+	}
+}
+
+type splitPauseReader struct {
+	firstChunk       []byte
+	secondChunk      []byte
+	step             int
+	flushedToWire    chan struct{}
+	releaseRemaining <-chan struct{}
+}
+
+func (r *splitPauseReader) Read(p []byte) (int, error) {
+	switch r.step {
+	case 0:
+		r.step = 1
+		n := copy(p, r.firstChunk)
+		r.firstChunk = r.firstChunk[n:]
+		if len(r.firstChunk) > 0 {
+			r.step = 0
+		}
+		return n, nil
+	case 1:
+		r.step = 2
+		close(r.flushedToWire)
+		<-r.releaseRemaining
+		fallthrough
+	case 2:
+		if len(r.secondChunk) == 0 {
+			return 0, io.EOF
+		}
+		n := copy(p, r.secondChunk)
+		r.secondChunk = r.secondChunk[n:]
+		return n, nil
+	default:
+		return 0, io.EOF
+	}
+}
+
+func TestPipelineClientInFlightWriteNotTreatedAsSurplus(t *testing.T) {
+	t.Parallel()
+
+	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
+
+	firstReqRead := make(chan struct{})
+	flushedToWire := make(chan struct{})
+	releaseRemaining := make(chan struct{})
+	serverErr := make(chan error, 1)
+	var conns atomic.Int32
+
+	const chunkLen = 128
+	const totalBodyLen = chunkLen * 2
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		conns.Add(1)
+		defer conn.Close()
+
+		br := bufio.NewReader(conn)
+		var sreq1 Request
+		if err := sreq1.Read(br); err != nil {
+			serverErr <- err
+			return
+		}
+		close(firstReqRead)
+
+		var h2 RequestHeader
+		if err := h2.Read(br); err != nil {
+			serverErr <- err
+			return
+		}
+		<-flushedToWire
+
+		// Respond to both pipelined requests before writer finishes
+		// req2.Write(bw) and enqueues req2 onto chR.
+		_, err = conn.Write([]byte(
+			"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst" +
+				"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond",
+		))
+		if err != nil {
+			serverErr <- err
+			return
+		}
+
+		body2 := make([]byte, h2.ContentLength())
+		if _, err := io.ReadFull(br, body2); err != nil {
+			serverErr <- err
+			return
+		}
+		serverErr <- nil
+	}()
+
+	pc := &PipelineClient{
+		Addr:            "example.com",
+		MaxConns:        1,
+		WriteBufferSize: 64,
+		Logger:          log.New(io.Discard, "", 0),
+		Dial: func(string) (net.Conn, error) {
+			return ln.Dial()
+		},
+	}
+
+	var req1 Request
+	var resp1 Response
+	req1.Header.SetMethod(MethodGet)
+	req1.SetRequestURI("http://example.com/first")
+	req1Done := make(chan error, 1)
+	go func() {
+		req1Done <- pc.Do(&req1, &resp1)
+	}()
+
+	select {
+	case <-firstReqRead:
+	case <-time.After(testTimeout(3 * time.Second)):
+		t.Fatal("timed out waiting for first request")
+	}
+
+	var req2 Request
+	var resp2 Response
+	req2.Header.SetMethod(MethodPost)
+	req2.SetRequestURI("http://example.com/second")
+	req2.SetBodyStream(&splitPauseReader{
+		firstChunk:       bytes.Repeat([]byte("a"), chunkLen),
+		secondChunk:      bytes.Repeat([]byte("b"), chunkLen),
+		flushedToWire:    flushedToWire,
+		releaseRemaining: releaseRemaining,
+	}, totalBodyLen)
+	req2Done := make(chan error, 1)
+	go func() {
+		req2Done <- pc.Do(&req2, &resp2)
+	}()
+
+	select {
+	case err := <-req1Done:
+		if err != nil {
+			close(releaseRemaining)
+			t.Fatalf("first request failed: %v", err)
+		}
+	case <-time.After(testTimeout(3 * time.Second)):
+		close(releaseRemaining)
+		t.Fatal("timed out waiting for first response")
+	}
+	if got := string(resp1.Body()); got != "first" {
+		close(releaseRemaining)
+		t.Fatalf("first response body = %q, want %q", got, "first")
+	}
+
+	close(releaseRemaining)
+
+	select {
+	case err := <-req2Done:
+		if err != nil {
+			t.Fatalf("second request failed (falsely treated as surplus): %v", err)
+		}
+	case <-time.After(testTimeout(3 * time.Second)):
+		t.Fatal("timed out waiting for second response")
+	}
+	if got := string(resp2.Body()); got != "second" {
+		t.Fatalf("second response body = %q, want %q", got, "second")
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatalf("server error: %v", err)
+	}
+	if got := conns.Load(); got != 1 {
+		t.Fatalf("connections = %d, want 1", got)
+	}
+}
+
+func TestPipelineClientConnectNon2xxCloseDoesNotLeakQueuedRequest(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		reqClose    bool
+		connectResp string
+	}{
+		{
+			name:        "407_response_connection_close",
+			connectResp: "HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+		},
+		{
+			name:        "407_response_with_surplus",
+			connectResp: "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\nSURPLUS",
+		},
+		{
+			name:        "407_request_connection_close",
+			reqClose:    true,
+			connectResp: "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			for range 16 {
+				func() {
+					ln := fasthttputil.NewInmemoryListener()
+					defer ln.Close()
+
+					connectReceived := make(chan struct{})
+					respond := make(chan struct{})
+					leaked := make(chan string, 1)
+					release := make(chan struct{})
+					defer close(release)
+					secondReq := make(chan string, 1)
+
+					go func() {
+						conn, err := ln.Accept()
+						if err != nil {
+							return
+						}
+						defer conn.Close()
+						br := bufio.NewReader(conn)
+						var req Request
+						if err := req.Read(br); err != nil {
+							t.Error(err)
+							return
+						}
+						close(connectReceived)
+						go func() {
+							buf := make([]byte, 4096)
+							n, _ := br.Read(buf)
+							if n > 0 {
+								leaked <- string(buf[:n])
+							}
+						}()
+						<-respond
+						if _, err := conn.Write([]byte(tc.connectResp)); err != nil {
+							t.Error(err)
+							return
+						}
+
+						conn2, err := ln.Accept()
+						if err != nil {
+							return
+						}
+						defer conn2.Close()
+						br2 := bufio.NewReader(conn2)
+						var req2 Request
+						if err := req2.Read(br2); err != nil {
+							t.Error(err)
+							return
+						}
+						secondReq <- string(req2.Header.Method()) + " " + string(req2.Header.Peek(HeaderAuthorization))
+						if _, err := conn2.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")); err != nil {
+							t.Error(err)
+						}
+						<-release
+					}()
+
+					c := &PipelineClient{
+						Addr:            "proxy.example.com",
+						Dial:            func(string) (net.Conn, error) { return ln.Dial() },
+						MaxConns:        1,
+						WriteBufferSize: 32,
+						Logger:          log.New(io.Discard, "", 0),
+					}
+
+					var connectReq Request
+					var connectResp Response
+					connectReq.Header.SetMethod(MethodConnect)
+					connectReq.SetRequestURI("http://example.com:443/")
+					if tc.reqClose {
+						connectReq.SetConnectionClose()
+					}
+					connectErr := make(chan error, 1)
+					go func() { connectErr <- c.Do(&connectReq, &connectResp) }()
+					<-connectReceived
+
+					var getReq Request
+					var getResp Response
+					getReq.SetRequestURI("http://proxy.example.com/secret")
+					getReq.Header.Set(HeaderAuthorization, "Bearer secret")
+					getErr := make(chan error, 1)
+					go func() { getErr <- c.Do(&getReq, &getResp) }()
+
+					deadline := time.Now().Add(testTimeout(5 * time.Second))
+					for c.PendingRequests() < 1 {
+						if time.Now().After(deadline) {
+							t.Fatal("GET was not queued")
+						}
+						time.Sleep(time.Millisecond)
+					}
+					close(respond)
+
+					select {
+					case err := <-connectErr:
+						if err != nil {
+							t.Fatalf("CONNECT: %v", err)
+						}
+					case <-time.After(testTimeout(5 * time.Second)):
+						t.Fatal("CONNECT blocked")
+					}
+					if connectResp.StatusCode() != StatusProxyAuthRequired {
+						t.Fatalf("CONNECT: got status %d, want %d", connectResp.StatusCode(), StatusProxyAuthRequired)
+					}
+
+					select {
+					case err := <-getErr:
+						if err != nil {
+							t.Fatalf("GET: %v", err)
+						}
+					case <-time.After(testTimeout(5 * time.Second)):
+						t.Fatal("GET blocked")
+					}
+					if got := string(getResp.Body()); got != "ok" {
+						t.Fatalf("GET: got body %q, want %q", got, "ok")
+					}
+
+					select {
+					case got := <-secondReq:
+						if got != "GET Bearer secret" {
+							t.Fatalf("second connection got %q", got)
+						}
+					default:
+						t.Fatal("GET did not reach the second connection")
+					}
+
+					select {
+					case b := <-leaked:
+						t.Fatalf("bytes sent on closing CONNECT connection after CONNECT request: %q", b)
+					default:
+					}
+				}()
+			}
+		})
+	}
+}
+
+func TestPipelineClientConcurrentConnectionCloseFullChR(t *testing.T) {
+	t.Parallel()
+
+	ln := fasthttputil.NewInmemoryListener()
+	t.Cleanup(func() {
+		_ = ln.Close()
+	})
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				var req Request
+				if err := req.Read(br); err != nil {
+					return
+				}
+				uri := string(req.RequestURI())
+				_, _ = fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", len(uri), uri)
+				// Wait for the client to close the connection so every close originates from PipelineClient.
+				_, _ = io.Copy(io.Discard, br)
+			}(conn)
+		}
+	}()
+
+	pc := &PipelineClient{
+		Addr:                "example.com",
+		MaxConns:            1,
+		MaxPendingRequests:  1,
+		MaxIdleConnDuration: 20 * time.Millisecond,
+		ReadTimeout:         2 * time.Second,
+		WriteTimeout:        2 * time.Second,
+		Logger:              log.New(io.Discard, "", 0),
+		Dial: func(string) (net.Conn, error) {
+			return ln.Dial()
+		},
+	}
+	t.Cleanup(func() {
+		waitPipelineClientStopped(t, pc)
+	})
+
+	var wg sync.WaitGroup
+	for workerID := range 4 {
+		wg.Go(func() {
+			var req Request
+			var resp Response
+			for seq := range 100 {
+				want := fmt.Sprintf("/w%d/%d", workerID, seq)
+				for {
+					req.Reset()
+					resp.Reset()
+					req.Header.SetMethod(MethodGet)
+					req.SetRequestURI("http://example.com" + want)
+					err := pc.Do(&req, &resp)
+					if errors.Is(err, errPipelineConnStopped) || errors.Is(err, ErrPipelineOverflow) {
+						continue
+					}
+					if err != nil {
+						t.Errorf("unexpected error for %s: %v", want, err)
+						return
+					}
+					if got := string(resp.Body()); got != want {
+						t.Errorf("response desync for %s: got %q", want, got)
+						return
+					}
+					break
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestPipelineClientSingleConnectionCloseDialsOnce(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		useTimeout bool
+		reqClose   bool
+		resp       string
+	}{
+		{
+			name: "do_response_connection_close",
+			resp: "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+		},
+		{
+			name:       "dotimeout_response_connection_close",
+			useTimeout: true,
+			resp:       "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+		},
+		{
+			name:     "do_request_connection_close",
+			reqClose: true,
+			resp:     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ln := fasthttputil.NewInmemoryListener()
+			defer ln.Close()
+
+			go func() {
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func(c net.Conn) {
+						defer c.Close()
+						br := bufio.NewReader(c)
+						var req Request
+						if err := req.Read(br); err != nil {
+							return
+						}
+						_, _ = c.Write([]byte(tc.resp))
+					}(conn)
+				}
+			}()
+
+			const numClients = 20
+			var totalDials atomic.Int32
+			clientDials := make([]atomic.Int32, numClients)
+			clients := make([]*PipelineClient, numClients)
+			for i := range numClients {
+				clients[i] = &PipelineClient{
+					Addr:                "example.com",
+					MaxConns:            1,
+					MaxIdleConnDuration: 20 * time.Millisecond,
+					Logger:              log.New(io.Discard, "", 0),
+					Dial: func(string) (net.Conn, error) {
+						clientDials[i].Add(1)
+						totalDials.Add(1)
+						return ln.Dial()
+					},
+				}
+			}
+
+			var wg sync.WaitGroup
+			for i := range numClients {
+				wg.Go(func() {
+					var req Request
+					var resp Response
+					req.Header.SetMethod(MethodGet)
+					req.SetRequestURI("http://example.com/")
+					if tc.reqClose {
+						req.SetConnectionClose()
+					}
+					var err error
+					if tc.useTimeout {
+						err = clients[i].DoTimeout(&req, &resp, testTimeout(2*time.Second))
+					} else {
+						err = clients[i].Do(&req, &resp)
+					}
+					if err != nil {
+						t.Errorf("client %d request failed: %v", i, err)
+						return
+					}
+					if got := string(resp.Body()); got != "ok" {
+						t.Errorf("client %d body = %q, want %q", i, got, "ok")
+					}
+				})
+			}
+			wg.Wait()
+
+			for i, c := range clients {
+				waitPipelineClientStopped(t, c)
+				if got := clientDials[i].Load(); got != 1 {
+					t.Fatalf("client %d dialed %d times, want 1", i, got)
+				}
+			}
+			if got := totalDials.Load(); got != numClients {
+				t.Fatalf("total dials = %d, want %d", got, numClients)
+			}
+		})
+	}
+}
+
+func TestPipelineClientRequestConnectionCloseTimeoutClosesIdleConn(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name               string
+		waitIdleBeforeNext bool
+		precedingRequest   bool
+	}{
+		{
+			name:               "after_idle_duration",
+			waitIdleBeforeNext: true,
+		},
+		{
+			name:               "next_request_queued_immediately",
+			waitIdleBeforeNext: false,
+		},
+		{
+			name:               "pipelined_timeout_before_connection_close",
+			waitIdleBeforeNext: true,
+			precedingRequest:   true,
+		},
+		{
+			name:               "pipelined_timeout_before_connection_close_immediate_next",
+			waitIdleBeforeNext: false,
+			precedingRequest:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ln := fasthttputil.NewInmemoryListener()
+			defer ln.Close()
+
+			firstReqReceived := make(chan struct{})
+			conn1Closed := make(chan struct{})
+			releaseServer := make(chan struct{})
+			defer close(releaseServer)
+
+			var accepted atomic.Int32
+			go func() {
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					id := accepted.Add(1)
+					go func(c net.Conn, connID int32) {
+						defer c.Close()
+						br := bufio.NewReader(c)
+						var req Request
+						if err := req.Read(br); err != nil {
+							return
+						}
+						if connID == 1 {
+							close(firstReqReceived)
+							// Never respond on the stalled first connection; wait
+							// until the client closes it (or test cleanup exits).
+							done := make(chan struct{})
+							go func() {
+								_, _ = io.Copy(io.Discard, br)
+								close(done)
+							}()
+							select {
+							case <-done:
+								close(conn1Closed)
+							case <-releaseServer:
+							}
+							return
+						}
+						_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"))
+					}(conn, id)
+				}
+			}()
+
+			var dials atomic.Int32
+			pc := &PipelineClient{
+				Addr:                "example.com",
+				MaxConns:            1,
+				MaxIdleConnDuration: 20 * time.Millisecond,
+				Logger:              log.New(io.Discard, "", 0),
+				Dial: func(string) (net.Conn, error) {
+					dials.Add(1)
+					return ln.Dial()
+				},
+			}
+			t.Cleanup(func() {
+				waitPipelineClientStopped(t, pc)
+			})
+
+			var prevDone chan error
+			if tc.precedingRequest {
+				prevDone = make(chan error, 1)
+				go func() {
+					var req0 Request
+					var resp0 Response
+					req0.Header.SetMethod(MethodGet)
+					req0.SetRequestURI("http://example.com/preceding")
+					prevDone <- pc.DoTimeout(&req0, &resp0, testTimeout(30*time.Millisecond))
+				}()
+				select {
+				case <-firstReqReceived:
+				case <-time.After(testTimeout(2 * time.Second)):
+					t.Fatal("server did not receive preceding request")
+				}
+			}
+
+			var req1 Request
+			var resp1 Response
+			req1.Header.SetMethod(MethodGet)
+			req1.SetRequestURI("http://example.com/stalled")
+			req1.SetConnectionClose()
+			if err := pc.DoTimeout(&req1, &resp1, testTimeout(30*time.Millisecond)); !errors.Is(err, ErrTimeout) {
+				t.Fatalf("stalled request error = %v, want %v", err, ErrTimeout)
+			}
+			if prevDone != nil {
+				if err := <-prevDone; !errors.Is(err, ErrTimeout) {
+					t.Fatalf("preceding stalled request error = %v, want %v", err, ErrTimeout)
+				}
+			}
+
+			if tc.waitIdleBeforeNext {
+				select {
+				case <-conn1Closed:
+				case <-time.After(testTimeout(2 * time.Second)):
+					t.Fatal("stalled Connection: close connection was not closed after MaxIdleConnDuration")
+				}
+				waitPipelineClientStopped(t, pc)
+			}
+
+			var req2 Request
+			var resp2 Response
+			req2.Header.SetMethod(MethodGet)
+			req2.SetRequestURI("http://example.com/recovered")
+			if err := pc.DoTimeout(&req2, &resp2, testTimeout(400*time.Millisecond)); err != nil {
+				t.Fatalf("follow-up request failed: %v", err)
+			}
+			if got := string(resp2.Body()); got != "OK" {
+				t.Fatalf("follow-up body = %q, want %q", got, "OK")
+			}
+
+			select {
+			case <-conn1Closed:
+			case <-time.After(testTimeout(2 * time.Second)):
+				t.Fatal("stalled first connection did not close")
+			}
+			if got := dials.Load(); got != 2 {
+				t.Fatalf("dials = %d, want 2", got)
+			}
+		})
+	}
+}
+
+func TestPipelineClientRequestConnectionCloseTimeoutPreservesLivePrecedingRequest(t *testing.T) {
+	t.Parallel()
+
+	for _, noDeadline := range []bool{false, true} {
+		name := "longer_deadline"
+		if noDeadline {
+			name = "no_deadline"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ln := fasthttputil.NewInmemoryListener()
+			defer ln.Close()
+
+			firstReqReceived := make(chan struct{})
+			secondReqReceived := make(chan struct{})
+			releaseFirstResp := make(chan struct{})
+			conn1Closed := make(chan struct{})
+			releaseServer := make(chan struct{})
+			defer close(releaseServer)
+
+			var accepted atomic.Int32
+			go func() {
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					id := accepted.Add(1)
+					go func(c net.Conn, connID int32) {
+						defer c.Close()
+						br := bufio.NewReader(c)
+						var req Request
+						if err := req.Read(br); err != nil {
+							return
+						}
+						if connID == 1 {
+							close(firstReqReceived)
+							var req2 Request
+							if err := req2.Read(br); err != nil {
+								return
+							}
+							close(secondReqReceived)
+							select {
+							case <-releaseFirstResp:
+							case <-releaseServer:
+								return
+							}
+							_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst"))
+							// Stall on the second (Connection: close) request until client closes conn1.
+							done := make(chan struct{})
+							go func() {
+								_, _ = io.Copy(io.Discard, br)
+								close(done)
+							}()
+							select {
+							case <-done:
+								close(conn1Closed)
+							case <-releaseServer:
+							}
+							return
+						}
+						_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"))
+					}(conn, id)
+				}
+			}()
+
+			var dials atomic.Int32
+			pc := &PipelineClient{
+				Addr:                "example.com",
+				MaxConns:            1,
+				MaxIdleConnDuration: 20 * time.Millisecond,
+				Logger:              log.New(io.Discard, "", 0),
+				Dial: func(string) (net.Conn, error) {
+					dials.Add(1)
+					return ln.Dial()
+				},
+			}
+			t.Cleanup(func() {
+				waitPipelineClientStopped(t, pc)
+			})
+
+			type result struct {
+				body string
+				err  error
+			}
+			firstDone := make(chan result, 1)
+			go func() {
+				var req0 Request
+				var resp0 Response
+				req0.Header.SetMethod(MethodGet)
+				req0.SetRequestURI("http://example.com/first")
+				var err error
+				if noDeadline {
+					err = pc.Do(&req0, &resp0)
+				} else {
+					err = pc.DoTimeout(&req0, &resp0, testTimeout(2*time.Second))
+				}
+				firstDone <- result{body: string(resp0.Body()), err: err}
+			}()
+
+			select {
+			case <-firstReqReceived:
+			case <-time.After(testTimeout(2 * time.Second)):
+				t.Fatal("server did not receive first request")
+			}
+
+			var req1 Request
+			var resp1 Response
+			req1.Header.SetMethod(MethodGet)
+			req1.SetRequestURI("http://example.com/close")
+			req1.SetConnectionClose()
+			if err := pc.DoTimeout(&req1, &resp1, testTimeout(30*time.Millisecond)); !errors.Is(err, ErrTimeout) {
+				t.Fatalf("second request error = %v, want %v", err, ErrTimeout)
+			}
+
+			select {
+			case <-secondReqReceived:
+			case <-time.After(testTimeout(2 * time.Second)):
+				t.Fatal("server did not receive second request")
+			}
+
+			// Queue a third request while the first request is still live.
+			thirdDone := make(chan result, 1)
+			go func() {
+				var req2 Request
+				var resp2 Response
+				req2.Header.SetMethod(MethodGet)
+				req2.SetRequestURI("http://example.com/third")
+				err := pc.DoTimeout(&req2, &resp2, testTimeout(2*time.Second))
+				thirdDone <- result{body: string(resp2.Body()), err: err}
+			}()
+
+			// Wait past MaxIdleConnDuration; conn1 must stay open for the live first request.
+			select {
+			case <-conn1Closed:
+				t.Fatal("first connection closed while preceding request was still live")
+			case <-time.After(60 * time.Millisecond):
+			}
+
+			close(releaseFirstResp)
+
+			res0 := <-firstDone
+			if res0.err != nil || res0.body != "first" {
+				t.Fatalf("first request = (%q, %v), want (%q, nil)", res0.body, res0.err, "first")
+			}
+
+			res2 := <-thirdDone
+			if res2.err != nil || res2.body != "OK" {
+				t.Fatalf("third request = (%q, %v), want (%q, nil)", res2.body, res2.err, "OK")
+			}
+
+			select {
+			case <-conn1Closed:
+			case <-time.After(testTimeout(2 * time.Second)):
+				t.Fatal("stalled first connection did not close after first response completed")
+			}
+			if got := dials.Load(); got != 2 {
+				t.Fatalf("dials = %d, want 2", got)
+			}
+		})
+	}
+}
