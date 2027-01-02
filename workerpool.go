@@ -23,7 +23,8 @@ type workerPool struct {
 	// It must leave c unclosed.
 	WorkerFunc ServeHandler
 
-	stopCh chan struct{}
+	stopCh      chan struct{}
+	cleanerDone chan struct{}
 
 	connState func(net.Conn, ConnState)
 
@@ -52,20 +53,39 @@ func (wp *workerPool) Start() {
 	}
 	wp.stopCh = make(chan struct{})
 	stopCh := wp.stopCh
-	wp.workerChanPool.New = func() any {
-		return &workerChan{
-			ch: make(chan net.Conn, workerChanCap),
+	cleanerDone := make(chan struct{})
+	wp.cleanerDone = cleanerDone
+
+	wp.lock.Lock()
+	wp.mustStop = false
+	if wp.workerChanPool.New == nil {
+		wp.workerChanPool.New = func() any {
+			return &workerChan{
+				ch: make(chan net.Conn, workerChanCap),
+			}
 		}
 	}
+	wp.lock.Unlock()
+
 	go func() {
+		defer close(cleanerDone)
+
 		var scratch []*workerChan
+		timer := time.NewTimer(wp.getMaxIdleWorkerDuration())
+		defer timer.Stop()
+
 		for {
-			wp.clean(&scratch)
 			select {
 			case <-stopCh:
 				return
-			default:
-				time.Sleep(wp.getMaxIdleWorkerDuration())
+			case <-timer.C:
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				wp.clean(&scratch)
+				timer.Reset(wp.getMaxIdleWorkerDuration())
 			}
 		}
 	}()
@@ -90,6 +110,9 @@ func (wp *workerPool) Stop() {
 	wp.ready = ready[:0]
 	wp.mustStop = true
 	wp.lock.Unlock()
+
+	<-wp.cleanerDone
+	wp.cleanerDone = nil
 }
 
 func (wp *workerPool) getMaxIdleWorkerDuration() time.Duration {

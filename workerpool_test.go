@@ -175,3 +175,166 @@ func testWorkerPoolMaxWorkersCount(t *testing.T) {
 	}
 	wp.Stop()
 }
+
+func TestWorkerPoolStopStopsCleanerImmediately(t *testing.T) {
+	t.Parallel()
+
+	wp := &workerPool{
+		WorkerFunc:            func(conn net.Conn) error { return nil },
+		MaxWorkersCount:       4,
+		MaxIdleWorkerDuration: time.Hour,
+		Logger:                defaultLogger,
+		connState:             func(net.Conn, ConnState) {},
+	}
+	wp.Start()
+	cleanerDone := wp.cleanerDone
+
+	stopDone := make(chan struct{})
+	go func() {
+		wp.Stop()
+		close(stopDone)
+	}()
+
+	select {
+	case <-stopDone:
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatalf("Stop did not return immediately while cleaner was waiting")
+	}
+
+	select {
+	case <-cleanerDone:
+	default:
+		t.Fatalf("cleaner goroutine did not exit before Stop returned")
+	}
+}
+
+func TestWorkerPoolRestartReusesWorkers(t *testing.T) {
+	t.Parallel()
+
+	served := make(chan struct{}, 2)
+	wp := &workerPool{
+		WorkerFunc: func(conn net.Conn) error {
+			served <- struct{}{}
+			return nil
+		},
+		MaxWorkersCount:       4,
+		MaxIdleWorkerDuration: time.Minute,
+		Logger:                defaultLogger,
+		connState:             func(net.Conn, ConnState) {},
+	}
+
+	// Stop and restart before serving to verify mustStop is cleared on Start.
+	wp.Start()
+	wp.Stop()
+	wp.Start()
+	defer wp.Stop()
+
+	serveOne := func() {
+		pc := fasthttputil.NewPipeConns()
+		if !wp.Serve(pc.Conn1()) {
+			t.Fatalf("worker pool refused connection after restart")
+		}
+		select {
+		case <-served:
+		case <-time.After(testTimeout(time.Second)):
+			t.Fatalf("timeout waiting for worker")
+		}
+		_ = pc.Close()
+	}
+
+	waitReady := func(wantReady, wantWorkers int) {
+		deadline := time.Now().Add(testTimeout(time.Second))
+		for time.Now().Before(deadline) {
+			wp.lock.Lock()
+			readyCount := len(wp.ready)
+			workersCount := wp.workersCount
+			wp.lock.Unlock()
+			if readyCount == wantReady && workersCount == wantWorkers {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		wp.lock.Lock()
+		readyCount := len(wp.ready)
+		workersCount := wp.workersCount
+		wp.lock.Unlock()
+		t.Fatalf("unexpected worker pool state: ready=%d workers=%d, want ready=%d workers=%d",
+			readyCount, workersCount, wantReady, wantWorkers)
+	}
+
+	serveOne()
+	waitReady(1, 1)
+
+	serveOne()
+	waitReady(1, 1)
+}
+
+func TestWorkerPoolCleanIdleWorkers(t *testing.T) {
+	t.Parallel()
+
+	served := make(chan struct{}, 1)
+	wp := &workerPool{
+		WorkerFunc: func(conn net.Conn) error {
+			served <- struct{}{}
+			return nil
+		},
+		MaxWorkersCount:       2,
+		MaxIdleWorkerDuration: 20 * time.Millisecond,
+		Logger:                defaultLogger,
+		connState:             func(net.Conn, ConnState) {},
+	}
+	wp.Start()
+	cleanerDone := wp.cleanerDone
+
+	pc := fasthttputil.NewPipeConns()
+	if !wp.Serve(pc.Conn1()) {
+		t.Fatalf("worker pool refused connection")
+	}
+	select {
+	case <-served:
+	case <-time.After(testTimeout(time.Second)):
+		t.Fatalf("timeout waiting for worker")
+	}
+	_ = pc.Close()
+
+	deadline := time.Now().Add(testTimeout(time.Second))
+	for time.Now().Before(deadline) {
+		wp.lock.Lock()
+		readyCount := len(wp.ready)
+		workersCount := wp.workersCount
+		wp.lock.Unlock()
+		if readyCount == 0 && workersCount == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	wp.lock.Lock()
+	readyCount := len(wp.ready)
+	workersCount := wp.workersCount
+	wp.lock.Unlock()
+	if readyCount != 0 || workersCount != 0 {
+		t.Fatalf("idle worker was not cleaned up: ready=%d workers=%d", readyCount, workersCount)
+	}
+
+	wp.Stop()
+	select {
+	case <-cleanerDone:
+	default:
+		t.Fatalf("cleaner goroutine did not exit before Stop returned")
+	}
+}
+
+func BenchmarkWorkerPoolStartStop(b *testing.B) {
+	wp := &workerPool{
+		WorkerFunc:      func(conn net.Conn) error { return nil },
+		MaxWorkersCount: 10,
+		Logger:          defaultLogger,
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		wp.Start()
+		wp.Stop()
+	}
+}
