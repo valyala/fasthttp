@@ -641,14 +641,21 @@ func (c *Client) hostClient(host []byte, isTLS bool) (*HostClient, error) {
 		RetryIfErrUpstream:            c.RetryIfErrUpstream,
 		ConnPoolStrategy:              c.ConnPoolStrategy,
 		StreamResponseBody:            c.StreamResponseBody,
-		clientReaderPool:              &c.readerPool,
-		clientWriterPool:              &c.writerPool,
 	}
 
 	if c.ConfigureClient != nil {
 		if err := c.ConfigureClient(hc); err != nil {
 			return nil, err
 		}
+	}
+
+	// Reset keeps the buffer size. If ConfigureClient changed it, use
+	// the host's own pool for that direction.
+	if sameBufferSize(hc.ReadBufferSize, c.ReadBufferSize, defaultReadBufferSize) {
+		hc.clientReaderPool = &c.readerPool
+	}
+	if sameBufferSize(hc.WriteBufferSize, c.WriteBufferSize, defaultWriteBufferSize) {
+		hc.clientWriterPool = &c.writerPool
 	}
 
 	hc.pendingClientRequests = 1
@@ -2436,6 +2443,17 @@ func (c *HostClient) releaseConn(cc *clientConn) {
 	}
 }
 
+func sameBufferSize(a, b, defaultSize int) bool {
+	return a == b || clientBufferSize(a, defaultSize) == clientBufferSize(b, defaultSize)
+}
+
+func clientBufferSize(size, defaultSize int) int {
+	if size <= 0 {
+		return defaultSize
+	}
+	return size
+}
+
 func (c *HostClient) AcquireWriter(conn net.Conn) *bufio.Writer {
 	var v any
 	if c.clientWriterPool != nil {
@@ -2444,10 +2462,7 @@ func (c *HostClient) AcquireWriter(conn net.Conn) *bufio.Writer {
 		v = c.writerPool.Get()
 	}
 	if v == nil {
-		n := c.WriteBufferSize
-		if n <= 0 {
-			n = defaultWriteBufferSize
-		}
+		n := clientBufferSize(c.WriteBufferSize, defaultWriteBufferSize)
 		return bufio.NewWriterSize(conn, n)
 	}
 
@@ -2472,10 +2487,7 @@ func (c *HostClient) AcquireReader(conn net.Conn) *bufio.Reader {
 		v = c.readerPool.Get()
 	}
 	if v == nil {
-		n := c.ReadBufferSize
-		if n <= 0 {
-			n = defaultReadBufferSize
-		}
+		n := clientBufferSize(c.ReadBufferSize, defaultReadBufferSize)
 		return bufio.NewReaderSize(conn, n)
 	}
 
