@@ -1836,6 +1836,54 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		}
 	})
 
+	t.Run("PeekAll prefers an empty User-Agent to a trailer", func(t *testing.T) {
+		t.Parallel()
+		var req fasthttp.Request
+		ConvertNetHTTPRequestToFastHTTPRequest(&http.Request{
+			Method:  http.MethodPost,
+			Body:    io.NopCloser(strings.NewReader("data")),
+			Trailer: http.Header{"User-Agent": {"client"}},
+		}, &req)
+		if v := req.Header.PeekAll("User-Agent"); len(v) != 1 || string(v[0]) != "client" {
+			t.Errorf("PeekAll() = %q before SetUserAgent, want client", v)
+		}
+		req.Body()
+		req.Header.SetUserAgent("")
+		if v := req.Header.Peek("User-Agent"); len(v) != 0 {
+			t.Errorf("Peek() = %q, want none", v)
+		}
+		if v := req.Header.PeekAll("User-Agent"); len(v) != 0 {
+			t.Errorf("PeekAll() = %q, want none", v)
+		}
+	})
+
+	t.Run("Peek skips a trailer read after the conversion", func(t *testing.T) {
+		t.Parallel()
+		var req, dst fasthttp.Request
+		ConvertNetHTTPRequestToFastHTTPRequest(&http.Request{
+			Method:  http.MethodPost,
+			Body:    io.NopCloser(strings.NewReader("data")),
+			Trailer: http.Header{"X-Sum": {"1"}},
+		}, &req)
+		req.Body()
+		req.Header.Del("Trailer")
+		if err := req.Header.ReadTrailer(bufio.NewReader(strings.NewReader("X-Sum: 2\r\n\r\n"))); err != nil {
+			t.Fatal(err)
+		}
+		req.CopyTo(&dst)
+		for _, h := range []*fasthttp.RequestHeader{&req.Header, &dst.Header} {
+			if v := h.PeekTrailer("X-Sum"); string(v) != "2" {
+				t.Errorf("PeekTrailer() = %q, want 2", v)
+			}
+			if v := h.Peek("X-Sum"); v != nil {
+				t.Errorf("Peek() = %q, want none", v)
+			}
+			if v := h.PeekAll("X-Sum"); len(v) != 0 {
+				t.Errorf("PeekAll() = %q, want none", v)
+			}
+		}
+	})
+
 	t.Run("materialized body writes synced trailer values", func(t *testing.T) {
 		t.Parallel()
 		raw := "POST /upload HTTP/1.1\r\n" +

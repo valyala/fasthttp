@@ -56,6 +56,10 @@ type argsKV struct {
 	value           []byte
 	noValue         bool
 	receivedTrailer bool // Parsed request trailers stay out of the header section.
+
+	// convertedTrailer is only valid with receivedTrailer: the trailer comes
+	// from a net/http request, and Peek returns it if no header has its name.
+	convertedTrailer bool
 }
 
 // Reset clears query args.
@@ -438,6 +442,7 @@ func copyArg(dst, src *argsKV) {
 	}
 	dst.noValue = src.noValue
 	dst.receivedTrailer = src.receivedTrailer
+	dst.convertedTrailer = src.convertedTrailer
 }
 
 func delAllArgs(args []argsKV, key string) []argsKV {

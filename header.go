@@ -52,10 +52,6 @@ type header struct {
 	noHTTP11              bool
 	connectionClose       bool
 
-	// peekReceived has Peek return a received trailer of a request that has
-	// no header of that name, as it does for one converted from net/http.
-	peekReceived bool
-
 	// written is set while a streamed body is written: the header block is
 	// out, so announcing a name then no longer moves its values.
 	written bool
@@ -1138,11 +1134,11 @@ func (h *header) peekSections(key []byte) []byte {
 }
 
 // peekHeaderTrailer returns the first trailer value for key, skipping
-// received request trailers unless peekReceived is set.
+// received request trailers other than converted ones.
 func (h *header) peekHeaderTrailer(key []byte) []byte {
 	for i := range h.trailerH {
 		kv := &h.trailerH[i]
-		if (!kv.receivedTrailer || h.peekReceived) && bytes.Equal(kv.key, key) {
+		if (!kv.receivedTrailer || kv.convertedTrailer) && bytes.Equal(kv.key, key) {
 			return kv.value
 		}
 	}
@@ -1150,13 +1146,24 @@ func (h *header) peekHeaderTrailer(key []byte) []byte {
 }
 
 // appendLocalTrailers appends locally set trailer values for key to h.mulHeader,
-// and with peekReceived a received one if there is no other value.
+// and a converted one if there is no other value.
 func (h *RequestHeader) appendLocalTrailers(key []byte) {
 	for i := range h.trailerH {
 		kv := &h.trailerH[i]
-		if (!kv.receivedTrailer || h.peekReceived && len(h.mulHeader) == 0) && bytes.Equal(kv.key, key) {
-			h.mulHeader = append(h.mulHeader, kv.value)
+		if !bytes.Equal(kv.key, key) {
+			continue
 		}
+		if kv.receivedTrailer {
+			if !kv.convertedTrailer || len(h.mulHeader) != 0 {
+				continue
+			}
+			// An empty User-Agent that was set is not in h.mulHeader, but
+			// it is a header nevertheless.
+			if h.userAgentSet && !h.disableSpecialHeader && string(key) == HeaderUserAgent {
+				continue
+			}
+		}
+		h.mulHeader = append(h.mulHeader, kv.value)
 	}
 }
 
@@ -1321,7 +1328,6 @@ func (h *RequestHeader) receiveTrailer(key []byte, values []string, announce boo
 	} else if !h.isTrailerKey(h.bufK) {
 		return false
 	}
-	h.peekReceived = true
 	if len(values) == 0 {
 		return true
 	}
@@ -1329,10 +1335,11 @@ func (h *RequestHeader) receiveTrailer(key []byte, values []string, announce boo
 	if at < 0 {
 		at = len(h.trailerH)
 		h.trailerH = appendArgBytes(h.trailerH, h.bufK, h.bufV, argsHasValue)
-		h.trailerH[at].receivedTrailer = true
 	} else {
 		h.trailerH[at].value = append(h.trailerH[at].value[:0], h.bufV...)
 	}
+	h.trailerH[at].receivedTrailer = true
+	h.trailerH[at].convertedTrailer = true
 	return true
 }
 
@@ -2137,7 +2144,6 @@ func (h *header) resetForRead() {
 	h.cookies = h.cookies[:0]
 	h.trailer = h.trailer[:0]
 	h.localTrailers = 0
-	h.peekReceived = false
 	h.mulHeader = h.mulHeader[:0]
 }
 
@@ -2188,7 +2194,6 @@ func (h *header) copyTo(dst *header) {
 	dst.contentType = append(dst.contentType, h.contentType...)
 	dst.trailer = copyTrailer(dst.trailer, h.trailer)
 	dst.localTrailers = h.localTrailers
-	dst.peekReceived = h.peekReceived
 	dst.h = copyArgs(dst.h, h.h)
 	dst.trailerH = copyArgs(dst.trailerH, h.trailerH)
 }
@@ -3780,6 +3785,7 @@ func (h *RequestHeader) ReadTrailer(r *bufio.Reader) error {
 	}
 	for i := start; i < len(h.trailerH); i++ {
 		h.trailerH[i].receivedTrailer = true
+		h.trailerH[i].convertedTrailer = false
 	}
 	return nil
 }
