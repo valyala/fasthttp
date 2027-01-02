@@ -76,9 +76,17 @@ func resetFlateReader(zr io.ReadCloser, r io.Reader) error {
 
 var flateReaderPool sync.Pool
 
+type gzipWriterPools [gzip.UltraCompression - gzip.StatelessCompression + 1]sync.Pool
+
+func (p *gzipWriterPools) forLevel(level int) (*sync.Pool, int) {
+	level = normalizeCompressLevel(level, gzip.StatelessCompression)
+	return &p[level-gzip.StatelessCompression], level
+}
+
+var stacklessGzipWriters, realGzipWriters gzipWriterPools
+
 func acquireStacklessGzipWriter(w io.Writer, level int) stackless.Writer {
-	nLevel := normalizeCompressLevel(level)
-	p := stacklessGzipWriterPoolMap[nLevel]
+	p, level := stacklessGzipWriters.forLevel(level)
 	v := p.Get()
 	if v == nil {
 		return stackless.NewWriter(w, func(w io.Writer) stackless.Writer {
@@ -92,28 +100,16 @@ func acquireStacklessGzipWriter(w io.Writer, level int) stackless.Writer {
 
 func releaseStacklessGzipWriter(sw stackless.Writer, level int) error {
 	err := sw.Close()
-	nLevel := normalizeCompressLevel(level)
-	p := stacklessGzipWriterPoolMap[nLevel]
+	p, _ := stacklessGzipWriters.forLevel(level)
 	p.Put(sw)
 	return err
 }
 
 func acquireRealGzipWriter(w io.Writer, level int) *gzip.Writer {
-	nLevel := normalizeCompressLevel(level)
-	p := realGzipWriterPoolMap[nLevel]
+	p, level := realGzipWriters.forLevel(level)
 	v := p.Get()
 	if v == nil {
-		zw, err := gzip.NewWriterLevel(w, level)
-		if err != nil {
-			// gzip.NewWriterLevel only errors for invalid
-			// compression levels. Clamp it to be min or max.
-			if level < gzip.HuffmanOnly {
-				level = gzip.HuffmanOnly
-			} else {
-				level = gzip.BestCompression
-			}
-			zw, _ = gzip.NewWriterLevel(w, level)
-		}
+		zw, _ := gzip.NewWriterLevel(w, level)
 		return zw
 	}
 	zw := v.(*gzip.Writer) //nolint:forcetypeassert
@@ -123,15 +119,9 @@ func acquireRealGzipWriter(w io.Writer, level int) *gzip.Writer {
 
 func releaseRealGzipWriter(zw *gzip.Writer, level int) {
 	zw.Close()
-	nLevel := normalizeCompressLevel(level)
-	p := realGzipWriterPoolMap[nLevel]
+	p, _ := realGzipWriters.forLevel(level)
 	p.Put(zw)
 }
-
-var (
-	stacklessGzipWriterPoolMap = newCompressWriterPoolMap()
-	realGzipWriterPoolMap      = newCompressWriterPoolMap()
-)
 
 // AppendGzipBytesLevel appends gzipped src to dst using the given
 // compression level and returns the resulting dst.
@@ -569,9 +559,17 @@ func (r *byteSliceReader) ReadByte() (byte, error) {
 	return n, nil
 }
 
+type deflateWriterPools [zlib.UltraCompression - zlib.HuffmanOnly + 1]sync.Pool
+
+func (p *deflateWriterPools) forLevel(level int) (*sync.Pool, int) {
+	level = normalizeCompressLevel(level, zlib.HuffmanOnly)
+	return &p[level-zlib.HuffmanOnly], level
+}
+
+var stacklessDeflateWriters, realDeflateWriters deflateWriterPools
+
 func acquireStacklessDeflateWriter(w io.Writer, level int) stackless.Writer {
-	nLevel := normalizeCompressLevel(level)
-	p := stacklessDeflateWriterPoolMap[nLevel]
+	p, level := stacklessDeflateWriters.forLevel(level)
 	v := p.Get()
 	if v == nil {
 		return stackless.NewWriter(w, func(w io.Writer) stackless.Writer {
@@ -585,28 +583,16 @@ func acquireStacklessDeflateWriter(w io.Writer, level int) stackless.Writer {
 
 func releaseStacklessDeflateWriter(sw stackless.Writer, level int) error {
 	err := sw.Close()
-	nLevel := normalizeCompressLevel(level)
-	p := stacklessDeflateWriterPoolMap[nLevel]
+	p, _ := stacklessDeflateWriters.forLevel(level)
 	p.Put(sw)
 	return err
 }
 
 func acquireRealDeflateWriter(w io.Writer, level int) *zlib.Writer {
-	nLevel := normalizeCompressLevel(level)
-	p := realDeflateWriterPoolMap[nLevel]
+	p, level := realDeflateWriters.forLevel(level)
 	v := p.Get()
 	if v == nil {
-		zw, err := zlib.NewWriterLevel(w, level)
-		if err != nil {
-			// zlib.NewWriterLevel only errors for invalid
-			// compression levels. Clamp it to be min or max.
-			if level < zlib.HuffmanOnly {
-				level = zlib.HuffmanOnly
-			} else {
-				level = zlib.BestCompression
-			}
-			zw, _ = zlib.NewWriterLevel(w, level)
-		}
+		zw, _ := zlib.NewWriterLevel(w, level)
 		return zw
 	}
 	zw := v.(*zlib.Writer) //nolint:forcetypeassert
@@ -616,21 +602,11 @@ func acquireRealDeflateWriter(w io.Writer, level int) *zlib.Writer {
 
 func releaseRealDeflateWriter(zw *zlib.Writer, level int) {
 	zw.Close()
-	nLevel := normalizeCompressLevel(level)
-	p := realDeflateWriterPoolMap[nLevel]
+	p, _ := realDeflateWriters.forLevel(level)
 	p.Put(zw)
 }
 
-var (
-	stacklessDeflateWriterPoolMap = newCompressWriterPoolMap()
-	realDeflateWriterPoolMap      = newCompressWriterPoolMap()
-)
-
 func newCompressWriterPoolMap() []*sync.Pool {
-	// Initialize pools for all the compression levels defined
-	// in https://pkg.go.dev/compress/flate#pkg-constants .
-	// Compression levels are normalized with normalizeCompressLevel,
-	// so the fit [0..11].
 	m := make([]*sync.Pool, 0, 12)
 	for range 12 {
 		m = append(m, &sync.Pool{})
@@ -667,13 +643,15 @@ func isFileCompressible(f fs.File, minCompressRatio float64) bool {
 	return float64(zn) < float64(n)*minCompressRatio
 }
 
-// normalizes compression level into [0..11], so it could be used as an index
-// in *PoolMap.
-func normalizeCompressLevel(level int) int {
-	// -2 is the lowest compression level - CompressHuffmanOnly
-	// 9 is the highest compression level - CompressBestCompression
-	if level < -2 || level > 9 {
-		level = CompressDefaultCompression
+// Reset preserves the original compression level. Use the same level to
+// select a pool and create its writers, including the historical fallbacks
+// for levels rejected by the codec. Only gzip accepts StatelessCompression.
+func normalizeCompressLevel(level, lowest int) int {
+	if level < lowest {
+		return CompressHuffmanOnly
 	}
-	return level + 2
+	if level > flate.UltraCompression {
+		return CompressBestCompression
+	}
+	return level
 }

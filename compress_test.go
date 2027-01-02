@@ -14,6 +14,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/gzip"
+	"github.com/klauspost/compress/zlib"
 )
 
 var compressTestcases = func() []string {
@@ -27,6 +30,56 @@ var compressTestcases = func() []string {
 	a = append(a, string(bigS))
 	return a
 }()
+
+func TestCompressWriterPoolLevels(t *testing.T) {
+	t.Parallel()
+
+	src := bytes.Repeat([]byte("a short line with some repeated words and more repeated words\n"), 100)
+	for _, tc := range []struct {
+		name      string
+		write     func(io.Writer, []byte, int) (int, error)
+		newWriter func(io.Writer, int) (io.WriteCloser, error)
+		lowest    int
+	}{
+		{"gzip", WriteGzipLevel, func(w io.Writer, level int) (io.WriteCloser, error) {
+			return gzip.NewWriterLevel(w, level)
+		}, gzip.StatelessCompression},
+		{"deflate", WriteDeflateLevel, func(w io.Writer, level int) (io.WriteCloser, error) {
+			return zlib.NewWriterLevel(w, level)
+		}, zlib.HuffmanOnly},
+	} {
+		for _, level := range []int{gzip.UltraCompression, CompressDefaultCompression, gzip.StatelessCompression, math.MinInt, math.MaxInt} {
+			wantLevel := level
+			if level < tc.lowest {
+				wantLevel = CompressHuffmanOnly
+			} else if level > gzip.UltraCompression {
+				wantLevel = CompressBestCompression
+			}
+			var want, got bytes.Buffer
+			zw, err := tc.newWriter(&want, wantLevel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := zw.Write(src); err != nil {
+				t.Fatal(err)
+			}
+			if err := zw.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Hide bytes.Buffer on the second pass to exercise the stackless pool too.
+			for _, w := range []io.Writer{&got, struct{ io.Writer }{&got}} {
+				got.Reset()
+				if _, err := tc.write(w, src, level); err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(got.Bytes(), want.Bytes()) {
+					t.Errorf("%s level %d to %T: output differs from a fresh level %d writer", tc.name, level, w, wantLevel)
+				}
+			}
+		}
+	}
+}
 
 func TestGzipBytesSerial(t *testing.T) {
 	t.Parallel()
