@@ -2951,6 +2951,22 @@ func TestRequestMayContinue(t *testing.T) {
 	}
 }
 
+func TestRequestMayContinueDisableNormalizing(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"Expect", "expect", "EXPECT"} {
+		var r Request
+		r.Header.DisableNormalizing()
+		wire := "POST /upload HTTP/1.1\r\nHost: example.org\r\n" + name + ": 100-continue\r\nContent-Length: 4\r\n\r\nbody"
+		if err := r.Read(bufio.NewReader(strings.NewReader(wire))); err != nil {
+			t.Fatal(err)
+		}
+		if !r.MayContinue() {
+			t.Errorf("%s: MayContinue must return true", name)
+		}
+	}
+}
+
 func TestResponseGzipStream(t *testing.T) {
 	t.Parallel()
 
