@@ -1409,7 +1409,7 @@ func doRequestFollowRedirects(
 			err = ErrTooManyRedirects
 			break
 		}
-		location := resp.Header.peek(strLocation)
+		location := peekArgBytesCaseInsensitive(resp.Header.h, strLocation)
 		if len(location) == 0 {
 			err = ErrMissingLocation
 			break

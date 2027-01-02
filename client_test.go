@@ -6242,6 +6242,143 @@ func TestClientRedirectDropsBodyHeaders(t *testing.T) {
 	}
 }
 
+func TestClientRedirectDisableHeaderNamesNormalizing(t *testing.T) {
+	t.Parallel()
+
+	ln := fasthttputil.NewInmemoryListener()
+	s := &Server{
+		DisableHeaderNamesNormalizing: true,
+		Handler: func(ctx *RequestCtx) {
+			switch string(ctx.Path()) {
+			case "/start":
+				ctx.SetStatusCode(StatusFound)
+				ctx.Response.Header.Set("location", "/hop")
+			case "/hop":
+				ctx.SetStatusCode(StatusTemporaryRedirect)
+				ctx.Response.Header.Set("LOCATION", "http://example.test/final")
+			case "/final":
+				ctx.Response.Header.Set("x-Custom-Hdr", "ok")
+				ctx.SetBodyString("arrived")
+			case "/empty":
+				ctx.SetStatusCode(StatusFound)
+				ctx.Response.Header.Set("location", "")
+			default:
+				ctx.Error("not found", StatusNotFound)
+			}
+		},
+	}
+
+	serverStopCh := make(chan struct{})
+	go func() {
+		if err := s.Serve(ln); err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+		close(serverStopCh)
+	}()
+	t.Cleanup(func() {
+		if err := ln.Close(); err != nil {
+			t.Errorf("unexpected error closing listener: %v", err)
+		}
+		select {
+		case <-serverStopCh:
+		case <-time.After(testTimeout(time.Second)):
+			t.Errorf("timeout waiting for server shutdown")
+		}
+	})
+
+	dial := func(string) (net.Conn, error) { return ln.Dial() }
+
+	t.Run("Client.DoRedirects", func(t *testing.T) {
+		c := &Client{
+			Dial:                          dial,
+			DisableHeaderNamesNormalizing: true,
+		}
+		req := AcquireRequest()
+		resp := AcquireResponse()
+		defer ReleaseRequest(req)
+		defer ReleaseResponse(resp)
+
+		req.SetRequestURI("http://example.test/start")
+		if err := c.DoRedirects(req, resp, 5); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resp.StatusCode() != StatusOK || string(resp.Body()) != "arrived" {
+			t.Fatalf("got status %d body %q; want 200 %q", resp.StatusCode(), resp.Body(), "arrived")
+		}
+		if got := string(resp.Header.Peek("x-Custom-Hdr")); got != "ok" {
+			t.Fatalf("unexpected x-Custom-Hdr=%q; want %q", got, "ok")
+		}
+		if got := resp.Header.Peek("X-Custom-Hdr"); len(got) != 0 {
+			t.Fatalf("expected unnormalized header lookup to miss canonical key, got %q", got)
+		}
+	})
+
+	t.Run("Client.Get", func(t *testing.T) {
+		c := &Client{
+			Dial:                          dial,
+			DisableHeaderNamesNormalizing: true,
+		}
+		statusCode, body, err := c.Get(nil, "http://example.test/start")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if statusCode != StatusOK || string(body) != "arrived" {
+			t.Fatalf("got status %d body %q; want 200 %q", statusCode, body, "arrived")
+		}
+	})
+
+	t.Run("HostClient.DoRedirects", func(t *testing.T) {
+		hc := &HostClient{
+			Addr:                          "example.test",
+			Dial:                          dial,
+			DisableHeaderNamesNormalizing: true,
+		}
+		req := AcquireRequest()
+		resp := AcquireResponse()
+		defer ReleaseRequest(req)
+		defer ReleaseResponse(resp)
+
+		req.SetRequestURI("http://example.test/start")
+		if err := hc.DoRedirects(req, resp, 5); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resp.StatusCode() != StatusOK || string(resp.Body()) != "arrived" {
+			t.Fatalf("got status %d body %q; want 200 %q", resp.StatusCode(), resp.Body(), "arrived")
+		}
+	})
+
+	t.Run("HostClient.Get", func(t *testing.T) {
+		hc := &HostClient{
+			Addr:                          "example.test",
+			Dial:                          dial,
+			DisableHeaderNamesNormalizing: true,
+		}
+		statusCode, body, err := hc.Get(nil, "http://example.test/start")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if statusCode != StatusOK || string(body) != "arrived" {
+			t.Fatalf("got status %d body %q; want 200 %q", statusCode, body, "arrived")
+		}
+	})
+
+	t.Run("EmptyLowercaseLocation", func(t *testing.T) {
+		c := &Client{
+			Dial:                          dial,
+			DisableHeaderNamesNormalizing: true,
+		}
+		req := AcquireRequest()
+		resp := AcquireResponse()
+		defer ReleaseRequest(req)
+		defer ReleaseResponse(resp)
+
+		req.SetRequestURI("http://example.test/empty")
+		if err := c.DoRedirects(req, resp, 5); !errors.Is(err, ErrMissingLocation) {
+			t.Fatalf("got err=%v; want ErrMissingLocation", err)
+		}
+	})
+}
+
 func TestClientRedirectNonHTTPScheme(t *testing.T) {
 	t.Parallel()
 
