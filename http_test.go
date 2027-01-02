@@ -1370,6 +1370,7 @@ func TestBodyUncompressedWithLimitNoEncoding(t *testing.T) {
 		SetBodyRaw(body []byte)
 		SetBodyStream(bodyStream io.Reader, bodySize int)
 		BodyUncompressedWithLimit(maxBodySize int) ([]byte, error)
+		bodyBuffer() *bytebufferpool.ByteBuffer
 	}
 	const body = "0123456789"
 	for name, newMessage := range map[string]func() message{
@@ -1380,6 +1381,8 @@ func TestBodyUncompressedWithLimitNoEncoding(t *testing.T) {
 		m.SetBodyStream(bodyReadFunc(func(p []byte) (int, error) {
 			return copy(p, body), errors.New("oops")
 		}), -1)
+		// A small pooled buffer would end the read before the limit.
+		m.bodyBuffer().B = nil
 		if got, err := m.BodyUncompressedWithLimit(len(body) - 1); err != ErrBodyTooLarge || got != nil {
 			t.Errorf("%s, data and error in the same read: got %q and %v, want ErrBodyTooLarge", name, got, err)
 		}
@@ -1411,6 +1414,71 @@ func TestBodyUncompressedWithLimitNoEncoding(t *testing.T) {
 					}
 				} else if err != nil || string(got) != body {
 					t.Errorf("%s %s, limit %d: got %q and error %v, want %q", name, kind, limit, got, err, body)
+				}
+			}
+		}
+	}
+}
+
+// lenBodyStream is a closable body stream with any Len.
+type lenBodyStream struct {
+	io.Reader
+
+	n      int
+	closed bool
+}
+
+func (s *lenBodyStream) Len() int { return s.n }
+
+func (s *lenBodyStream) Close() error {
+	s.closed = true
+	return nil
+}
+
+func TestBodyUncompressedWithLimitStreamGrowth(t *testing.T) {
+	t.Parallel()
+
+	type message interface {
+		SetBodyStream(bodyStream io.Reader, bodySize int)
+		BodyUncompressedWithLimit(maxBodySize int) ([]byte, error)
+		bodyBuffer() *bytebufferpool.ByteBuffer
+	}
+	data := make([]byte, 64<<10+1)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	for name, m := range map[string]message{"request": new(Request), "response": new(Response)} {
+		for _, size := range []int{1023, 1024, 1025, 4095, 4096, 4097, 64 << 10} {
+			// Len is only a hint, a wrong one must not matter.
+			for _, hint := range []int{math.MinInt, 0, size, math.MaxInt} {
+				for _, bufSize := range []int{0, size - 1, size, size + 1} {
+					for _, tooLarge := range []bool{false, true} {
+						body := data[:size]
+						if tooLarge {
+							body = data[:size+1]
+						}
+						// The last read returns data and io.EOF.
+						src := bytes.NewReader(body)
+						stream := &lenBodyStream{Reader: iotest.DataErrReader(src), n: hint}
+						m.SetBodyStream(stream, -1)
+						m.bodyBuffer().B = make([]byte, 0, bufSize)
+						got, err := m.BodyUncompressedWithLimit(size)
+						desc := fmt.Sprintf("%s, size %d, Len %d, buffer %d", name, size, hint, bufSize)
+						if tooLarge {
+							if err != ErrBodyTooLarge || got != nil {
+								t.Fatalf("%s: got %d bytes and error %v, want ErrBodyTooLarge", desc, len(got), err)
+							}
+						} else if err != nil || !bytes.Equal(got, body) {
+							t.Fatalf("%s: got %d bytes and error %v", desc, len(got), err)
+						}
+						if !stream.closed {
+							t.Fatalf("%s: the stream is not closed", desc)
+						}
+						// Allow for rounding up to an allocation size class.
+						if c := cap(m.bodyBuffer().B); c > 2*size {
+							t.Fatalf("%s: the buffer grew to %d bytes", desc, c)
+						}
+					}
 				}
 			}
 		}
