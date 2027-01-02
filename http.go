@@ -2485,7 +2485,7 @@ func (req *Request) startBodyStream(r *bufio.Reader, contentLength, maxBodySize 
 	if contentLength >= 0 {
 		// Prefetch only from this body, leaving the next request in r (#1816).
 		// requestStream reads chunked bodies itself.
-		n := min(contentLength, maxBodySize, 8*1024)
+		n := min(contentLength, max(maxBodySize, 0), 8*1024)
 		var err error
 		bodyBuf.B, err = appendBodyFixedSize(r, bodyBuf.B, n)
 		if err != nil {
