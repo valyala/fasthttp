@@ -8333,10 +8333,11 @@ func TestContinueReadBodyStreamNonPositiveMaxBodySize(t *testing.T) {
 		bodyLen      int
 		wantPrefetch int
 	}{
-		{"negative small", -1, 5, 5},
-		{"negative large", -1, 9000, 8 * 1024},
-		{"zero small", 0, 5, 5},
-		{"zero large", 0, 9000, 8 * 1024},
+		{"negative small", -1, 5, 0},
+		{"negative large", -1, 9000, 0},
+		{"zero small", 0, 5, 0},
+		{"zero large", 0, 9000, 0},
+		{"positive small", 1024, 5, 5},
 		{"positive cap", 1024, 9000, 1024},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -8372,6 +8373,74 @@ func TestContinueReadBodyStreamNonPositiveMaxBodySize(t *testing.T) {
 			}
 			if string(next.URI().Path()) != "/next" {
 				t.Fatalf("next path = %q, want %q", next.URI().Path(), "/next")
+			}
+		})
+	}
+}
+
+func TestContinueReadBodyStreamNonPositiveReturnsBeforeBody(t *testing.T) {
+	t.Parallel()
+
+	for _, maxBodySize := range []int{0, -1} {
+		t.Run(fmt.Sprintf("maxBodySize_%d", maxBodySize), func(t *testing.T) {
+			t.Parallel()
+
+			pr, pw := io.Pipe()
+			defer pr.Close()
+
+			sendBody := make(chan struct{})
+			writeErrCh := make(chan error, 1)
+			go func() {
+				defer pw.Close()
+				if _, err := io.WriteString(pw, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n"); err != nil {
+					writeErrCh <- err
+					return
+				}
+				<-sendBody
+				_, err := io.WriteString(pw, "hello")
+				writeErrCh <- err
+			}()
+
+			br := bufio.NewReader(pr)
+			var req Request
+			defer req.Reset()
+			if err := req.Header.Read(br); err != nil {
+				close(sendBody)
+				t.Fatal(err)
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				done <- req.ContinueReadBodyStream(br, maxBodySize, false)
+			}()
+
+			select {
+			case err := <-done:
+				if err != nil {
+					close(sendBody)
+					t.Fatalf("ContinueReadBodyStream(%d) failed: %v", maxBodySize, err)
+				}
+			case <-time.After(5 * time.Second):
+				pw.Close()
+				close(sendBody)
+				t.Fatalf("ContinueReadBodyStream(%d) blocked waiting for first body byte", maxBodySize)
+			}
+
+			if got := len(req.bodyBuffer().B); got != 0 {
+				close(sendBody)
+				t.Fatalf("prefetched bytes = %d, want 0", got)
+			}
+
+			close(sendBody)
+			got, err := io.ReadAll(req.BodyStream())
+			if err != nil {
+				t.Fatalf("ReadAll(BodyStream) failed: %v", err)
+			}
+			if string(got) != "hello" {
+				t.Fatalf("body = %q, want %q", got, "hello")
+			}
+			if err := <-writeErrCh; err != nil {
+				t.Fatalf("pipe write failed: %v", err)
 			}
 		})
 	}
