@@ -1544,6 +1544,60 @@ func TestHandlerStreamClientDisconnect(t *testing.T) {
 	}
 }
 
+// A handler that waits for its context after the client went away must end,
+// though it no longer writes.
+func TestHandlerStreamClientDisconnectCancelsContext(t *testing.T) {
+	t.Parallel()
+
+	for _, compress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compress=%t", compress), func(t *testing.T) {
+			t.Parallel()
+
+			disconnected, ended := make(chan struct{}), make(chan error, 1)
+			h := NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte("chunk"))
+				w.(http.Flusher).Flush() //nolint:forcetypeassert
+				if err := r.Context().Err(); err != nil {
+					t.Errorf("Err() before the disconnect = %v", err)
+				}
+				<-disconnected
+				// The server gathers this write, which succeeds, and fails to
+				// send it.
+				_, _ = w.Write([]byte("more"))
+				select {
+				case <-r.Context().Done():
+					ended <- r.Context().Err()
+				case <-time.After(10 * time.Second):
+					ended <- errors.New("the context isn't canceled")
+				}
+			})
+			if compress {
+				h = fasthttp.CompressHandler(h)
+			}
+			s := &fasthttp.Server{Handler: h}
+			ln := fasthttputil.NewInmemoryListener()
+			go s.Serve(ln) //nolint:errcheck
+			defer ln.Close()
+
+			c, err := ln.Dial()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(c, "GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Read(make([]byte, 64)); err != nil {
+				t.Fatal(err)
+			}
+			_ = c.Close()
+			close(disconnected)
+			if err := <-ended; err != context.Canceled {
+				t.Errorf("got %v, want %v", err, context.Canceled)
+			}
+		})
+	}
+}
+
 // writerFunc is a destination whose Write is the function.
 type writerFunc func(p []byte) (int, error)
 

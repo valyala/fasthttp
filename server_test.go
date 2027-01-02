@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -5467,6 +5468,89 @@ func TestServeConnBufferedBodyWithTrailer(t *testing.T) {
 		}
 		if !strings.Contains(wire, "Content-Length: 4\r\n") || !strings.HasSuffix(wire, "\r\n\r\ndata") {
 			t.Fatalf("%s: expected a Content-Length framed body, got:\n%q", tc.proto, wire)
+		}
+	}
+}
+
+func TestServeConnBodyStreamHTTP10(t *testing.T) {
+	t.Parallel()
+
+	setStream := func(size int) RequestHandler {
+		return func(ctx *RequestCtx) {
+			ctx.SetBodyStream(strings.NewReader("data"), size)
+		}
+	}
+
+	// The size doesn't fit in an int on 32-bit platforms, so it is unknown there.
+	largeHeader := "Content-Length: 2147483648\r\nConnection: keep-alive\r\n"
+	if strconv.IntSize == 32 {
+		largeHeader = "Connection: close\r\n"
+	}
+
+	for _, tc := range []struct {
+		name    string
+		req     string
+		handler RequestHandler
+		header  string
+		body    string
+	}{
+		{"unknown size", "GET / HTTP/1.0\r\n", setStream(-1), "Connection: close\r\n", "data"},
+		{"unknown size, keep-alive", "GET / HTTP/1.0\r\nConnection: keep-alive\r\n", setStream(-1), "Connection: close\r\n", "data"},
+		{"HEAD", "HEAD / HTTP/1.0\r\nConnection: keep-alive\r\n", setStream(-1), "Connection: close\r\n", ""},
+		{"stream writer", "GET / HTTP/1.0\r\n", func(ctx *RequestCtx) {
+			ctx.SetBodyStreamWriter(func(w *bufio.Writer) {
+				w.WriteString("da") //nolint:errcheck
+				w.Flush()
+				w.WriteString("ta") //nolint:errcheck
+			})
+		}, "Connection: close\r\n", "data"},
+		{"proxied HTTP/1.0 response", "GET / HTTP/1.1\r\nHost: a\r\n", func(ctx *RequestCtx) {
+			br := bufio.NewReader(strings.NewReader("HTTP/1.0 200 OK\r\n\r\n"))
+			if err := ctx.Response.Header.Read(br); err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			ctx.Response.Header.ResetConnectionClose()
+			ctx.SetBodyStream(strings.NewReader("data"), -1)
+		}, "Connection: close\r\n", "data"},
+		{"HTTP/1.0 set by the handler", "GET / HTTP/1.1\r\nHost: a\r\n", func(ctx *RequestCtx) {
+			ctx.Response.Header.SetProtocol([]byte("HTTP/1.0"))
+			ctx.SetBodyStream(strings.NewReader("data"), -1)
+		}, "Connection: close\r\n", "data"},
+		{"known size", "GET / HTTP/1.0\r\nConnection: keep-alive\r\n", setStream(4), "Content-Length: 4\r\nConnection: keep-alive\r\n", "data"},
+		{"limited reader", "GET / HTTP/1.0\r\nConnection: keep-alive\r\n", func(ctx *RequestCtx) {
+			ctx.SetBodyStream(io.LimitReader(strings.NewReader("data"), 4), -1)
+		}, "Content-Length: 4\r\nConnection: keep-alive\r\n", "data"},
+		{"large limited reader", "HEAD / HTTP/1.0\r\nConnection: keep-alive\r\n", func(ctx *RequestCtx) {
+			ctx.SetBodyStream(io.LimitReader(strings.NewReader("data"), 1<<31), -1)
+		}, largeHeader, ""},
+		{"HTTP/1.1", "GET / HTTP/1.1\r\nHost: a\r\n", setStream(-1), "Transfer-Encoding: chunked\r\n", "4\r\ndata\r\n0\r\n\r\n"},
+		{"proxied HTTP/1.0 response sent as HTTP/1.1", "GET / HTTP/1.1\r\nHost: a\r\n", func(ctx *RequestCtx) {
+			br := bufio.NewReader(strings.NewReader("HTTP/1.0 200 OK\r\n\r\n"))
+			if err := ctx.Response.Header.Read(br); err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			ctx.Response.Header.ResetConnectionClose()
+			ctx.Response.Header.SetProtocol([]byte("HTTP/1.1"))
+			ctx.SetBodyStream(strings.NewReader("data"), -1)
+		}, "Transfer-Encoding: chunked\r\n", "4\r\ndata\r\n0\r\n\r\n"},
+	} {
+		rw := &readWriter{}
+		rw.r.WriteString(tc.req + "\r\n")
+		if err := ServeConn(rw, tc.handler); err != nil {
+			t.Fatalf("%s: unexpected error in ServeConn: %v", tc.name, err)
+		}
+
+		wire := rw.w.String()
+		header, body, _ := strings.Cut(wire, "\r\n\r\n")
+		if !strings.Contains(header+"\r\n", tc.header) || body != tc.body {
+			t.Errorf("%s: expected header %q and body %q, got:\n%q", tc.name, tc.header, tc.body, wire)
+		}
+		chunked := strings.HasPrefix(tc.header, "Transfer-Encoding")
+		if strings.Contains(header, "Transfer-Encoding") != chunked {
+			t.Errorf("%s: unexpected Transfer-Encoding, got:\n%q", tc.name, wire)
+		}
+		if chunked && strings.Contains(header, "Connection: close") {
+			t.Errorf("%s: unexpected Connection: close, got:\n%q", tc.name, wire)
 		}
 	}
 }

@@ -3376,15 +3376,9 @@ func (req *Request) writeBodyStream(w *bufio.Writer) error {
 		contentLength = req.Header.contentLength
 	}
 	if contentLength < 0 && !req.Header.disableSpecialHeader {
-		lrSize := limitedReaderSize(req.bodyStream)
-		if lrSize >= 0 {
-			contentLength = int(lrSize)
-			if int64(contentLength) != lrSize {
-				contentLength = -1
-			}
-			if contentLength >= 0 {
-				req.Header.SetContentLength(contentLength)
-			}
+		if size := limitedReaderSize(req.bodyStream); size >= 0 {
+			contentLength = size
+			req.Header.SetContentLength(contentLength)
 		}
 	}
 	if req.Header.disableSpecialHeader {
@@ -3433,15 +3427,9 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 
 	contentLength := resp.Header.ContentLength()
 	if contentLength < 0 {
-		lrSize := limitedReaderSize(resp.bodyStream)
-		if lrSize >= 0 {
-			contentLength = int(lrSize)
-			if int64(contentLength) != lrSize {
-				contentLength = -1
-			}
-			if contentLength >= 0 {
-				resp.Header.SetContentLength(contentLength)
-			}
+		if size := limitedReaderSize(resp.bodyStream); size >= 0 {
+			contentLength = size
+			resp.Header.SetContentLength(contentLength)
 		}
 	}
 	if contentLength >= 0 {
@@ -3455,6 +3443,11 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 		}
 	} else {
 		resp.Header.SetContentLength(-1)
+		// Closing the connection ends the body for HTTP/1.0.
+		untilClose := !resp.Header.IsHTTP11() && resp.Header.ConnectionClose()
+		if untilClose {
+			resp.Header.h = delAllArgs(resp.Header.h, HeaderTransferEncoding)
+		}
 		// Decided with the header section: the stream may set a Date later.
 		dateTrailer := resp.Header.allowsDateTrailer()
 		if err = resp.Header.Write(w); err == nil {
@@ -3463,7 +3456,9 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 			}
 			// Trailers frame the body, so a response without one has none.
 			if err == nil && sendBody {
-				if err = writeBodyChunked(w, resp.bodyStream); err == nil {
+				if untilClose {
+					err = writeBodyUnframed(w, resp.bodyStream)
+				} else if err = writeBodyChunked(w, resp.bodyStream); err == nil {
 					err = resp.Header.writeTrailer(w, dateTrailer)
 				}
 			}
@@ -3682,6 +3677,22 @@ func writeBodyChunked(w *bufio.Writer, r io.Reader) error {
 		return writeChunkNoFlush(w, nil)
 	}
 
+	err := writeBodyReads(w, r, true)
+	if err == nil {
+		err = writeChunkNoFlush(w, nil)
+	}
+	return err
+}
+
+// writeBodyUnframed writes the body as it is, so the caller must close the
+// connection after it.
+func writeBodyUnframed(w *bufio.Writer, r io.Reader) error {
+	return writeBodyReads(w, r, false)
+}
+
+// writeBodyReads writes and flushes what each Read returns until EOF, as a
+// chunk if chunked is set.
+func writeBodyReads(w *bufio.Writer, r io.Reader, chunked bool) error {
 	vbuf := copyBufPool.Get()
 	buf := vbuf.([]byte) //nolint:forcetypeassert
 
@@ -3690,14 +3701,20 @@ func writeBodyChunked(w *bufio.Writer, r io.Reader) error {
 	for {
 		n, err = r.Read(buf)
 		if n > 0 {
-			if writeErr := writeChunk(w, buf[:n]); writeErr != nil {
+			var writeErr error
+			if chunked {
+				writeErr = writeChunk(w, buf[:n])
+			} else if _, writeErr = w.Write(buf[:n]); writeErr == nil {
+				writeErr = w.Flush()
+			}
+			if writeErr != nil {
 				err = writeErr
 				break
 			}
 		}
 		if err != nil {
 			if err == io.EOF {
-				err = writeChunkNoFlush(w, nil)
+				err = nil
 			}
 			break
 		}
@@ -3707,12 +3724,24 @@ func writeBodyChunked(w *bufio.Writer, r io.Reader) error {
 	return err
 }
 
-func limitedReaderSize(r io.Reader) int64 {
+// hasUnknownBodySize reports whether writeBodyStream can't send a Content-Length.
+func (resp *Response) hasUnknownBodySize() bool {
+	return resp.bodyStream != nil && resp.Header.ContentLength() < 0 && limitedReaderSize(resp.bodyStream) < 0
+}
+
+// limitedReaderSize returns the number of bytes left in an io.LimitedReader.
+// It returns a negative size for other readers, and if the size doesn't fit in
+// an int.
+func limitedReaderSize(r io.Reader) int {
 	lr, ok := r.(*io.LimitedReader)
 	if !ok {
 		return -1
 	}
-	return lr.N
+	size := int(lr.N)
+	if int64(size) != lr.N {
+		return -1
+	}
+	return size
 }
 
 func writeBodyFixedSize(w *bufio.Writer, r io.Reader, size int64, bodyWriter **fixedSizeBodyWriter) error {

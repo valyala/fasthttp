@@ -49,6 +49,35 @@ func TestAllocationServeConn(t *testing.T) {
 	}
 }
 
+func TestAllocationServeConnBodyStreamHTTP10(t *testing.T) {
+	data := []byte("Hello, World!")
+	body := bytes.NewReader(nil)
+	// Hide WriteTo, so the stream has to be read.
+	stream := struct{ io.Reader }{body}
+	s := &Server{
+		Handler: func(ctx *RequestCtx) {
+			body.Reset(data)
+			ctx.SetBodyStream(&stream, -1)
+		},
+	}
+
+	rw := &readWriter{}
+	rw.r.Grow(1024)
+	rw.w.Grow(1024)
+
+	n := testing.AllocsPerRun(100, func() {
+		rw.r.WriteString("GET / HTTP/1.0\r\n\r\n")
+		if err := s.ServeConn(rw); err != nil {
+			t.Fatal(err)
+		}
+		rw.w.Reset()
+	})
+
+	if n != 0 {
+		t.Fatalf("expected 0 allocations, got %f", n)
+	}
+}
+
 func TestAllocationClient(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -270,6 +299,18 @@ func TestAllocationResponseHeaderDateReturnsFromTrailer(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestAllocationSetInvalidContentLength(t *testing.T) {
+	var req RequestHeader
+	var resp ResponseHeader
+	allocs := testing.AllocsPerRun(100, func() {
+		req.Set(HeaderContentLength, "42x")
+		resp.Add(HeaderContentLength, "invalid")
+	})
+	if allocs != 0 {
+		t.Fatalf("ignoring invalid lengths took %v allocations", allocs)
 	}
 }
 
