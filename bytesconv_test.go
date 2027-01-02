@@ -186,6 +186,59 @@ func testWriteHexInt(t *testing.T, n int, expectedS string) {
 	}
 }
 
+func TestWriteHexIntBufferBoundary(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		size   int
+		prefix string
+		sent   string
+	}{
+		{"exact fit", 5, "x", ""},
+		{"partial", 5, "xyz", "xyzab"},
+		{"full", 4, "xyzw", "xyzw"},
+		{"direct", 2, "", "abcd"},
+		{"partial then direct", 2, "x", "xabcd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dst bytes.Buffer
+			w := bufio.NewWriterSize(&dst, tc.size)
+			if _, err := w.WriteString(tc.prefix); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeHexInt(w, 0xabcd); err != nil {
+				t.Fatal(err)
+			}
+			if dst.String() != tc.sent {
+				t.Fatalf("sent %q before Flush, want %q", dst.String(), tc.sent)
+			}
+			if err := w.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			if want := tc.prefix + "abcd"; dst.String() != want {
+				t.Fatalf("sent %q after Flush, want %q", dst.String(), want)
+			}
+		})
+	}
+}
+
+func TestWriteHexIntFlushError(t *testing.T) {
+	t.Parallel()
+
+	want := errors.New("write failed")
+	w := bufio.NewWriterSize(&errorWriter{n: 1, err: want}, 4)
+	if err := w.WriteByte('x'); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeHexInt(w, 0xabcd); !errors.Is(err, want) {
+		t.Fatalf("got %v, want %v", err, want)
+	}
+	if err := writeHexInt(w, 1); !errors.Is(err, want) {
+		t.Fatalf("got %v on subsequent write, want %v", err, want)
+	}
+}
+
 func TestReadHexIntError(t *testing.T) {
 	t.Parallel()
 
