@@ -6536,6 +6536,60 @@ func TestRequestCtxHijackNoResponse(t *testing.T) {
 	}
 }
 
+type hijackFlushErrorConn struct {
+	readWriter
+
+	writes      int
+	deadlineSet bool
+}
+
+func (c *hijackFlushErrorConn) Write(p []byte) (int, error) {
+	c.writes++
+	return 0, io.ErrClosedPipe
+}
+
+func (c *hijackFlushErrorConn) SetDeadline(time.Time) error {
+	c.deadlineSet = true
+	return nil
+}
+
+func TestRequestCtxHijackFlushError(t *testing.T) {
+	t.Parallel()
+
+	// Even with no response to the hijacking request, a pipelined
+	// response may be waiting for the writer to be flushed.
+	c := &hijackFlushErrorConn{}
+	c.r.WriteString("GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHost: a\r\n\r\n")
+	var state ConnState
+	var calls, cleanups int
+	s := &Server{
+		ConnState: func(_ net.Conn, st ConnState) { state = st },
+		Handler: func(ctx *RequestCtx) {
+			calls++
+			if calls == 1 {
+				ctx.SetBodyString("first")
+				return
+			}
+			ctx.SetUserValue("cleanup", &closerWithRequestCtx{ctx: ctx, closeFunc: func(*RequestCtx) error {
+				cleanups++
+				return nil
+			}})
+			ctx.HijackSetNoResponse(true)
+			ctx.Hijack(func(net.Conn) { t.Error("hijacked after a failed flush") })
+		},
+	}
+
+	if err := s.ServeConn(c); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("ServeConn returned %v, want io.ErrClosedPipe", err)
+	}
+	if calls != 2 || c.writes != 1 || c.deadlineSet {
+		t.Fatalf("got %d requests, %d writes, deadline set %t", calls, c.writes, c.deadlineSet)
+	}
+	if state != StateClosed || cleanups != 1 {
+		t.Fatalf("got state %v and %d cleanups, want StateClosed and 1", state, cleanups)
+	}
+}
+
 type hijackDeadlineErrorConn struct {
 	readWriter
 

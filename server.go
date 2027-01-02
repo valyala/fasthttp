@@ -3429,26 +3429,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		}
 
 		if hijackHandler != nil {
-			if bw != nil {
-				err = bw.Flush()
-				if err != nil {
-					break
-				}
-				releaseWriter(s, bw)
-				bw, ctx.bw = nil, nil
-			}
-			if !ctx.hijackTookDeadlines {
-				err = c.SetDeadline(zeroTime)
-				if err != nil {
-					break
-				}
-			}
-			go hijackConnHandler(ctx, br, c, s, hijackHandler)
-			// The hijack handler now owns the context and its request stream,
-			// and br, which reads through iw.
-			br, ctx, reqStream = nil, nil, nil
-			iw.detach()
-			err = errHijacked
+			err = s.startHijack(c, ctx, br, bw, hijackHandler)
 			break
 		}
 
@@ -3495,25 +3476,15 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		}
 	}
 
-	if bw != nil {
-		releaseWriter(s, bw)
-	}
-	if ctx != nil {
-		s.releaseCtx(ctx)
-	}
-	// Release the stream of the last request if the loop ended before doing
-	// so. This goes after the ctx reset above, which hands the body buffer
-	// the stream still reads from over to it.
-	if reqStream != nil {
-		releaseRequestStream(reqStream)
-	}
-	// Request cleanup may still use the reader.
-	if br != nil {
-		releaseReader(s, br)
-	}
-	// And the reader reads through iw.
-	if iw.idleWaiter != nil {
-		iw.release()
+	if err != errHijacked {
+		if bw != nil {
+			releaseWriter(s, bw)
+		}
+		s.releaseConnReadResources(ctx, reqStream, br)
+		// br reads through iw. A hijack handler can still be using both.
+		if iw.idleWaiter != nil {
+			iw.release()
+		}
 	}
 
 	s.removeIdleConn(c)
@@ -3600,7 +3571,15 @@ func (s *Server) shouldCloseAfterResponse(resp *Response, reqStream *requestStre
 
 func (s *Server) releaseAfterCompression(done <-chan struct{}, br *bufio.Reader, ctx *RequestCtx, reqStream *requestStream) {
 	<-done
-	s.releaseCtx(ctx)
+	s.releaseConnReadResources(ctx, reqStream, br)
+}
+
+// Request cleanup can still use br and hand the buffer holding prefetched
+// bytes to the stream. Release the stream and reader only after the context.
+func (s *Server) releaseConnReadResources(ctx *RequestCtx, reqStream *requestStream, br *bufio.Reader) {
+	if ctx != nil {
+		s.releaseCtx(ctx)
+	}
 	if reqStream != nil {
 		releaseRequestStream(reqStream)
 	}
@@ -3623,6 +3602,28 @@ func (ctx *RequestCtx) canBatchResponse(br *bufio.Reader, rs *requestStream) boo
 		return false
 	}
 	return br != nil && br.Buffered() > 0 && !ctx.handlerWriteDeadlineSet.Load()
+}
+
+// On success startHijack releases the writer and transfers the context
+// and reader to the handler. On failure the loop still owns all three.
+func (s *Server) startHijack(c net.Conn, ctx *RequestCtx, br *bufio.Reader, bw *bufio.Writer, h HijackHandler) error {
+	if bw != nil {
+		// Even HijackSetNoResponse must send earlier pipelined responses.
+		if err := bw.Flush(); err != nil {
+			return err
+		}
+		ctx.bw = nil
+	}
+	if !ctx.hijackTookDeadlines {
+		if err := c.SetDeadline(zeroTime); err != nil {
+			return err
+		}
+	}
+	if bw != nil {
+		releaseWriter(s, bw)
+	}
+	go hijackConnHandler(ctx, br, c, s, h)
+	return errHijacked
 }
 
 func hijackConnHandler(ctx *RequestCtx, br *bufio.Reader, c net.Conn, s *Server, h HijackHandler) {
