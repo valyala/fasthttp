@@ -1817,69 +1817,26 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 		}
 	})
 
-	t.Run("Peek returns a trailer without a header", func(t *testing.T) {
+	t.Run("header getters skip converted trailers", func(t *testing.T) {
 		t.Parallel()
 		var req, dst fasthttp.Request
 		ConvertNetHTTPRequestToFastHTTPRequest(&http.Request{
 			Method:  http.MethodPost,
 			Body:    io.NopCloser(strings.NewReader("data")),
-			Trailer: http.Header{"X-Sum": {"1", "2"}},
+			Trailer: http.Header{"X-Sum": {"1"}, "User-Agent": {"client"}},
 		}, &req)
 		req.CopyTo(&dst)
 		for _, h := range []*fasthttp.RequestHeader{&req.Header, &dst.Header} {
-			if v := h.Peek("X-Sum"); string(v) != "1, 2" {
-				t.Errorf("Peek() = %q, want %q", v, "1, 2")
-			}
-			if v := h.PeekAll("X-Sum"); len(v) != 1 || string(v[0]) != "1, 2" {
-				t.Errorf("PeekAll() = %q, want %q", v, "1, 2")
-			}
-		}
-	})
-
-	t.Run("PeekAll prefers an empty User-Agent to a trailer", func(t *testing.T) {
-		t.Parallel()
-		var req fasthttp.Request
-		ConvertNetHTTPRequestToFastHTTPRequest(&http.Request{
-			Method:  http.MethodPost,
-			Body:    io.NopCloser(strings.NewReader("data")),
-			Trailer: http.Header{"User-Agent": {"client"}},
-		}, &req)
-		if v := req.Header.PeekAll("User-Agent"); len(v) != 1 || string(v[0]) != "client" {
-			t.Errorf("PeekAll() = %q before SetUserAgent, want client", v)
-		}
-		req.Body()
-		req.Header.SetUserAgent("")
-		if v := req.Header.Peek("User-Agent"); len(v) != 0 {
-			t.Errorf("Peek() = %q, want none", v)
-		}
-		if v := req.Header.PeekAll("User-Agent"); len(v) != 0 {
-			t.Errorf("PeekAll() = %q, want none", v)
-		}
-	})
-
-	t.Run("Peek skips a trailer read after the conversion", func(t *testing.T) {
-		t.Parallel()
-		var req, dst fasthttp.Request
-		ConvertNetHTTPRequestToFastHTTPRequest(&http.Request{
-			Method:  http.MethodPost,
-			Body:    io.NopCloser(strings.NewReader("data")),
-			Trailer: http.Header{"X-Sum": {"1"}},
-		}, &req)
-		req.Body()
-		req.Header.Del("Trailer")
-		if err := req.Header.ReadTrailer(bufio.NewReader(strings.NewReader("X-Sum: 2\r\n\r\n"))); err != nil {
-			t.Fatal(err)
-		}
-		req.CopyTo(&dst)
-		for _, h := range []*fasthttp.RequestHeader{&req.Header, &dst.Header} {
-			if v := h.PeekTrailer("X-Sum"); string(v) != "2" {
-				t.Errorf("PeekTrailer() = %q, want 2", v)
-			}
-			if v := h.Peek("X-Sum"); v != nil {
-				t.Errorf("Peek() = %q, want none", v)
-			}
-			if v := h.PeekAll("X-Sum"); len(v) != 0 {
-				t.Errorf("PeekAll() = %q, want none", v)
+			for key, want := range map[string]string{"X-Sum": "1", "User-Agent": "client"} {
+				if v := h.Peek(key); v != nil {
+					t.Errorf("Peek(%q) = %q, want none", key, v)
+				}
+				if v := h.PeekAll(key); len(v) != 0 {
+					t.Errorf("PeekAll(%q) = %q, want none", key, v)
+				}
+				if v := h.PeekTrailer(key); string(v) != want {
+					t.Errorf("PeekTrailer(%q) = %q, want %q", key, v, want)
+				}
 			}
 		}
 	})
@@ -1902,6 +1859,12 @@ func TestConvertNetHTTPRequestToFastHTTPRequest(t *testing.T) {
 
 		if string(req.Body()) != "data" {
 			t.Errorf("expected body data, got %q", req.Body())
+		}
+		if v := req.Header.Peek("X-Final"); v != nil {
+			t.Errorf("Peek returned a trailer after EOF: %q", v)
+		}
+		if v := req.Header.PeekAll("X-Final"); len(v) != 0 {
+			t.Errorf("PeekAll returned a trailer after EOF: %q", v)
 		}
 		if string(req.Header.PeekTrailer("X-Final")) != "done" {
 			t.Errorf("expected trailer value done, got %q", req.Header.PeekTrailer("X-Final"))

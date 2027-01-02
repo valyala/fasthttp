@@ -1134,36 +1134,24 @@ func (h *header) peekSections(key []byte) []byte {
 }
 
 // peekHeaderTrailer returns the first trailer value for key, skipping
-// received request trailers other than converted ones.
+// received request trailers.
 func (h *header) peekHeaderTrailer(key []byte) []byte {
 	for i := range h.trailerH {
 		kv := &h.trailerH[i]
-		if (!kv.receivedTrailer || kv.convertedTrailer) && bytes.Equal(kv.key, key) {
+		if !kv.receivedTrailer && bytes.Equal(kv.key, key) {
 			return kv.value
 		}
 	}
 	return nil
 }
 
-// appendLocalTrailers appends locally set trailer values for key to h.mulHeader,
-// and a converted one if there is no other value.
+// appendLocalTrailers appends locally set trailer values for key to h.mulHeader.
 func (h *RequestHeader) appendLocalTrailers(key []byte) {
 	for i := range h.trailerH {
 		kv := &h.trailerH[i]
-		if !bytes.Equal(kv.key, key) {
-			continue
+		if !kv.receivedTrailer && bytes.Equal(kv.key, key) {
+			h.mulHeader = append(h.mulHeader, kv.value)
 		}
-		if kv.receivedTrailer {
-			if !kv.convertedTrailer || len(h.mulHeader) != 0 {
-				continue
-			}
-			// An empty User-Agent that was set is not in h.mulHeader, but
-			// it is a header nevertheless.
-			if h.userAgentSet && !h.disableSpecialHeader && string(key) == HeaderUserAgent {
-				continue
-			}
-		}
-		h.mulHeader = append(h.mulHeader, kv.value)
 	}
 }
 
@@ -1339,7 +1327,6 @@ func (h *RequestHeader) receiveTrailer(key []byte, values []string, announce boo
 		h.trailerH[at].value = append(h.trailerH[at].value[:0], h.bufV...)
 	}
 	h.trailerH[at].receivedTrailer = true
-	h.trailerH[at].convertedTrailer = true
 	return true
 }
 
@@ -3785,7 +3772,6 @@ func (h *RequestHeader) ReadTrailer(r *bufio.Reader) error {
 	}
 	for i := start; i < len(h.trailerH); i++ {
 		h.trailerH[i].receivedTrailer = true
-		h.trailerH[i].convertedTrailer = false
 	}
 	return nil
 }

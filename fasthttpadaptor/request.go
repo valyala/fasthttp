@@ -458,7 +458,11 @@ func appendTCPAddr(dst []byte, addr net.Addr) ([]byte, bool) {
 // a header the application set. The same goes for a header set on req
 // afterwards, as long as the body has not been read. From then on both are
 // sent, the header as a header. To replace a trailer, announce it with
-// req.Header.AddTrailer before setting it. Trailer values present in r.Trailer
+// req.Header.AddTrailer before setting it. Use req.Header.PeekTrailer or
+// req.Header.PeekAllTrailer to read received trailers. Peek and PeekAll
+// skip them.
+//
+// Trailer values present in r.Trailer
 // are copied at conversion time and synchronized again when the attached
 // body reaches EOF, since for server requests net/http populates r.Trailer
 // only while the body is being read. fasthttp writes trailers after draining
