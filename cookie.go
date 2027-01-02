@@ -425,14 +425,7 @@ func (c *Cookie) ParseBytes(src []byte) error {
 					// RFC 6265, section 5.2.2: a Max-Age of zero or less
 					// expires the cookie immediately, and a value that isn't
 					// a number is ignored, not the whole cookie.
-					negative := len(v) > 0 && v[0] == '-'
-					if negative {
-						v = v[1:]
-					}
-					if maxAge, err := ParseUint(v); err == nil {
-						if maxAge == 0 || negative {
-							maxAge = -1
-						}
+					if maxAge, ok := parseCookieMaxAge(v); ok {
 						c.maxAge = maxAge
 					}
 				}
@@ -520,6 +513,33 @@ func (c *Cookie) ParseBytes(src []byte) error {
 		} // else empty or no match
 	}
 	return nil
+}
+
+// parseCookieMaxAge parses a Set-Cookie Max-Age attribute value per RFC 6265,
+// section 5.2.2. Any valid non-positive integer (including negative values
+// whose magnitude overflows int) expires the cookie immediately and returns
+// (-1, true). Invalid or overflowing positive values return (0, false).
+func parseCookieMaxAge(v []byte) (int, bool) {
+	if len(v) > 0 && v[0] == '-' {
+		digits := v[1:]
+		if len(digits) == 0 {
+			return 0, false
+		}
+		for _, c := range digits {
+			if c < '0' || c > '9' {
+				return 0, false
+			}
+		}
+		return -1, true
+	}
+	maxAge, err := ParseUint(v)
+	if err != nil {
+		return 0, false
+	}
+	if maxAge == 0 {
+		return -1, true
+	}
+	return maxAge, true
 }
 
 // removeSemicolons replaces every ';' in raw with a space.

@@ -980,6 +980,9 @@ func TestCookieParseNegativeMaxAge(t *testing.T) {
 		{"negative", "foo=bar; max-age=-1", -1, "foo=bar; max-age=0"},
 		{"case insensitive", "foo=bar; Max-Age=-3600", -1, "foo=bar; max-age=0"},
 		{"negative zero", "foo=bar; max-age=-0", -1, "foo=bar; max-age=0"},
+		{"min int64", "foo=bar; max-age=-9223372036854775808", -1, "foo=bar; max-age=0"},
+		{"negative overflow", "foo=bar; max-age=-99999999999999999999", -1, "foo=bar; max-age=0"},
+		{"negative overflow overrides positive", "foo=bar; max-age=100; max-age=-99999999999999999999", -1, "foo=bar; max-age=0"},
 		{"later attributes", "foo=bar; max-age=-1; path=/; HttpOnly", -1, "foo=bar; max-age=0; path=/; HttpOnly"},
 		{"expires", "foo=bar; expires=Wed, 10 Nov 2027 23:00:00 GMT; max-age=-1", -1, "foo=bar; max-age=0"},
 		{"negative overrides positive", "foo=bar; max-age=100; max-age=-1", -1, "foo=bar; max-age=0"},
@@ -1016,6 +1019,7 @@ func TestCookieParseInvalidMaxAge(t *testing.T) {
 		{"sign only", "foo=bar; max-age=-", 0, "foo=bar"},
 		{"double sign", "foo=bar; max-age=--1", 0, "foo=bar"},
 		{"negative garbage", "foo=bar; max-age=-1s", 0, "foo=bar"},
+		{"negative overflow garbage", "foo=bar; max-age=-99999999999999999999s", 0, "foo=bar"},
 		{"valid kept", "foo=bar; max-age=100; max-age=bogus", 100, "foo=bar; max-age=100"},
 		{"expires kept", "foo=bar; expires=Tue, 10 Nov 2009 23:00:00 GMT; max-age=bogus", 0, "foo=bar; expires=Tue, 10 Nov 2009 23:00:00 GMT"},
 	} {
