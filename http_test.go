@@ -2234,6 +2234,42 @@ func TestResponseBodyWriteToPlain(t *testing.T) {
 	testBodyWriteTo(t, &r, expectedS, true)
 }
 
+func TestBodyWriteToBuffered(t *testing.T) {
+	t.Parallel()
+
+	writeErr := errors.New("write failed")
+	for _, tc := range []struct {
+		name    string
+		body    string
+		n       int
+		err     error
+		wantErr error
+	}{
+		{"partial", "body", 2, nil, io.ErrShortWrite},
+		{"zero", "body", 0, nil, io.ErrShortWrite},
+		{"writer error", "body", 2, writeErr, writeErr},
+		{"full", "body", 4, nil, nil},
+		{"empty", "", 0, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req Request
+			var resp Response
+			req.SetBodyString(tc.body)
+			resp.SetBodyString(tc.body)
+
+			for _, b := range []bodyWriterTo{&req, &resp} {
+				w := &streamBoundaryWriter{failAt: 1, n: tc.n, err: tc.err}
+				if err := b.BodyWriteTo(w); err != tc.wantErr {
+					t.Errorf("%T.BodyWriteTo returned %v, want %v", b, err, tc.wantErr)
+				}
+				if w.calls != 1 {
+					t.Errorf("%T.BodyWriteTo called Write %d times, want 1", b, w.calls)
+				}
+			}
+		})
+	}
+}
+
 func TestResponseBodyWriteToStream(t *testing.T) {
 	t.Parallel()
 

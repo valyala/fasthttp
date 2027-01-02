@@ -1154,8 +1154,7 @@ func (req *Request) BodyWriteTo(w io.Writer) error {
 	if req.onlyMultipartForm() {
 		return WriteMultipartForm(w, req.multipartForm, req.multipartFormBoundary)
 	}
-	_, err := w.Write(req.bodyBytes())
-	return err
+	return writeBufferedBody(w, req.bodyBytes())
 }
 
 // BodyWriteTo writes response body to w.
@@ -1174,7 +1173,14 @@ func (resp *Response) BodyWriteTo(w io.Writer) error {
 		}
 		return err
 	}
-	_, err := w.Write(resp.bodyBytes())
+	return writeBufferedBody(w, resp.bodyBytes())
+}
+
+func writeBufferedBody(w io.Writer, body []byte) error {
+	n, err := w.Write(body)
+	if err == nil && n != len(body) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 
