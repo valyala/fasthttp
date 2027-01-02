@@ -4476,6 +4476,32 @@ func TestServerEarlyHintsLinks(t *testing.T) {
 	}
 }
 
+func TestServerEarlyHintsWriteErrorReleasesReader(t *testing.T) {
+	t.Parallel()
+
+	var handled *RequestCtx
+	s := &Server{Handler: func(ctx *RequestCtx) {
+		handled = ctx
+		if ctx.br == nil {
+			t.Fatal("expected a reader with the next request buffered")
+		}
+		ctx.Response.Header.Add(HeaderLink, "</a.css>; rel=preload")
+		if err := ctx.EarlyHints(); err == nil {
+			t.Fatal("expected EarlyHints to fail")
+		}
+	}}
+
+	rw := &failingWriteConn{}
+	rw.r.WriteString("GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /next HTTP/1.1\r\nHost: a\r\n\r\n")
+	if err := s.ServeConn(rw); err == nil {
+		t.Fatal("expected ServeConn to fail")
+	}
+	// This server serves just one connection, so the context cannot be reused.
+	if handled == nil || handled.br != nil {
+		t.Fatal("expected the released context to drop the reader")
+	}
+}
+
 func TestServerEarlyHintsBlockedWrite(t *testing.T) {
 	for _, name := range []string{"TimeoutHandler", "WriteTimeout"} {
 		t.Run(name, func(t *testing.T) {
