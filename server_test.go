@@ -160,8 +160,13 @@ func TestServerPipelineFlush(t *testing.T) {
 			t.Fatalf("status %d, body %q, want 200 and %q", resp.StatusCode(), resp.Body(), tc.want)
 		}
 	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(testTimeout(5 * time.Second)):
+		t.Fatal("ServeConn did not return after Connection: close")
 	}
 }
 
