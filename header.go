@@ -2528,24 +2528,38 @@ func (h *ResponseHeader) DelBytes(key []byte) {
 }
 
 func (h *ResponseHeader) del(key []byte) {
-	switch string(key) {
-	case HeaderContentType:
-		h.contentType = h.contentType[:0]
-	case HeaderContentEncoding:
-		h.contentEncoding = h.contentEncoding[:0]
-	case HeaderServer:
-		h.server = h.server[:0]
-		h.serverSet = false
-		h.serverDefaultLine = nil
-	case HeaderSetCookie:
-		h.cookies = h.cookies[:0]
-	case HeaderContentLength:
-		h.contentLength = 0
-		h.contentLengthBytes = h.contentLengthBytes[:0]
-	case HeaderConnection:
-		h.connectionClose = false
-	case HeaderTrailer:
-		h.delTrailer()
+	if len(key) > 0 && !h.isLocalTrailerKey(key) {
+		switch key[0] | 0x20 {
+		case 'c':
+			switch {
+			case caseInsensitiveCompare(key, strContentType):
+				h.contentType = h.contentType[:0]
+			case caseInsensitiveCompare(key, strContentEncoding):
+				h.contentEncoding = h.contentEncoding[:0]
+			case caseInsensitiveCompare(key, strContentLength):
+				h.contentLength = 0
+				h.contentLengthBytes = h.contentLengthBytes[:0]
+			case caseInsensitiveCompare(key, strConnection):
+				h.connectionClose = false
+				h.h = delAllArgsCaseInsensitive(h.h, strConnection)
+			}
+		case 's':
+			if caseInsensitiveCompare(key, strServer) {
+				h.server = h.server[:0]
+				h.serverSet = false
+				h.serverDefaultLine = nil
+			} else if caseInsensitiveCompare(key, strSetCookie) {
+				h.cookies = h.cookies[:0]
+			}
+		case 'd':
+			if caseInsensitiveCompare(key, strDate) {
+				h.h = delAllArgsCaseInsensitive(h.h, strDate)
+			}
+		case 't':
+			if caseInsensitiveCompare(key, strTrailer) {
+				h.delTrailer()
+			}
+		}
 	}
 	h.h = delAllArgs(h.h, b2s(key))
 	h.trailerH = delAllArgs(h.trailerH, b2s(key))
@@ -2565,32 +2579,42 @@ func (h *RequestHeader) DelBytes(key []byte) {
 }
 
 func (h *RequestHeader) del(key []byte) {
-	switch string(key) {
-	case HeaderHost:
-		h.host = h.host[:0]
-	case HeaderContentType:
-		h.contentType = h.contentType[:0]
-	case HeaderUserAgent:
-		h.userAgent = h.userAgent[:0]
-		h.userAgentSet = false
-	case HeaderCookie:
-		h.h = delAllArgsCaseInsensitive(h.h, key)
-		h.cookies = h.cookies[:0]
-	case HeaderContentLength:
-		h.contentLength = 0
-		h.contentLengthBytes = h.contentLengthBytes[:0]
-	case HeaderConnection:
-		h.connectionClose = false
-	case HeaderTrailer:
-		if d := h.dedicatedUserAgent(); d.value != nil {
-			h.restoreTrailer(d)
+	if len(key) > 0 && !h.isLocalTrailerKey(key) {
+		switch key[0] | 0x20 {
+		case 'h':
+			if caseInsensitiveCompare(key, strHost) {
+				h.host = h.host[:0]
+			}
+		case 'c':
+			switch {
+			case caseInsensitiveCompare(key, strContentType):
+				h.contentType = h.contentType[:0]
+			case caseInsensitiveCompare(key, strCookie):
+				h.h = delAllArgsCaseInsensitive(h.h, strCookie)
+				h.cookies = h.cookies[:0]
+				h.cookiesParsed = false
+			case caseInsensitiveCompare(key, strContentLength):
+				h.contentLength = 0
+				h.contentLengthBytes = h.contentLengthBytes[:0]
+			case caseInsensitiveCompare(key, strConnection):
+				h.connectionClose = false
+				h.h = delAllArgsCaseInsensitive(h.h, strConnection)
+			}
+		case 'u':
+			if caseInsensitiveCompare(key, strUserAgent) {
+				h.userAgent = h.userAgent[:0]
+				h.userAgentSet = false
+			}
+		case 't':
+			if caseInsensitiveCompare(key, strTrailer) {
+				if d := h.dedicatedUserAgent(); d.value != nil {
+					h.restoreTrailer(d)
+				}
+				h.unannounceTrailers()
+			}
 		}
-		h.unannounceTrailers()
 	}
 	h.h = delAllArgs(h.h, b2s(key))
-	if caseInsensitiveCompare(strCookie, key) {
-		h.cookiesParsed = false
-	}
 	h.trailerH = delAllArgs(h.trailerH, b2s(key))
 }
 
