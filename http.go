@@ -1111,8 +1111,10 @@ func (req *Request) BodyUncompressed() ([]byte, error) {
 // For a body stream without a Content-Encoding, at most maxBodySize bytes
 // are buffered when the limit is positive. A stream implementing io.WriterTo
 // may read ahead. With a Content-Encoding, at most twice maxBodySize plus 64 KiB
-// of compressed data are buffered. If the body exceeds the limit, the stream is
-// closed and the buffered data is discarded.
+// of compressed data are buffered. If the stream exceeds what may be buffered,
+// it is closed and the buffered data is discarded. If only the uncompressed data
+// exceeds maxBodySize, the compressed body is kept, so the call can be repeated
+// with a larger limit.
 //
 // If maxBodySize <= 0, then no limit is applied.
 func (req *Request) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
@@ -1189,8 +1191,10 @@ func (resp *Response) BodyUncompressed() ([]byte, error) {
 // For a body stream without a Content-Encoding, at most maxBodySize bytes
 // are buffered when the limit is positive. A stream implementing io.WriterTo
 // may read ahead. With a Content-Encoding, at most twice maxBodySize plus 64 KiB
-// of compressed data are buffered. If the body exceeds the limit, the stream is
-// closed and the buffered data is discarded.
+// of compressed data are buffered. If the stream exceeds what may be buffered,
+// it is closed and the buffered data is discarded. If only the uncompressed data
+// exceeds maxBodySize, the compressed body is kept, so the call can be repeated
+// with a larger limit.
 //
 // If maxBodySize <= 0, then no limit is applied.
 func (resp *Response) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
