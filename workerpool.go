@@ -71,8 +71,8 @@ func (wp *workerPool) Start() {
 		defer close(cleanerDone)
 
 		var scratch []*workerChan
-		timer := AcquireTimer(wp.getMaxIdleWorkerDuration())
-		defer ReleaseTimer(timer)
+		timer := time.NewTimer(wp.getMaxIdleWorkerDuration())
+		defer timer.Stop()
 
 		for {
 			select {
