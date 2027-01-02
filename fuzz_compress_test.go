@@ -6,22 +6,22 @@ import (
 	"testing"
 )
 
-func fuzzCompress(codec uint8, data []byte) (string, []byte) {
+func fuzzCompress(codec uint8, data []byte, level int) (string, []byte) {
 	switch codec % 4 {
 	case 0:
-		return "gzip", AppendGzipBytesLevel(nil, data, CompressBestSpeed)
+		return "gzip", AppendGzipBytesLevel(nil, data, level)
 	case 1:
-		return "deflate", AppendDeflateBytesLevel(nil, data, CompressBestSpeed)
+		return "deflate", AppendDeflateBytesLevel(nil, data, level)
 	case 2:
-		return "br", AppendBrotliBytesLevel(nil, data, CompressBrotliBestSpeed)
+		return "br", AppendBrotliBytesLevel(nil, data, level)
 	default:
-		return "zstd", AppendZstdBytesLevel(nil, data, CompressZstdBestSpeed)
+		return "zstd", AppendZstdBytesLevel(nil, data, level)
 	}
 }
 
 func FuzzBodyDecompression(f *testing.F) {
 	for codec := range uint8(4) {
-		_, data := fuzzCompress(codec, bytes.Repeat([]byte("compressible body"), 100))
+		_, data := fuzzCompress(codec, bytes.Repeat([]byte("compressible body"), 100), 1)
 		f.Add(data, codec, uint16(64))
 		f.Add(data[:len(data)/2], codec, uint16(4096))
 		f.Add([]byte{}, codec, uint16(1))
@@ -34,7 +34,9 @@ func FuzzBodyDecompression(f *testing.F) {
 		if len(data) > 16*1024 {
 			return
 		}
-		encoding, valid := fuzzCompress(codec, data)
+		// Levels outside of what the codecs support share a pooled writer with
+		// the nearest level.
+		encoding, valid := fuzzCompress(codec, data, int(limit%16)-4)
 		fuzzAppendDecompressed(t, codec, valid, data, int(limit))
 		if encoding == "gzip" && codec&4 != 0 {
 			encoding = "X-Gzip" // An alias of gzip, see RFC 9110 section 8.4.1.3.
@@ -67,6 +69,7 @@ func FuzzBodyDecompression(f *testing.F) {
 			} else if decodeErr != nil || !bytes.Equal(body, data) {
 				t.Fatalf("%s round trip after decoder reuse: err=%v", encoding, decodeErr)
 			}
+			fuzzUnencodedLimit(t, data, n)
 		}
 		resp.SetBody(data)
 		again, againErr := resp.BodyUncompressedWithLimit(maxSize)
@@ -76,6 +79,34 @@ func FuzzBodyDecompression(f *testing.F) {
 			t.Fatalf("%s pooled request/response decoding changed result: %v vs %v", encoding, err, againErr)
 		}
 	})
+}
+
+// The limit also applies to a body that has no encoding to remove.
+func fuzzUnencodedLimit(t *testing.T, data []byte, limit int) {
+	t.Helper()
+	var req Request
+	var resp Response
+	defer req.Reset()
+	defer resp.Reset()
+	for _, stream := range []bool{false, true} {
+		if stream {
+			req.SetBodyStream(bytes.NewReader(data), -1)
+			resp.SetBodyStream(bytes.NewReader(data), len(data))
+		} else {
+			req.SetBody(data)
+			resp.SetBody(data)
+		}
+		for _, uncompressed := range []func(int) ([]byte, error){req.BodyUncompressedWithLimit, resp.BodyUncompressedWithLimit} {
+			body, err := uncompressed(limit)
+			if len(data) > limit {
+				if !errors.Is(err, ErrBodyTooLarge) {
+					t.Fatalf("stream=%v: %d bytes with limit %d: %v", stream, len(data), limit, err)
+				}
+			} else if err != nil || !bytes.Equal(body, data) {
+				t.Fatalf("stream=%v: got %q, %v, want %q", stream, body, err, data)
+			}
+		}
+	}
 }
 
 // Without a limit gzip and deflate are read directly into the spare capacity

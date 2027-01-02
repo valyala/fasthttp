@@ -118,6 +118,8 @@ func FuzzURIResolveReference(f *testing.F) {
 		if u.Parse(nil, []byte(base.String())) != nil {
 			return
 		}
+		u.SetUsername("user")
+		u.SetPassword("pass")
 		// Resolve against the normalized base to account for fasthttp's
 		// documented path normalization before applying the relative reference.
 		base, err = url.Parse(string(u.FullURI()))
@@ -147,6 +149,14 @@ func FuzzURIResolveReference(f *testing.F) {
 		// fasthttp retains their wire representation.
 		if err := u.UpdateBytesErr([]byte(ref)); err != nil {
 			t.Fatalf("resolving %q against %q: %v", ref, base, err)
+		}
+		// Only a reference with an authority replaces the userinfo.
+		username, password := "user", "pass"
+		if reference.Host != "" {
+			username, password = "", ""
+		}
+		if string(u.Username()) != username || string(u.Password()) != password {
+			t.Fatalf("resolving %q left userinfo %q:%q, want %q:%q", ref, u.Username(), u.Password(), username, password)
 		}
 		if hostHasPercent {
 			// Host stores the decoded zone, but FullURI must escape it again.

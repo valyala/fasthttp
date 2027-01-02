@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
+	"net/textproto"
 	"strings"
 	"testing"
 )
@@ -160,6 +161,55 @@ func fuzzMultipartRead(t *testing.T, wire, value []byte, streaming, preparse, tr
 		return
 	}
 	fuzzCheckNextMessage(t, br, false)
+}
+
+// The name and the other header fields of an uploaded file come from a client.
+// Writing them must not add fields, parts or file contents.
+func FuzzWriteMultipartForm(f *testing.F) {
+	f.Add("file.txt", "text/plain", []byte("contents"))
+	f.Add("a\"\r\nX-Injected: b\r\n\r\n", "text/plain\n\n--b--", []byte("contents"))
+	f.Add("a\x00", "\x7f\r", []byte("\r\n--a"))
+	f.Fuzz(func(t *testing.T, filename, contentType string, contents []byte) {
+		if len(filename)+len(contentType)+len(contents) > 4096 {
+			return
+		}
+		const boundary = "fuzz-boundary"
+		if bytes.Contains(contents, []byte("--"+boundary)) {
+			return // WriteMultipartForm refuses it.
+		}
+		var src bytes.Buffer
+		mw := multipart.NewWriter(&src)
+		fw, err := mw.CreateFormFile("file", "file")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = fw.Write(contents); err != nil {
+			t.Fatal(err)
+		}
+		if err = mw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		form, err := multipart.NewReader(&src, mw.Boundary()).ReadForm(1 << 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		form.File["file"][0].Header = textproto.MIMEHeader{
+			"Content-Disposition": {`form-data; name="file"; filename="` + filename + `"`},
+			"Content-Type":        {contentType},
+			"X-" + filename:       {"value"},
+		}
+		var wire bytes.Buffer
+		if err = WriteMultipartForm(&wire, form, boundary); err != nil {
+			t.Fatal(err)
+		}
+		header, body, _ := strings.Cut(wire.String(), "\r\n\r\n")
+		if lines := strings.Split(header, "\r\n"); len(lines) != 4 || strings.ContainsAny(strings.Join(lines, ""), "\r\n\x00\x7f") {
+			t.Fatalf("part header is %q", lines)
+		}
+		if want := string(contents) + "\r\n--" + boundary + "--\r\n"; body != want {
+			t.Fatalf("part is %q, want %q", body, want)
+		}
+	})
 }
 
 // A boundary we use must agree with the one a receiver would read from

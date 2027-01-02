@@ -238,5 +238,41 @@ func FuzzConvertRequestTrailers(f *testing.F) {
 		if trailerKey != key && strings.HasPrefix(trailerKey, "X-") && (len(v) != 1 || v[0] != trailerValue) {
 			t.Fatalf("trailer %s is %q, want %q in %q", trailerKey, v, trailerValue, wire.Bytes())
 		}
+		if trailerKey == key || !strings.HasPrefix(trailerKey, "X-") {
+			return
+		}
+
+		// The same goes for a header that is set after the conversion.
+		r.Body = io.NopCloser(strings.NewReader(body))
+		req.Reset()
+		if disableNormalizing {
+			req.Header.DisableNormalizing()
+		}
+		ConvertNetHTTPRequestToFastHTTPRequest(r, &req)
+		if v := req.Header.Peek(trailer); v != nil {
+			t.Fatalf("trailer %s visible as header %q", trailer, v)
+		}
+		if v := req.Header.PeekTrailer(trailer); string(v) != trailerValue {
+			t.Fatalf("PeekTrailer(%s) is %q, want %q", trailer, v, trailerValue)
+		}
+		req.Header.Set(trailer, "local")
+		wire.Reset()
+		if err := errors.Join(req.Write(bw), bw.Flush()); err != nil {
+			t.Fatal(err)
+		}
+		got, err = http.ReadRequest(bufio.NewReader(bytes.NewReader(wire.Bytes())))
+		if err != nil {
+			t.Fatalf("%v in %q", err, wire.Bytes())
+		}
+		gotBody, err = io.ReadAll(got.Body)
+		if err != nil || string(gotBody) != body {
+			t.Fatalf("body %q, %v in %q", gotBody, err, wire.Bytes())
+		}
+		if v := got.Header[trailerKey]; len(v) != 1 || v[0] != "local" {
+			t.Fatalf("header %s set after the conversion is %q in %q", trailerKey, v, wire.Bytes())
+		}
+		if v := got.Trailer[trailerKey]; len(v) != 0 { // The announcement may stay.
+			t.Fatalf("trailer %q sent under the name of a header in %q", v, wire.Bytes())
+		}
 	})
 }

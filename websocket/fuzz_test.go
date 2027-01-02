@@ -61,7 +61,7 @@ func FuzzFrames(f *testing.F) {
 			// than a new one, which decides whether invalid data or the end of the
 			// input is noticed first. Start every read without one. Getting until
 			// the pool is empty isn't enough: Get can't see other Ps' private slots.
-			flateReaders = sync.Pool{}
+			decoders = sync.Pool{}
 			cfg.maxMessageSize = 1 << 16
 			cfg.deflate = newDeflateConfig(true, true, 0, 0)
 			fc := &fuzzConn{r: bytes.NewReader(data), w: &bytes.Buffer{}}

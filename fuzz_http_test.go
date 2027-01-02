@@ -686,6 +686,47 @@ func FuzzHeaderRoundTrip(f *testing.F) {
 	})
 }
 
+// Whatever the application passes to a setter, it must stay one field without
+// control bytes, or its value can add headers or end the message.
+func FuzzHeaderSetterControlBytes(f *testing.F) {
+	for op := range uint8(4) {
+		f.Add("name", "a\r\nX-Injected: b", op, false)
+		f.Add("name\r\nX-Injected: b\r\n\r\n", "value", op, true)
+		f.Add("a\x00b", strings.Repeat("long value", 10)+"\x7f\n\x01", op, true)
+	}
+	f.Fuzz(func(t *testing.T, name, value string, op uint8, disable bool) {
+		if len(name)+len(value) > 1024 {
+			return
+		}
+		key := "X-" + name
+		for _, h := range []fuzzAliasHeader{&RequestHeader{}, &ResponseHeader{}} {
+			if disable {
+				h.DisableNormalizing()
+			}
+			before := bytes.Count(h.Header(), []byte("\r\n"))
+			switch op % 4 {
+			case 0:
+				h.Set(key, value)
+			case 1:
+				h.Add(key, value)
+			case 2:
+				h.SetBytesK([]byte(key), value)
+			default:
+				h.SetCanonical([]byte(key), []byte(value))
+			}
+			lines := strings.Split(string(h.Header()), "\r\n")
+			if len(lines) != before+2 || lines[len(lines)-1] != "" || lines[len(lines)-2] != "" {
+				t.Fatalf("%T: %q: %q made %q", h, key, value, lines)
+			}
+			for _, line := range lines {
+				if strings.ContainsFunc(line, func(r rune) bool { return r < ' ' && r != '\t' || r == 0x7f }) {
+					t.Fatalf("%T: control byte in %q", h, line)
+				}
+			}
+		}
+	})
+}
+
 type fuzzHeader interface {
 	DisableNormalizing() bool
 	NormalizingDisabled() bool
@@ -700,6 +741,7 @@ type fuzzHeader interface {
 func FuzzHeaderFragmentation(f *testing.F) {
 	for _, s := range []string{
 		"X-A: 1\r\nX-B: 2\r\n\r\nrest", "\r\nrest", "\nrest", "X-A: 1\n\nrest", "X-A: 1\r\n", "bad line\r\n\r\n", "X-A: 1\r\n folded\r\n\r\n",
+		"X-A: 1\r\n\nGET / HTTP/1.1\r\n\r\n",
 	} {
 		f.Add([]byte(s), uint8(0), uint8(0))
 		f.Add([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n"+s), uint8(1), uint8(0))
@@ -743,6 +785,16 @@ func FuzzHeaderFragmentation(f *testing.F) {
 		gotFields, gotRest, gotErr := parse(fuzzReader(data, fragment))
 		if (err == nil) != (gotErr == nil) || fields != gotFields || rest != gotRest {
 			t.Fatalf("whole: %s rest=%q err=%v\nfragments: %s rest=%q err=%v", fields, rest, err, gotFields, gotRest, gotErr)
+		}
+		// Request fields may only end where a proxy that insists on CRLFCRLF
+		// sees their end too, or a client can hide another request from it.
+		// Without fields the request line or last chunk comes before the CRLF.
+		read := string(data[:len(data)-len(rest)])
+		if kind%3 == 1 {
+			_, read, _ = strings.Cut(strings.TrimLeft(read, "\r\n"), "\n")
+		}
+		if err == nil && kind%3 != 2 && read != "\r\n" && !strings.HasSuffix(read, "\r\n\r\n") {
+			t.Fatalf("request section ended after %q", read)
 		}
 	})
 }
@@ -847,6 +899,7 @@ func fuzzAliasSet(h fuzzAliasHeader, op uint8, arg []byte, value string) error {
 func FuzzRequestPostArgs(f *testing.F) {
 	f.Add([]byte("\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89"), "a=1&b=%20c")
 	f.Add([]byte("\x80\x04\x83"), "a&b=&=c")
+	f.Add([]byte("\x80\x8a\x83\x06\x8a"), "a=1&b=2")
 	f.Fuzz(func(t *testing.T, steps []byte, form string) {
 		if len(steps) > 32 || len(form) > 1024 {
 			return
@@ -859,13 +912,13 @@ func FuzzRequestPostArgs(f *testing.F) {
 		want := ""
 		for i, step := range steps {
 			part := form[len(form)*(i%4)/4:]
-			op := step & 0x7f % 10
+			op := step & 0x7f % 11
 			if req.IsBodyStream() {
 				switch op {
 				case 2, 3:
 					want = "" // Appending drops a stream.
-				case 8, 9:
-					continue // ReadBody and CopyTo leave a stream alone.
+				case 8, 9, 10:
+					continue // ReadBody, CopyTo and ReleaseBody don't replace a stream.
 				}
 			}
 			switch op {
@@ -900,6 +953,9 @@ func FuzzRequestPostArgs(f *testing.F) {
 					t.Fatal(err)
 				}
 				want = part
+			case 10:
+				req.ReleaseBody(0)
+				want = ""
 			default:
 				req.CopyTo(&other)
 				other.CopyTo(&req)
