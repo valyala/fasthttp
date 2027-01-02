@@ -9,6 +9,7 @@ import (
 	"io"
 	"iter"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1282,6 +1283,66 @@ func init() { //nolint:gochecknoinits // fasthttpadaptor needs the hook
 		}
 		return index, true
 	}
+	trailer.Receive = func(header any, name string, values []string, announce bool) bool {
+		key := s2b(name)
+		if !isValidTrailerKey(key) || isBadTrailer(key) {
+			return false
+		}
+		return header.(*RequestHeader).receiveTrailer(key, values, announce) //nolint:forcetypeassert
+	}
+}
+
+// receiveTrailer is trailer.Receive for a valid name.
+func (h *RequestHeader) receiveTrailer(key []byte, values []string, announce bool) bool {
+	h.bufK = append(h.bufK[:0], key...)
+	normalizeHeaderKeyValidated(h.bufK, h.disableNormalizing)
+	at := -1
+	for i := range h.trailerH {
+		if bytes.Equal(h.trailerH[i].key, h.bufK) {
+			if !h.trailerH[i].receivedTrailer {
+				return false
+			}
+			at = i
+		}
+	}
+	if h.hasUpfront(h.bufK) {
+		if at >= 0 {
+			h.trailerH = delArgAt(h.trailerH, at)
+		}
+		return false
+	}
+	if announce {
+		h.addTrailerKey(h.bufK)
+	} else if !h.isTrailerKey(h.bufK) {
+		return false
+	}
+	if len(values) == 0 {
+		return true
+	}
+	h.bufV = initHeaderValueString(h.bufV, strings.Join(values, ", "))
+	if at < 0 {
+		at = len(h.trailerH)
+		h.trailerH = appendArgBytes(h.trailerH, h.bufK, h.bufV, argsHasValue)
+	} else {
+		h.trailerH[at].value = append(h.trailerH[at].value[:0], h.bufV...)
+	}
+	h.trailerH[at].receivedTrailer = true
+	return true
+}
+
+// hasUpfront reports whether the header section has a field named key, in
+// whichever case. key is no other header with dedicated storage than
+// User-Agent, as those can't be trailers.
+func (h *RequestHeader) hasUpfront(key []byte) bool {
+	if d := h.dedicatedUserAgent(); d.value != nil && (*d.set || len(*d.value) != 0) && caseInsensitiveCompare(d.key, key) {
+		return true
+	}
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, key) {
+			return true
+		}
+	}
+	return false
 }
 
 // addTrailers records the comma-separated names in trailer. With migrate,
