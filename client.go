@@ -1174,7 +1174,7 @@ type clientDoer interface {
 func clientGetURL(dst []byte, url string, c clientDoer) (statusCode int, body []byte, err error) {
 	req := AcquireRequest()
 
-	statusCode, body, err = doRequestFollowRedirectsBuffer(req, dst, url, c, time.Time{})
+	statusCode, body, err = doRequestFollowRedirectsBuffer(req, dst, url, c)
 
 	ReleaseRequest(req)
 	return statusCode, body, err
@@ -1211,17 +1211,26 @@ func clientGetURLDeadline(dst []byte, url string, deadline time.Time, c clientDo
 
 	go func() {
 		req := AcquireRequest()
+		resp := AcquireResponse()
+		req.SetRequestURI(url)
+		req.forceResponseBodyBuffering = true
 
-		statusCodeCopy, bodyCopy, errCopy := doRequestFollowRedirectsBuffer(req, nil, url, c, deadline)
+		statusCodeCopy, _, errCopy := doRequestFollowRedirects(req, resp, url, DefaultMaxRedirectsCount, c, deadline)
+		// Keep the body for the copy below, and finish with resp before the
+		// caller gets its result.
+		bodyBuf := resp.bodyBuffer()
+		resp.body = nil
+		ReleaseResponse(resp)
 		mu.Lock()
 		if !timedout {
+			bodyCopy := dst
 			// The transport gets the same deadline, so it may report its own
 			// timeout (dial, TLS handshake, ...) before the caller's timer
 			// fires. Report expiry of the caller's deadline consistently.
 			if errCopy != nil && !time.Now().Before(deadline) {
-				statusCodeCopy, bodyCopy, errCopy = 0, dst, ErrTimeout
+				statusCodeCopy, errCopy = 0, ErrTimeout
 			} else {
-				bodyCopy = append(dst[:0], bodyCopy...)
+				bodyCopy = append(bodyCopy[:0], bodyBuf.B...)
 			}
 			ch <- clientURLResponse{
 				statusCode: statusCodeCopy,
@@ -1232,6 +1241,7 @@ func clientGetURLDeadline(dst []byte, url string, deadline time.Time, c clientDo
 		}
 		mu.Unlock()
 
+		responseBodyPool.Put(bodyBuf)
 		ReleaseRequest(req)
 	}()
 
@@ -1276,7 +1286,7 @@ func clientPostURL(dst []byte, url string, postArgs *Args, c clientDoer) (status
 		}
 	}
 
-	statusCode, body, err = doRequestFollowRedirectsBuffer(req, dst, url, c, time.Time{})
+	statusCode, body, err = doRequestFollowRedirectsBuffer(req, dst, url, c)
 
 	return statusCode, body, err
 }
@@ -1330,11 +1340,7 @@ func responseBodyDrainSize(maxBodySize int) int {
 	return maxResponseBodyDrainSize
 }
 
-// A non-zero deadline limits each request in the redirect chain to the time
-// remaining before it.
-func doRequestFollowRedirectsBuffer(
-	req *Request, dst []byte, url string, c clientDoer, deadline time.Time,
-) (statusCode int, body []byte, err error) {
+func doRequestFollowRedirectsBuffer(req *Request, dst []byte, url string, c clientDoer) (statusCode int, body []byte, err error) {
 	req.SetRequestURI(url)
 	resp := AcquireResponse()
 	bodyBuf := resp.bodyBuffer()
@@ -1345,7 +1351,7 @@ func doRequestFollowRedirectsBuffer(
 	forceResponseBodyBuffering := req.forceResponseBodyBuffering
 	req.forceResponseBodyBuffering = true
 
-	statusCode, _, err = doRequestFollowRedirects(req, resp, url, DefaultMaxRedirectsCount, c, deadline)
+	statusCode, _, err = doRequestFollowRedirects(req, resp, url, DefaultMaxRedirectsCount, c, time.Time{})
 	req.forceResponseBodyBuffering = forceResponseBodyBuffering
 
 	body = bodyBuf.B
@@ -1368,6 +1374,8 @@ func doRedirects(req *Request, resp *Response, maxRedirectsCount int, c clientDo
 	return err
 }
 
+// A non-zero deadline limits each request in the redirect chain to the time
+// remaining before it.
 func doRequestFollowRedirects(
 	req *Request, resp *Response, url string, maxRedirectsCount int, c clientDoer, deadline time.Time,
 ) (statusCode int, body []byte, err error) {
@@ -3985,8 +3993,20 @@ func (t *transport) RoundTrip(hc *HostClient, req *Request, resp *Response) (ret
 		resp.Header.DisableNormalizing()
 	}
 
+	preserveBodyBuffer := resp.preserveBodyBuffer
+	if hc.MaxResponseBodySize > 0 && req.forceResponseBodyBuffering && !preserveBodyBuffer {
+		// GetDeadline reads into a pooled buffer. A body without a length could
+		// fill one larger than the limit, so start with a new one then.
+		if b := resp.bodyBuffer(); cap(b.B) > hc.MaxResponseBodySize {
+			b.B = nil
+		}
+		// Without this the body could be read into another pooled buffer.
+		resp.preserveBodyBuffer = true
+	}
+
 	br := hc.AcquireReader(conn)
 	err = resp.readLimitBody(br, hc.MaxResponseBodySize, isHead, req.Header.IsConnect(), true)
+	resp.preserveBodyBuffer = preserveBodyBuffer
 	if err != nil {
 		hc.ReleaseReader(br)
 		hc.CloseConn(cc)
