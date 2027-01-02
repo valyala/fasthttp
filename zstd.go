@@ -27,11 +27,18 @@ const (
 )
 
 var (
-	zstdDecoderPool            sync.Pool
-	zstdLimitedDecoderPool     sync.Pool
-	realZstdWriterPoolMap      = newCompressWriterPoolMap()
-	stacklessZstdWriterPoolMap = newCompressWriterPoolMap()
+	zstdDecoderPool        sync.Pool
+	zstdLimitedDecoderPool sync.Pool
+	realZstdWriters        zstdWriterPools
+	stacklessZstdWriters   zstdWriterPools
 )
+
+type zstdWriterPools [CompressZstdBestCompression - CompressZstdBestSpeed + 1]sync.Pool
+
+// The zero level is not a valid encoder setting.
+func (p *zstdWriterPools) forLevel(level int) *sync.Pool {
+	return &p[level-CompressZstdBestSpeed]
+}
 
 type limitedZstdReader struct {
 	zr        *zstd.Decoder
@@ -104,7 +111,7 @@ func releaseLimitedZstdReader(limited *limitedZstdReader) {
 
 func acquireStacklessZstdWriter(w io.Writer, compressLevel int) stackless.Writer {
 	nLevel := normalizeZstdCompressLevel(compressLevel)
-	p := stacklessZstdWriterPoolMap[nLevel]
+	p := stacklessZstdWriters.forLevel(nLevel)
 	v := p.Get()
 	if v == nil {
 		return stackless.NewWriter(w, func(w io.Writer) stackless.Writer {
@@ -128,7 +135,7 @@ func acquireStacklessZstdWriter(w io.Writer, compressLevel int) stackless.Writer
 func releaseStacklessZstdWriter(zf stackless.Writer, level int) error {
 	err := zf.Close()
 	nLevel := normalizeZstdCompressLevel(level)
-	p := stacklessZstdWriterPoolMap[nLevel]
+	p := stacklessZstdWriters.forLevel(nLevel)
 	p.Put(zf)
 	return err
 }
@@ -176,7 +183,7 @@ func stacklessWriteZstd(ctx any) {
 
 func nonblockingWriteZstd(ctxv any) {
 	ctx := ctxv.(*compressCtx) //nolint:forcetypeassert
-	p := realZstdWriterPoolMap[ctx.level]
+	p := realZstdWriters.forLevel(ctx.level)
 	var zw *zstd.Encoder
 	if v := p.Get(); v != nil {
 		zw = v.(*zstd.Encoder) //nolint:forcetypeassert
@@ -309,8 +316,7 @@ func AppendUnzstdBytesWithLimit(dst, src []byte, maxBodySize int) ([]byte, error
 	return w.b, err
 }
 
-// normalizes compression level into [1..4], so it could be used as an index
-// in *PoolMap. zstd.WithEncoderLevel rejects CompressZstdSpeedNotSet.
+// zstd.WithEncoderLevel rejects CompressZstdSpeedNotSet.
 func normalizeZstdCompressLevel(level int) int {
 	if level < CompressZstdBestSpeed || level > CompressZstdBestCompression {
 		level = CompressZstdDefault
