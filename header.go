@@ -211,6 +211,8 @@ func (h *ResponseHeader) SetStatusMessage(statusMessage []byte) {
 // SetProtocol sets response protocol bytes.
 func (h *ResponseHeader) SetProtocol(protocol []byte) {
 	h.protocol = initHeaderValueBytes(h.protocol, protocol)
+	// Without a protocol the status line has HTTP/1.1.
+	h.noHTTP11 = len(h.protocol) > 0 && !bytes.Equal(h.protocol, strHTTP11)
 }
 
 // SetLastModified sets 'Last-Modified' header to the given value.
