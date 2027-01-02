@@ -2797,6 +2797,136 @@ func TestPipelineClientMaxResponseBodySize(t *testing.T) {
 	}
 }
 
+// secureErrorResponse has a header field without a colon, so parsing it fails
+// with the Set-Cookie value in the read buffer.
+const secureErrorResponse = "HTTP/1.1 200 OK\r\nSet-Cookie: sid=SECRET\r\nbroken\r\nContent-Length: 0\r\n\r\n"
+
+func checkSecureErrorLogMessage(t *testing.T, text string, secure bool) {
+	t.Helper()
+	if !strings.Contains(text, "error when reading response headers") {
+		t.Fatalf("unexpected error text %q", text)
+	}
+	if got := strings.Contains(text, "SECRET"); got == secure {
+		t.Fatalf("header block quoted = %t with SecureErrorLogMessage = %t: %q", got, secure, text)
+	}
+}
+
+// serveSecureErrorResponse returns a Dial that connects once to a server
+// answering a single request with secureErrorResponse.
+func serveSecureErrorResponse(t *testing.T) DialFunc {
+	t.Helper()
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	go func() {
+		defer serverConn.Close()
+		var req Request
+		if req.Read(bufio.NewReader(serverConn)) == nil {
+			_, _ = io.WriteString(serverConn, secureErrorResponse)
+		}
+	}()
+	var dialed atomic.Bool
+	return func(string) (net.Conn, error) {
+		if !dialed.CompareAndSwap(false, true) {
+			return nil, errors.New("unexpected second dial")
+		}
+		return clientConn, nil
+	}
+}
+
+func TestClientSecureErrorLogMessage(t *testing.T) {
+	t.Parallel()
+
+	override := func(secure bool) func(*HostClient) error {
+		return func(hc *HostClient) error {
+			hc.SecureErrorLogMessage = secure
+			return nil
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		configure func(*HostClient) error
+		option    bool
+		secure    bool
+	}{
+		{name: "off"},
+		{name: "on", option: true, secure: true},
+		{name: "configure-on", configure: override(true), secure: true},
+		{name: "configure-off", option: true, configure: override(false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := Client{
+				SecureErrorLogMessage:     tc.option,
+				ConfigureClient:           tc.configure,
+				MaxIdemponentCallAttempts: 1,
+				ReadTimeout:               testTimeout(time.Second),
+				WriteTimeout:              testTimeout(time.Second),
+				Dial:                      serveSecureErrorResponse(t),
+			}
+			var req Request
+			req.SetRequestURI("http://example.test/")
+			var resp Response
+			err := client.Do(&req, &resp)
+			if !errors.Is(err, errHeaderMissingColon) {
+				t.Fatalf("got %v, want errHeaderMissingColon", err)
+			}
+			checkSecureErrorLogMessage(t, err.Error(), tc.secure)
+		})
+	}
+}
+
+func TestPipelineClientSecureErrorLogMessage(t *testing.T) {
+	t.Parallel()
+
+	for _, secure := range []bool{false, true} {
+		for _, method := range []string{"Do", "Do/nil-response", "Do/secure-response", "DoTimeout", "DoDeadline"} {
+			t.Run(fmt.Sprintf("secure=%t/%s", secure, method), func(t *testing.T) {
+				t.Parallel()
+				logger := &testLogger{}
+				client := PipelineClient{
+					SecureErrorLogMessage: secure,
+					ReadTimeout:           testTimeout(time.Second),
+					WriteTimeout:          testTimeout(time.Second),
+					Logger:                logger,
+					Dial:                  serveSecureErrorResponse(t),
+				}
+				var req Request
+				req.SetRequestURI("http://example.test/")
+				var resp Response
+				wantSecure := secure
+				var err error
+				switch method {
+				case "Do":
+					err = client.Do(&req, &resp)
+				case "Do/nil-response":
+					err = client.Do(&req, nil)
+				case "Do/secure-response":
+					// As in a RequestCtx of a Server with SecureErrorLogMessage.
+					resp.Header.secureErrorLogMessage = true
+					wantSecure = true
+					err = client.Do(&req, &resp)
+				case "DoTimeout":
+					err = client.DoTimeout(&req, &resp, testTimeout(5*time.Second))
+				case "DoDeadline":
+					err = client.DoDeadline(&req, &resp, time.Now().Add(testTimeout(5*time.Second)))
+				}
+				// The worker logs the error before it retires.
+				waitPipelineClientStopped(t, &client)
+				if !errors.Is(err, errHeaderMissingColon) {
+					t.Fatalf("got %v, want errHeaderMissingColon", err)
+				}
+				checkSecureErrorLogMessage(t, err.Error(), wantSecure)
+				logger.lock.Lock()
+				defer logger.lock.Unlock()
+				checkSecureErrorLogMessage(t, logger.out, wantSecure)
+			})
+		}
+	}
+}
+
 func TestPipelineClientBuffersStreamBody(t *testing.T) {
 	t.Parallel()
 

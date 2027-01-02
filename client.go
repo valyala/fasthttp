@@ -376,6 +376,15 @@ type Client struct {
 	// extra slashes are removed, special characters are encoded.
 	DisablePathNormalizing bool
 
+	// Will not log potentially sensitive content in error logs.
+	//
+	// This option is useful for clients that handle sensitive data
+	// in the request/response. It is passed to every HostClient;
+	// ConfigureClient may change it for a host.
+	//
+	// Client logs full errors by default.
+	SecureErrorLogMessage bool
+
 	// StreamResponseBody enables response body streaming for Do methods.
 	// Response bodies aren't fully buffered before Do returns. The caller must
 	// read [Response.BodyStream] and close it with [Response.CloseBodyStream] or
@@ -635,6 +644,7 @@ func (c *Client) hostClient(host []byte, isTLS bool) (*HostClient, error) {
 		MaxResponseBodySize:           c.MaxResponseBodySize,
 		DisableHeaderNamesNormalizing: c.DisableHeaderNamesNormalizing,
 		DisablePathNormalizing:        c.DisablePathNormalizing,
+		SecureErrorLogMessage:         c.SecureErrorLogMessage,
 		MaxConnWaitTimeout:            c.MaxConnWaitTimeout,
 		RetryIf:                       c.RetryIf,
 		RetryIfErr:                    c.RetryIfErr,
@@ -3005,6 +3015,15 @@ type PipelineClient struct {
 	// extra slashes are removed, special characters are encoded.
 	DisablePathNormalizing bool
 
+	// Will not log potentially sensitive content in error logs.
+	//
+	// This option is useful for clients that handle sensitive data
+	// in the request/response. It applies to the returned errors and
+	// to the errors written to Logger.
+	//
+	// PipelineClient logs full errors by default.
+	SecureErrorLogMessage bool
+
 	// Whether to use TLS (aka SSL or HTTPS) for host connections.
 	IsTLS bool
 }
@@ -3040,6 +3059,7 @@ type pipelineConnClient struct {
 	DialDualStack                 bool
 	DisableHeaderNamesNormalizing bool
 	DisablePathNormalizing        bool
+	SecureErrorLogMessage         bool
 	IsTLS                         bool
 }
 
@@ -3277,6 +3297,10 @@ func (c *pipelineConnClient) acquirePipelineWork(timeout time.Duration) (w *pipe
 	}
 	w.reqCopy.KeepBodyBuffer = false
 	w.respCopy.KeepBodyBuffer = false
+	w.reqCopy.secureErrorLogMessage = c.SecureErrorLogMessage
+	w.reqCopy.Header.secureErrorLogMessage = c.SecureErrorLogMessage
+	w.respCopy.secureErrorLogMessage = c.SecureErrorLogMessage
+	w.respCopy.Header.secureErrorLogMessage = c.SecureErrorLogMessage
 	if timeout > 0 {
 		if w.t == nil {
 			w.t = time.NewTimer(timeout)
@@ -3335,8 +3359,18 @@ func (c *pipelineConnClient) Do(req *Request, resp *Response) error {
 
 	w := c.acquirePipelineWork(0)
 	w.req = req
+	// req and resp may belong to a Server with SecureErrorLogMessage, so don't
+	// turn it off for them.
+	if c.SecureErrorLogMessage {
+		req.secureErrorLogMessage = true
+		req.Header.secureErrorLogMessage = true
+	}
 	if resp != nil {
 		resp.Header.disableNormalizing = c.DisableHeaderNamesNormalizing
+		if c.SecureErrorLogMessage {
+			resp.secureErrorLogMessage = true
+			resp.Header.secureErrorLogMessage = true
+		}
 		w.resp = resp
 	} else {
 		w.resp = &w.respCopy
@@ -3421,6 +3455,7 @@ func (c *PipelineClient) newConnClient() *pipelineConnClient {
 		DialDualStack:                 c.DialDualStack,
 		DisableHeaderNamesNormalizing: c.DisableHeaderNamesNormalizing,
 		DisablePathNormalizing:        c.DisablePathNormalizing,
+		SecureErrorLogMessage:         c.SecureErrorLogMessage,
 		IsTLS:                         c.IsTLS,
 		TLSConfig:                     c.TLSConfig,
 		MaxIdleConnDuration:           c.MaxIdleConnDuration,
