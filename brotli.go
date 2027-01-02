@@ -37,6 +37,7 @@ func acquireBrotliReader(r io.Reader) *brotli.Reader {
 }
 
 func releaseBrotliReader(zr *brotli.Reader) {
+	zr.Reset(nil)
 	brotliReaderPool.Put(zr)
 }
 
@@ -133,7 +134,7 @@ func appendBrotliBytesLevel(dst, src []byte, level int, inline bool) []byte {
 	if !inline || !inlineCompressSlots.run(writeBrotliNow, w, src, level) {
 		WriteBrotliLevel(w, src, level) //nolint:errcheck
 	}
-	return w.b
+	return w.takeBytes()
 }
 
 // WriteBrotliLevel writes brotlied p to w using the given compression level
@@ -215,19 +216,22 @@ func WriteUnbrotli(w io.Writer, p []byte) (int, error) {
 func writeUnbrotli(w io.Writer, p []byte, maxBodySize int) (int, error) {
 	r := newBrotliSliceReader(p)
 	var zr *brotli.Reader
+	pool := &brotliReaderPool
 	if maxBodySize > 0 {
-		var pool *sync.Pool
 		var err error
 		zr, pool, err = acquireLimitedBrotliReader(r, uint64(maxBodySize))
 		if err != nil {
 			return 0, err
 		}
-		defer pool.Put(zr)
 	} else {
 		zr = acquireBrotliReader(r)
-		defer releaseBrotliReader(zr)
 	}
 	n, err := copyZeroAllocWithLimit(w, zr, maxBodySize)
+	// The reader keeps its source until Reset. Drop the compressed
+	// input even if decoding stopped before consuming it all.
+	excess := r.excessiveInput()
+	r.b = nil
+	pool.Put(zr)
 	if errors.Is(err, brotli.ErrDecodedSizeLimit) {
 		err = ErrBodyTooLarge
 	}
@@ -235,7 +239,7 @@ func writeUnbrotli(w io.Writer, p []byte, maxBodySize int) (int, error) {
 	if int64(nn) != n {
 		return 0, fmt.Errorf("too much data unbrotlied: %d", n)
 	}
-	if err == nil && r.excessiveInput() {
+	if err == nil && excess {
 		return nn, errBrotliExcessiveInput
 	}
 	return nn, err

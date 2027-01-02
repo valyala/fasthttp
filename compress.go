@@ -154,7 +154,7 @@ func appendGzipBytesLevel(dst, src []byte, level int, inline bool) []byte {
 	if !inline || !inlineCompressSlots.run(writeGzipNow, w, src, level) {
 		WriteGzipLevel(w, src, level) //nolint:errcheck
 	}
-	return w.b
+	return w.takeBytes()
 }
 
 // WriteGzipLevel writes gzipped p to w using the given compression level
@@ -294,7 +294,7 @@ func appendDeflateBytesLevel(dst, src []byte, level int, inline bool) []byte {
 	if !inline || !inlineCompressSlots.run(writeDeflateNow, w, src, level) {
 		WriteDeflateLevel(w, src, level) //nolint:errcheck
 	}
-	return w.b
+	return w.takeBytes()
 }
 
 // WriteDeflateLevel writes deflated p to w using the given compression level
@@ -535,6 +535,14 @@ func copyFlate(w io.Writer, r io.Reader, maxBodySize int) (int64, error) {
 
 type byteSliceWriter struct {
 	b []byte
+}
+
+// A pooled encoder can keep its writer until the next Reset. Let the
+// caller take the compressed bytes without retaining the backing array.
+func (w *byteSliceWriter) takeBytes() []byte {
+	b := w.b
+	w.b = nil
+	return b
 }
 
 func (w *byteSliceWriter) Write(p []byte) (int, error) {

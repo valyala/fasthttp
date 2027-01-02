@@ -136,7 +136,7 @@ func releaseStacklessZstdWriter(zf stackless.Writer, level int) error {
 func AppendZstdBytesLevel(dst, src []byte, level int) []byte {
 	w := &byteSliceWriter{b: dst}
 	WriteZstdLevel(w, src, level) //nolint:errcheck
-	return w.b
+	return w.takeBytes()
 }
 
 func WriteZstdLevel(w io.Writer, p []byte, level int) (int, error) {
