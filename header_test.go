@@ -8949,3 +8949,30 @@ func TestHeaderSetConnectionDisableNormalizing(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestHeaderDuplicateContentTypeCaseInsensitive(t *testing.T) {
+	t.Parallel()
+
+	var h RequestHeader
+	raw := "POST / HTTP/1.1\r\nHost: aa\r\nContent-Type: text/plain\r\ncontent-type: TEXT/PLAIN\r\n\r\n"
+	if err := h.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatalf("unexpected error for case-equivalent Content-Type headers: %v", err)
+	}
+	if got := string(h.ContentType()); !strings.EqualFold(got, "text/plain") {
+		t.Fatalf("Content-Type = %q, want text/plain", got)
+	}
+
+	// Parameter values (e.g. multipart boundary) remain case-sensitive.
+	h.Reset()
+	rawBoundary := "POST / HTTP/1.1\r\nHost: aa\r\nContent-Type: multipart/form-data; boundary=AaB\r\nContent-Type: multipart/form-data; boundary=aab\r\n\r\n"
+	if err := h.Read(bufio.NewReader(strings.NewReader(rawBoundary))); err == nil {
+		t.Fatal("expected error for conflicting case-sensitive boundary parameter")
+	}
+
+	// Non-ASCII Unicode case folding (e.g. long s U+017F) must still be rejected.
+	h.Reset()
+	rawUnicode := "POST / HTTP/1.1\r\nHost: aa\r\nContent-Type: application/json\r\nContent-Type: application/j\u017fon\r\n\r\n"
+	if err := h.Read(bufio.NewReader(strings.NewReader(rawUnicode))); err == nil {
+		t.Fatal("expected error for conflicting non-ASCII Unicode-folded Content-Type headers")
+	}
+}
