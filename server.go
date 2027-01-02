@@ -3041,51 +3041,10 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			}
 		}
 
-		// Recheck the server load on each request. Only try to acquire
-		// the waiter when there are buffers worth releasing.
-		releaseIdle := !iw.disabled && (s.ReduceMemoryUsage || s.open.Load() >= idleReleaseMinConns)
-		if releaseIdle && iw.idleWaiter == nil {
-			releaseIdle = iw.acquire(s, c)
-		}
-
-		switch {
-		case releaseIdle && (br == nil || br.Buffered() == 0):
-			// The same wait as in the cases below, except that br, bw and
-			// ctx go back to their pools for as long as the connection has
-			// nothing to read. wait may return different ones.
-			ctx, br, bw, err = iw.wait(ctx, br, bw)
-			if err != nil && err != io.EOF {
-				if s.ReduceMemoryUsage {
-					// Behave like acquireByteReader, which this wait
-					// stands in for under ReduceMemoryUsage: close a
-					// connection that fails before its first byte
-					// without a response.
-					err = io.EOF
-				} else {
-					err = ErrNothingRead{error: err}
-				}
-			}
-		case !s.ReduceMemoryUsage || br != nil:
-			if br == nil {
-				br = acquireReader(ctx)
-			}
-
-			// Wait for the first byte under the deadline set above: ReadTimeout on
-			// a new connection, the idle time on a keep-alive one. The connection
-			// goes active only once it arrives.
-			var b []byte
-			b, err = br.Peek(1)
-			if len(b) == 0 {
-				// Nothing arrived, so the connection was closed (either timeout or
-				// from the other side).
-				if err != io.EOF {
-					err = ErrNothingRead{error: err}
-				}
-			}
-		default:
-			// On keep-alive connections acquireByteReader will read the first byte
-			// while the idle timeout is active.
-			br, err = acquireByteReader(&ctx)
+		// Pipelined bytes are already here. Only wait for the first byte
+		// (and consider releasing the buffers) when the reader is empty.
+		if br == nil || br.Buffered() == 0 {
+			ctx, br, bw, err = iw.waitForRequest(ctx, br, bw)
 		}
 
 		// ctx may not be the one that served the previous request.
@@ -3822,7 +3781,44 @@ const (
 type connIdleWait struct {
 	*idleWaiter
 
-	disabled bool
+	firstByte *[1]byte // Only used by the reduced-memory fallback.
+	disabled  bool
+}
+
+// waitForRequest waits for the first byte under the current deadline.
+// It can return different buffers and a different context, even on error.
+func (w *connIdleWait) waitForRequest(
+	ctx *RequestCtx, br *bufio.Reader, bw *bufio.Writer,
+) (*RequestCtx, *bufio.Reader, *bufio.Writer, error) {
+	s, c := ctx.s, ctx.c
+	// Recheck the load on each wait. Only try to acquire a waiter when
+	// there are buffers worth releasing.
+	releaseIdle := !w.disabled && (s.ReduceMemoryUsage || s.open.Load() >= idleReleaseMinConns)
+	if releaseIdle && (w.idleWaiter != nil || w.acquire(s, c)) {
+		ctx, br, bw, err := w.wait(ctx, br, bw)
+		if err != nil && err != io.EOF {
+			if s.ReduceMemoryUsage {
+				// Like acquireByteReader, close without sending an error response.
+				err = io.EOF
+			} else {
+				err = ErrNothingRead{error: err}
+			}
+		}
+		return ctx, br, bw, err
+	}
+
+	if br == nil {
+		if s.ReduceMemoryUsage {
+			br, err := w.acquireByteReader(&ctx)
+			return ctx, br, bw, err
+		}
+		br = acquireReader(ctx)
+	}
+	b, err := br.Peek(1)
+	if len(b) == 0 && err != io.EOF {
+		err = ErrNothingRead{error: err}
+	}
+	return ctx, br, bw, err
 }
 
 func (w *connIdleWait) acquire(s *Server, c net.Conn) bool {
@@ -3853,14 +3849,18 @@ func (w *connIdleWait) detach() {
 // up to little, so each connection keeps its own.
 const idleReleaseMinConns = 128
 
-func acquireByteReader(ctxP **RequestCtx) (*bufio.Reader, error) {
+func (w *connIdleWait) acquireByteReader(ctxP **RequestCtx) (*bufio.Reader, error) {
 	// Keep only the server and connection while waiting for the first byte.
 	s, c := (*ctxP).s, (*ctxP).c
 	s.releaseCtx(*ctxP)
 	*ctxP = nil
 
-	var b [1]byte
-	n, err := c.Read(b[:])
+	// A local array passed to net.Conn.Read escapes on every wait.
+	// Copy the byte into ctx.fbr before the next wait reuses this buffer.
+	if w.firstByte == nil {
+		w.firstByte = new([1]byte)
+	}
+	n, err := c.Read(w.firstByte[:])
 
 	ctx := s.acquireCtx(c)
 	*ctxP = ctx
@@ -3875,7 +3875,7 @@ func acquireByteReader(ctxP **RequestCtx) (*bufio.Reader, error) {
 	}
 
 	ctx.fbr.c = c
-	ctx.fbr.ch = b[0] // #nosec G602
+	ctx.fbr.ch = w.firstByte[0]
 	ctx.fbr.byteRead = false
 	r := acquireReader(ctx)
 	r.Reset(&ctx.fbr)
