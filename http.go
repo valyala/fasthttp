@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -73,6 +74,9 @@ type Request struct {
 	// Request timeout. Usually set by DoDeadline or DoTimeout
 	// if <= 0, means not set
 	timeout time.Duration
+
+	// Request context. Usually set by DoContext
+	ctx context.Context //nolint:containedctx
 
 	// Keep the four flags cleared by resetSkipHeader together so the compiler
 	// can reset them with a single store.
@@ -382,6 +386,12 @@ func (resp *Response) SendFile(path string) error {
 //
 // bodyStream.Close() is called after finishing reading all body data
 // if it implements io.Closer.
+//
+// When using SetBodyStream with DoContext, context cancellation closes the
+// underlying network socket. If the upload stream is blocked waiting for a
+// producer (e.g. reading from an unclosed io.Pipe), the caller must unblock
+// or close the reader/writer to allow the request to abort and release its
+// connection slot.
 //
 // Note that GET and HEAD requests cannot have body.
 //
@@ -1639,6 +1649,7 @@ func (req *Request) copyToSkipBody(dst *Request) {
 	dst.UseHostHeader = req.UseHostHeader
 	dst.DisableRedirectPathNormalizing = req.DisableRedirectPathNormalizing
 	dst.logger = req.logger
+	dst.ctx = req.ctx
 
 	// do not copy multipartForm - it will be automatically
 	// re-created on the first call to MultipartForm.
@@ -2179,6 +2190,7 @@ func (req *Request) Reset() {
 	req.Header.Reset()
 	req.resetSkipHeader()
 	req.timeout = 0
+	req.ctx = nil
 	req.logger = nil
 	req.forceResponseBodyBuffering = false
 	req.UseHostHeader = false
@@ -2189,6 +2201,22 @@ func (req *Request) Reset() {
 // which request failed.
 func (req *Request) resetFailedBody() {
 	req.ResetBody()
+}
+
+// Context returns the context for the request.
+// To change the context, use SetContext.
+//
+// The returned context is always non-nil; it defaults to the background context.
+func (req *Request) Context() context.Context {
+	if req.ctx != nil {
+		return req.ctx
+	}
+	return context.Background()
+}
+
+// SetContext sets the context for the request.
+func (req *Request) SetContext(ctx context.Context) {
+	req.ctx = ctx
 }
 
 func (req *Request) resetSkipHeader() {
