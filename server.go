@@ -3306,16 +3306,19 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 				bw = nil
 				break
 			}
-		} else if ctx.earlyHintsErr != nil {
-			err = ctx.earlyHintsErr
-			break
+		} else {
+			// The handler is done with br, even if writing its hints failed.
+			ctx.br = nil
+			if ctx.earlyHintsErr != nil {
+				err = ctx.earlyHintsErr
+				break
+			}
 		}
 
 		if isHead {
 			ctx.Response.SkipBody = true
 		}
 
-		ctx.br = nil
 		hijackHandler := ctx.hijackHandler
 		ctx.hijackHandler = nil
 		hijackNoResponse := ctx.hijackNoResponse && hijackHandler != nil
