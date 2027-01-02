@@ -27,14 +27,19 @@ func BenchmarkBodyUncompressedWithLimitStream(b *testing.B) {
 		{"request", &Request{keepBodyBuffer: true}},
 		{"response", &Response{keepBodyBuffer: true}},
 	} {
-		for _, reader := range []string{"bytes", "plain"} {
+		for _, reader := range []string{"bytes", "plain", "embedded", "nopcloser"} {
 			for _, buffer := range []string{"empty", "warm"} {
 				for _, size := range []int{1023, 1024, 1025, 4095, 4096, 4097, 64 << 10, limit} {
 					b.Run(mc.name+"/"+reader+"/"+buffer+"/"+strconv.Itoa(size), func(b *testing.B) {
 						data := make([]byte, size)
 						var r bytes.Reader
 						var stream io.Reader = &r
-						if reader == "plain" {
+						switch reader {
+						case "embedded":
+							stream = struct{ *bytes.Reader }{&r}
+						case "nopcloser":
+							stream = io.NopCloser(&r)
+						case "plain":
 							// Hide Len and WriteTo.
 							stream = struct{ io.Reader }{&r}
 						}

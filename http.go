@@ -596,10 +596,53 @@ func (resp *Response) Body() []byte {
 	return resp.bodyBytes()
 }
 
+type limitedBodyWriter struct {
+	dst       *bytebufferpool.ByteBuffer
+	remaining int
+}
+
+func (w *limitedBodyWriter) Write(p []byte) (int, error) {
+	if len(p) > w.remaining {
+		w.remaining = -1
+		return 0, ErrBodyTooLarge
+	}
+	w.remaining -= len(p)
+	return w.dst.Write(p)
+}
+
+func (w *limitedBodyWriter) WriteString(s string) (int, error) {
+	return w.Write(s2b(s))
+}
+
+var limitedBodyWriterPool = sync.Pool{
+	New: func() any { return new(limitedBodyWriter) },
+}
+
 func readBodyStreamInto(dst *bytebufferpool.ByteBuffer, r io.Reader, maxBodySize int) error {
 	dst.Reset()
 	if maxBodySize <= 0 {
 		_, err := copyBodyStream(dst, r)
+		return err
+	}
+
+	// Like copyBodyStream, let WriterTo supply the body in one write when
+	// possible. Limit the bytes written instead of trusting a length hint.
+	switch v := r.(type) {
+	case *os.File, *net.TCPConn:
+		// Use the read loop as in copyZeroAlloc to avoid io.Copy's buffer.
+	case io.WriterTo:
+		if bwt, ok := v.(BodyWriterTo); ok && !bwt.SupportsBodyWriteTo() {
+			break
+		}
+		w := limitedBodyWriterPool.Get().(*limitedBodyWriter) //nolint:forcetypeassert
+		w.dst = dst
+		w.remaining = maxBodySize
+		_, err := v.WriteTo(w)
+		if w.remaining < 0 {
+			err = ErrBodyTooLarge
+		}
+		w.dst = nil
+		limitedBodyWriterPool.Put(w)
 		return err
 	}
 
@@ -622,17 +665,8 @@ func readBodyStreamInto(dst *bytebufferpool.ByteBuffer, r io.Reader, maxBodySize
 		}
 		if vbuf != nil {
 			if n > 0 {
-				// At least double the buffer, up to the limit. Only
-				// preallocate the rest for readers with a known Len.
+				// At least double the buffer, up to the limit.
 				size := max(n, len(dst.B))
-				switch v := r.(type) {
-				case *bytes.Reader:
-					size = max(size, n+v.Len())
-				case *bytes.Buffer:
-					size = max(size, n+v.Len())
-				case *strings.Reader:
-					size = max(size, n+v.Len())
-				}
 				dst.B = append(slices.Grow(dst.B, min(size, remaining)), buf[:n]...)
 			}
 			copyBufPool.Put(vbuf)
@@ -958,8 +992,10 @@ func (req *Request) BodyUncompressed() ([]byte, error) {
 // error, zstd.ErrWindowSizeExceeded or zstd.ErrDecoderSizeExceeded, which is no
 // ErrBodyTooLarge.
 //
-// A body stream without a Content-Encoding is read up to the limit. If there is
-// more, the stream is closed and what was read of it is lost.
+// For a body stream without a Content-Encoding, at most maxBodySize bytes
+// are buffered when the limit is positive. A stream implementing io.WriterTo
+// may read ahead. If the body exceeds the limit, the stream is closed and
+// the buffered data is discarded.
 //
 // If maxBodySize <= 0, then no limit is applied.
 func (req *Request) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
@@ -1029,8 +1065,10 @@ func (resp *Response) BodyUncompressed() ([]byte, error) {
 // error, zstd.ErrWindowSizeExceeded or zstd.ErrDecoderSizeExceeded, which is no
 // ErrBodyTooLarge.
 //
-// A body stream without a Content-Encoding is read up to the limit. If there is
-// more, the stream is closed and what was read of it is lost.
+// For a body stream without a Content-Encoding, at most maxBodySize bytes
+// are buffered when the limit is positive. A stream implementing io.WriterTo
+// may read ahead. If the body exceeds the limit, the stream is closed and
+// the buffered data is discarded.
 //
 // If maxBodySize <= 0, then no limit is applied.
 func (resp *Response) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {

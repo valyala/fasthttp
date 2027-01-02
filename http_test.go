@@ -1387,7 +1387,7 @@ func TestBodyUncompressedWithLimitNoEncoding(t *testing.T) {
 			t.Errorf("%s, data and error in the same read: got %q and %v, want ErrBodyTooLarge", name, got, err)
 		}
 
-		for _, kind := range []string{"buffer", "raw", "stream"} {
+		for _, kind := range []string{"buffer", "raw", "stream", "wrapped"} {
 			for _, limit := range []int{-1, 0, 1, len(body) - 1, len(body), math.MaxInt} {
 				m := newMessage()
 				// Reading a stream must end shortly after the limit.
@@ -1398,6 +1398,10 @@ func TestBodyUncompressedWithLimitNoEncoding(t *testing.T) {
 					m.SetBody([]byte(body))
 				case "raw":
 					m.SetBodyRaw([]byte(body))
+				case "wrapped":
+					// The second write can push the total past the limit.
+					stream := io.MultiReader(strings.NewReader(body[:5]), strings.NewReader(body[5:]))
+					m.SetBodyStream(io.NopCloser(stream), -1)
 				case "stream":
 					if tooLarge {
 						stream.N = 1 << 20
@@ -8236,6 +8240,14 @@ func TestBodyStreamOperationsPreserveLegacyWriterToUnlessOverridden(t *testing.T
 				var req Request
 				req.SetBodyStream(stream, -1)
 				return req.Body(), nil
+			},
+		},
+		{
+			name: "response BodyUncompressedWithLimit",
+			run: func(stream io.Reader) ([]byte, error) {
+				var resp Response
+				resp.SetBodyStream(stream, -1)
+				return resp.BodyUncompressedWithLimit(len(body))
 			},
 		},
 		{
