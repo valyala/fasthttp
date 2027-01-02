@@ -1129,6 +1129,8 @@ func TestBodyUncompressedContentEncodingCase(t *testing.T) {
 		{encoding: "Deflate", encoded: AppendDeflateBytes(nil, body)},
 		{encoding: "BR", encoded: AppendBrotliBytes(nil, body)},
 		{encoding: "Zstd", encoded: AppendZstdBytes(nil, body)},
+		{encoding: "identity", encoded: body},
+		{encoding: "Identity", encoded: body},
 	}
 
 	for _, tc := range testCases {
@@ -1302,19 +1304,22 @@ func TestRequestMultipartFormWithLimitGzip(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		encoding string
+		body     []byte
 		streamed bool
 	}{
-		{name: "buffered x-gzip", encoding: "x-gzip"},
-		{name: "streamed X-GZIP", encoding: "X-GZIP", streamed: true},
+		{name: "buffered x-gzip", encoding: "x-gzip", body: gzippedBody},
+		{name: "streamed X-GZIP", encoding: "X-GZIP", body: gzippedBody, streamed: true},
+		{name: "buffered identity", encoding: "identity", body: formBody},
+		{name: "streamed identity", encoding: "identity", body: formBody, streamed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var req Request
 			req.Header.SetMultipartFormBoundary(boundary)
 			req.Header.SetContentEncoding(tc.encoding)
 			if tc.streamed {
-				req.SetBodyStream(bytes.NewReader(gzippedBody), len(gzippedBody))
+				req.SetBodyStream(bytes.NewReader(tc.body), len(tc.body))
 			} else {
-				req.SetBodyRaw(gzippedBody)
+				req.SetBodyRaw(tc.body)
 			}
 			f, err := req.MultipartFormWithLimit(len(formBody))
 			if err != nil {

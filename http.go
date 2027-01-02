@@ -1031,7 +1031,7 @@ func (req *Request) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
 	ce := req.Header.ContentEncoding()
 	var decode func(int) ([]byte, error)
 	switch {
-	case len(ce) == 0:
+	case len(ce) == 0 || caseInsensitiveCompare(ce, strIdentity):
 		return req.bodyWithLimit(maxBodySize)
 	case caseInsensitiveCompare(ce, strDeflate):
 		decode = req.BodyInflateWithLimit
@@ -1104,7 +1104,7 @@ func (resp *Response) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error)
 	ce := resp.Header.ContentEncoding()
 	var decode func(int) ([]byte, error)
 	switch {
-	case len(ce) == 0:
+	case len(ce) == 0 || caseInsensitiveCompare(ce, strIdentity):
 		return resp.bodyWithLimit(maxBodySize)
 	case caseInsensitiveCompare(ce, strDeflate):
 		decode = resp.BodyInflateWithLimit
@@ -1761,7 +1761,7 @@ func (req *Request) MultipartFormWithLimit(maxBodySize int) (*multipart.Form, er
 			if bodyStream, err = gzip.NewReader(bodyStream); err != nil {
 				return nil, fmt.Errorf("cannot gunzip request body: %w", err)
 			}
-		} else if len(ce) > 0 {
+		} else if len(ce) > 0 && !caseInsensitiveCompare(ce, strIdentity) {
 			return nil, fmt.Errorf("unsupported content-encoding: %q", ce)
 		}
 		if maxBodySize > 0 {
@@ -1808,7 +1808,7 @@ func (req *Request) MultipartFormWithLimit(maxBodySize int) (*multipart.Form, er
 			if body, err = gunzipData(body, maxBodySize); err != nil {
 				return nil, fmt.Errorf("cannot gunzip request body: %w", err)
 			}
-		} else if len(ce) > 0 {
+		} else if len(ce) > 0 && !caseInsensitiveCompare(ce, strIdentity) {
 			return nil, fmt.Errorf("unsupported content-encoding: %q", ce)
 		}
 		if maxBodySize > 0 && len(body) > maxBodySize {
