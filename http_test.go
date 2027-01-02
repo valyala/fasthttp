@@ -8712,3 +8712,178 @@ func TestRequestBodyStreamWarning(t *testing.T) {
 		t.Fatalf("unexpected log message: got %q, want %q", out, expectedWarning)
 	}
 }
+
+func TestResponseSetBodyStreamAfterBodylessStatus(t *testing.T) {
+	t.Parallel()
+
+	for _, initialStatus := range []int{StatusNoContent, StatusNotModified, StatusContinue} {
+		for _, tc := range []struct {
+			name        string
+			body        string
+			size        int
+			wantHeader  string
+			wantBody    string
+			wantChunked bool
+		}{
+			{
+				name:       "fixed-size",
+				body:       "hello",
+				size:       5,
+				wantHeader: "Content-Length: 5\r\n",
+				wantBody:   "hello",
+			},
+			{
+				name:       "empty-fixed-size",
+				body:       "",
+				size:       0,
+				wantHeader: "Content-Length: 0\r\n",
+				wantBody:   "",
+			},
+			{
+				name:        "chunked",
+				body:        "hello",
+				size:        -1,
+				wantHeader:  "Transfer-Encoding: chunked\r\n",
+				wantBody:    "5\r\nhello\r\n0\r\n\r\n",
+				wantChunked: true,
+			},
+		} {
+			t.Run(fmt.Sprintf("%d/%s", initialStatus, tc.name), func(t *testing.T) {
+				t.Parallel()
+
+				var resp Response
+				resp.SetStatusCode(initialStatus)
+				resp.SetBodyStream(strings.NewReader(tc.body), tc.size)
+				resp.SetStatusCode(StatusOK)
+
+				var buf bytes.Buffer
+				bw := bufio.NewWriter(&buf)
+				if err := resp.Write(bw); err != nil {
+					t.Fatalf("Write() unexpected error: %v", err)
+				}
+				if err := bw.Flush(); err != nil {
+					t.Fatalf("Flush() unexpected error: %v", err)
+				}
+
+				got := buf.String()
+				if !strings.Contains(got, tc.wantHeader) {
+					t.Fatalf("response missing %q:\n%s", tc.wantHeader, got)
+				}
+				if !strings.HasSuffix(got, "\r\n\r\n"+tc.wantBody) {
+					t.Fatalf("response missing body %q:\n%s", tc.wantBody, got)
+				}
+			})
+		}
+	}
+
+	t.Run("stays-bodyless-emits-no-framing-or-body", func(t *testing.T) {
+		t.Parallel()
+
+		for _, status := range []int{StatusNoContent, StatusNotModified} {
+			var resp Response
+			resp.SetStatusCode(status)
+			resp.SetBodyStream(strings.NewReader("hello"), 5)
+
+			var buf bytes.Buffer
+			bw := bufio.NewWriter(&buf)
+			if err := resp.Write(bw); err != nil {
+				t.Fatalf("status %d Write() error: %v", status, err)
+			}
+			if err := bw.Flush(); err != nil {
+				t.Fatalf("status %d Flush() error: %v", status, err)
+			}
+			got := buf.String()
+			if strings.Contains(got, "Content-Length:") || strings.Contains(got, "Transfer-Encoding:") {
+				t.Fatalf("status %d should not emit framing headers:\n%s", status, got)
+			}
+			if strings.Contains(got, "hello") {
+				t.Fatalf("status %d should not emit body:\n%s", status, got)
+			}
+		}
+	})
+
+	t.Run("replaces-prior-stream-size-and-respects-explicit-override", func(t *testing.T) {
+		t.Parallel()
+
+		// Replacing an earlier fixed-size stream while status is 204 must not keep the stale length.
+		var resp Response
+		resp.SetStatusCode(StatusOK)
+		resp.SetBodyStream(strings.NewReader("0123456789"), 10)
+		resp.SetStatusCode(StatusNoContent)
+		resp.SetBodyStream(strings.NewReader("hello"), 5)
+		resp.SetStatusCode(StatusOK)
+
+		var buf bytes.Buffer
+		bw := bufio.NewWriter(&buf)
+		if err := resp.Write(bw); err != nil {
+			t.Fatalf("Write() error: %v", err)
+		}
+		if err := bw.Flush(); err != nil {
+			t.Fatalf("Flush() error: %v", err)
+		}
+		got := buf.String()
+		if !strings.Contains(got, "Content-Length: 5\r\n") || !strings.HasSuffix(got, "\r\n\r\nhello") {
+			t.Fatalf("unexpected response after stream replacement:\n%s", got)
+		}
+
+		// Explicit SetContentLength after switching back to 200 takes precedence over the deferred size.
+		var resp2 Response
+		resp2.SetStatusCode(StatusNoContent)
+		resp2.SetBodyStream(strings.NewReader("hello"), -1)
+		resp2.SetStatusCode(StatusOK)
+		resp2.Header.SetContentLength(5)
+
+		buf.Reset()
+		bw.Reset(&buf)
+		if err := resp2.Write(bw); err != nil {
+			t.Fatalf("Write() error with explicit override: %v", err)
+		}
+		if err := bw.Flush(); err != nil {
+			t.Fatalf("Flush() error: %v", err)
+		}
+		got = buf.String()
+		if !strings.Contains(got, "Content-Length: 5\r\n") || strings.Contains(got, "Transfer-Encoding:") {
+			t.Fatalf("explicit Content-Length override was not preserved:\n%s", got)
+		}
+
+		// Explicit Content-Length: 0 override after switching back to 200 must not be overwritten.
+		var resp3 Response
+		resp3.SetStatusCode(StatusNoContent)
+		resp3.SetBodyStream(strings.NewReader(""), 5)
+		resp3.SetStatusCode(StatusOK)
+		resp3.Header.SetContentLength(0)
+
+		buf.Reset()
+		bw.Reset(&buf)
+		if err := resp3.Write(bw); err != nil {
+			t.Fatalf("Write() error with explicit 0 override: %v", err)
+		}
+		if err := bw.Flush(); err != nil {
+			t.Fatalf("Flush() error: %v", err)
+		}
+		got = buf.String()
+		if !strings.Contains(got, "Content-Length: 0\r\n") {
+			t.Fatalf("explicit Content-Length: 0 override was not preserved:\n%s", got)
+		}
+
+		// Explicit chunked override via SetContentLength(-1) after switching back to 200 must not be overwritten.
+		var resp4 Response
+		resp4.SetStatusCode(StatusNoContent)
+		resp4.SetBodyStream(strings.NewReader("hello"), 5)
+		resp4.SetStatusCode(StatusOK)
+		resp4.Header.SetContentLength(-1)
+
+		buf.Reset()
+		bw.Reset(&buf)
+		if err := resp4.Write(bw); err != nil {
+			t.Fatalf("Write() error with explicit chunked override: %v", err)
+		}
+		if err := bw.Flush(); err != nil {
+			t.Fatalf("Flush() error: %v", err)
+		}
+		got = buf.String()
+		if !strings.Contains(got, "Transfer-Encoding: chunked\r\n") || !strings.HasSuffix(got, "\r\n\r\n5\r\nhello\r\n0\r\n\r\n") {
+			t.Fatalf("explicit chunked override was not preserved:\n%s", got)
+		}
+	})
+}

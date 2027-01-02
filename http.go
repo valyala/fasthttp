@@ -129,8 +129,10 @@ type Request struct {
 type Response struct {
 	noCopy noCopy
 
-	bodyStream       io.Reader
-	bodyStreamWriter *fixedSizeBodyWriter
+	bodyStream            io.Reader
+	bodyStreamWriter      *fixedSizeBodyWriter
+	bodyStreamSize        int
+	bodyStreamSizePending bool
 
 	// Remote TCPAddr from concurrently net.Conn.
 	raddr net.Addr
@@ -412,7 +414,15 @@ func (req *Request) SetBodyStream(bodyStream io.Reader, bodySize int) {
 func (resp *Response) SetBodyStream(bodyStream io.Reader, bodySize int) {
 	resp.ResetBody()
 	resp.bodyStream = bodyStream
-	resp.Header.SetContentLength(bodySize)
+	if resp.Header.mustSkipContentLength() {
+		resp.Header.contentLength = 0
+		resp.Header.contentLengthBytes = resp.Header.contentLengthBytes[:0]
+		resp.Header.h = delAllArgs(resp.Header.h, HeaderTransferEncoding)
+		resp.bodyStreamSize = bodySize
+		resp.bodyStreamSizePending = true
+	} else {
+		resp.Header.SetContentLength(bodySize)
+	}
 }
 
 // IsBodyStream returns true if body is set via SetBodyStream*.
@@ -1563,6 +1573,8 @@ func swapResponseBody(a, b *Response) {
 	a.body, b.body = b.body, a.body
 	a.bodyRaw, b.bodyRaw = b.bodyRaw, a.bodyRaw
 	a.bodyStream, b.bodyStream = b.bodyStream, a.bodyStream
+	a.bodyStreamSize, b.bodyStreamSize = b.bodyStreamSize, a.bodyStreamSize
+	a.bodyStreamSizePending, b.bodyStreamSizePending = b.bodyStreamSizePending, a.bodyStreamSizePending
 }
 
 // URI returns request URI.
@@ -3576,6 +3588,14 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 		}
 	}()
 
+	if resp.bodyStreamSizePending {
+		resp.bodyStreamSizePending = false
+		if !resp.Header.mustSkipContentLength() &&
+			resp.Header.contentLength == 0 && len(resp.Header.contentLengthBytes) == 0 {
+			resp.Header.SetContentLength(resp.bodyStreamSize)
+		}
+	}
+
 	contentLength := resp.Header.ContentLength()
 	if contentLength < 0 {
 		if size := limitedReaderSize(resp.bodyStream); size >= 0 {
@@ -3645,6 +3665,8 @@ func (resp *Response) closeBodyStream(wErr error) error {
 	}
 	err := closeBodyStreamReader(resp.bodyStream, wErr)
 	resp.bodyStream = nil
+	resp.bodyStreamSize = 0
+	resp.bodyStreamSizePending = false
 	return err
 }
 
