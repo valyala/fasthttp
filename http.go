@@ -50,8 +50,7 @@ type Request struct {
 	// serverStream is the request stream the server drains and releases
 	// after the handler returns. Its prefetched bytes live in body, so body
 	// must stay out of the pool until then, whether or not the stream is
-	// still installed as bodyStream. bodyBuffer gives the stream a copy of
-	// them before anything else is written to body.
+	// still installed as bodyStream. See detachServerStream.
 	serverStream *requestStream
 
 	multipartForm         *multipart.Form
@@ -669,26 +668,33 @@ func (resp *Response) bodyBuffer() *bytebufferpool.ByteBuffer {
 
 // bodyBuffer returns the buffer for the body, to write to it.
 func (req *Request) bodyBuffer() *bytebufferpool.ByteBuffer {
-	if req.serverStream != nil {
-		req.detachServerStream()
-	}
 	if req.body == nil {
 		req.body = requestBodyPool.Get()
+	}
+	if req.serverStream != nil {
+		req.detachServerStream()
 	}
 	req.bodyRaw = nil
 	return req.body
 }
 
-// detachServerStream makes room for another body in the buffer that serverStream
-// reads its prefetched bytes from. The handler can go on reading the stream after
-// it has replaced the body, for example through a reader that wraps it.
+// detachServerStream gives the body other memory, if serverStream still has
+// prefetched bytes to read from the one it has. The handler can go on reading the
+// stream after it has replaced the body, for example through a reader that wraps
+// it. Another goroutine may do that, so the bytes stay where they are.
 func (req *Request) detachServerStream() {
-	if rs, ok := req.bodyStream.(*requestStream); ok && rs == req.serverStream {
-		// The stream itself is still the body. Reading it into the buffer
-		// doesn't overwrite anything that is yet to be read.
+	rs := req.serverStream
+	if rs.detached.Load() {
 		return
 	}
-	req.serverStream.clonePrefetchedBytes()
+	if req.bodyStream == io.Reader(rs) {
+		// Reading the stream into the buffer doesn't overwrite anything that is
+		// yet to be read.
+		return
+	}
+	rs.detached.Store(true)
+	rs.body = detachedBodyPool.Get().(*bytebufferpool.ByteBuffer) //nolint:forcetypeassert
+	rs.body.B, req.body.B = req.body.B, append(rs.body.B[:0], req.body.B...)
 }
 
 // bufferBodyRaw copies the body set with SetBodyRaw into the body buffer,
@@ -1225,6 +1231,10 @@ func (req *Request) ReleaseBody(size int) {
 		req.resetBodySize = 0
 		req.bodyExposed = false
 	}
+	if rs := req.serverStream; rs != nil && rs.body != nil && cap(rs.body.B) > size {
+		// serverStream goes on reading from that memory, but nobody pools it.
+		rs.body = nil
+	}
 }
 
 // SwapBody swaps response body with the given body and returns
@@ -1343,6 +1353,10 @@ func (req *Request) prepareBodySet() *bytebufferpool.ByteBuffer {
 	req.resetPostArgs()
 	req.RemoveMultipartFormFiles()
 	req.closeBodyStream() //nolint:errcheck
+	if req.body != nil {
+		// Leave nothing for detachServerStream to copy.
+		req.body.Reset()
+	}
 	return req.bodyBuffer()
 }
 
@@ -1378,24 +1392,18 @@ func (req *Request) resetBody() {
 		}
 		return
 	}
-	// Not req.bodyStream: the handler may have closed the stream already,
-	// which takes it off the request while the server still drains it.
-	rs := req.serverStream
-	req.serverStream = nil
 	if req.body != nil {
-		restoreBodySize(req.body, req.resetBodySize)
-		if rs != nil {
-			// The server still drains rs after the handler returns, and it
-			// reads its prefetched bytes from this buffer, so leave the buffer
-			// to be pooled when the stream is released rather than now.
-			rs.body = req.body
-		} else {
-			requestBodyPool.Put(req.body)
+		if req.serverStream != nil {
+			// It may still be read, so the pool must not get its bytes.
+			req.detachServerStream()
 		}
+		restoreBodySize(req.body, req.resetBodySize)
+		requestBodyPool.Put(req.body)
 		req.body = nil
 		req.resetBodySize = 0
 		req.bodyExposed = false
 	}
+	req.serverStream = nil
 }
 
 // CopyTo copies req contents to dst except of body stream.
@@ -2289,6 +2297,9 @@ func (req *Request) startBodyStream(r *bufio.Reader, contentLength, maxBodySize 
 	if serverOwned {
 		rs := acquireRequestStream(bodyBuf, r, &req.Header)
 		rs.serverOwned = true
+		if len(bodyBuf.B) == 0 {
+			rs.detached.Store(true)
+		}
 		req.bodyStream = rs
 	} else {
 		// Only the server releases its request streams. A caller-owned stream

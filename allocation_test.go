@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -66,6 +67,39 @@ func TestAllocationCompressBodyThatWasRead(t *testing.T) {
 	}
 	if unread, read := allocs(false), allocs(true); read > unread {
 		t.Fatalf("%v allocations if the handler has read the body, and %v if it hasn't", read, unread)
+	}
+}
+
+// The request needs other memory for a body that replaces one whose stream has
+// yet to be read. The server must not allocate that each time.
+func TestAllocationServeConnReplaceStreamedBody(t *testing.T) {
+	body := strings.Repeat("a", 8*1024)
+	calls := 0
+	s := &Server{
+		StreamRequestBody: true,
+		Handler: func(ctx *RequestCtx) {
+			calls++
+			ctx.Request.SetBodyString(body)
+		},
+	}
+
+	request := "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 8192\r\n\r\n" + body
+	rw := &readWriter{}
+	rw.r.Grow(len(request))
+	rw.w.Grow(1024)
+
+	n := testing.AllocsPerRun(100, func() {
+		rw.r.WriteString(request)
+		if err := s.ServeConn(rw); err != nil {
+			t.Fatal(err)
+		}
+		rw.w.Reset()
+	})
+	if n != 0 {
+		t.Fatalf("expected 0 allocations, got %f", n)
+	}
+	if calls == 0 {
+		t.Fatal("the handler didn't run")
 	}
 }
 

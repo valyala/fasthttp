@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/valyala/bytebufferpool"
@@ -410,33 +411,108 @@ func TestBodyStreamTruncatedChunkFraming(t *testing.T) {
 	}
 }
 
-func TestRequestStreamClonePrefetchedBytes(t *testing.T) {
+// The reader of a stream can return the end together with the last bytes of the
+// body. A Read of no bytes mustn't get there while some of them are left that
+// were read ahead. The stream itself ends with its last bytes as well.
+func TestRequestStreamZeroLengthRead(t *testing.T) {
 	t.Parallel()
 
-	buf := []byte("prefetched")
-	rs := &requestStream{contentLength: len(buf), reader: bufio.NewReader(strings.NewReader(""))}
-	rs.prefetchedBytes.Reset(buf)
-	read := func(want string) {
-		t.Helper()
-		b := make([]byte, len(want))
-		if n, err := rs.Read(b); string(b[:n]) != want || err != nil && err != io.EOF {
-			t.Fatalf("read %q, error %v. Expecting %q", b[:n], err, want)
+	const body = "abc"
+	check := func(stream io.Reader) {
+		var got []byte
+		for _, size := range []int{0, 1, 0, 2} {
+			b := make([]byte, size)
+			n, err := stream.Read(b)
+			got = append(got, b[:n]...)
+			var want error
+			if string(got) == body {
+				want = io.EOF
+			}
+			if err != want {
+				t.Errorf("error %v after %q. Expecting %v", err, got, want)
+				return
+			}
+		}
+		if string(got) != body {
+			t.Errorf("read %q. Expecting %q", got, body)
 		}
 	}
-	read("")
-	read("pre")
-	rs.clonePrefetchedBytes()
-	clear(buf)
-	read("")
-	read("fet")
-	// It has a copy already.
-	rs.clonePrefetchedBytes()
-	if n := rs.prefetchedBytes.Size(); n != int64(len("fetched")) {
-		t.Fatalf("the copy has %d bytes. Expecting %d", n, len("fetched"))
+
+	var req Request
+	req.Header.SetContentLength(len(body))
+	br := bufio.NewReader(iotest.DataErrReader(strings.NewReader(body)))
+	if err := req.ContinueReadBodyStream(br, len(body)); err != nil {
+		t.Fatal(err)
 	}
-	read("ched")
-	if !rs.eof {
-		t.Fatal("the stream hasn't ended")
+	check(req.BodyStream())
+
+	handled := false
+	s := &Server{StreamRequestBody: true, Handler: func(ctx *RequestCtx) {
+		handled = true
+		check(ctx.RequestBodyStream())
+	}}
+	request := "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 3\r\n\r\n" + body
+	if err := s.ServeConn(&readerConn{in: iotest.DataErrReader(strings.NewReader(request))}); err != nil {
+		t.Fatal(err)
+	}
+	if !handled {
+		t.Fatal("the handler didn't run")
+	}
+}
+
+// readerConn is a connection whose input comes from in.
+type readerConn struct {
+	readWriter
+
+	in io.Reader
+}
+
+func (c *readerConn) Read(b []byte) (int, error) {
+	return c.in.Read(b)
+}
+
+// Small reads of what was read ahead, by a caller of ContinueReadBodyStream and
+// by a server's handler.
+func BenchmarkRequestStreamSmallReads(b *testing.B) {
+	const size = 8 * 1024
+	body := strings.Repeat("a", size)
+	for _, bc := range []struct {
+		name string
+		mode requestBodyMode
+	}{
+		{"ContinueReadBodyStream", streamRequestBody},
+		{"Server", streamServerRequestBody},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			var req Request
+			req.Header.SetContentLength(size)
+			src := strings.NewReader("")
+			br := bufio.NewReader(src)
+			p := make([]byte, 128)
+			b.ReportAllocs()
+			for b.Loop() {
+				src.Reset(body)
+				br.Reset(src)
+				if err := req.continueReadBody(br, size, false, bc.mode); err != nil {
+					b.Fatal(err)
+				}
+				stream := req.BodyStream()
+				n := 0
+				for {
+					m, err := stream.Read(p)
+					n += m
+					if err != nil {
+						break
+					}
+				}
+				if n != size {
+					b.Fatalf("read %d bytes. Expecting %d", n, size)
+				}
+				if bc.mode == streamServerRequestBody {
+					releaseRequestStream(stream.(*requestStream)) //nolint:forcetypeassert
+				}
+			}
+		})
 	}
 }
 
