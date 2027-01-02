@@ -6109,6 +6109,43 @@ func TestRequestHeaderBlockNeedsCRLFCRLF(t *testing.T) {
 	}
 }
 
+func TestRequestTrailerNeedsCRLFCRLF(t *testing.T) {
+	t.Parallel()
+
+	const head = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"
+	for _, trailer := range []string{
+		"\n",
+		"X: y\r\n\n",
+		"X: y\n\r\n",
+		"X: y\n\n",
+		"X: one\n two\n\r\n",
+	} {
+		// A peer that only takes CRLFCRLF for the end reads on to the one of
+		// what would be the next request here.
+		wire := head + trailer + "GET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n"
+		for _, size := range []int{1, 2, len(wire)} {
+			for _, stream := range []bool{false, true} {
+				br := bufio.NewReader(&fragmentReader{data: []byte(wire), size: size})
+				var req Request
+				var err error
+				if stream {
+					if err = req.Header.Read(br); err == nil {
+						err = req.ContinueReadBodyStream(br, 0)
+					}
+					if err == nil {
+						_, err = io.Copy(io.Discard, req.BodyStream())
+					}
+				} else {
+					err = req.Read(br)
+				}
+				if !errors.Is(err, errInvalidRequestHeaderTerminator) {
+					t.Errorf("trailer %q in %d-byte reads, stream %t: got %v, want invalid terminator", trailer, size, stream, err)
+				}
+			}
+		}
+	}
+}
+
 func TestRequestReadPipelinedMixedLineEndings(t *testing.T) {
 	t.Parallel()
 
@@ -8643,7 +8680,7 @@ func TestReadTrailerInFragments(t *testing.T) {
 		{"\r\n", "", true},
 		{"A: b\r\n\r\n", "b", true},
 		{"A: b\r\n c\r\n\r\n", "b c", true},
-		{"A: b\n\r\n\r\n", "b", true},
+		{"A: b\nC: d\r\n\r\n", "b", true},
 		{"A: b\r\n", "", false},
 		{"Content-Length: 1\r\n\r\n", "", false},
 	} {
