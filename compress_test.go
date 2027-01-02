@@ -739,8 +739,17 @@ func TestCompressInvalidLevelDoesNotPoisonDefaultPool(t *testing.T) {
 	drain(realDeflateWriterPoolMap, CompressDefaultCompression)
 	writeDeflateNow(&wantDf, src, CompressDefaultCompression)
 
-	wantStacklessGz := AppendGzipBytesLevel(nil, src, CompressDefaultCompression)
-	wantStacklessDf := AppendDeflateBytesLevel(nil, src, CompressDefaultCompression)
+	var wantStacklessGz bytes.Buffer
+	drain(stacklessGzipWriterPoolMap, CompressDefaultCompression)
+	if _, err := WriteGzipLevel(struct{ io.Writer }{&wantStacklessGz}, src, CompressDefaultCompression); err != nil {
+		t.Fatalf("WriteGzipLevel(default) failed: %v", err)
+	}
+
+	var wantStacklessDf bytes.Buffer
+	drain(stacklessDeflateWriterPoolMap, CompressDefaultCompression)
+	if _, err := WriteDeflateLevel(struct{ io.Writer }{&wantStacklessDf}, src, CompressDefaultCompression); err != nil {
+		t.Fatalf("WriteDeflateLevel(default) failed: %v", err)
+	}
 
 	for _, badLevel := range []int{-10, 100} {
 		t.Run(fmt.Sprintf("level_%d", badLevel), func(t *testing.T) {
@@ -771,23 +780,37 @@ func TestCompressInvalidLevelDoesNotPoisonDefaultPool(t *testing.T) {
 			}
 
 			drain(stacklessGzipWriterPoolMap, CompressDefaultCompression)
-			if got := AppendGzipBytesLevel(nil, src, badLevel); !bytes.Equal(got, wantStacklessGz) {
-				t.Fatalf("AppendGzipBytesLevel(level=%d) produced %d bytes, want default-level %d bytes",
-					badLevel, len(got), len(wantStacklessGz))
+			var discardStacklessGz, gotStacklessGz bytes.Buffer
+			if _, err := WriteGzipLevel(struct{ io.Writer }{&discardStacklessGz}, src, badLevel); err != nil {
+				t.Fatalf("WriteGzipLevel(level=%d) failed: %v", badLevel, err)
 			}
-			if got := AppendGzipBytesLevel(nil, src, CompressDefaultCompression); !bytes.Equal(got, wantStacklessGz) {
-				t.Fatalf("AppendGzipBytesLevel(default) after level=%d produced %d bytes, want %d bytes",
-					badLevel, len(got), len(wantStacklessGz))
+			if !bytes.Equal(discardStacklessGz.Bytes(), wantStacklessGz.Bytes()) {
+				t.Fatalf("WriteGzipLevel(level=%d) produced %d bytes, want default-level %d bytes",
+					badLevel, discardStacklessGz.Len(), wantStacklessGz.Len())
+			}
+			if _, err := WriteGzipLevel(struct{ io.Writer }{&gotStacklessGz}, src, CompressDefaultCompression); err != nil {
+				t.Fatalf("WriteGzipLevel(default) after level=%d failed: %v", badLevel, err)
+			}
+			if !bytes.Equal(gotStacklessGz.Bytes(), wantStacklessGz.Bytes()) {
+				t.Fatalf("WriteGzipLevel(default) after level=%d produced %d bytes, want %d bytes",
+					badLevel, gotStacklessGz.Len(), wantStacklessGz.Len())
 			}
 
 			drain(stacklessDeflateWriterPoolMap, CompressDefaultCompression)
-			if got := AppendDeflateBytesLevel(nil, src, badLevel); !bytes.Equal(got, wantStacklessDf) {
-				t.Fatalf("AppendDeflateBytesLevel(level=%d) produced %d bytes, want default-level %d bytes",
-					badLevel, len(got), len(wantStacklessDf))
+			var discardStacklessDf, gotStacklessDf bytes.Buffer
+			if _, err := WriteDeflateLevel(struct{ io.Writer }{&discardStacklessDf}, src, badLevel); err != nil {
+				t.Fatalf("WriteDeflateLevel(level=%d) failed: %v", badLevel, err)
 			}
-			if got := AppendDeflateBytesLevel(nil, src, CompressDefaultCompression); !bytes.Equal(got, wantStacklessDf) {
-				t.Fatalf("AppendDeflateBytesLevel(default) after level=%d produced %d bytes, want %d bytes",
-					badLevel, len(got), len(wantStacklessDf))
+			if !bytes.Equal(discardStacklessDf.Bytes(), wantStacklessDf.Bytes()) {
+				t.Fatalf("WriteDeflateLevel(level=%d) produced %d bytes, want default-level %d bytes",
+					badLevel, discardStacklessDf.Len(), wantStacklessDf.Len())
+			}
+			if _, err := WriteDeflateLevel(struct{ io.Writer }{&gotStacklessDf}, src, CompressDefaultCompression); err != nil {
+				t.Fatalf("WriteDeflateLevel(default) after level=%d failed: %v", badLevel, err)
+			}
+			if !bytes.Equal(gotStacklessDf.Bytes(), wantStacklessDf.Bytes()) {
+				t.Fatalf("WriteDeflateLevel(default) after level=%d produced %d bytes, want %d bytes",
+					badLevel, gotStacklessDf.Len(), wantStacklessDf.Len())
 			}
 		})
 	}
