@@ -323,7 +323,23 @@ type Server struct {
 	//
 	// By default unlimited number of concurrent connections
 	// may be established to the server from a single IP address.
+	//
+	// See PerIPv6PrefixLen for IPv6 clients.
 	MaxConnsPerIP int
+
+	// PerIPv6PrefixLen is the number of leading bits of an IPv6 address that
+	// MaxConnsPerIP takes as one client. The addresses that share them have
+	// one limit together.
+	//
+	// A single host often has a whole /64 network, and can use another
+	// address of it for each connection. Set PerIPv6PrefixLen to 64 to count
+	// these connections as one client.
+	//
+	// IPv4 clients aren't affected, also if their address is IPv4-mapped.
+	//
+	// By default, and for values above 127, each IPv6 address is a client of
+	// its own.
+	PerIPv6PrefixLen int
 
 	// Maximum number of requests served per connection.
 	//
@@ -2721,7 +2737,7 @@ func acceptConn(s *Server, ln net.Listener, lastPerIPErrorTime *time.Time) (net.
 }
 
 func wrapPerIPConn(s *Server, c net.Conn) net.Conn {
-	ip, ok := getPerIPKey(c)
+	ip, ok := getPerIPKey(c, s.PerIPv6PrefixLen)
 	if !ok {
 		return c
 	}

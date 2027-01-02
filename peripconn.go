@@ -96,15 +96,21 @@ func (c *perIPTLSConn) Close() error {
 	return err
 }
 
-// getPerIPKey returns the counter key for the client c comes from. ok is
-// false when the peer has no IP address to key on, which leaves the
+// getPerIPKey returns the counter key for the client c comes from, with only
+// the first prefixLen bits of an IPv6 address unless prefixLen is out of range.
+// ok is false when the peer has no IP address to key on, which leaves the
 // connection uncounted.
-func getPerIPKey(c net.Conn) (key perIPKey, ok bool) {
+func getPerIPKey(c net.Conn, prefixLen int) (key perIPKey, ok bool) {
 	ip := getConnIP(c).To16()
 	if ip == nil {
 		return key, false
 	}
 	copy(key[:], ip)
+	if prefixLen > 0 && prefixLen < 8*len(key) && ip.To4() == nil {
+		i := prefixLen / 8
+		key[i] &= ^byte(0xff >> (prefixLen % 8))
+		clear(key[i+1:])
+	}
 	return key, true
 }
 
