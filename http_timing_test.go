@@ -6,9 +6,29 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 )
+
+func BenchmarkBodyUncompressedWithLimitStream(b *testing.B) {
+	for _, size := range []int{1023, 1024, 1025} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			data := make([]byte, size)
+			var r bytes.Reader
+			var req Request
+			b.ReportAllocs()
+			for b.Loop() {
+				r.Reset(data)
+				req.SetBodyStream(&r, size)
+				body, err := req.BodyUncompressedWithLimit(4096)
+				if err != nil || len(body) != size {
+					b.Fatalf("got %d bytes and error %v", len(body), err)
+				}
+			}
+		})
+	}
+}
 
 func BenchmarkRequestWrite(b *testing.B) {
 	for _, bc := range []struct {

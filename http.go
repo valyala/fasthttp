@@ -596,18 +596,51 @@ func (resp *Response) Body() []byte {
 	return resp.bodyBytes()
 }
 
+func readBodyStreamInto(dst *bytebufferpool.ByteBuffer, r io.Reader, maxBodySize int) error {
+	dst.Reset()
+	if maxBodySize <= 0 {
+		_, err := copyBodyStream(dst, r)
+		return err
+	}
+
+	for {
+		buf := dst.B[len(dst.B):cap(dst.B)]
+		var vbuf any
+		if len(buf) == 0 {
+			// Don't double a full buffer just to check for EOF.
+			vbuf = copyBufPool.Get()
+			buf = vbuf.([]byte) //nolint:forcetypeassert
+		}
+		// Read at most one byte past the limit without overflowing MaxInt.
+		remaining := maxBodySize - len(dst.B)
+		if remaining < len(buf) {
+			buf = buf[:remaining+1]
+		}
+		n, err := r.Read(buf)
+		if n > remaining {
+			n, err = 0, ErrBodyTooLarge
+		}
+		if vbuf != nil {
+			dst.B = append(dst.B, buf[:n]...)
+			copyBufPool.Put(vbuf)
+		} else {
+			dst.B = dst.B[:len(dst.B)+n]
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
 // bufferBodyStream replaces the body stream with what it holds, or with the
 // text of the error it returns: ErrBodyTooLarge for more than maxBodySize
 // bytes, if that is positive.
 func (resp *Response) bufferBodyStream(maxBodySize int) error {
 	bodyBuf := resp.bodyBuffer()
-	bodyBuf.Reset()
-	var err error
-	if maxBodySize > 0 {
-		_, err = copyZeroAllocWithLimit(bodyBuf, resp.bodyStream, maxBodySize)
-	} else {
-		_, err = copyBodyStream(bodyBuf, resp.bodyStream)
-	}
+	err := readBodyStreamInto(bodyBuf, resp.bodyStream, maxBodySize)
 	resp.closeBodyStream(err) //nolint:errcheck
 	if err != nil {
 		bodyBuf.SetString(err.Error())
@@ -641,14 +674,8 @@ func (req *Request) bodyBytes() []byte {
 // bufferBodyStream is Response.bufferBodyStream for a request.
 func (req *Request) bufferBodyStream(maxBodySize int) error {
 	bodyBuf := req.bodyBuffer()
-	bodyBuf.Reset()
 	stream := req.bodyStream
-	var err error
-	if maxBodySize > 0 {
-		_, err = copyZeroAllocWithLimit(bodyBuf, stream, maxBodySize)
-	} else {
-		_, err = copyBodyStream(bodyBuf, stream)
-	}
+	err := readBodyStreamInto(bodyBuf, stream, maxBodySize)
 	req.closeBodyStream() //nolint:errcheck
 	if err != nil {
 		// Body and SwapBody cannot return an error. Keep the bytes

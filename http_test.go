@@ -1376,6 +1376,14 @@ func TestBodyUncompressedWithLimitNoEncoding(t *testing.T) {
 		"request":  func() message { return new(Request) },
 		"response": func() message { return new(Response) },
 	} {
+		m := newMessage()
+		m.SetBodyStream(bodyReadFunc(func(p []byte) (int, error) {
+			return copy(p, body), errors.New("oops")
+		}), -1)
+		if got, err := m.BodyUncompressedWithLimit(len(body) - 1); err != ErrBodyTooLarge || got != nil {
+			t.Errorf("%s, data and error in the same read: got %q and %v, want ErrBodyTooLarge", name, got, err)
+		}
+
 		for _, kind := range []string{"buffer", "raw", "stream"} {
 			for _, limit := range []int{-1, 0, 1, len(body) - 1, len(body), math.MaxInt} {
 				m := newMessage()
