@@ -536,10 +536,8 @@ func ConvertNetHTTPRequestToFastHTTPRequest(r *http.Request, req *fasthttp.Reque
 			}
 		}
 	}
-	if host == "" && strings.HasPrefix(target, "//") && (r.RequestURI != "" || r.URL.Opaque == "") {
-		// net/http takes this as a path. Without a host fasthttp would take
-		// its first segment as one.
-		target = "/" + strings.TrimLeft(target, "/")
+	if host == "" && (r.RequestURI != "" || r.URL != nil && r.URL.Opaque == "") {
+		target = trimLeadingSlashes(target)
 	}
 	// net/http treats a raw # in a request target as path or query data.
 	target = strings.ReplaceAll(target, "#", "%23")
@@ -674,16 +672,26 @@ func setPathAndQuery(req *fasthttp.Request, u *url.URL, host string) bool {
 		// Escaped by the caller.
 		return false
 	}
-	if host == "" && strings.HasPrefix(u.Path, "//") {
-		// Rewritten by the caller.
-		return false
+	path := u.Path
+	if host == "" {
+		path = trimLeadingSlashes(path)
 	}
 	var scratch [maxStackTarget]byte
-	target := append(scratch[:0], u.Path...)
+	target := append(scratch[:0], path...)
 	target = append(target, '?')
 	target = append(target, u.RawQuery...)
 	req.SetRequestURIBytes(target)
 	return true
+}
+
+// trimLeadingSlashes keeps only the last of the slashes target starts with.
+// net/http takes a target that starts with "//" as a path, where fasthttp
+// takes its first segment as the host if the request has none.
+func trimLeadingSlashes(target string) string {
+	for strings.HasPrefix(target, "//") {
+		target = target[1:]
+	}
+	return target
 }
 
 // targetIsAbsoluteForm reports whether a request target is absolute-form,
