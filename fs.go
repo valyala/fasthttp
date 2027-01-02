@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/klauspost/compress/gzip"
@@ -2612,6 +2613,11 @@ func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding 
 	if err != nil {
 		if mustCompress && errors.Is(err, fs.ErrNotExist) {
 			return h.compressAndOpenFSFile(filePathOriginal, fileEncoding)
+		}
+		if mustCompress && errors.Is(err, syscall.ENAMETOOLONG) {
+			// The name may be too long only because of the suffix. Serve the
+			// original uncompressed then.
+			return h.openFSFile(filePathOriginal, false, fileEncoding)
 		}
 
 		// If the file is not found and the path is empty, let's return errDirIndexRequired error.

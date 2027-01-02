@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -2246,6 +2247,55 @@ func TestFSCompressLongFileName(t *testing.T) {
 			}
 			t.Errorf("AllowSymlinksOutsideRoot=%v: %d files in Root, want %d: %q",
 				allowSymlinksOutsideRoot, len(entries), want, got)
+		}
+	}
+}
+
+// TestFSCompressTooLongFileName checks that a file is served uncompressed if
+// its name is valid but the name of its compressed copy would be too long.
+func TestFSCompressTooLongFileName(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows reports a different error for a name that is too long")
+	}
+
+	// Names of 255 and 254 bytes. Common filesystems allow 255 bytes, but
+	// macOS counts characters, so the second name isn't too long there.
+	names := []string{strings.Repeat("a", 251) + ".txt"}
+	if runtime.GOOS != "darwin" {
+		names = append(names, strings.Repeat("ф", 125)+".txt")
+	}
+	body := bytes.Repeat([]byte("compressible-data-"), 1000)
+	root := t.TempDir()
+	fsRootTestWriteFiles(t, root, map[string][]byte{"dir/" + names[0]: body})
+	for _, name := range names {
+		fsRootTestWriteFiles(t, root, map[string][]byte{name: body})
+	}
+
+	for name, fs := range map[string]*FS{
+		"Root":                     {Root: root},
+		"AllowSymlinksOutsideRoot": {Root: root, AllowSymlinksOutsideRoot: true},
+		"CompressRoot":             {Root: root, CompressRoot: t.TempDir()},
+		"DirFS":                    {FS: os.DirFS(root)},
+	} {
+		fs.IndexNames = names[:1]
+		fs.Compress = true
+		fs.CompressBrotli = true
+		fs.CompressZstd = true
+		h := fs.NewRequestHandler()
+
+		// The last path is a directory with an index file.
+		for _, path := range slices.Concat(names, []string{"dir/"}) {
+			for _, encoding := range []string{"gzip", "br", "zstd"} {
+				resp := fsRootTestGet(t, h, "/"+path, encoding, "")
+				if resp.status != StatusOK || resp.contentEncoding != "" {
+					t.Errorf("%s, %.8q, %s: status=%d content-encoding=%q",
+						name, path, encoding, resp.status, resp.contentEncoding)
+				} else if resp.body != string(body) {
+					t.Errorf("%s, %.8q, %s: response body differs from the file", name, path, encoding)
+				}
+			}
 		}
 	}
 }
