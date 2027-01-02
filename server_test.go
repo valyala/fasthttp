@@ -12165,6 +12165,18 @@ func TestServerRequestStreamOutlivesReplacedBody(t *testing.T) {
 			want: body,
 		},
 		{
+			// The text of the error is the body then.
+			name: "BodyUncompressedWithLimit",
+			handler: func(ctx *RequestCtx) {
+				stream := ctx.RequestBodyStream()
+				if _, err := ctx.Request.BodyUncompressedWithLimit(1); !errors.Is(err, ErrBodyTooLarge) {
+					t.Errorf("unexpected error %v. Expecting %v", err, ErrBodyTooLarge)
+				}
+				ctx.SetBodyStream(stream, -1)
+			},
+			want: body[2:], // It reads a byte more to know that there is one.
+		},
+		{
 			// Another goroutine reads the stream before the body is replaced.
 			name: "SetBodyStreamWriter",
 			handler: func(ctx *RequestCtx) {

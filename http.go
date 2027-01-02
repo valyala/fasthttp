@@ -747,7 +747,9 @@ func (req *Request) bufferBodyStream(maxBodySize int) error {
 		// Body and SwapBody cannot return an error. Keep the bytes
 		// received before a premature EOF on a fixed-length request.
 		if rs, ok := stream.(*requestStream); !ok || rs.releaseOnClose || !rs.truncated() {
-			bodyBuf.SetString(err.Error())
+			// If the body is over the limit, its stream can have unread bytes
+			// in the buffer. bodyBuffer leaves them alone.
+			req.bodyBuffer().SetString(err.Error())
 		}
 	}
 	return err
