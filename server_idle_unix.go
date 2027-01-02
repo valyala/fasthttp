@@ -203,21 +203,6 @@ func (w *idleWaiter) try(fd uintptr) bool {
 	return false
 }
 
-// releaseIdleCtx is releaseCtx for a context the serve loop holds between
-// two requests. Such a context has either just been acquired or had its
-// Request and Response reset after the previous request, so releaseIdleCtx
-// doesn't reset them again. That second reset is most of what releaseCtx
-// costs, and a waiting connection releases its context once per request.
-func (s *Server) releaseIdleCtx(ctx *RequestCtx) {
-	if ctx.timeoutResponse.Load() != nil {
-		// developer sanity-check
-		panic("BUG: cannot release timed out RequestCtx")
-	}
-
-	ctx.resetConn()
-	s.ctxPool.Put(ctx)
-}
-
 // Read implements io.Reader for the connection's bufio.Reader.
 func (w *idleWaiter) Read(p []byte) (int, error) {
 	if !w.nonblock {

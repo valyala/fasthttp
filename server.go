@@ -1229,6 +1229,19 @@ func (ctx *RequestCtx) SetWriteDeadline(deadline time.Time) error {
 	return err
 }
 
+// configureRequestCtx restores the per-request options cleared by Reset.
+// Apply them even when a read error will go straight to the error handler.
+func (s *Server) configureRequestCtx(ctx *RequestCtx) {
+	ctx.Request.logger = s.logger()
+	ctx.Response.Header.noDefaultContentType = s.NoDefaultContentType
+	ctx.Response.Header.noDefaultDate = s.NoDefaultDate
+
+	ctx.Request.Header.secureErrorLogMessage = s.SecureErrorLogMessage
+	ctx.Response.Header.secureErrorLogMessage = s.SecureErrorLogMessage
+	ctx.Request.secureErrorLogMessage = s.SecureErrorLogMessage
+	ctx.Response.secureErrorLogMessage = s.SecureErrorLogMessage
+}
+
 func (ctx *RequestCtx) reset() {
 	if ctx.s != nil {
 		keepBodyBuffer := !ctx.s.ReduceMemoryUsage
@@ -3057,15 +3070,7 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		ctx.connID = connID
 		ctx.connRequestNum = connRequestNum
 		ctx.Request.isTLS = isTLS
-		ctx.Request.logger = s.logger()
-		ctx.Response.Header.noDefaultContentType = s.NoDefaultContentType
-		ctx.Response.Header.noDefaultDate = s.NoDefaultDate
-
-		// Secure header error logs configuration
-		ctx.Request.Header.secureErrorLogMessage = s.SecureErrorLogMessage
-		ctx.Response.Header.secureErrorLogMessage = s.SecureErrorLogMessage
-		ctx.Request.secureErrorLogMessage = s.SecureErrorLogMessage
-		ctx.Response.secureErrorLogMessage = s.SecureErrorLogMessage
+		s.configureRequestCtx(ctx)
 
 		if err == nil {
 			if connRequestNum == 1 {
@@ -3857,7 +3862,7 @@ const idleReleaseMinConns = 128
 func (w *connIdleWait) acquireByteReader(ctxP **RequestCtx) (*bufio.Reader, error) {
 	// Keep only the server and connection while waiting for the first byte.
 	s, c := (*ctxP).s, (*ctxP).c
-	s.releaseCtx(*ctxP)
+	s.releaseIdleCtx(*ctxP)
 	*ctxP = nil
 
 	// A local array passed to net.Conn.Read escapes on every wait.
@@ -4119,6 +4124,21 @@ func (fa *fakeAddrer) Write(p []byte) (int, error) {
 func (fa *fakeAddrer) Close() error {
 	// developer sanity-check
 	panic("BUG: unexpected Close call")
+}
+
+// releaseIdleCtx is releaseCtx for a context the serve loop holds between
+// two requests. Such a context has either just been acquired or had its
+// Request and Response reset after the previous request, so releaseIdleCtx
+// doesn't reset them again. That second reset is most of what releaseCtx
+// costs, and a waiting connection releases its context once per request.
+func (s *Server) releaseIdleCtx(ctx *RequestCtx) {
+	if ctx.timeoutResponse.Load() != nil {
+		// developer sanity-check
+		panic("BUG: cannot release timed out RequestCtx")
+	}
+
+	ctx.resetConn()
+	s.ctxPool.Put(ctx)
 }
 
 func (s *Server) releaseCtx(ctx *RequestCtx) {

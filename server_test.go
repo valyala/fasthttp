@@ -12324,6 +12324,56 @@ func TestServerKeepBodyBufferWithPoolSizeLimit(t *testing.T) {
 	})
 }
 
+func TestServerBodyBufferOverridesEndWithRequest(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		reduce bool
+	}{
+		{"reuse", false}, {"reduce memory", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cleanups int
+			s := &Server{
+				ReduceMemoryUsage: tc.reduce,
+				Handler: func(ctx *RequestCtx) {
+					if ctx.Request.KeepBodyBuffer || ctx.Response.KeepBodyBuffer {
+						t.Error("inherited a previous handler's KeepBodyBuffer")
+					}
+					if ctx.UserValue("check") != nil || ctx.Response.Header.Peek("X-Previous") != nil {
+						t.Error("inherited a user value or response header")
+					}
+					ctx.Response.Header.Set("X-Previous", "yes")
+					ctx.Request.KeepBodyBuffer = true
+					ctx.Response.KeepBodyBuffer = true
+					ctx.SetBodyString("response")
+					ctx.SetUserValue("check", &closerWithRequestCtx{ctx: ctx, closeFunc: func(c *RequestCtx) error {
+						cleanups++
+						if c.Request.KeepBodyBuffer || c.Response.KeepBodyBuffer {
+							t.Error("KeepBodyBuffer still set during request cleanup")
+						}
+						if string(c.PostBody()) != "abc" || string(c.Response.Body()) != "response" {
+							t.Error("body reset before user values were closed")
+						}
+						return nil
+					}})
+				},
+			}
+			// An empty reader between requests exercises the fallback that
+			// releases the context with ReduceMemoryUsage.
+			c := &oneByteReadWriter{}
+			const head = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n"
+			c.r.WriteString(head + "\r\nabc" + head + "Connection: close\r\n\r\nabc")
+			if err := s.ServeConn(c); err != nil {
+				t.Fatal(err)
+			}
+			if cleanups != 2 {
+				t.Fatalf("got %d cleanups, want 2", cleanups)
+			}
+		})
+	}
+}
+
 func TestServerKeepBodyBufferClearedBetweenRequests(t *testing.T) {
 	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
 	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
