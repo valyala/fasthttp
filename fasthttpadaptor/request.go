@@ -515,11 +515,16 @@ func ConvertNetHTTPRequestToFastHTTPRequest(r *http.Request, req *fasthttp.Reque
 	case r.RequestURI != "":
 		target = r.RequestURI
 		if r.Method == http.MethodConnect && target[0] != '/' && !targetIsAbsoluteForm(target) {
-			if at := strings.LastIndexByte(target, '@'); at >= 0 {
+			// Like in net/http, an '@' after the authority is no userinfo.
+			end := strings.IndexAny(target, "/?#")
+			if end < 0 {
+				end = len(target)
+			}
+			if at := strings.LastIndexByte(target[:end], '@'); at >= 0 {
 				target = target[at+1:]
 			}
 		}
-	case r.URL == nil || setPathAndQuery(req, r.URL):
+	case r.URL == nil || setPathAndQuery(req, r.URL, host):
 		// No target, or one that is set already.
 	default:
 		target = r.URL.RequestURI()
@@ -530,6 +535,9 @@ func ConvertNetHTTPRequestToFastHTTPRequest(r *http.Request, req *fasthttp.Reque
 				target = host
 			}
 		}
+	}
+	if host == "" && (r.RequestURI != "" || r.URL != nil && r.URL.Opaque == "") {
+		target = trimLeadingSlashes(target)
 	}
 	// net/http treats a raw # in a request target as path or query data.
 	target = strings.ReplaceAll(target, "#", "%23")
@@ -652,7 +660,7 @@ func isFramingHeader(k string) bool {
 // string RequestURI builds of the two; the caller calls RequestURI for any
 // other URL, which for a path that stands alone returns the path itself, and
 // for a target that is too long for the stack allocates it once.
-func setPathAndQuery(req *fasthttp.Request, u *url.URL) bool {
+func setPathAndQuery(req *fasthttp.Request, u *url.URL, host string) bool {
 	if u.RawQuery == "" || u.Opaque != "" || u.RawPath != "" ||
 		len(u.Path)+len("?")+len(u.RawQuery) > maxStackTarget {
 		return false
@@ -664,12 +672,26 @@ func setPathAndQuery(req *fasthttp.Request, u *url.URL) bool {
 		// Escaped by the caller.
 		return false
 	}
+	path := u.Path
+	if host == "" {
+		path = trimLeadingSlashes(path)
+	}
 	var scratch [maxStackTarget]byte
-	target := append(scratch[:0], u.Path...)
+	target := append(scratch[:0], path...)
 	target = append(target, '?')
 	target = append(target, u.RawQuery...)
 	req.SetRequestURIBytes(target)
 	return true
+}
+
+// trimLeadingSlashes keeps only the last of the slashes target starts with.
+// net/http takes a target that starts with "//" as a path, where fasthttp
+// takes its first segment as the host if the request has none.
+func trimLeadingSlashes(target string) string {
+	for strings.HasPrefix(target, "//") {
+		target = target[1:]
+	}
+	return target
 }
 
 // targetIsAbsoluteForm reports whether a request target is absolute-form,

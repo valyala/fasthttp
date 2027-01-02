@@ -43,6 +43,24 @@ func TestConvertNetHTTPRequestTargetAllocations(t *testing.T) {
 	}
 }
 
+// Not parallel: it counts allocations.
+func TestConvertNetHTTPRequestHostlessTargetAllocations(t *testing.T) {
+	path := "//x/" + strings.Repeat("p", 40)
+	for _, r := range []*http.Request{
+		{Method: http.MethodGet, RequestURI: path},
+		{Method: http.MethodGet, URL: &url.URL{Path: path}},
+		{Method: http.MethodGet, URL: &url.URL{Path: path, RawQuery: "a=b"}},
+	} {
+		var req fasthttp.Request
+		if allocs := testing.AllocsPerRun(100, func() {
+			req.Reset()
+			ConvertNetHTTPRequestToFastHTTPRequest(r, &req)
+		}); allocs != 0 {
+			t.Errorf("RequestURI %q and URL %v: %v allocations, want none", r.RequestURI, r.URL, allocs)
+		}
+	}
+}
+
 // The adaptor allocates a fixed number of objects for a request, whatever the
 // number of its headers: this catches a change that makes it allocate one for
 // each of them again.

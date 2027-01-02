@@ -2900,6 +2900,52 @@ func TestConvertNetHTTPRequestTargetMatchesRequestURI(t *testing.T) {
 	}
 }
 
+func TestConvertNetHTTPRequestTargetAuthority(t *testing.T) {
+	t.Parallel()
+
+	check := func(t *testing.T, r *http.Request, wantHost, wantRequestURI string) {
+		t.Helper()
+		var req fasthttp.Request
+		ConvertNetHTTPRequestToFastHTTPRequest(r, &req)
+		if wantHost == "" && len(req.Header.Host()) != 0 {
+			t.Errorf("unexpected host %q", req.Header.Host())
+		}
+		if wantHost == "" && len(req.URI().Host()) != 0 {
+			t.Errorf("unexpected uri host %q", req.URI().Host())
+		}
+		if wantHost != "" && string(req.Header.Host()) != wantHost {
+			t.Errorf("unexpected host %q, want %q", req.Header.Host(), wantHost)
+		}
+		if string(req.Header.RequestURI()) != wantRequestURI {
+			t.Errorf("unexpected request uri %q, want %q", req.Header.RequestURI(), wantRequestURI)
+		}
+	}
+
+	for _, tc := range []struct{ raw, wantHost, wantRequestURI string }{
+		// An '@' after the authority.
+		{"CONNECT a.example:443/@b.example:22 HTTP/1.1\r\nHost: a.example:443\r\n\r\n", "a.example:443", "a.example:443/@b.example:22"},
+		{"CONNECT a.example:443?@b.example:22 HTTP/1.1\r\nHost: a.example:443\r\n\r\n", "a.example:443", "a.example:443?@b.example:22"},
+		{"CONNECT user:pass@a.example:443/@b.example:22 HTTP/1.1\r\nHost: a.example:443\r\n\r\n", "a.example:443", "a.example:443/@b.example:22"},
+		// A path that starts with two slashes.
+		{"GET //x/admin HTTP/1.0\r\n\r\n", "", "/x/admin"},
+		{"GET ///x/admin?a=//b HTTP/1.0\r\n\r\n", "", "/x/admin?a=//b"},
+		{"GET //x/admin HTTP/1.1\r\nHost: a.example\r\n\r\n", "a.example", "//x/admin"},
+	} {
+		t.Run(strings.SplitN(tc.raw, " HTTP/", 2)[0], func(t *testing.T) {
+			r, err := http.ReadRequest(bufio.NewReader(strings.NewReader(tc.raw)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(t, r, tc.wantHost, tc.wantRequestURI)
+		})
+	}
+
+	t.Run("without RequestURI", func(t *testing.T) {
+		check(t, &http.Request{Method: "GET", URL: &url.URL{Path: "//x/admin"}}, "", "/x/admin")
+		check(t, &http.Request{Method: "GET", URL: &url.URL{Path: "//x/admin", RawQuery: "a=b"}}, "", "/x/admin?a=b")
+	})
+}
+
 func TestIsFramingHeader(t *testing.T) {
 	t.Parallel()
 
