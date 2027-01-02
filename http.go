@@ -586,15 +586,108 @@ func (resp *Response) LocalAddr() net.Addr {
 // Use BodyStream or BodyWriteTo when the read error must be handled separately.
 func (resp *Response) Body() []byte {
 	if resp.bodyStream != nil {
-		bodyBuf := resp.bodyBuffer()
-		bodyBuf.Reset()
-		_, err := copyBodyStream(bodyBuf, resp.bodyStream)
-		resp.closeBodyStream(err) //nolint:errcheck
-		if err != nil {
-			bodyBuf.SetString(err.Error())
-		}
+		resp.bufferBodyStream(0) //nolint:errcheck
 	}
 	return resp.bodyBytes()
+}
+
+type limitedBodyWriter struct {
+	dst       *bytebufferpool.ByteBuffer
+	remaining int
+}
+
+func (w *limitedBodyWriter) Write(p []byte) (int, error) {
+	if len(p) > w.remaining {
+		w.remaining = -1
+		return 0, ErrBodyTooLarge
+	}
+	w.remaining -= len(p)
+	return w.dst.Write(p)
+}
+
+func (w *limitedBodyWriter) WriteString(s string) (int, error) {
+	return w.Write(s2b(s))
+}
+
+var limitedBodyWriterPool = sync.Pool{
+	New: func() any { return new(limitedBodyWriter) },
+}
+
+func readBodyStreamInto(dst *bytebufferpool.ByteBuffer, r io.Reader, maxBodySize int) error {
+	dst.Reset()
+	if maxBodySize <= 0 {
+		_, err := copyBodyStream(dst, r)
+		return err
+	}
+
+	// Like copyBodyStream, let WriterTo supply the body in one write when
+	// possible. Limit the bytes written instead of trusting a length hint.
+	switch v := r.(type) {
+	case *os.File, *net.TCPConn:
+		// Use the read loop as in copyZeroAlloc to avoid io.Copy's buffer.
+	case io.WriterTo:
+		if bwt, ok := v.(BodyWriterTo); ok && !bwt.SupportsBodyWriteTo() {
+			break
+		}
+		w := limitedBodyWriterPool.Get().(*limitedBodyWriter) //nolint:forcetypeassert
+		w.dst = dst
+		w.remaining = maxBodySize
+		_, err := v.WriteTo(w)
+		if w.remaining < 0 {
+			err = ErrBodyTooLarge
+		}
+		w.dst = nil
+		limitedBodyWriterPool.Put(w)
+		return err
+	}
+
+	for {
+		buf := dst.B[len(dst.B):cap(dst.B)]
+		var vbuf any
+		if len(buf) == 0 {
+			// Don't double a full buffer just to check for EOF.
+			vbuf = copyBufPool.Get()
+			buf = vbuf.([]byte) //nolint:forcetypeassert
+		}
+		// Read at most one byte past the limit without overflowing MaxInt.
+		remaining := maxBodySize - len(dst.B)
+		if remaining < len(buf) {
+			buf = buf[:remaining+1]
+		}
+		n, err := r.Read(buf)
+		if n > remaining {
+			n, err = 0, ErrBodyTooLarge
+		}
+		if vbuf != nil {
+			if n > 0 {
+				// At least double the buffer, up to the limit.
+				size := max(n, len(dst.B))
+				dst.B = append(slices.Grow(dst.B, min(size, remaining)), buf[:n]...)
+			}
+			copyBufPool.Put(vbuf)
+		} else {
+			dst.B = dst.B[:len(dst.B)+n]
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// bufferBodyStream replaces the body stream with what it holds, or with the
+// text of the error it returns: ErrBodyTooLarge for more than maxBodySize
+// bytes, if that is positive.
+func (resp *Response) bufferBodyStream(maxBodySize int) error {
+	bodyBuf := resp.bodyBuffer()
+	err := readBodyStreamInto(bodyBuf, resp.bodyStream, maxBodySize)
+	resp.closeBodyStream(err) //nolint:errcheck
+	if err != nil {
+		bodyBuf.SetString(err.Error())
+	}
+	return err
 }
 
 func (resp *Response) bodyBytes() []byte {
@@ -612,23 +705,28 @@ func (req *Request) bodyBytes() []byte {
 		return req.bodyRaw
 	}
 	if req.bodyStream != nil {
-		bodyBuf := req.bodyBuffer()
-		bodyBuf.Reset()
-		stream := req.bodyStream
-		_, err := copyBodyStream(bodyBuf, stream)
-		req.closeBodyStream() //nolint:errcheck
-		if err != nil {
-			// Body and SwapBody cannot return an error. Keep the bytes
-			// received before a premature EOF on a fixed-length request.
-			if rs, ok := stream.(*requestStream); !ok || rs.releaseOnClose || !rs.truncated() {
-				bodyBuf.SetString(err.Error())
-			}
-		}
+		req.bufferBodyStream(0) //nolint:errcheck
 	}
 	if req.body == nil {
 		return nil
 	}
 	return req.body.B
+}
+
+// bufferBodyStream is Response.bufferBodyStream for a request.
+func (req *Request) bufferBodyStream(maxBodySize int) error {
+	bodyBuf := req.bodyBuffer()
+	stream := req.bodyStream
+	err := readBodyStreamInto(bodyBuf, stream, maxBodySize)
+	req.closeBodyStream() //nolint:errcheck
+	if err != nil {
+		// Body and SwapBody cannot return an error. Keep the bytes
+		// received before a premature EOF on a fixed-length request.
+		if rs, ok := stream.(*requestStream); !ok || rs.releaseOnClose || !rs.truncated() {
+			bodyBuf.SetString(err.Error())
+		}
+	}
+	return err
 }
 
 func (resp *Response) bodyBuffer() *bytebufferpool.ByteBuffer {
@@ -922,6 +1020,11 @@ func (req *Request) BodyUncompressed() ([]byte, error) {
 // error, zstd.ErrWindowSizeExceeded or zstd.ErrDecoderSizeExceeded, which is no
 // ErrBodyTooLarge.
 //
+// For a body stream without a Content-Encoding, at most maxBodySize bytes
+// are buffered when the limit is positive. A stream implementing io.WriterTo
+// may read ahead. If the body exceeds the limit, the stream is closed and
+// the buffered data is discarded.
+//
 // If maxBodySize <= 0, then no limit is applied.
 func (req *Request) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
 	// Content codings are case-insensitive, see RFC 9110, section 8.4.1.
@@ -929,7 +1032,7 @@ func (req *Request) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
 	var decode func(int) ([]byte, error)
 	switch {
 	case len(ce) == 0:
-		return req.Body(), nil
+		return req.bodyWithLimit(maxBodySize)
 	case caseInsensitiveCompare(ce, strDeflate):
 		decode = req.BodyInflateWithLimit
 	case caseInsensitiveCompare(ce, strGzip) || caseInsensitiveCompare(ce, strXGzip):
@@ -946,6 +1049,25 @@ func (req *Request) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
 		return body, nil
 	}
 	return decode(maxBodySize)
+}
+
+// bodyWithLimit is Body with an error for a body of more than maxBodySize
+// bytes, if that is positive. As in Body, any other error of a body stream is
+// the body.
+func (req *Request) bodyWithLimit(maxBodySize int) ([]byte, error) {
+	if maxBodySize <= 0 {
+		return req.Body(), nil
+	}
+	if req.bodyRaw == nil && req.bodyStream != nil {
+		if err := req.bufferBodyStream(maxBodySize); errors.Is(err, ErrBodyTooLarge) {
+			return nil, err
+		}
+	}
+	body := req.Body()
+	if len(body) > maxBodySize {
+		return nil, ErrBodyTooLarge
+	}
+	return body, nil
 }
 
 // BodyUncompressed returns body data and if needed decompresses it from gzip,
@@ -971,6 +1093,11 @@ func (resp *Response) BodyUncompressed() ([]byte, error) {
 // error, zstd.ErrWindowSizeExceeded or zstd.ErrDecoderSizeExceeded, which is no
 // ErrBodyTooLarge.
 //
+// For a body stream without a Content-Encoding, at most maxBodySize bytes
+// are buffered when the limit is positive. A stream implementing io.WriterTo
+// may read ahead. If the body exceeds the limit, the stream is closed and
+// the buffered data is discarded.
+//
 // If maxBodySize <= 0, then no limit is applied.
 func (resp *Response) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
 	// Content codings are case-insensitive, see RFC 9110, section 8.4.1.
@@ -978,7 +1105,7 @@ func (resp *Response) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error)
 	var decode func(int) ([]byte, error)
 	switch {
 	case len(ce) == 0:
-		return resp.Body(), nil
+		return resp.bodyWithLimit(maxBodySize)
 	case caseInsensitiveCompare(ce, strDeflate):
 		decode = resp.BodyInflateWithLimit
 	case caseInsensitiveCompare(ce, strGzip) || caseInsensitiveCompare(ce, strXGzip):
@@ -996,6 +1123,25 @@ func (resp *Response) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error)
 		return body, nil
 	}
 	return decode(maxBodySize)
+}
+
+// bodyWithLimit is Body with an error for a body of more than maxBodySize
+// bytes, if that is positive. As in Body, any other error of a body stream is
+// the body.
+func (resp *Response) bodyWithLimit(maxBodySize int) ([]byte, error) {
+	if maxBodySize <= 0 {
+		return resp.Body(), nil
+	}
+	if resp.bodyStream != nil {
+		if err := resp.bufferBodyStream(maxBodySize); errors.Is(err, ErrBodyTooLarge) {
+			return nil, err
+		}
+	}
+	body := resp.Body()
+	if len(body) > maxBodySize {
+		return nil, ErrBodyTooLarge
+	}
+	return body, nil
 }
 
 // BodyWriteTo writes request body to w.

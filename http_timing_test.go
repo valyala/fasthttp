@@ -6,9 +6,63 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/valyala/bytebufferpool"
 )
+
+func BenchmarkBodyUncompressedWithLimitStream(b *testing.B) {
+	type message interface {
+		SetBodyStream(bodyStream io.Reader, bodySize int)
+		BodyUncompressedWithLimit(maxBodySize int) ([]byte, error)
+		bodyBuffer() *bytebufferpool.ByteBuffer
+	}
+	const limit = 1 << 20
+	for _, mc := range []struct {
+		name string
+		m    message
+	}{
+		{"request", &Request{keepBodyBuffer: true}},
+		{"response", &Response{keepBodyBuffer: true}},
+	} {
+		for _, reader := range []string{"bytes", "plain", "embedded", "nopcloser"} {
+			for _, buffer := range []string{"empty", "warm"} {
+				for _, size := range []int{1023, 1024, 1025, 4095, 4096, 4097, 64 << 10, limit} {
+					b.Run(mc.name+"/"+reader+"/"+buffer+"/"+strconv.Itoa(size), func(b *testing.B) {
+						data := make([]byte, size)
+						var r bytes.Reader
+						var stream io.Reader = &r
+						switch reader {
+						case "embedded":
+							stream = struct{ *bytes.Reader }{&r}
+						case "nopcloser":
+							stream = io.NopCloser(&r)
+						case "plain":
+							// Hide Len and WriteTo.
+							stream = struct{ io.Reader }{&r}
+						}
+						mc.m.bodyBuffer().B = make([]byte, 0, size)
+						b.SetBytes(int64(size))
+						b.ReportAllocs()
+						for b.Loop() {
+							r.Reset(data)
+							mc.m.SetBodyStream(stream, size)
+							if buffer == "empty" {
+								mc.m.bodyBuffer().B = nil
+							}
+							body, err := mc.m.BodyUncompressedWithLimit(limit)
+							if err != nil || len(body) != size {
+								b.Fatalf("got %d bytes and error %v", len(body), err)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+}
 
 func BenchmarkRequestWrite(b *testing.B) {
 	for _, bc := range []struct {
