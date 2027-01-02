@@ -1729,16 +1729,17 @@ func (req *Request) preReadMultipartForm(r *bufio.Reader, contentLength int) (re
 	}
 
 	req.multipartForm, err = readMultipartForm(r, req.multipartFormBoundary, contentLength, defaultMaxInMemoryFileSize)
+	req.bodyRaw = nil
 	if err != nil {
 		req.resetFailedBody()
 	} else {
-		// The form is now the body. Body and Write must not prefer the
-		// bytes of a previous body over the newly parsed form.
-		req.bodyRaw = nil
 		if req.body != nil {
 			req.body.Reset()
 		}
 		req.preParsedFormSize = contentLength
+		// Write must now use the form. The reader may wrap the previous
+		// stream, so close it only after reading the entire form.
+		req.closeBodyStream() //nolint:errcheck
 	}
 	return true, err
 }

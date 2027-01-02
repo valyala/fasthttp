@@ -2683,6 +2683,72 @@ func TestRequestMultipartFormAfterReadBody(t *testing.T) {
 	}
 }
 
+func TestRequestContinueReadBodyMultipartReplacesStream(t *testing.T) {
+	t.Parallel()
+
+	const (
+		start = "--x\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\n"
+		end   = "\r\n--x--\r\n"
+		old   = start + "old" + end
+		body  = start + "new" + end
+	)
+
+	for _, tc := range []struct {
+		name       string
+		previous   string
+		fromStream bool
+	}{
+		{"unread stream", old, false},
+		{"read from stream", body, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req Request
+			req.Header.SetHost("example.org")
+			req.Header.SetMethod(MethodPost)
+			req.Header.SetMultipartFormBoundary("x")
+			req.Header.Set(HeaderExpect, "100-continue")
+			var closes int
+			src := strings.NewReader(tc.previous)
+			req.SetBodyStream(&closeHookReader{Reader: src, close: func() {
+				closes++
+				src.Reset("")
+			}}, len(tc.previous))
+
+			var input io.Reader = strings.NewReader(body)
+			if tc.fromStream {
+				input = req.BodyStream()
+			}
+			r := bufio.NewReaderSize(input, 16)
+			if err := req.ContinueReadBody(r, 1); !errors.Is(err, ErrBodyTooLarge) || closes != 0 {
+				t.Fatalf("rejected body: err=%v, closes=%d", err, closes)
+			}
+			if err := req.ContinueReadBody(r, 0); err != nil {
+				t.Fatal(err)
+			}
+			if req.IsBodyStream() || closes != 1 {
+				t.Errorf("after replacement: stream=%t, closes=%d", req.IsBodyStream(), closes)
+			}
+
+			// Write before any access that could consume the old stream.
+			var wire bytes.Buffer
+			w := bufio.NewWriter(&wire)
+			if err := req.Write(w); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			if _, got, ok := strings.Cut(wire.String(), "\r\n\r\n"); !ok || got != body {
+				t.Fatalf("wrote body %q, want %q", got, body)
+			}
+			req.Reset()
+			if closes != 1 {
+				t.Fatalf("old stream closed %d times, want 1", closes)
+			}
+		})
+	}
+}
+
 func TestRequestContinueReadBodyMultipartContentType(t *testing.T) {
 	t.Parallel()
 
