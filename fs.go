@@ -537,6 +537,7 @@ type FS struct {
 	//
 	// Files with an unknown modification time, such as files from embed.FS,
 	// get no ETag, since a size-only tag cannot reliably detect changes.
+	// If-None-Match also honors an ETag already set on the response before FS runs.
 	//
 	// ETag generation is disabled by default.
 	GenerateETag bool
@@ -1593,6 +1594,8 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		ctx.SetStatusCode(StatusPreconditionFailed)
 		return
 	case StatusNotModified:
+		// NotModified drops trailers, so get the ETag before it.
+		etag := fsResponseETag(&ctx.Response.Header, ff)
 		ctx.NotModified()
 		// The 200 response sets its Vary and ETag below, so add them
 		// here as well.
@@ -1602,6 +1605,8 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		}
 		if len(ff.etag) > 0 {
 			ctx.Response.Header.SetBytesV(HeaderETag, ff.etag)
+		} else if len(etag) > 0 && len(fsResponseETag(&ctx.Response.Header, ff)) == 0 {
+			ctx.Response.Header.SetBytesV(HeaderETag, etag)
 		}
 		ff.decReadersCount()
 		return
@@ -1859,10 +1864,14 @@ func (h *fsHandler) checkPreconditions(ctx *RequestCtx, ff *fsFile) int {
 	}
 
 	ifNoneMatch, ifModifiedSince := fsConditions(&ctx.Request.Header, strIfNoneMatch, strIfModifiedSince)
-	if h.generateETag && len(ifNoneMatch) > 0 {
+	var etag []byte
+	if len(ifNoneMatch) > 0 {
+		etag = fsResponseETag(&ctx.Response.Header, ff)
+	}
+	if len(ifNoneMatch) > 0 && (h.generateETag || len(etag) > 0) {
 		// If-Modified-Since is ignored even when If-None-Match doesn't match.
 		// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3
-		if !fsETagMatch(ifNoneMatch, ff.etag, false) {
+		if !fsETagMatch(ifNoneMatch, etag, false) {
 			return StatusOK
 		}
 		// Only GET and HEAD get 304, other methods get 412.
