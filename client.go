@@ -769,7 +769,8 @@ const DefaultMaxIdemponentCallAttempts = 5
 type DialFunc func(addr string) (net.Conn, error)
 
 // DialFuncWithTimeout must establish connection to addr.
-// Unlike DialFunc, it also accepts a timeout.
+// Unlike DialFunc, it also accepts a timeout: the time left for the request,
+// or zero if the request has no timeout.
 //
 // There is no need in establishing TLS (SSL) connection for https.
 // The client automatically converts connection to TLS

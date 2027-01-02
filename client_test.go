@@ -9169,6 +9169,47 @@ func TestDialTimeout(t *testing.T) {
 	}
 }
 
+// TestDialTimeoutWithoutRequestTimeout checks that the package's own dial
+// functions work as DialTimeout for a request without a timeout, for which the
+// clients pass them zero.
+func TestDialTimeoutWithoutRequestTimeout(t *testing.T) {
+	t.Parallel()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{Handler: func(ctx *RequestCtx) {}}
+	go s.Serve(ln)     //nolint:errcheck
+	defer s.Shutdown() //nolint:errcheck
+
+	addr := ln.Addr().String()
+	for name, dial := range map[string]DialFuncWithTimeout{
+		"DialTimeout":                    DialTimeout,
+		"DialDualStackTimeout":           DialDualStackTimeout,
+		"TCPDialer.DialTimeout":          (&TCPDialer{}).DialTimeout,
+		"TCPDialer.DialDualStackTimeout": (&TCPDialer{}).DialDualStackTimeout,
+	} {
+		for _, c := range []clientDoer{
+			&Client{DialTimeout: dial},
+			&HostClient{Addr: addr, DialTimeout: dial},
+		} {
+			var req Request
+			var resp Response
+			req.SetRequestURI("http://" + addr + "/")
+			if err := c.Do(&req, &resp); err != nil {
+				t.Errorf("%T with %s: %v", c, name, err)
+			}
+		}
+		if conn, err := dial(addr, -time.Second); err == nil {
+			_ = conn.Close()
+			t.Errorf("%s: no error for a negative timeout", name)
+		} else if !errors.Is(err, ErrDialTimeout) {
+			t.Errorf("%s: unexpected error for a negative timeout: %v", name, err)
+		}
+	}
+}
+
 func TestClientHeadWithBody(t *testing.T) {
 	t.Parallel()
 
