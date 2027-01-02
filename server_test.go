@@ -190,61 +190,81 @@ func TestServerPipelinedRequestBeforeEOF(t *testing.T) {
 func TestServerPipelineFlush(t *testing.T) {
 	t.Parallel()
 
+	s := &Server{Handler: func(ctx *RequestCtx) { ctx.SetBody(ctx.Path()) }}
+	client, server := net.Pipe()
+	defer client.Close()
+	if err := client.SetDeadline(time.Now().Add(testTimeout(5 * time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.ServeConn(server) }()
+
+	// Send a complete request and a partial one together. Only finish the
+	// second header once the first response reaches the client.
+	br := bufio.NewReader(client)
+	for _, tc := range []struct {
+		send string
+		want string
+	}{
+		{"GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHo", "/one"},
+		{"st: a\r\nConnection: close\r\n\r\n", "/two"},
+	} {
+		if _, err := io.WriteString(client, tc.send); err != nil {
+			t.Fatal(err)
+		}
+		var resp Response
+		if err := resp.Read(br); err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode() != StatusOK || string(resp.Body()) != tc.want {
+			t.Fatalf("status %d, body %q, want 200 and %q", resp.StatusCode(), resp.Body(), tc.want)
+		}
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(testTimeout(5 * time.Second)):
+		t.Fatal("ServeConn did not return after Connection: close")
+	}
+}
+
+type pipelineFlushErrorConn struct {
+	readWriter
+
+	reads int
+}
+
+func (c *pipelineFlushErrorConn) Read(p []byte) (int, error) {
+	c.reads++
+	return c.r.Read(p)
+}
+
+func (*pipelineFlushErrorConn) Write([]byte) (int, error) {
+	return 0, io.ErrClosedPipe
+}
+
+func TestServerPipelineFlushError(t *testing.T) {
+	t.Parallel()
+
+	// A partial second header requires flushing the first response before
+	// waiting for the remaining bytes. A failed flush ends the connection.
+	c := &pipelineFlushErrorConn{}
+	c.r.WriteString("GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHo")
+	var requests int
 	s := &Server{
 		Handler: func(ctx *RequestCtx) {
+			requests++
+			ctx.SetBodyString("first")
 		},
+		ErrorHandler: func(*RequestCtx, error) { t.Error("write error reported as a request error") },
 	}
-	ln := fasthttputil.NewInmemoryListener()
-
-	go func() {
-		if err := s.Serve(ln); err != nil {
-			t.Errorf("unexpected error: %v", err)
-		}
-	}()
-
-	c, err := ln.Dial()
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if err := s.ServeConn(c); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("ServeConn returned %v, want io.ErrClosedPipe", err)
 	}
-	if _, err = c.Write([]byte("GET /foo1 HTTP/1.1\r\nHost: google.com\r\n\r\n")); err != nil {
-		t.Fatal(err)
-	}
-
-	// Write a partial request.
-	if _, err = c.Write([]byte("GET /foo1 HTTP/1.1\r\nHost: ")); err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		// Wait for 200ms to finish the request
-		time.Sleep(time.Millisecond * 200)
-
-		if _, err = c.Write([]byte("google.com\r\n\r\n")); err != nil {
-			t.Error(err)
-		}
-	}()
-
-	start := time.Now()
-	br := bufio.NewReader(c)
-	var resp Response
-
-	if err := resp.Read(br); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp.StatusCode() != StatusOK {
-		t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusOK)
-	}
-
-	// Since the second request takes 200ms to finish we expect the first one to be flushed earlier.
-	d := time.Since(start)
-	if d >= time.Millisecond*200 {
-		t.Fatalf("had to wait for %v", d)
-	}
-
-	if err := resp.Read(br); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp.StatusCode() != StatusOK {
-		t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusOK)
+	if requests != 1 || c.reads != 1 {
+		t.Fatalf("handled %d requests in %d reads, want one of each", requests, c.reads)
 	}
 }
 
