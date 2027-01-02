@@ -55,6 +55,43 @@ func TestPipeConnsEmptyWrite(t *testing.T) {
 	}
 }
 
+func TestPipeConnsReleaseConsumedBuffer(t *testing.T) {
+	t.Parallel()
+
+	pc := NewPipeConns()
+	defer pc.Close()
+
+	p := bytes.Repeat([]byte("x"), 128<<10)
+	if _, err := pc.Conn1().Write(p); err != nil {
+		t.Fatal(err)
+	}
+	r := pc.Conn2()
+	dst := make([]byte, len(p))
+	if _, err := io.ReadFull(r, dst[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(r, dst[1:]); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(dst, p) {
+		t.Fatal("unexpected data after a partial read")
+	}
+	if pc.c2.b != nil || pc.c2.bb != nil {
+		t.Fatal("reader still holds the consumed buffer")
+	}
+
+	// A small write must not keep a large backing array in the pipe.
+	if _, err := pc.Conn1().Write(p[:2]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(r, dst[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if n := cap(pc.c2.bb); n > maxSmallBufferSize {
+		t.Fatalf("small write held a buffer of capacity %d", n)
+	}
+}
+
 func TestPipeConnsWriteTimeout(t *testing.T) {
 	t.Parallel()
 
