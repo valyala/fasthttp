@@ -7128,6 +7128,46 @@ func (f clientDoerFunc) Do(req *Request, resp *Response) error {
 	return f(req, resp)
 }
 
+func TestClientGetTimeoutLimitWithLargeBuffer(t *testing.T) {
+	t.Parallel()
+
+	conn := &largeBodyBufferConn{singleReadConn{s: "HTTP/1.1 200 OK\r\n\r\n" + strings.Repeat("a", 64<<10)}}
+	c := &HostClient{
+		Addr:                "example.com",
+		Dial:                func(string) (net.Conn, error) { return conn, nil },
+		MaxResponseBodySize: 4096,
+	}
+	_, body, err := c.GetTimeout(nil, "http://example.com/", testTimeout(time.Second))
+	if err != ErrBodyTooLarge {
+		t.Fatalf("unexpected error: %v. Expecting %v", err, ErrBodyTooLarge)
+	}
+	if len(body) != c.MaxResponseBodySize+1 {
+		t.Fatalf("unexpected body length %d. Expecting %d", len(body), c.MaxResponseBodySize+1)
+	}
+}
+
+// largeBodyBufferConn leaves a large buffer in the response body pool, as
+// another request could while the response is read.
+type largeBodyBufferConn struct {
+	singleReadConn
+}
+
+func (c *largeBodyBufferConn) Write(p []byte) (int, error) {
+	putLargeBodyBuffer()
+	return c.singleReadConn.Write(p)
+}
+
+func (c *largeBodyBufferConn) Read(p []byte) (int, error) {
+	putLargeBodyBuffer()
+	return c.singleReadConn.Read(p)
+}
+
+func putLargeBodyBuffer() {
+	b := responseBodyPool.Get()
+	b.B = make([]byte, 0, 64<<10)
+	responseBodyPool.Put(b)
+}
+
 func TestClientGetDeadlineSharesBudgetAcrossRedirects(t *testing.T) {
 	t.Parallel()
 

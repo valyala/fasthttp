@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func TestAllocationServeConn(t *testing.T) {
@@ -148,6 +149,32 @@ func TestAllocationClient(t *testing.T) {
 		if n != 0 {
 			t.Fatalf("StreamBodyIf=%t: expected 0 allocations, got %f", streamBodyIf, n)
 		}
+	}
+}
+
+func TestAllocationClientGetTimeoutBody(t *testing.T) {
+	// 64 bytes fit the smallest buffer size the body pool can settle on.
+	body := bytes.Repeat([]byte("a"), 64)
+	dst := make([]byte, 0, len(body))
+
+	allocs := func(body []byte) float64 {
+		d := clientDoerFunc(func(_ *Request, resp *Response) error {
+			resp.SetBody(body)
+			return nil
+		})
+		return testing.AllocsPerRun(100, func() {
+			_, got, err := clientGetURLTimeout(dst, "http://example.com/", time.Minute, d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, body) {
+				t.Fatalf("unexpected body %q. Expecting %q", got, body)
+			}
+		})
+	}
+
+	if n, empty := allocs(body), allocs(nil); n > empty {
+		t.Fatalf("expected %f allocations as for an empty body, got %f", empty, n)
 	}
 }
 
