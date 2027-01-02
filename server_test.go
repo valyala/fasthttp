@@ -10,6 +10,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -3974,11 +3975,99 @@ func TestSetStandardFormValueFunc(t *testing.T) {
 	req.SetRequestURI("/foo/bar?aaa=bbb")
 	req.SetBodyString("aaa=port")
 	req.Header.SetContentType("application/x-www-form-urlencoded")
+	req.Header.SetMethod(MethodPost)
 	ctx.Init(&req, nil, nil)
 	ctx.formValueFunc = NetHttpFormValueFunc
 	v := ctx.FormValue("aaa")
 	if string(v) != "port" {
 		t.Fatalf("unexpected value %q. Expecting %q", v, "port")
+	}
+}
+
+func TestNetHttpFormValueFuncPrecedence(t *testing.T) {
+	t.Parallel()
+
+	const (
+		key           = "field"
+		urlEncoded    = "application/x-www-form-urlencoded"
+		multipartType = "multipart/form-data; boundary=form"
+		multipartBody = "--form\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nmultipart\r\n--form--\r\n"
+	)
+
+	for _, tc := range []struct {
+		name        string
+		method      string
+		target      string
+		contentType string
+		body        string
+		want        string
+		wantNetHTTP string
+	}{
+		{"query only", MethodGet, "/?field=query", "", "", "query", "query"},
+		{"URL-encoded body only", MethodPost, "/", urlEncoded, "field=body", "body", "body"},
+		{"URL-encoded body before query", MethodPost, "/?field=query", urlEncoded, "field=body", "body", "body"},
+		{"PUT body before query", MethodPut, "/?field=query", urlEncoded, "field=body", "body", "body"},
+		{"PATCH body before query", MethodPatch, "/?field=query", urlEncoded, "field=body", "body", "body"},
+		{"DELETE ignores URL-encoded body", MethodDelete, "/?field=query", urlEncoded, "field=", "query", "query"},
+		{"GET ignores URL-encoded body", MethodGet, "/?field=query", urlEncoded, "field=", "query", "query"},
+		{"POST ignores media type suffix", MethodPost, "/?field=query", urlEncoded + "-v2", "field=", "query", "query"},
+		{"URL-encoded body with charset", MethodPost, "/?field=query", urlEncoded + "; charset=UTF-8", "field=body", "body", "body"},
+		{"URL-encoded body with mixed case media type", MethodPost, "/?field=query", "Application/X-Www-Form-Urlencoded", "field=body", "body", "body"},
+		{"query before multipart", MethodPost, "/?field=query", multipartType, multipartBody, "query", "query"},
+		{"semicolon query before multipart", MethodPost, "/?field=one;two", multipartType, multipartBody, "one;two", "multipart"},
+		{"multipart only", MethodPost, "/", multipartType, multipartBody, "multipart", "multipart"},
+		{"empty query before multipart", MethodPost, "/?field=", multipartType, multipartBody, "", ""},
+		{"empty URL-encoded body value before query", MethodPost, "/?field=query", urlEncoded, "field=", "", ""},
+		{"absent key", MethodPost, "/?other=query", urlEncoded, "other=body", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := fmt.Sprintf("%s %s HTTP/1.1\r\nHost: example.com\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n%s",
+				tc.method, tc.target, tc.contentType, len(tc.body), tc.body)
+
+			httpReq, err := http.ReadRequest(bufio.NewReader(strings.NewReader(raw)))
+			if err != nil {
+				t.Fatalf("net/http could not read the request: %v", err)
+			}
+			want := httpReq.FormValue(key)
+			if want != tc.wantNetHTTP {
+				t.Fatalf("net/http FormValue(%q) = %q; want %q", key, want, tc.wantNetHTTP)
+			}
+
+			var ctx RequestCtx
+			defer ctx.Request.Reset()
+			if err := ctx.Request.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+				t.Fatalf("fasthttp could not read the request: %v", err)
+			}
+			ctx.formValueFunc = NetHttpFormValueFunc
+			if got := string(ctx.FormValue(key)); got != tc.want {
+				t.Fatalf("fasthttp FormValue(%q) = %q; want %q (net/http returned %q)", key, got, tc.want, want)
+			}
+		})
+	}
+}
+
+func TestNetHttpFormValueFuncNilValue(t *testing.T) {
+	t.Parallel()
+
+	for _, source := range []string{"body", "query"} {
+		t.Run(source, func(t *testing.T) {
+			var ctx RequestCtx
+			defer ctx.Request.Reset()
+			ctx.Request.Header.SetMethod(MethodPost)
+			ctx.Request.Header.SetContentType("application/x-www-form-urlencoded")
+			ctx.Request.SetRequestURI("/?field=query")
+			ctx.Request.SetBodyString("other=body")
+			if source == "body" {
+				ctx.PostArgs().args = []argsKV{{key: []byte("field")}}
+			} else {
+				ctx.QueryArgs().args = []argsKV{{key: []byte("field")}}
+				ctx.Request.multipartForm = &multipart.Form{Value: map[string][]string{"field": {"multipart"}}}
+			}
+			ctx.formValueFunc = NetHttpFormValueFunc
+			if got := ctx.FormValue("field"); got != nil {
+				t.Fatalf("FormValue(field) = %q; want present nil %s value", got, source)
+			}
+		})
 	}
 }
 
