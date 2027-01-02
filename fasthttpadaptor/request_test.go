@@ -2915,8 +2915,6 @@ func TestIsFramingHeader(t *testing.T) {
 	}
 }
 
-// Trailers that follow an empty body survive the conversion to net/http and
-// back: a handler that forwards such a request passes them on.
 func TestStreamedRequestBodyError(t *testing.T) {
 	t.Parallel()
 
@@ -2996,6 +2994,8 @@ func TestStreamedRequestBodyError(t *testing.T) {
 	}
 }
 
+// Trailers that follow an empty body survive the conversion to net/http and
+// back: a handler that forwards such a request passes them on.
 func TestConvertRequestEmptyBodyKeepsTrailers(t *testing.T) {
 	t.Parallel()
 
