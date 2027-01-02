@@ -2825,6 +2825,44 @@ func TestRequestHeaderVisitAllInOrder(t *testing.T) {
 	})
 }
 
+func TestRequestHeaderAllInOrderFoldedDoesNotCorruptRawHeaders(t *testing.T) {
+	t.Parallel()
+
+	const rawBlock = "Host: example.com\r\nX-Foo: hello\r\n world\r\nX-Bar: a\r\n b\r\n c\r\n\r\n"
+	var h RequestHeader
+	if err := h.Read(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\n" + rawBlock))); err != nil {
+		t.Fatal(err)
+	}
+
+	collect := func() map[string]string {
+		m := make(map[string]string)
+		for k, v := range h.AllInOrder() {
+			m[string(k)] = string(v)
+		}
+		return m
+	}
+
+	first := collect()
+	if got := first["X-Foo"]; got != "hello world" {
+		t.Fatalf("first AllInOrder X-Foo = %q, want %q", got, "hello world")
+	}
+	if got := first["X-Bar"]; got != "a b c" {
+		t.Fatalf("first AllInOrder X-Bar = %q, want %q", got, "a b c")
+	}
+
+	if got := string(h.RawHeaders()); got != rawBlock {
+		t.Fatalf("RawHeaders() mutated by AllInOrder: got %q, want %q", got, rawBlock)
+	}
+
+	second := collect()
+	if got := second["X-Foo"]; got != "hello world" {
+		t.Fatalf("second AllInOrder X-Foo = %q, want %q", got, "hello world")
+	}
+	if got := second["X-Bar"]; got != "a b c" {
+		t.Fatalf("second AllInOrder X-Bar = %q, want %q", got, "a b c")
+	}
+}
+
 func TestResponseHeaderAddTrailerError(t *testing.T) {
 	t.Parallel()
 
