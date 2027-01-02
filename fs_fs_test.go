@@ -2283,8 +2283,8 @@ func TestFSKeepHeadersOnErrorReusedByAnotherClient(t *testing.T) {
 
 // Not parallel: SetBodySizePoolLimit is global.
 func TestFSKeepHeadersOnErrorOversizedBody(t *testing.T) {
-	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
-	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
 	SetBodySizePoolLimit(-1, 1024)
 	t.Cleanup(func() { SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit)) })
 

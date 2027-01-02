@@ -1702,7 +1702,6 @@ func (h *fsHandler) resetResponse(ctx *RequestCtx) {
 		return
 	}
 	// Leave the completion callback for the next full Reset.
-	resp.releaseBodyOverPoolLimit()
 	resp.ResetBody()
 	resp.resetOptionsAndAddrs()
 
