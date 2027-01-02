@@ -2242,7 +2242,7 @@ func (req *Request) MayContinue() bool {
 	// such as Host has no header or trailer entries to search.
 	h := &req.Header
 	return h.IsHTTP11() && (len(h.h) != 0 || len(h.trailerH) != 0) &&
-		caseInsensitiveCompare(h.peekSections(strExpect), str100Continue)
+		caseInsensitiveCompare(fsHeader(h, strExpect), str100Continue)
 }
 
 // ContinueReadBody reads request body if request header contains
