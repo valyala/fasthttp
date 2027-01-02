@@ -2695,14 +2695,14 @@ func (h *header) setConnection(key, value []byte) {
 	if hasHeaderValue(value, strClose) {
 		h.connectionClose = true
 		if !hasOtherHeaderValue(value, strClose) {
-			h.h = delAllArgs(h.h, HeaderConnection)
+			h.h = delAllArgsCaseInsensitive(h.h, strConnection)
 			return
 		}
 	} else {
 		h.ResetConnectionClose()
 	}
 	// Both callers already ruled out a local trailer.
-	h.h = setArgBytes(h.h, key, value, argsHasValue)
+	h.h = setArgBytesCaseInsensitive(h.h, key, value)
 }
 
 // setSpecialHeader handles special headers and returns true when the header
