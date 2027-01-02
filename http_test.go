@@ -1448,6 +1448,13 @@ func TestBodyUncompressedWithLimitStreamGrowth(t *testing.T) {
 		data[i] = byte(i % 251)
 	}
 	for name, m := range map[string]message{"request": new(Request), "response": new(Response)} {
+		// An arbitrary Len must not cause a huge allocation for a one-byte body.
+		m.SetBodyStream(&lenBodyStream{Reader: strings.NewReader("a"), n: math.MaxInt - 1}, -1)
+		m.bodyBuffer().B = nil
+		if got, err := m.BodyUncompressedWithLimit(math.MaxInt); err != nil || string(got) != "a" {
+			t.Fatalf("%s: got %q and error %v, want a", name, got, err)
+		}
+
 		for _, size := range []int{1023, 1024, 1025, 4095, 4096, 4097, 64 << 10} {
 			// Len is only a hint, a wrong one must not matter.
 			for _, hint := range []int{math.MinInt, 0, size, math.MaxInt} {

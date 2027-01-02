@@ -622,11 +622,16 @@ func readBodyStreamInto(dst *bytebufferpool.ByteBuffer, r io.Reader, maxBodySize
 		}
 		if vbuf != nil {
 			if n > 0 {
-				// Make room for the rest if the reader knows its length,
-				// and at least double the buffer, but not past the limit.
+				// At least double the buffer, up to the limit. Only
+				// preallocate the rest for readers with a known Len.
 				size := max(n, len(dst.B))
-				if lr, ok := r.(interface{ Len() int }); ok {
-					size = max(size, n+lr.Len())
+				switch v := r.(type) {
+				case *bytes.Reader:
+					size = max(size, n+v.Len())
+				case *bytes.Buffer:
+					size = max(size, n+v.Len())
+				case *strings.Reader:
+					size = max(size, n+v.Len())
 				}
 				dst.B = append(slices.Grow(dst.B, min(size, remaining)), buf[:n]...)
 			}
