@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/internal/reqbody"
 	"github.com/valyala/fasthttp/internal/trailer"
 )
 
@@ -39,6 +40,12 @@ const maxStackTarget = 256
 // buffering it into r.Body even when StreamRequestBody is enabled. As a result,
 // adapted handlers calling http.ResponseController.SetReadDeadline cannot
 // control the upload timeout for the incoming request body.
+//
+// If the body stream fails, for example since the client disconnects halfway,
+// reading r.Body returns that error instead of io.EOF, and r.ContentLength is
+// the declared length. The bytes received before the error precede it only if a
+// body with a Content-Length ended early. The error is not known if the body was
+// read before the conversion, for example with ctx.PostBody().
 func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) error {
 	return convertRequest(ctx, r, forServer, nil)
 }
@@ -47,7 +54,13 @@ func ConvertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool) e
 // caller just made, which holds nothing but its context: the body of the
 // converted request, if it has one, is handlerBody, and r is not reset.
 func convertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool, handlerBody *requestBody) error {
-	body := ctx.PostBody()
+	var body []byte
+	var bodyErr error
+	if ctx.Request.IsBodyStream() {
+		body, bodyErr = reqbody.Buffer(&ctx.Request)
+	} else {
+		body = ctx.PostBody()
+	}
 	// Share one allocation for the strings that would otherwise refer to
 	// buffers reused by ctx on the next request.
 	uri := ctx.RequestURI()
@@ -139,6 +152,10 @@ func convertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool, h
 		}
 	}
 	r.ContentLength = int64(len(body))
+	if bodyErr != nil {
+		// The declared length, which is -1 for a chunked body.
+		r.ContentLength = int64(max(ctx.Request.Header.ContentLength(), -1))
+	}
 	r.Close = ctx.Request.ConnectionClose()
 	if remoteAddrOK {
 		r.RemoteAddr = copyString(remoteAddr)
@@ -153,7 +170,7 @@ func convertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool, h
 	}
 	r.TLS = ctx.TLSConnectionState()
 	switch {
-	case forServer && len(body) == 0 && len(ctx.Request.Header.PeekTrailerKeys()) == 0:
+	case forServer && len(body) == 0 && bodyErr == nil && len(ctx.Request.Header.PeekTrailerKeys()) == 0:
 		// What net/http's server hands a handler for a request without a body.
 		// One with trailers has a body there even if it is empty: trailers
 		// follow a body, and are dropped from a request with http.NoBody when
@@ -161,7 +178,10 @@ func convertRequest(ctx *fasthttp.RequestCtx, r *http.Request, forServer bool, h
 		r.Body = http.NoBody
 	case handlerBody != nil:
 		handlerBody.data = body
+		handlerBody.err = bodyErr
 		r.Body = handlerBody
+	case bodyErr != nil:
+		r.Body = &requestBody{data: body, err: bodyErr}
 	default:
 		// A bytes.Reader in io.NopCloser, and no type of our own: net/http's
 		// transport knows the two for a body that is in memory, which it

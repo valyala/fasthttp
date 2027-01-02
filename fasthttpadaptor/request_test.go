@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -2915,6 +2917,85 @@ func TestIsFramingHeader(t *testing.T) {
 
 // Trailers that follow an empty body survive the conversion to net/http and
 // back: a handler that forwards such a request passes them on.
+func TestStreamedRequestBodyError(t *testing.T) {
+	t.Parallel()
+
+	type result struct {
+		copied        string
+		err, copyErr  error
+		contentLength int64
+	}
+	large := strings.Repeat("x", 20000)
+	for _, tc := range []struct {
+		name, header, sent, want string
+		contentLength            int64
+		wantErr                  bool
+	}{
+		{"fixed length", "Content-Length: 5", "hello", "hello", 5, false},
+		{"fixed length cut short", "Content-Length: 30000", large, large, 30000, true},
+		{"chunked", "Transfer-Encoding: chunked", "5\r\nhello\r\n0\r\n\r\n", "hello", 5, false},
+		{"chunked cut short", "Transfer-Encoding: chunked", "5\r\nhello\r\n", "", -1, true},
+		{"broken chunk", "Transfer-Encoding: chunked", "5\r\nhello\r\nzz\r\n", "", -1, true},
+	} {
+		for _, converted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, ConvertRequest %v", tc.name, converted), func(t *testing.T) {
+				results := make(chan result, 1)
+				read := func(r *http.Request) {
+					var res result
+					res.contentLength = r.ContentLength
+					// Read half of the body and copy the rest.
+					half := make([]byte, len(tc.want)/2)
+					_, _ = io.ReadFull(r.Body, half)
+					var b bytes.Buffer
+					_, res.copyErr = io.Copy(&b, r.Body)
+					res.copied = string(half) + b.String()
+					_, res.err = r.Body.Read(make([]byte, 1))
+					results <- res
+				}
+				handler := NewFastHTTPHandlerFunc(func(_ http.ResponseWriter, r *http.Request) { read(r) })
+				if converted {
+					handler = func(ctx *fasthttp.RequestCtx) {
+						var r http.Request
+						if err := ConvertRequest(ctx, &r, true); err != nil {
+							t.Error(err)
+						}
+						read(&r)
+					}
+				}
+				ln := fasthttputil.NewInmemoryListener()
+				s := &fasthttp.Server{Handler: handler, StreamRequestBody: true, Logger: log.New(io.Discard, "", 0)}
+				go s.Serve(ln) //nolint:errcheck
+				defer ln.Close()
+				c, err := ln.Dial()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.Write([]byte("POST / HTTP/1.1\r\nHost: h\r\n" + tc.header + "\r\n\r\n" + tc.sent)); err != nil {
+					t.Fatal(err)
+				}
+				c.Close()
+				select {
+				case res := <-results:
+					if res.copied != tc.want {
+						t.Errorf("got %d bytes, want %d", len(res.copied), len(tc.want))
+					}
+					if res.contentLength != tc.contentLength {
+						t.Errorf("got content length %d, want %d", res.contentLength, tc.contentLength)
+					}
+					if (res.copyErr != nil) != tc.wantErr {
+						t.Errorf("unexpected copy error: %v", res.copyErr)
+					}
+					if (res.err != io.EOF) != tc.wantErr || res.err == nil {
+						t.Errorf("unexpected read error: %v", res.err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("timeout")
+				}
+			})
+		}
+	}
+}
+
 func TestConvertRequestEmptyBodyKeepsTrailers(t *testing.T) {
 	t.Parallel()
 
