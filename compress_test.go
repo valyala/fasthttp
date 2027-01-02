@@ -720,6 +720,102 @@ func TestInlineCompressSlotsBound(t *testing.T) {
 	}
 }
 
+// TestCompressInvalidLevelDoesNotPoisonDefaultPool drains and checks shared
+// compression writer pools, so it must not run in parallel.
+func TestCompressInvalidLevelDoesNotPoisonDefaultPool(t *testing.T) {
+	src := bytes.Repeat([]byte("abcd1234efgh5678"), 512)
+
+	drain := func(pools []*sync.Pool, level int) {
+		p := pools[normalizeCompressLevel(level)]
+		for p.Get() != nil {
+		}
+	}
+
+	var wantGz byteSliceWriter
+	drain(realGzipWriterPoolMap, CompressDefaultCompression)
+	writeGzipNow(&wantGz, src, CompressDefaultCompression)
+
+	var wantDf byteSliceWriter
+	drain(realDeflateWriterPoolMap, CompressDefaultCompression)
+	writeDeflateNow(&wantDf, src, CompressDefaultCompression)
+
+	var wantStacklessGz bytes.Buffer
+	drain(stacklessGzipWriterPoolMap, CompressDefaultCompression)
+	if _, err := WriteGzipLevel(struct{ io.Writer }{&wantStacklessGz}, src, CompressDefaultCompression); err != nil {
+		t.Fatalf("WriteGzipLevel(default) failed: %v", err)
+	}
+
+	var wantStacklessDf bytes.Buffer
+	drain(stacklessDeflateWriterPoolMap, CompressDefaultCompression)
+	if _, err := WriteDeflateLevel(struct{ io.Writer }{&wantStacklessDf}, src, CompressDefaultCompression); err != nil {
+		t.Fatalf("WriteDeflateLevel(default) failed: %v", err)
+	}
+
+	for _, badLevel := range []int{-10, 100} {
+		t.Run(fmt.Sprintf("level_%d", badLevel), func(t *testing.T) {
+			drain(realGzipWriterPoolMap, CompressDefaultCompression)
+			var discardGz, gotGz byteSliceWriter
+			writeGzipNow(&discardGz, src, badLevel)
+			if !bytes.Equal(discardGz.b, wantGz.b) {
+				t.Fatalf("writeGzipNow(level=%d) produced %d bytes, want default-level %d bytes",
+					badLevel, len(discardGz.b), len(wantGz.b))
+			}
+			writeGzipNow(&gotGz, src, CompressDefaultCompression)
+			if !bytes.Equal(gotGz.b, wantGz.b) {
+				t.Fatalf("writeGzipNow(default) after level=%d produced %d bytes, want %d bytes",
+					badLevel, len(gotGz.b), len(wantGz.b))
+			}
+
+			drain(realDeflateWriterPoolMap, CompressDefaultCompression)
+			var discardDf, gotDf byteSliceWriter
+			writeDeflateNow(&discardDf, src, badLevel)
+			if !bytes.Equal(discardDf.b, wantDf.b) {
+				t.Fatalf("writeDeflateNow(level=%d) produced %d bytes, want default-level %d bytes",
+					badLevel, len(discardDf.b), len(wantDf.b))
+			}
+			writeDeflateNow(&gotDf, src, CompressDefaultCompression)
+			if !bytes.Equal(gotDf.b, wantDf.b) {
+				t.Fatalf("writeDeflateNow(default) after level=%d produced %d bytes, want %d bytes",
+					badLevel, len(gotDf.b), len(wantDf.b))
+			}
+
+			drain(stacklessGzipWriterPoolMap, CompressDefaultCompression)
+			var discardStacklessGz, gotStacklessGz bytes.Buffer
+			if _, err := WriteGzipLevel(struct{ io.Writer }{&discardStacklessGz}, src, badLevel); err != nil {
+				t.Fatalf("WriteGzipLevel(level=%d) failed: %v", badLevel, err)
+			}
+			if !bytes.Equal(discardStacklessGz.Bytes(), wantStacklessGz.Bytes()) {
+				t.Fatalf("WriteGzipLevel(level=%d) produced %d bytes, want default-level %d bytes",
+					badLevel, discardStacklessGz.Len(), wantStacklessGz.Len())
+			}
+			if _, err := WriteGzipLevel(struct{ io.Writer }{&gotStacklessGz}, src, CompressDefaultCompression); err != nil {
+				t.Fatalf("WriteGzipLevel(default) after level=%d failed: %v", badLevel, err)
+			}
+			if !bytes.Equal(gotStacklessGz.Bytes(), wantStacklessGz.Bytes()) {
+				t.Fatalf("WriteGzipLevel(default) after level=%d produced %d bytes, want %d bytes",
+					badLevel, gotStacklessGz.Len(), wantStacklessGz.Len())
+			}
+
+			drain(stacklessDeflateWriterPoolMap, CompressDefaultCompression)
+			var discardStacklessDf, gotStacklessDf bytes.Buffer
+			if _, err := WriteDeflateLevel(struct{ io.Writer }{&discardStacklessDf}, src, badLevel); err != nil {
+				t.Fatalf("WriteDeflateLevel(level=%d) failed: %v", badLevel, err)
+			}
+			if !bytes.Equal(discardStacklessDf.Bytes(), wantStacklessDf.Bytes()) {
+				t.Fatalf("WriteDeflateLevel(level=%d) produced %d bytes, want default-level %d bytes",
+					badLevel, discardStacklessDf.Len(), wantStacklessDf.Len())
+			}
+			if _, err := WriteDeflateLevel(struct{ io.Writer }{&gotStacklessDf}, src, CompressDefaultCompression); err != nil {
+				t.Fatalf("WriteDeflateLevel(default) after level=%d failed: %v", badLevel, err)
+			}
+			if !bytes.Equal(gotStacklessDf.Bytes(), wantStacklessDf.Bytes()) {
+				t.Fatalf("WriteDeflateLevel(default) after level=%d produced %d bytes, want %d bytes",
+					badLevel, gotStacklessDf.Len(), wantStacklessDf.Len())
+			}
+		})
+	}
+}
+
 // compressBenchBody is about 6 KB of JSON shaped like an API listing:
 // records with ids, names, prices, timestamps and free text, varied enough
 // not to compress like one string repeated.
