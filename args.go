@@ -587,6 +587,16 @@ func peekArgBytes(h []argsKV, k []byte) []byte {
 	return nil
 }
 
+func peekArgBytesCaseInsensitive(h []argsKV, k []byte) []byte {
+	for i := range h {
+		kv := &h[i]
+		if caseInsensitiveCompare(kv.key, k) {
+			return kv.value
+		}
+	}
+	return nil
+}
+
 func peekArgStr(h []argsKV, k string) []byte {
 	for i, n := 0, len(h); i < n; i++ {
 		kv := &h[i]
