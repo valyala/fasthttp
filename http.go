@@ -1122,6 +1122,14 @@ func (resp *Response) ResetBody() {
 	if resp.bodyStream != nil {
 		resp.closeBodyStream(nil) //nolint:errcheck
 	}
+	if resp.replacedBody != nil && resp.KeepBodyBuffer && !resp.keepBodyBuffer && !resp.bodyExposed.Load() {
+		// This is the buffer that KeepBodyBuffer is for. The compressed body has
+		// one from the pool.
+		if resp.body != nil {
+			responseBodyPool.Put(resp.takeBody())
+		}
+		resp.body, resp.replacedBody = resp.replacedBody, nil
+	}
 	if b := resp.body; b != nil {
 		switch {
 		case resp.KeepBodyBuffer || resp.preserveBodyBuffer,
@@ -1169,7 +1177,9 @@ func (resp *Response) replaceBody(b *bytebufferpool.ByteBuffer) {
 // There is room for one, as a handler rarely has more than one body compressed.
 // An earlier one is left to the garbage collector.
 func (resp *Response) setBodyAside() {
-	if resp.body != nil && resp.bodyExposed.Load() {
+	// With KeepBodyBuffer the next reset gives the buffer back.
+	keep := resp.KeepBodyBuffer && !resp.keepBodyBuffer && resp.replacedBody == nil
+	if resp.body != nil && (keep || resp.bodyExposed.Load()) {
 		resp.replacedBody = resp.takeBody()
 	}
 }
