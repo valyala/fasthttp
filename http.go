@@ -821,9 +821,16 @@ func (req *Request) BodyGunzip() ([]byte, error) {
 // BodyGunzipWithLimit returns un-gzipped body data and limits the size
 // of uncompressed body data to maxBodySize bytes.
 //
+// If the compressed data of a body stream exceeds twice maxBodySize plus 64 KiB,
+// the stream is closed and ErrBodyTooLarge returned.
+//
 // If maxBodySize <= 0, then no limit is applied.
 func (req *Request) BodyGunzipWithLimit(maxBodySize int) ([]byte, error) {
-	return gunzipData(req.Body(), maxBodySize)
+	body, err := req.compressedBody(maxBodySize)
+	if err != nil {
+		return nil, err
+	}
+	return gunzipData(body, maxBodySize)
 }
 
 // BodyGunzip returns un-gzipped body data.
@@ -838,9 +845,48 @@ func (resp *Response) BodyGunzip() ([]byte, error) {
 // BodyGunzipWithLimit returns un-gzipped body data and limits the size
 // of uncompressed body data to maxBodySize bytes.
 //
+// If the compressed data of a body stream exceeds twice maxBodySize plus 64 KiB,
+// the stream is closed and ErrBodyTooLarge returned.
+//
 // If maxBodySize <= 0, then no limit is applied.
 func (resp *Response) BodyGunzipWithLimit(maxBodySize int) ([]byte, error) {
-	return gunzipData(resp.Body(), maxBodySize)
+	body, err := resp.compressedBody(maxBodySize)
+	if err != nil {
+		return nil, err
+	}
+	return gunzipData(body, maxBodySize)
+}
+
+// maxCompressedBodySize returns how many bytes of a compressed body stream are
+// buffered to decompress at most maxBodySize bytes. Compressed data can be
+// larger, such as when the compressor is flushed after every small write.
+func maxCompressedBodySize(maxBodySize int) int {
+	const extra = 64 << 10
+	if maxBodySize > (math.MaxInt-extra)/2 {
+		return math.MaxInt
+	}
+	return 2*maxBodySize + extra
+}
+
+// compressedBody is Body with an error for a body stream of more bytes than
+// are buffered for maxBodySize bytes of uncompressed data, if that is positive.
+func (req *Request) compressedBody(maxBodySize int) ([]byte, error) {
+	if maxBodySize > 0 && req.bodyRaw == nil && req.bodyStream != nil {
+		if err := req.bufferBodyStream(maxCompressedBodySize(maxBodySize)); errors.Is(err, ErrBodyTooLarge) {
+			return nil, err
+		}
+	}
+	return req.Body(), nil
+}
+
+// compressedBody is Request.compressedBody for a response.
+func (resp *Response) compressedBody(maxBodySize int) ([]byte, error) {
+	if maxBodySize > 0 && resp.bodyStream != nil {
+		if err := resp.bufferBodyStream(maxCompressedBodySize(maxBodySize)); errors.Is(err, ErrBodyTooLarge) {
+			return nil, err
+		}
+	}
+	return resp.Body(), nil
 }
 
 func gunzipData(p []byte, maxBodySize int) ([]byte, error) {
@@ -864,9 +910,16 @@ func (req *Request) BodyUnbrotli() ([]byte, error) {
 // BodyUnbrotliWithLimit returns un-brotlied body data and limits the size
 // of uncompressed body data to maxBodySize bytes.
 //
+// If the compressed data of a body stream exceeds twice maxBodySize plus 64 KiB,
+// the stream is closed and ErrBodyTooLarge returned.
+//
 // If maxBodySize <= 0, then no limit is applied.
 func (req *Request) BodyUnbrotliWithLimit(maxBodySize int) ([]byte, error) {
-	return unBrotliData(req.Body(), maxBodySize)
+	body, err := req.compressedBody(maxBodySize)
+	if err != nil {
+		return nil, err
+	}
+	return unBrotliData(body, maxBodySize)
 }
 
 // BodyUnbrotli returns un-brotlied body data.
@@ -881,9 +934,16 @@ func (resp *Response) BodyUnbrotli() ([]byte, error) {
 // BodyUnbrotliWithLimit returns un-brotlied body data and limits the size
 // of uncompressed body data to maxBodySize bytes.
 //
+// If the compressed data of a body stream exceeds twice maxBodySize plus 64 KiB,
+// the stream is closed and ErrBodyTooLarge returned.
+//
 // If maxBodySize <= 0, then no limit is applied.
 func (resp *Response) BodyUnbrotliWithLimit(maxBodySize int) ([]byte, error) {
-	return unBrotliData(resp.Body(), maxBodySize)
+	body, err := resp.compressedBody(maxBodySize)
+	if err != nil {
+		return nil, err
+	}
+	return unBrotliData(body, maxBodySize)
 }
 
 func unBrotliData(p []byte, maxBodySize int) ([]byte, error) {
@@ -907,9 +967,16 @@ func (req *Request) BodyInflate() ([]byte, error) {
 // BodyInflateWithLimit returns inflated body data and limits the size
 // of uncompressed body data to maxBodySize bytes.
 //
+// If the compressed data of a body stream exceeds twice maxBodySize plus 64 KiB,
+// the stream is closed and ErrBodyTooLarge returned.
+//
 // If maxBodySize <= 0, then no limit is applied.
 func (req *Request) BodyInflateWithLimit(maxBodySize int) ([]byte, error) {
-	return inflateData(req.Body(), maxBodySize)
+	body, err := req.compressedBody(maxBodySize)
+	if err != nil {
+		return nil, err
+	}
+	return inflateData(body, maxBodySize)
 }
 
 // BodyInflate returns inflated body data.
@@ -924,9 +991,16 @@ func (resp *Response) BodyInflate() ([]byte, error) {
 // BodyInflateWithLimit returns inflated body data and limits the size
 // of uncompressed body data to maxBodySize bytes.
 //
+// If the compressed data of a body stream exceeds twice maxBodySize plus 64 KiB,
+// the stream is closed and ErrBodyTooLarge returned.
+//
 // If maxBodySize <= 0, then no limit is applied.
 func (resp *Response) BodyInflateWithLimit(maxBodySize int) ([]byte, error) {
-	return inflateData(resp.Body(), maxBodySize)
+	body, err := resp.compressedBody(maxBodySize)
+	if err != nil {
+		return nil, err
+	}
+	return inflateData(body, maxBodySize)
 }
 
 func (ctx *RequestCtx) RequestBodyStream() io.Reader {
@@ -950,9 +1024,16 @@ func (req *Request) BodyUnzstd() ([]byte, error) {
 // error, zstd.ErrWindowSizeExceeded or zstd.ErrDecoderSizeExceeded, which is
 // no ErrBodyTooLarge.
 //
+// If the compressed data of a body stream exceeds twice maxBodySize plus 64 KiB,
+// the stream is closed and ErrBodyTooLarge returned.
+//
 // If maxBodySize <= 0, then no limit is applied.
 func (req *Request) BodyUnzstdWithLimit(maxBodySize int) ([]byte, error) {
-	return unzstdData(req.Body(), maxBodySize)
+	body, err := req.compressedBody(maxBodySize)
+	if err != nil {
+		return nil, err
+	}
+	return unzstdData(body, maxBodySize)
 }
 
 func (resp *Response) BodyUnzstd() ([]byte, error) {
@@ -972,9 +1053,16 @@ func (resp *Response) BodyUnzstd() ([]byte, error) {
 // error, zstd.ErrWindowSizeExceeded or zstd.ErrDecoderSizeExceeded, which is
 // no ErrBodyTooLarge.
 //
+// If the compressed data of a body stream exceeds twice maxBodySize plus 64 KiB,
+// the stream is closed and ErrBodyTooLarge returned.
+//
 // If maxBodySize <= 0, then no limit is applied.
 func (resp *Response) BodyUnzstdWithLimit(maxBodySize int) ([]byte, error) {
-	return unzstdData(resp.Body(), maxBodySize)
+	body, err := resp.compressedBody(maxBodySize)
+	if err != nil {
+		return nil, err
+	}
+	return unzstdData(body, maxBodySize)
 }
 
 func unzstdData(p []byte, maxBodySize int) ([]byte, error) {
@@ -1022,8 +1110,11 @@ func (req *Request) BodyUncompressed() ([]byte, error) {
 //
 // For a body stream without a Content-Encoding, at most maxBodySize bytes
 // are buffered when the limit is positive. A stream implementing io.WriterTo
-// may read ahead. If the body exceeds the limit, the stream is closed and
-// the buffered data is discarded.
+// may read ahead. With a Content-Encoding, at most twice maxBodySize plus 64 KiB
+// of compressed data are buffered. If the stream exceeds what may be buffered,
+// it is closed and the buffered data is discarded. If only the uncompressed data
+// exceeds maxBodySize, the compressed body is kept, so the call can be repeated
+// with a larger limit.
 //
 // If maxBodySize <= 0, then no limit is applied.
 func (req *Request) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
@@ -1044,7 +1135,11 @@ func (req *Request) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
 	default:
 		return nil, ErrContentEncodingUnsupported
 	}
-	if body := req.Body(); len(body) == 0 {
+	body, err := req.compressedBody(maxBodySize)
+	if err != nil {
+		return nil, err
+	}
+	if len(body) == 0 {
 		// An empty body has nothing to decode.
 		return body, nil
 	}
@@ -1095,8 +1190,11 @@ func (resp *Response) BodyUncompressed() ([]byte, error) {
 //
 // For a body stream without a Content-Encoding, at most maxBodySize bytes
 // are buffered when the limit is positive. A stream implementing io.WriterTo
-// may read ahead. If the body exceeds the limit, the stream is closed and
-// the buffered data is discarded.
+// may read ahead. With a Content-Encoding, at most twice maxBodySize plus 64 KiB
+// of compressed data are buffered. If the stream exceeds what may be buffered,
+// it is closed and the buffered data is discarded. If only the uncompressed data
+// exceeds maxBodySize, the compressed body is kept, so the call can be repeated
+// with a larger limit.
 //
 // If maxBodySize <= 0, then no limit is applied.
 func (resp *Response) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error) {
@@ -1117,7 +1215,11 @@ func (resp *Response) BodyUncompressedWithLimit(maxBodySize int) ([]byte, error)
 	default:
 		return nil, ErrContentEncodingUnsupported
 	}
-	if body := resp.Body(); len(body) == 0 {
+	body, err := resp.compressedBody(maxBodySize)
+	if err != nil {
+		return nil, err
+	}
+	if len(body) == 0 {
 		// An empty body has nothing to decode. The response to a HEAD
 		// request carries the Content-Encoding of a GET but no body.
 		return body, nil
