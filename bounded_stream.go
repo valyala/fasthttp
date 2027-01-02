@@ -1,7 +1,6 @@
 package fasthttp
 
 import (
-	"bufio"
 	"errors"
 	"io"
 	"sync"
@@ -36,24 +35,9 @@ import (
 // with either method.
 func NewBoundedStreamReader(sw StreamWriter) io.ReadCloser {
 	pr := newStreamPipe()
-	var bw *bufio.Writer
-	if v := boundedStreamWriterBufPool.Get(); v == nil {
-		bw = bufio.NewWriter(pr)
-	} else {
-		bw = v.(*bufio.Writer) //nolint:forcetypeassert
-		bw.Reset(pr)
-	}
-	go func() {
-		sw(bw)
-		bw.Flush()
-		pr.Close()
-		bw.Reset(nil)
-		boundedStreamWriterBufPool.Put(bw)
-	}()
+	go writeStream(sw, pr)
 	return pr
 }
-
-var boundedStreamWriterBufPool sync.Pool
 
 // Each stream can queue four blocks and lend one more to its reader. The
 // dedicated pool cannot retain oversized buffers from unrelated pipe writes.
