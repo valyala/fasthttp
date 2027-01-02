@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -6107,6 +6108,87 @@ func TestRequestKeepBodyBuffer(t *testing.T) {
 	}
 }
 
+// A slice that Body returned stays valid until a response that no server owns
+// is reset, too. Then both buffers go back.
+func TestResponseSetsBufferOfCompressedBodyAside(t *testing.T) {
+	t.Parallel()
+
+	text := strings.Repeat("text to compress;", 100)
+	compressed := func() (resp *Response, buf *bytebufferpool.ByteBuffer) {
+		resp = &Response{}
+		resp.Header.SetContentType("text/plain")
+		resp.SetBodyString(text)
+		b := resp.Body()
+		buf = resp.body
+		if err := resp.WriteGzip(bufio.NewWriter(io.Discard)); err != nil {
+			t.Fatal(err)
+		}
+		if string(b) != text {
+			t.Errorf("the slice of the body reads %.30q... after the compression", b)
+		}
+		if resp.replacedBody != buf {
+			t.Fatal("the buffer of the old body wasn't set aside")
+		}
+		return resp, buf
+	}
+
+	for name, release := range map[string]func(resp *Response){
+		"Reset":       (*Response).Reset,
+		"ResetBody":   (*Response).ResetBody,
+		"SetBodyRaw":  func(resp *Response) { resp.SetBodyRaw([]byte("raw")) },
+		"ReleaseBody": func(resp *Response) { resp.ReleaseBody(0) },
+	} {
+		resp, _ := compressed()
+		release(resp)
+		if resp.replacedBody != nil || resp.body != nil || resp.bodyExposed.Load() {
+			t.Errorf("%s: the response still has a buffer", name)
+		}
+	}
+
+	resp, buf := compressed()
+	resp.ReleaseBody(cap(buf.B))
+	if resp.replacedBody != buf {
+		t.Error("ReleaseBody released a buffer that isn't larger than the given size")
+	}
+
+	// With KeepBodyBuffer, the handler of a custom server may have called Reset
+	// and still have the slice. So the buffer stays with the response.
+	resp, buf = compressed()
+	resp.KeepBodyBuffer = true
+	resp.Reset()
+	if resp.body != buf || resp.replacedBody != nil {
+		t.Error("with KeepBodyBuffer, the response hasn't got the buffer back that was set aside")
+	}
+	resp, _ = compressed()
+	resp.KeepBodyBuffer = true
+	resp.Body()
+	buf = resp.body
+	resp.Reset()
+	if resp.body != buf {
+		t.Error("with KeepBodyBuffer, a buffer that Body has returned left the response")
+	}
+}
+
+// An application can keep a response, a cached one say, and have several
+// goroutines read it.
+func TestResponseBodyFromSeveralGoroutines(t *testing.T) {
+	t.Parallel()
+
+	var resp Response
+	resp.SetBodyString("body")
+	var readers sync.WaitGroup
+	for range 8 {
+		readers.Go(func() {
+			for range 100 {
+				if got := string(resp.Body()); got != "body" {
+					t.Errorf("unexpected body %q. Expecting %q", got, "body")
+				}
+			}
+		})
+	}
+	readers.Wait()
+}
+
 func TestKeepBodyBufferCopyTo(t *testing.T) {
 	t.Parallel()
 
@@ -6210,14 +6292,16 @@ func TestBodySizePoolLimitOnPut(t *testing.T) {
 			req := Request{body: b}
 			rs := acquireRequestStream(b, nil, &req.Header)
 			req.serverStream = rs
+			memory := &b.B[0]
 			req.ResetBody()
-			if rs.body != b {
-				t.Fatal("ResetBody did not leave the prefetched buffer with the stream")
+			if rs.body == nil || &rs.body.B[0] != memory {
+				t.Fatal("ResetBody did not leave the prefetched bytes with the stream")
 			}
 			// The limit may change while the server drains the stream.
 			SetBodySizePoolLimit(minCompressLen, -1)
 			releaseRequestStream(rs)
-			if requestBodyPool.Get() == b {
+			b = detachedBodyPool.Get().(*bytebufferpool.ByteBuffer) //nolint:forcetypeassert
+			if cap(b.B) > 0 && &b.B[:1][0] == memory {
 				t.Fatal("releaseRequestStream pooled an oversized request buffer")
 			}
 		}
@@ -6234,6 +6318,68 @@ func TestBodySizePoolLimitOnPut(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Compression gives the response another buffer. KeepBodyBuffer is for the one
+// it had before, which it has again after the next reset.
+//
+// Not parallel: SetBodySizePoolLimit is global.
+func TestResponseKeepBodyBufferAfterCompression(t *testing.T) {
+	// A pool keeps a buffer where only the P that has put it back finds it.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+	const limit = 1024
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
+	t.Cleanup(func() {
+		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
+	})
+
+	body := bytes.Repeat([]byte("a"), 2*limit)
+	for name, compress := range map[string]func(resp *Response){
+		"gzip":    func(resp *Response) { resp.gzipBody(CompressBestSpeed) },
+		"deflate": func(resp *Response) { resp.deflateBody(CompressBestSpeed) },
+		"br":      func(resp *Response) { resp.brotliBody(CompressBrotliBestSpeed) },
+		"zstd":    func(resp *Response) { resp.zstdBody(CompressZstdBestSpeed) },
+	} {
+		for _, limit := range []int{-1, limit} {
+			SetBodySizePoolLimit(int(oldRequestLimit), limit)
+			for _, times := range []int{1, 2} {
+				for _, read := range []bool{false, true} {
+					resp := Response{KeepBodyBuffer: true}
+					resp.SetBody(body)
+					buf := resp.body
+					pooled := false
+					// With the race detector a pool drops some of the buffers.
+					for range 20 {
+						for range times {
+							resp.Header.SetContentType("text/plain")
+							resp.Header.Del(HeaderContentEncoding)
+							resp.SetBody(body)
+							if read && resp.body == buf {
+								resp.Body()
+							}
+							compress(&resp)
+							if resp.body == buf {
+								t.Fatalf("%s: the body wasn't compressed", name)
+							}
+						}
+						compressed := resp.body
+						resp.Reset()
+						if resp.body != buf || resp.replacedBody != nil {
+							t.Fatalf("%s %d times, Body called: %v, limit %d: the response hasn't got its buffer back", name, times, read, limit)
+						}
+						for range 10 {
+							pooled = pooled || responseBodyPool.Get() == compressed
+						}
+					}
+					if !pooled {
+						t.Errorf("%s %d times, Body called: %v, limit %d: the buffer of the compressed body never went to the pool", name, times, read, limit)
+					}
+				}
+			}
+		}
+	}
 }
 
 func TestKeepBodyBufferWithPoolSizeLimit(t *testing.T) {

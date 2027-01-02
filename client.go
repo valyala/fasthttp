@@ -3260,6 +3260,8 @@ func (w *pipelineWork) copyResponseTo(req *Request, resp *Response, streamBody b
 			resp.bodyStream = bytes.NewReader(resp.bodyBytes())
 		}
 	} else {
+		// respCopy takes the buffer of resp, and it is pooled with w.
+		resp.setBodyAside()
 		swapResponseBody(resp, &w.respCopy)
 	}
 	resp.StreamBody = streamBody

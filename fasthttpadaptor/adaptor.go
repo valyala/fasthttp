@@ -1212,8 +1212,7 @@ func writeWithoutBody(p []byte) (int, error) {
 // body without a copy then, unless it already has a body: that one stays until
 // the handler's replaces it.
 func (w *writer) startBody() {
-	resp := &w.ctx.Response
-	if !resp.IsBodyStream() && len(resp.Body()) == 0 {
+	if resp := &w.ctx.Response; !hasBody(resp) {
 		w.lent = true
 		w.responseBody = resp.SwapBody(nil)[:0]
 		return
@@ -1239,9 +1238,26 @@ func (w *writer) returnBuffer() {
 		return
 	}
 	w.lent = false
-	if resp := &w.ctx.Response; !resp.IsBodyStream() && len(resp.Body()) == 0 {
+	if resp := &w.ctx.Response; !hasBody(resp) {
 		resp.SwapBody(w.responseBody[:0])
 	}
+}
+
+// hasBody reports whether resp has a body. It doesn't call Body for that:
+// compression sets a buffer aside that Body has returned, and the response
+// would hold two of them until it has been sent.
+func hasBody(resp *fasthttp.Response) bool {
+	return resp.IsBodyStream() || resp.BodyWriteTo(noBody{}) != nil
+}
+
+// noBody is an io.Writer that takes nothing but an empty body.
+type noBody struct{}
+
+func (noBody) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		return 0, io.ErrShortWrite
+	}
+	return 0, nil
 }
 
 func (w *writer) writeBlocks(p []byte) {

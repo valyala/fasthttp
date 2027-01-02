@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -39,6 +40,67 @@ func TestAllocationServeConn(t *testing.T) {
 
 	if n != 0 {
 		t.Fatalf("expected 0 allocations, got %f", n)
+	}
+}
+
+// The buffer of a compressed body that the handler may still read goes back to
+// its pool later. The server must not need new ones for that.
+func TestAllocationCompressBodyThatWasRead(t *testing.T) {
+	body := bytes.Repeat([]byte("text to compress;"), 1000)
+	allocs := func(read bool) float64 {
+		s := &Server{InlineCompression: true, Handler: CompressHandler(func(ctx *RequestCtx) {
+			ctx.SetContentType("text/plain")
+			ctx.SetBody(body)
+			if read && len(ctx.Response.Body()) != len(body) {
+				t.Error("unexpected body")
+			}
+		})}
+		rw := &readWriter{}
+		rw.r.Grow(1024)
+		rw.w.Grow(1024)
+		return testing.AllocsPerRun(200, func() {
+			rw.r.WriteString("GET / HTTP/1.1\r\nHost: google.com\r\nAccept-Encoding: gzip\r\n\r\n")
+			if err := s.ServeConn(rw); err != nil {
+				t.Fatal(err)
+			}
+			rw.w.Reset()
+		})
+	}
+	if unread, read := allocs(false), allocs(true); read > unread {
+		t.Fatalf("%v allocations if the handler has read the body, and %v if it hasn't", read, unread)
+	}
+}
+
+// The request needs other memory for a body that replaces one whose stream has
+// yet to be read. The server must not allocate that each time.
+func TestAllocationServeConnReplaceStreamedBody(t *testing.T) {
+	body := strings.Repeat("a", 8*1024)
+	calls := 0
+	s := &Server{
+		StreamRequestBody: true,
+		Handler: func(ctx *RequestCtx) {
+			calls++
+			ctx.Request.SetBodyString(body)
+		},
+	}
+
+	request := "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 8192\r\n\r\n" + body
+	rw := &readWriter{}
+	rw.r.Grow(len(request))
+	rw.w.Grow(1024)
+
+	n := testing.AllocsPerRun(100, func() {
+		rw.r.WriteString(request)
+		if err := s.ServeConn(rw); err != nil {
+			t.Fatal(err)
+		}
+		rw.w.Reset()
+	})
+	if n != 0 {
+		t.Fatalf("expected 0 allocations, got %f", n)
+	}
+	if calls == 0 {
+		t.Fatal("the handler didn't run")
 	}
 }
 

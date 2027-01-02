@@ -47,7 +47,7 @@ type Request struct {
 	// serverStream is the request stream the server drains and releases
 	// after the handler returns. Its prefetched bytes live in body, so body
 	// must stay out of the pool until then, whether or not the stream is
-	// still installed as bodyStream.
+	// still installed as bodyStream. See detachServerStream.
 	serverStream *requestStream
 
 	multipartForm         *multipart.Form
@@ -59,6 +59,10 @@ type Request struct {
 	userValues   userData
 
 	bodyRaw []byte
+
+	// resetBodySize is the size of the largest body that was reset while body
+	// kept its buffer. See restoreBodySize.
+	resetBodySize int
 
 	logger Logger
 
@@ -73,15 +77,19 @@ type Request struct {
 	// if <= 0, means not set
 	timeout time.Duration
 
-	// Keep the four flags cleared by resetSkipHeader together so the compiler
-	// can reset them with a single store.
+	// Keep the flags cleared by resetSkipHeader together so the compiler can
+	// merge the stores that reset them.
 	parsedURI      bool
 	parsedPostArgs bool
-	bodyExposed    bool // Body may have returned a slice backed by body.
 
 	// Used by Server to indicate the request was received on a HTTPS endpoint.
 	// Client/HostClient shouldn't use this field but should depend on the uri.scheme instead.
 	isTLS bool
+
+	// bodyExposed is set if Body may have returned a slice backed by body. It
+	// stays set after Reset, if body keeps its buffer. The server clears it
+	// once the handler has returned.
+	bodyExposed bool
 
 	secureErrorLogMessage bool
 
@@ -140,6 +148,9 @@ type Response struct {
 	body  *bytebufferpool.ByteBuffer
 
 	bodyRaw []byte
+
+	// resetBodySize is the same as in Request.
+	resetBodySize int
 
 	// completionCallback is called by Reset, see SetCompletionCallback.
 	completionCallback func()
@@ -228,6 +239,15 @@ type Response struct {
 	// next response read into the same Response.
 	headResponse    bool
 	connectResponse bool
+
+	// bodyExposed is the same as in Request. It is atomic because several
+	// goroutines may call Body, which sets it, of a response that the
+	// application keeps.
+	bodyExposed atomic.Bool
+
+	// replacedBody is the buffer of an earlier body that the handler may still
+	// read. See setBodyAside.
+	replacedBody *bytebufferpool.ByteBuffer
 }
 
 // SetHost sets host for the request.
@@ -588,7 +608,11 @@ func (resp *Response) Body() []byte {
 	if resp.bodyStream != nil {
 		resp.bufferBodyStream(0) //nolint:errcheck
 	}
-	return resp.bodyBytes()
+	body := resp.bodyBytes()
+	if body != nil && resp.bodyRaw == nil {
+		resp.setBodyExposed(true)
+	}
+	return body
 }
 
 type limitedBodyWriter struct {
@@ -723,7 +747,9 @@ func (req *Request) bufferBodyStream(maxBodySize int) error {
 		// Body and SwapBody cannot return an error. Keep the bytes
 		// received before a premature EOF on a fixed-length request.
 		if rs, ok := stream.(*requestStream); !ok || rs.releaseOnClose || !rs.truncated() {
-			bodyBuf.SetString(err.Error())
+			// If the body is over the limit, its stream can have unread bytes
+			// in the buffer. bodyBuffer leaves them alone.
+			req.bodyBuffer().SetString(err.Error())
 		}
 	}
 	return err
@@ -737,12 +763,35 @@ func (resp *Response) bodyBuffer() *bytebufferpool.ByteBuffer {
 	return resp.body
 }
 
+// bodyBuffer returns the buffer for the body, to write to it.
 func (req *Request) bodyBuffer() *bytebufferpool.ByteBuffer {
 	if req.body == nil {
 		req.body = requestBodyPool.Get()
 	}
+	if req.serverStream != nil {
+		req.detachServerStream()
+	}
 	req.bodyRaw = nil
 	return req.body
+}
+
+// detachServerStream gives the body other memory, if serverStream still has
+// prefetched bytes to read from the one it has. The handler can go on reading the
+// stream after it has replaced the body, for example through a reader that wraps
+// it. Another goroutine may do that, so the bytes stay where they are.
+func (req *Request) detachServerStream() {
+	rs := req.serverStream
+	if rs.detached.Load() {
+		return
+	}
+	if req.bodyStream == io.Reader(rs) {
+		// Reading the stream into the buffer doesn't overwrite anything that is
+		// yet to be read.
+		return
+	}
+	rs.detached.Store(true)
+	rs.body = detachedBodyPool.Get().(*bytebufferpool.ByteBuffer) //nolint:forcetypeassert
+	rs.body.B, req.body.B = req.body.B, append(rs.body.B[:0], req.body.B...)
 }
 
 // bufferBodyRaw copies the body set with SetBodyRaw into the body buffer,
@@ -776,6 +825,15 @@ var (
 	requestBodyPool  = bodyPool{limit: -1}
 )
 
+// restoreBodySize gives b the length back that it had before its body was
+// reset, for the pool that it goes to next. The pool makes new buffers of the
+// length that most of those it gets have, and drops the ones that are larger.
+func restoreBodySize(b *bytebufferpool.ByteBuffer, size int) {
+	if size > len(b.B) {
+		b.B = b.B[:min(size, cap(b.B))]
+	}
+}
+
 // Check the limit on return. Compression can replace a response body without
 // resetting the response, and a request stream can outlive the request.
 type bodyPool struct {
@@ -797,16 +855,6 @@ func (p *bodyPool) Put(b *bytebufferpool.ByteBuffer) {
 	if p.accepts(b) {
 		p.pool.Put(b)
 	}
-}
-
-// keep applies the same limit when the server reuses a buffer on the
-// message instead of returning it to the shared pool.
-func (p *bodyPool) keep(b *bytebufferpool.ByteBuffer) *bytebufferpool.ByteBuffer {
-	if !p.accepts(b) {
-		return nil
-	}
-	b.Reset()
-	return b
 }
 
 // BodyGunzip returns un-gzipped body data.
@@ -1222,16 +1270,81 @@ func (resp *Response) ResetBody() {
 	if resp.bodyStream != nil {
 		resp.closeBodyStream(nil) //nolint:errcheck
 	}
+	if resp.replacedBody != nil && resp.KeepBodyBuffer && !resp.keepBodyBuffer && !resp.bodyExposed.Load() {
+		// This is the buffer that KeepBodyBuffer is for. The compressed body has
+		// one from the pool.
+		if resp.body != nil {
+			responseBodyPool.Put(resp.takeBody())
+		}
+		resp.body, resp.replacedBody = resp.replacedBody, nil
+	}
 	if b := resp.body; b != nil {
 		switch {
-		case resp.KeepBodyBuffer || resp.preserveBodyBuffer:
+		case resp.KeepBodyBuffer || resp.preserveBodyBuffer,
+			resp.keepBodyBuffer && responseBodyPool.accepts(b):
+			resp.resetBodySize = max(resp.resetBodySize, len(b.B))
 			b.Reset()
 		case resp.keepBodyBuffer:
-			resp.body = responseBodyPool.keep(b)
+			// The server doesn't keep a buffer that its pool wouldn't accept.
+			resp.takeBody()
 		default:
-			responseBodyPool.Put(b)
-			resp.body = nil
+			responseBodyPool.Put(resp.takeBody())
 		}
+	}
+	if !resp.KeepBodyBuffer && !resp.keepBodyBuffer {
+		resp.releaseReplacedBody()
+	}
+}
+
+// takeBody takes the body's buffer off the response. It gives the buffer the
+// length for the pool, see restoreBodySize.
+func (resp *Response) takeBody() *bytebufferpool.ByteBuffer {
+	b := resp.body
+	restoreBodySize(b, resp.resetBodySize)
+	resp.body = nil
+	resp.resetBodySize = 0
+	resp.setBodyExposed(false)
+	return b
+}
+
+// replaceBody makes b, which the body has been compressed into, the body.
+func (resp *Response) replaceBody(b *bytebufferpool.ByteBuffer) {
+	resp.setBodyAside()
+	if resp.body != nil {
+		responseBodyPool.Put(resp.takeBody())
+	}
+	resp.body = b
+	resp.bodyRaw = nil
+}
+
+// setBodyAside takes the body's buffer off the response if Body may have
+// returned a slice of it. It is for whatever gives the response another
+// buffer: the slice stays valid until the handler returns, or until a response
+// that no server owns is reset. releaseReplacedBody pools the buffer then.
+//
+// There is room for one, as a handler rarely has more than one body compressed.
+// An earlier one is left to the garbage collector.
+func (resp *Response) setBodyAside() {
+	// With KeepBodyBuffer the next reset gives the buffer back.
+	keep := resp.KeepBodyBuffer && !resp.keepBodyBuffer && resp.replacedBody == nil
+	if resp.body != nil && (keep || resp.bodyExposed.Load()) {
+		resp.replacedBody = resp.takeBody()
+	}
+}
+
+// releaseReplacedBody pools the buffer that was set aside.
+func (resp *Response) releaseReplacedBody() {
+	if resp.replacedBody != nil {
+		responseBodyPool.Put(resp.replacedBody)
+		resp.replacedBody = nil
+	}
+}
+
+// setBodyExposed stores bodyExposed only if that changes it, as few responses
+// need the atomic store.
+func (resp *Response) setBodyExposed(exposed bool) {
+	if resp.bodyExposed.Load() != exposed {
+		resp.bodyExposed.Store(exposed)
 	}
 }
 
@@ -1260,12 +1373,15 @@ func (req *Request) SetBodyRaw(body []byte) {
 // The majority of workloads don't need this method.
 func (resp *Response) ReleaseBody(size int) {
 	resp.bodyRaw = nil
+	if b := resp.replacedBody; b != nil && cap(b.B) > size {
+		resp.replacedBody = nil
+	}
 	if resp.body == nil {
 		return
 	}
 	if cap(resp.body.B) > size {
 		resp.closeBodyStream(nil) //nolint:errcheck
-		resp.body = nil
+		resp.takeBody()
 	}
 }
 
@@ -1286,8 +1402,11 @@ func (req *Request) ReleaseBody(size int) {
 	req.bodyRaw = nil
 	if releaseBuffer {
 		req.closeBodyStream() //nolint:errcheck
-		req.body = nil
-		req.bodyExposed = false
+		req.takeBody()
+	}
+	if rs := req.serverStream; rs != nil && rs.body != nil && cap(rs.body.B) > size {
+		// serverStream goes on reading from that memory, but nobody pools it.
+		rs.body = nil
 	}
 }
 
@@ -1416,6 +1535,10 @@ func (req *Request) prepareBodySet() *bytebufferpool.ByteBuffer {
 		req.RemoveMultipartFormFiles()
 		req.closeBodyStream() //nolint:errcheck
 	}
+	if req.body != nil {
+		// Leave nothing for detachServerStream to copy.
+		req.body.Reset()
+	}
 	return req.bodyBuffer()
 }
 
@@ -1434,39 +1557,43 @@ func (req *Request) SetBodyString(body string) {
 // ResetBody resets request body.
 func (req *Request) ResetBody() {
 	req.resetPostArgs()
-	req.bodyExposed = false
 	req.resetBody()
 }
 
-// resetBody leaves bodyExposed for the caller to clear with the other flags.
 func (req *Request) resetBody() {
 	req.bodyRaw = nil
 	if req.hasStreamOrForm() {
 		req.RemoveMultipartFormFiles()
 		req.closeBodyStream() //nolint:errcheck
 	}
-	// Not req.bodyStream: the handler may have closed the stream already,
-	// which takes it off the request while the server still drains it.
-	rs := req.serverStream
-	if rs != nil {
-		req.serverStream = nil
-	}
 	if b := req.body; b != nil {
 		switch {
-		case req.KeepBodyBuffer:
+		case req.KeepBodyBuffer,
+			req.keepBodyBuffer && requestBodyPool.accepts(b):
+			req.resetBodySize = max(req.resetBodySize, len(b.B))
 			b.Reset()
 		case req.keepBodyBuffer:
-			req.body = requestBodyPool.keep(b)
-		case rs != nil:
-			// The server still reads the prefetched bytes from this buffer.
-			// Check its capacity when the stream releases it.
-			rs.body = b
-			req.body = nil
+			// The server doesn't keep a buffer that its pool wouldn't accept.
+			req.takeBody()
 		default:
-			requestBodyPool.Put(b)
-			req.body = nil
+			if req.serverStream != nil {
+				// It may still be read, so the pool must not get its bytes.
+				req.detachServerStream()
+			}
+			requestBodyPool.Put(req.takeBody())
 		}
 	}
+}
+
+// takeBody takes the body's buffer off the request. It gives the buffer the
+// length for the pool, see restoreBodySize.
+func (req *Request) takeBody() *bytebufferpool.ByteBuffer {
+	b := req.body
+	restoreBodySize(b, req.resetBodySize)
+	req.body = nil
+	req.resetBodySize = 0
+	req.bodyExposed = false
+	return b
 }
 
 // CopyTo copies req contents to dst except of body stream.
@@ -1547,6 +1674,7 @@ func (resp *Response) copyToSkipBody(dst *Response) {
 
 func swapRequestBody(a, b *Request) {
 	a.body, b.body = b.body, a.body
+	a.resetBodySize, b.resetBodySize = b.resetBodySize, a.resetBodySize
 	a.bodyRaw, b.bodyRaw = b.bodyRaw, a.bodyRaw
 	a.bodyStream, b.bodyStream = b.bodyStream, a.bodyStream
 
@@ -1561,6 +1689,7 @@ func swapRequestBody(a, b *Request) {
 
 func swapResponseBody(a, b *Response) {
 	a.body, b.body = b.body, a.body
+	a.resetBodySize, b.resetBodySize = b.resetBodySize, a.resetBodySize
 	a.bodyRaw, b.bodyRaw = b.bodyRaw, a.bodyRaw
 	a.bodyStream, b.bodyStream = b.bodyStream, a.bodyStream
 }
@@ -2072,7 +2201,6 @@ func (req *Request) resetSkipHeader() {
 	req.releaseLargePostArgs()
 	req.parsedURI = false
 	req.parsedPostArgs = false
-	req.bodyExposed = false
 	req.isTLS = false
 }
 
@@ -2372,6 +2500,9 @@ func (req *Request) startBodyStream(r *bufio.Reader, contentLength, maxBodySize 
 	if serverOwned {
 		rs := acquireRequestStream(bodyBuf, r, &req.Header)
 		rs.serverOwned = true
+		if len(bodyBuf.B) == 0 {
+			rs.detached.Store(true)
+		}
 		req.bodyStream = rs
 	} else {
 		// Only the server releases its request streams. A caller-owned stream
@@ -2980,13 +3111,7 @@ func (resp *Response) brotliBodyInline(level int, inline bool) {
 		}
 		w := responseBodyPool.Get()
 		w.B = appendBrotliBytesLevel(w.B, bodyBytes, level, inline)
-
-		// Hack: swap resp.body with w.
-		if resp.body != nil {
-			responseBodyPool.Put(resp.body)
-		}
-		resp.body = w
-		resp.bodyRaw = nil
+		resp.replaceBody(w)
 	}
 	resp.Header.SetContentEncodingBytes(strBr)
 	resp.Header.addVaryBytes(strAcceptEncoding)
@@ -3038,13 +3163,7 @@ func (resp *Response) gzipBodyInline(level int, inline bool) {
 		}
 		w := responseBodyPool.Get()
 		w.B = appendGzipBytesLevel(w.B, bodyBytes, level, inline)
-
-		// Hack: swap resp.body with w.
-		if resp.body != nil {
-			responseBodyPool.Put(resp.body)
-		}
-		resp.body = w
-		resp.bodyRaw = nil
+		resp.replaceBody(w)
 	}
 	resp.Header.SetContentEncodingBytes(strGzip)
 	resp.Header.addVaryBytes(strAcceptEncoding)
@@ -3095,13 +3214,7 @@ func (resp *Response) deflateBodyInline(level int, inline bool) {
 		}
 		w := responseBodyPool.Get()
 		w.B = appendDeflateBytesLevel(w.B, bodyBytes, level, inline)
-
-		// Hack: swap resp.body with w.
-		if resp.body != nil {
-			responseBodyPool.Put(resp.body)
-		}
-		resp.body = w
-		resp.bodyRaw = nil
+		resp.replaceBody(w)
 	}
 	resp.Header.SetContentEncodingBytes(strDeflate)
 	resp.Header.addVaryBytes(strAcceptEncoding)
@@ -3137,12 +3250,7 @@ func (resp *Response) zstdBody(level int) {
 		}
 		w := responseBodyPool.Get()
 		w.B = AppendZstdBytesLevel(w.B, bodyBytes, level)
-
-		if resp.body != nil {
-			responseBodyPool.Put(resp.body)
-		}
-		resp.body = w
-		resp.bodyRaw = nil
+		resp.replaceBody(w)
 	}
 	resp.Header.SetContentEncodingBytes(strZstd)
 	resp.Header.addVaryBytes(strAcceptEncoding)

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/valyala/bytebufferpool"
 )
@@ -17,16 +18,20 @@ type bodyStreamHeader interface {
 type requestStream struct {
 	header          bodyStreamHeader
 	prefetchedBytes bytes.Reader
-	// body is the request body buffer holding prefetchedBytes, once the
-	// request has let go of it while the server still has to drain the
-	// stream. It goes back to the pool when the stream is released.
+	// body has the memory that prefetchedBytes are in, once the request goes on
+	// with other memory for its body. It is from detachedBodyPool, and goes back
+	// there when the stream is released. See Request.detachServerStream.
 	body           *bytebufferpool.ByteBuffer
 	reader         *bufio.Reader
 	contentLength  int
 	totalBytesRead int
 	chunkLeft      int
 	chunkOverhead  int
-	eof            bool
+	// detached is set once a server's request stream doesn't need the body
+	// buffer of the request any more. It is atomic because the handler may ask
+	// for that while another goroutine reads the stream.
+	detached atomic.Bool
+	eof      bool
 	// The server still drains this stream even if a handler passes it to another request.
 	serverOwned bool
 	// releaseOnClose is set on a response stream, which is released when the
@@ -112,9 +117,16 @@ func (rs *requestStream) read(p []byte) (int, error) {
 		rs.eof = true
 		return 0, io.EOF
 	}
-	if rs.prefetchedBytes.Len() != 0 {
+	if unread := rs.prefetchedBytes.Len(); unread != 0 {
 		n, err := rs.prefetchedBytes.Read(p)
 		rs.totalBytesRead += n
+		if n < unread {
+			return n, err
+		}
+		if rs.serverOwned {
+			// The request can use the memory of these bytes again.
+			rs.detached.Store(true)
+		}
 		if rs.totalBytesRead == contentLength {
 			rs.eof = true
 			return n, io.EOF
@@ -225,8 +237,8 @@ func acquireResponseStream(b *bytebufferpool.ByteBuffer, r *bufio.Reader, h body
 func releaseRequestStream(rs *requestStream) {
 	b := rs.body
 	*rs = requestStream{}
-	if b != nil {
-		requestBodyPool.Put(b)
+	if b != nil && requestBodyPool.accepts(b) {
+		detachedBodyPool.Put(b)
 	}
 	requestStreamPool.Put(rs)
 }
@@ -234,5 +246,14 @@ func releaseRequestStream(rs *requestStream) {
 var requestStreamPool = sync.Pool{
 	New: func() any {
 		return &requestStream{}
+	},
+}
+
+// detachedBodyPool has the buffers that requests and their streams trade memory
+// with. They need the size of what is read ahead, or of the bodies that replace
+// it. requestBodyPool would drop them if most bodies are smaller.
+var detachedBodyPool = sync.Pool{
+	New: func() any {
+		return &bytebufferpool.ByteBuffer{}
 	},
 }

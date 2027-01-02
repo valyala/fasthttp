@@ -1253,9 +1253,13 @@ func (ctx *RequestCtx) reset() {
 	}
 	ctx.Request.KeepBodyBuffer = false
 	ctx.Response.KeepBodyBuffer = false
+	ctx.Request.bodyExposed = false
+	ctx.Response.setBodyExposed(false)
 
 	ctx.Request.Reset()
+	ctx.Request.serverStream = nil
 	ctx.Response.Reset()
+	ctx.Response.releaseReplacedBody()
 	ctx.resetConn()
 }
 
@@ -3074,6 +3078,11 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		ctx.connRequestNum = connRequestNum
 		ctx.Request.isTLS = isTLS
 		s.configureRequestCtx(ctx)
+		// A slice that Body returned stays valid until the handler returns, also
+		// once the handler has replaced the body. So ctx keeps the buffers for as
+		// long as it serves the request, with ReduceMemoryUsage as well.
+		ctx.Request.keepBodyBuffer = true
+		ctx.Response.keepBodyBuffer = true
 
 		if err == nil {
 			if connRequestNum == 1 {
@@ -3435,14 +3444,15 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 		s.setState(c, StateIdle)
 		ctx.Request.KeepBodyBuffer = false
 		ctx.Response.KeepBodyBuffer = false
+		ctx.Request.bodyExposed = false
+		ctx.Response.setBodyExposed(false)
+		// With ReduceMemoryUsage the buffers go back to their pools here.
+		ctx.Request.keepBodyBuffer = !s.ReduceMemoryUsage
+		ctx.Response.keepBodyBuffer = !s.ReduceMemoryUsage
 		ctx.Request.Reset()
 		ctx.Response.Reset()
+		ctx.Response.releaseReplacedBody()
 		ctx.remoteAddr = nil
-		if ctx.s != nil {
-			keepBodyBuffer := !ctx.s.ReduceMemoryUsage
-			ctx.Request.keepBodyBuffer = keepBodyBuffer
-			ctx.Response.keepBodyBuffer = keepBodyBuffer
-		}
 
 		if s.stop.Load() == 1 {
 			err = nil
@@ -3971,6 +3981,14 @@ func (s *Server) acquireCtx(c net.Conn) (ctx *RequestCtx) {
 //
 // conn is used only for determining local and remote addresses.
 //
+// If reduceMemoryUsage is set, ctx.Request and ctx.Response return their body
+// buffers to the pools whenever the body is reset, so that ctx holds none
+// between requests. A handler resets a body as well when it replaces it, and
+// the slices that Body returned before are not valid any more then. Server
+// keeps the buffers until the handler has returned. A custom server does the
+// same if it sets KeepBodyBuffer of ctx.Request and ctx.Response before it
+// calls the handler, and clears it before it resets them.
+//
 // This function is intended for custom Server implementations.
 // Call NextRequest after reading each request from the connection, including
 // the first one, immediately before calling the handler.
@@ -4012,12 +4030,18 @@ func (ctx *RequestCtx) NextRequest() {
 	ctx.time = time.Now()
 	ctx.remoteAddr = nil
 	ctx.Request.logger = ctx.logger.logger
+	ctx.Request.bodyExposed = false
+	ctx.Response.setBodyExposed(false)
+	ctx.Response.releaseReplacedBody()
 	ctx.hijackNoResponse = false
 }
 
 // Init prepares ctx for passing to RequestHandler.
 //
 // remoteAddr and logger are optional. They are used by RequestCtx.Logger().
+//
+// Init calls Init2 with reduceMemoryUsage set. See there how to keep the
+// slices that Body returns valid until the handler returns.
 //
 // This function is intended for custom Server implementations.
 func (ctx *RequestCtx) Init(req *Request, remoteAddr net.Addr, logger Logger) {
