@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"net"
 	"net/http"
 	"strconv"
-	"sync"
 	"time"
 )
 
@@ -516,31 +516,46 @@ func readHexInt(r *bufio.Reader) (int, error) {
 	}
 }
 
-var hexIntBufPool sync.Pool
-
 func writeHexInt(w *bufio.Writer, n int) error {
 	if n < 0 {
 		// developer sanity-check
 		panic("BUG: int must be positive")
 	}
 
-	v := hexIntBufPool.Get()
-	if v == nil {
-		v = make([]byte, maxHexIntChars+1)
+	// Each digit represents four bits. Zero needs one digit too.
+	digits := (bits.Len(uint(n)|1) + 3) / 4
+	buf := w.AvailableBuffer()
+	if cap(buf) < digits {
+		return writeHexIntSlow(w, uint(n), digits)
 	}
-	buf := v.([]byte) //nolint:forcetypeassert
-	i := len(buf) - 1
-	for {
+
+	buf = buf[:digits]
+	for i := digits - 1; i >= 0; i-- {
 		buf[i] = lowerhex[n&0xf]
 		n >>= 4
-		if n == 0 {
-			break
-		}
-		i--
 	}
-	_, err := w.Write(buf[i:])
-	hexIntBufPool.Put(v)
+	_, err := w.Write(buf)
 	return err
+}
+
+func writeHexIntSlow(w *bufio.Writer, n uint, digits int) error {
+	if digits > w.Size() {
+		// With a tiny buffer Write may bypass it entirely. Keep this a
+		// single Write so the underlying writer sees the same bytes.
+		v := copyBufPool.Get()
+		buf := v.([]byte) //nolint:forcetypeassert
+		_, err := w.Write(strconv.AppendUint(buf[:0:digits], uint64(n), 16))
+		copyBufPool.Put(v)
+		return err
+	}
+
+	// The digits straddle a flush. Fill the remaining space first.
+	for shift := (digits - 1) * 4; shift >= 0; shift -= 4 {
+		if err := w.WriteByte(lowerhex[(n>>shift)&0xf]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 const (

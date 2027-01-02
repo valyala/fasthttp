@@ -4304,6 +4304,46 @@ func TestHeaderConnectionCloseVariants(t *testing.T) {
 	}
 }
 
+func TestHeaderReplaceSpecialFields(t *testing.T) {
+	t.Parallel()
+
+	type fields interface {
+		DisableNormalizing() bool
+		Set(string, string)
+		Add(string, string)
+		Peek(string) []byte
+		ContentLength() int
+		ConnectionClose() bool
+	}
+	for name, h := range map[string]fields{"request": &RequestHeader{}, "response": &ResponseHeader{}} {
+		t.Run(name, func(t *testing.T) {
+			h.Set(HeaderContentLength, "0042")
+			h.Add(HeaderContentLength, "invalid")
+			if got := h.Peek(HeaderContentLength); h.ContentLength() != 42 || string(got) != "0042" {
+				t.Fatalf("invalid length changed the previous value: %d, %q", h.ContentLength(), got)
+			}
+
+			h.Set(HeaderConnection, "Upgrade, close")
+			h.Add(HeaderConnection, "keep-alive")
+			if got := h.Peek(HeaderConnection); h.ConnectionClose() || string(got) != "keep-alive" {
+				t.Fatalf("replacing close left Connection %q", got)
+			}
+			h.Set(HeaderConnection, "close")
+			if got := h.Peek(HeaderConnection); !h.ConnectionClose() || string(got) != "close" {
+				t.Fatalf("replacing keep-alive left Connection %q", got)
+			}
+
+			h.DisableNormalizing()
+			h.Set("cOnTeNt-LeNgTh", "7")
+			h.Add("cOnTeNt-LeNgTh", "8x")
+			h.Add("CoNnEcTiOn", "keep-alive")
+			if h.ContentLength() != 7 || h.ConnectionClose() {
+				t.Fatalf("mixed case: length = %d, close = %t", h.ContentLength(), h.ConnectionClose())
+			}
+		})
+	}
+}
+
 func TestHeaderConnectionPreserveOptions(t *testing.T) {
 	t.Parallel()
 
@@ -6064,6 +6104,43 @@ func TestRequestHeaderBlockNeedsCRLFCRLF(t *testing.T) {
 			}
 			if size == 1 && source.pos != len(wire) {
 				t.Errorf("block %q: read %d bytes, want %d", block, source.pos, len(wire))
+			}
+		}
+	}
+}
+
+func TestRequestTrailerNeedsCRLFCRLF(t *testing.T) {
+	t.Parallel()
+
+	const head = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"
+	for _, trailer := range []string{
+		"\n",
+		"X: y\r\n\n",
+		"X: y\n\r\n",
+		"X: y\n\n",
+		"X: one\n two\n\r\n",
+	} {
+		// A peer that only takes CRLFCRLF for the end reads on to the one of
+		// what would be the next request here.
+		wire := head + trailer + "GET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n"
+		for _, size := range []int{1, 2, len(wire)} {
+			for _, stream := range []bool{false, true} {
+				br := bufio.NewReader(&fragmentReader{data: []byte(wire), size: size})
+				var req Request
+				var err error
+				if stream {
+					if err = req.Header.Read(br); err == nil {
+						err = req.ContinueReadBodyStream(br, 0)
+					}
+					if err == nil {
+						_, err = io.Copy(io.Discard, req.BodyStream())
+					}
+				} else {
+					err = req.Read(br)
+				}
+				if !errors.Is(err, errInvalidRequestHeaderTerminator) {
+					t.Errorf("trailer %q in %d-byte reads, stream %t: got %v, want invalid terminator", trailer, size, stream, err)
+				}
 			}
 		}
 	}
@@ -8603,7 +8680,7 @@ func TestReadTrailerInFragments(t *testing.T) {
 		{"\r\n", "", true},
 		{"A: b\r\n\r\n", "b", true},
 		{"A: b\r\n c\r\n\r\n", "b c", true},
-		{"A: b\n\r\n\r\n", "b", true},
+		{"A: b\nC: d\r\n\r\n", "b", true},
 		{"A: b\r\n", "", false},
 		{"Content-Length: 1\r\n\r\n", "", false},
 	} {
@@ -8720,4 +8797,155 @@ func TestRequestHeaderContentEncodingDisableNormalizing(t *testing.T) {
 			t.Fatalf("serialized header has %d Content-Encoding lines, want 1:\n%s", n, h.String())
 		}
 	})
+}
+
+func TestHeaderSetConnectionDisableNormalizing(t *testing.T) {
+	t.Parallel()
+
+	type connectionHeader interface {
+		DisableNormalizing() bool
+		Read(*bufio.Reader) error
+		Set(string, string)
+		Add(string, string)
+		Peek(string) []byte
+		ConnectionClose() bool
+		ConnectionUpgrade() bool
+		String() string
+	}
+
+	makeHeaders := []struct {
+		name      string
+		newHeader func() connectionHeader
+		wire      func(headers string) string
+	}{
+		{
+			name:      "request",
+			newHeader: func() connectionHeader { return &RequestHeader{} },
+			wire: func(headers string) string {
+				return "GET / HTTP/1.1\r\nHost: example.com\r\n" + headers + "\r\n"
+			},
+		},
+		{
+			name:      "response",
+			newHeader: func() connectionHeader { return &ResponseHeader{} },
+			wire: func(headers string) string {
+				return "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n" + headers + "\r\n"
+			},
+		},
+	}
+
+	for _, mh := range makeHeaders {
+		t.Run(mh.name, func(t *testing.T) {
+			t.Parallel()
+
+			t.Run("set_close_replaces_non_canonical", func(t *testing.T) {
+				t.Parallel()
+
+				for _, setKey := range []string{"connection", "Connection", "CONNECTION"} {
+					t.Run(setKey, func(t *testing.T) {
+						h := mh.newHeader()
+						h.DisableNormalizing()
+						raw := mh.wire("connection: keep-alive\r\nCONNECTION: X-Hop\r\n")
+						if err := h.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+							t.Fatal(err)
+						}
+
+						h.Set(setKey, "close")
+						if !h.ConnectionClose() {
+							t.Fatalf("ConnectionClose() = false, want true")
+						}
+						if got := h.Peek("connection"); got != nil {
+							t.Fatalf("Peek(connection) = %q, want nil", got)
+						}
+						if got := h.Peek("CONNECTION"); got != nil {
+							t.Fatalf("Peek(CONNECTION) = %q, want nil", got)
+						}
+						wire := h.String()
+						if n := strings.Count(strings.ToLower(wire), "connection:"); n != 1 {
+							t.Fatalf("serialized header has %d Connection lines, want 1:\n%s", n, wire)
+						}
+						if !strings.Contains(wire, "Connection: close\r\n") {
+							t.Fatalf("serialized header missing Connection: close:\n%s", wire)
+						}
+					})
+				}
+			})
+
+			t.Run("set_and_add_replace_non_canonical_option", func(t *testing.T) {
+				t.Parallel()
+
+				h := mh.newHeader()
+				h.DisableNormalizing()
+				raw := mh.wire("connection: keep-alive\r\nCONNECTION: X-Hop\r\n")
+				if err := h.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+					t.Fatal(err)
+				}
+
+				h.Set("Connection", "Upgrade")
+				if h.ConnectionClose() {
+					t.Fatalf("ConnectionClose() = true, want false")
+				}
+				if !h.ConnectionUpgrade() {
+					t.Fatalf("ConnectionUpgrade() = false, want true")
+				}
+				if got := h.Peek("connection"); got != nil {
+					t.Fatalf("Peek(connection) = %q, want nil", got)
+				}
+				if got := h.Peek("CONNECTION"); got != nil {
+					t.Fatalf("Peek(CONNECTION) = %q, want nil", got)
+				}
+				if got := string(h.Peek("Connection")); got != "Upgrade" {
+					t.Fatalf("Peek(Connection) = %q, want %q", got, "Upgrade")
+				}
+				wire := h.String()
+				if n := strings.Count(strings.ToLower(wire), "connection:"); n != 1 {
+					t.Fatalf("serialized header has %d Connection lines, want 1:\n%s", n, wire)
+				}
+
+				h.Add("cOnNeCtIoN", "close, X-Other")
+				if !h.ConnectionClose() {
+					t.Fatalf("ConnectionClose() = false, want true")
+				}
+				if got := string(h.Peek("cOnNeCtIoN")); got != "close, X-Other" {
+					t.Fatalf("Peek(cOnNeCtIoN) = %q, want %q", got, "close, X-Other")
+				}
+				wire = h.String()
+				if n := strings.Count(strings.ToLower(wire), "connection:"); n != 1 {
+					t.Fatalf("serialized header has %d Connection lines, want 1:\n%s", n, wire)
+				}
+				if !strings.Contains(wire, "cOnNeCtIoN: close, X-Other\r\n") {
+					t.Fatalf("serialized header missing cOnNeCtIoN: close, X-Other:\n%s", wire)
+				}
+			})
+
+			t.Run("set_option_replaces_non_canonical_close_list", func(t *testing.T) {
+				t.Parallel()
+
+				h := mh.newHeader()
+				h.DisableNormalizing()
+				raw := mh.wire("connection: close, X-Hop\r\n")
+				if err := h.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+					t.Fatal(err)
+				}
+
+				h.Set("Connection", "keep-alive")
+				if h.ConnectionClose() {
+					t.Fatalf("ConnectionClose() = true, want false")
+				}
+				if got := h.Peek("connection"); got != nil {
+					t.Fatalf("Peek(connection) = %q, want nil", got)
+				}
+				if got := string(h.Peek("Connection")); got != "keep-alive" {
+					t.Fatalf("Peek(Connection) = %q, want %q", got, "keep-alive")
+				}
+				wire := h.String()
+				if n := strings.Count(strings.ToLower(wire), "connection:"); n != 1 {
+					t.Fatalf("serialized header has %d Connection lines, want 1:\n%s", n, wire)
+				}
+				if !strings.Contains(wire, "Connection: keep-alive\r\n") {
+					t.Fatalf("serialized header missing Connection: keep-alive:\n%s", wire)
+				}
+			})
+		})
+	}
 }

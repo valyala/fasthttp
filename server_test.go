@@ -10,11 +10,14 @@ import (
 	"io"
 	"mime/multipart"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -128,64 +131,142 @@ func TestServerCRNLAfterPost(t *testing.T) {
 	}
 }
 
+type pipelineEOFConn struct {
+	readWriter
+}
+
+func (c *pipelineEOFConn) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if c.r.Len() == 0 {
+		// The last read delivers both a pipelined request and EOF.
+		err = io.EOF
+	}
+	return n, err
+}
+
+func TestServerPipelinedRequestBeforeEOF(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		reduce bool
+	}{
+		{"reuse", false}, {"reduce memory", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &pipelineEOFConn{}
+			c.r.WriteString("GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHost: a\r\n\r\n")
+			var calls uint64
+			var active, idle int
+			s := &Server{
+				ReduceMemoryUsage: tc.reduce,
+				Handler: func(ctx *RequestCtx) {
+					calls++
+					if ctx.ConnRequestNum() != calls {
+						t.Errorf("request number %d, want %d", ctx.ConnRequestNum(), calls)
+					}
+					ctx.SetBody(ctx.Path())
+				},
+				ConnState: func(_ net.Conn, state ConnState) {
+					switch state {
+					case StateActive:
+						active++
+					case StateIdle:
+						idle++
+					}
+				},
+			}
+			if err := s.ServeConn(c); err != nil {
+				t.Fatal(err)
+			}
+			if calls != 2 || active != 2 || idle != 2 {
+				t.Fatalf("requests %d, active %d, idle %d, want 2 of each", calls, active, idle)
+			}
+			if got := c.w.String(); !strings.Contains(got, "\r\n\r\n/oneHTTP/1.1 200") || !strings.HasSuffix(got, "\r\n\r\n/two") {
+				t.Fatalf("unexpected responses %q", got)
+			}
+		})
+	}
+}
+
 func TestServerPipelineFlush(t *testing.T) {
 	t.Parallel()
 
+	s := &Server{Handler: func(ctx *RequestCtx) { ctx.SetBody(ctx.Path()) }}
+	client, server := net.Pipe()
+	defer client.Close()
+	if err := client.SetDeadline(time.Now().Add(testTimeout(5 * time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.ServeConn(server) }()
+
+	// Send a complete request and a partial one together. Only finish the
+	// second header once the first response reaches the client.
+	br := bufio.NewReader(client)
+	for _, tc := range []struct {
+		send string
+		want string
+	}{
+		{"GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHo", "/one"},
+		{"st: a\r\nConnection: close\r\n\r\n", "/two"},
+	} {
+		if _, err := io.WriteString(client, tc.send); err != nil {
+			t.Fatal(err)
+		}
+		var resp Response
+		if err := resp.Read(br); err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode() != StatusOK || string(resp.Body()) != tc.want {
+			t.Fatalf("status %d, body %q, want 200 and %q", resp.StatusCode(), resp.Body(), tc.want)
+		}
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(testTimeout(5 * time.Second)):
+		t.Fatal("ServeConn did not return after Connection: close")
+	}
+}
+
+type pipelineFlushErrorConn struct {
+	readWriter
+
+	reads int
+}
+
+func (c *pipelineFlushErrorConn) Read(p []byte) (int, error) {
+	c.reads++
+	return c.r.Read(p)
+}
+
+func (*pipelineFlushErrorConn) Write([]byte) (int, error) {
+	return 0, io.ErrClosedPipe
+}
+
+func TestServerPipelineFlushError(t *testing.T) {
+	t.Parallel()
+
+	// A partial second header requires flushing the first response before
+	// waiting for the remaining bytes. A failed flush ends the connection.
+	c := &pipelineFlushErrorConn{}
+	c.r.WriteString("GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHo")
+	var requests int
 	s := &Server{
 		Handler: func(ctx *RequestCtx) {
+			requests++
+			ctx.SetBodyString("first")
 		},
+		ErrorHandler: func(*RequestCtx, error) { t.Error("write error reported as a request error") },
 	}
-	ln := fasthttputil.NewInmemoryListener()
-
-	go func() {
-		if err := s.Serve(ln); err != nil {
-			t.Errorf("unexpected error: %v", err)
-		}
-	}()
-
-	c, err := ln.Dial()
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if err := s.ServeConn(c); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("ServeConn returned %v, want io.ErrClosedPipe", err)
 	}
-	if _, err = c.Write([]byte("GET /foo1 HTTP/1.1\r\nHost: google.com\r\n\r\n")); err != nil {
-		t.Fatal(err)
-	}
-
-	// Write a partial request.
-	if _, err = c.Write([]byte("GET /foo1 HTTP/1.1\r\nHost: ")); err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		// Wait for 200ms to finish the request
-		time.Sleep(time.Millisecond * 200)
-
-		if _, err = c.Write([]byte("google.com\r\n\r\n")); err != nil {
-			t.Error(err)
-		}
-	}()
-
-	start := time.Now()
-	br := bufio.NewReader(c)
-	var resp Response
-
-	if err := resp.Read(br); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp.StatusCode() != StatusOK {
-		t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusOK)
-	}
-
-	// Since the second request takes 200ms to finish we expect the first one to be flushed earlier.
-	d := time.Since(start)
-	if d >= time.Millisecond*200 {
-		t.Fatalf("had to wait for %v", d)
-	}
-
-	if err := resp.Read(br); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp.StatusCode() != StatusOK {
-		t.Fatalf("unexpected status code: %d. Expecting %d", resp.StatusCode(), StatusOK)
+	if requests != 1 || c.reads != 1 {
+		t.Fatalf("handled %d requests in %d reads, want one of each", requests, c.reads)
 	}
 }
 
@@ -380,6 +461,41 @@ func TestSaveMultipartFile(t *testing.T) {
 		t.Fatal(err)
 	} else if string(c) != fileb {
 		t.Fatalf("fileb changed expected %q got %q", fileb, c)
+	}
+}
+
+func TestSaveMultipartFileRetryAfterError(t *testing.T) {
+	t.Parallel()
+
+	const data = "upload to retry"
+	mr := multipart.NewReader(strings.NewReader("--foo\r\n"+
+		"Content-Disposition: form-data; name=\"file\"; filename=\"data.txt\"\r\n\r\n"+
+		data+"\r\n--foo--\r\n"), "foo")
+	form, err := mr.ReadForm(0) // Force the upload to disk.
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := form.RemoveAll(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	fh := form.File["file"][0]
+	dir := t.TempDir()
+	if err := SaveMultipartFile(fh, filepath.Join(dir, "missing", "data.txt")); err == nil {
+		t.Fatal("expected saving into a missing directory to fail")
+	}
+	dst := filepath.Join(dir, "data.txt")
+	if err := SaveMultipartFile(fh, dst); err != nil {
+		t.Fatalf("retry failed: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != data {
+		t.Fatalf("got %q, want %q", got, data)
 	}
 }
 
@@ -1709,6 +1825,52 @@ func TestServerTCPKeepaliveErrorKeepsServing(t *testing.T) {
 			if strings.Contains(out, msg) != logAllErrors {
 				t.Fatalf("unexpected log with LogAllErrors=%v: %q", logAllErrors, out)
 			}
+		}
+	}
+}
+
+type keepAliveConnRecorder struct {
+	readWriter
+
+	keepAlive bool
+	period    time.Duration
+}
+
+func (c *keepAliveConnRecorder) SetKeepAlive(keepalive bool) error {
+	c.keepAlive = keepalive
+	return nil
+}
+
+func (c *keepAliveConnRecorder) SetKeepAlivePeriod(d time.Duration) error {
+	c.period = d
+	return nil
+}
+
+func TestServerTCPKeepaliveTLS(t *testing.T) {
+	t.Parallel()
+
+	certData, keyData, err := GenerateTestCertificate("localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, enabled := range []bool{false, true} {
+		c := &keepAliveConnRecorder{}
+		s := &Server{
+			Handler:            func(*RequestCtx) {},
+			TCPKeepalive:       enabled,
+			TCPKeepalivePeriod: time.Minute,
+			Logger:             &testLogger{},
+		}
+		if err := s.ServeTLSEmbed(&connsListener{conns: []net.Conn{c}}, certData, keyData); err != nil {
+			t.Fatal(err)
+		}
+		var period time.Duration
+		if enabled {
+			period = time.Minute
+		}
+		if c.keepAlive != enabled || c.period != period {
+			t.Fatalf("TCPKeepalive=%v: got keep-alive %v with period %v; want %v with period %v",
+				enabled, c.keepAlive, c.period, enabled, period)
 		}
 	}
 }
@@ -3814,11 +3976,99 @@ func TestSetStandardFormValueFunc(t *testing.T) {
 	req.SetRequestURI("/foo/bar?aaa=bbb")
 	req.SetBodyString("aaa=port")
 	req.Header.SetContentType("application/x-www-form-urlencoded")
+	req.Header.SetMethod(MethodPost)
 	ctx.Init(&req, nil, nil)
 	ctx.formValueFunc = NetHttpFormValueFunc
 	v := ctx.FormValue("aaa")
 	if string(v) != "port" {
 		t.Fatalf("unexpected value %q. Expecting %q", v, "port")
+	}
+}
+
+func TestNetHttpFormValueFuncPrecedence(t *testing.T) {
+	t.Parallel()
+
+	const (
+		key           = "field"
+		urlEncoded    = "application/x-www-form-urlencoded"
+		multipartType = "multipart/form-data; boundary=form"
+		multipartBody = "--form\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nmultipart\r\n--form--\r\n"
+	)
+
+	for _, tc := range []struct {
+		name        string
+		method      string
+		target      string
+		contentType string
+		body        string
+		want        string
+		wantNetHTTP string
+	}{
+		{"query only", MethodGet, "/?field=query", "", "", "query", "query"},
+		{"URL-encoded body only", MethodPost, "/", urlEncoded, "field=body", "body", "body"},
+		{"URL-encoded body before query", MethodPost, "/?field=query", urlEncoded, "field=body", "body", "body"},
+		{"PUT body before query", MethodPut, "/?field=query", urlEncoded, "field=body", "body", "body"},
+		{"PATCH body before query", MethodPatch, "/?field=query", urlEncoded, "field=body", "body", "body"},
+		{"DELETE ignores URL-encoded body", MethodDelete, "/?field=query", urlEncoded, "field=", "query", "query"},
+		{"GET ignores URL-encoded body", MethodGet, "/?field=query", urlEncoded, "field=", "query", "query"},
+		{"POST ignores media type suffix", MethodPost, "/?field=query", urlEncoded + "-v2", "field=", "query", "query"},
+		{"URL-encoded body with charset", MethodPost, "/?field=query", urlEncoded + "; charset=UTF-8", "field=body", "body", "body"},
+		{"URL-encoded body with mixed case media type", MethodPost, "/?field=query", "Application/X-Www-Form-Urlencoded", "field=body", "body", "body"},
+		{"query before multipart", MethodPost, "/?field=query", multipartType, multipartBody, "query", "query"},
+		{"semicolon query before multipart", MethodPost, "/?field=one;two", multipartType, multipartBody, "one;two", "multipart"},
+		{"multipart only", MethodPost, "/", multipartType, multipartBody, "multipart", "multipart"},
+		{"empty query before multipart", MethodPost, "/?field=", multipartType, multipartBody, "", ""},
+		{"empty URL-encoded body value before query", MethodPost, "/?field=query", urlEncoded, "field=", "", ""},
+		{"absent key", MethodPost, "/?other=query", urlEncoded, "other=body", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := fmt.Sprintf("%s %s HTTP/1.1\r\nHost: example.com\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n%s",
+				tc.method, tc.target, tc.contentType, len(tc.body), tc.body)
+
+			httpReq, err := http.ReadRequest(bufio.NewReader(strings.NewReader(raw)))
+			if err != nil {
+				t.Fatalf("net/http could not read the request: %v", err)
+			}
+			want := httpReq.FormValue(key)
+			if want != tc.wantNetHTTP {
+				t.Fatalf("net/http FormValue(%q) = %q; want %q", key, want, tc.wantNetHTTP)
+			}
+
+			var ctx RequestCtx
+			defer ctx.Request.Reset()
+			if err := ctx.Request.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+				t.Fatalf("fasthttp could not read the request: %v", err)
+			}
+			ctx.formValueFunc = NetHttpFormValueFunc
+			if got := string(ctx.FormValue(key)); got != tc.want {
+				t.Fatalf("fasthttp FormValue(%q) = %q; want %q (net/http returned %q)", key, got, tc.want, want)
+			}
+		})
+	}
+}
+
+func TestNetHttpFormValueFuncNilValue(t *testing.T) {
+	t.Parallel()
+
+	for _, source := range []string{"body", "query"} {
+		t.Run(source, func(t *testing.T) {
+			var ctx RequestCtx
+			defer ctx.Request.Reset()
+			ctx.Request.Header.SetMethod(MethodPost)
+			ctx.Request.Header.SetContentType("application/x-www-form-urlencoded")
+			ctx.Request.SetRequestURI("/?field=query")
+			ctx.Request.SetBodyString("other=body")
+			if source == "body" {
+				ctx.PostArgs().args = []argsKV{{key: []byte("field")}}
+			} else {
+				ctx.QueryArgs().args = []argsKV{{key: []byte("field")}}
+				ctx.Request.multipartForm = &multipart.Form{Value: map[string][]string{"field": {"multipart"}}}
+			}
+			ctx.formValueFunc = NetHttpFormValueFunc
+			if got := ctx.FormValue("field"); got != nil {
+				t.Fatalf("FormValue(field) = %q; want present nil %s value", got, source)
+			}
+		})
 	}
 }
 
@@ -4333,6 +4583,32 @@ func TestServerEarlyHintsLinks(t *testing.T) {
 				t.Fatalf("unexpected end of the response: %q", out)
 			}
 		})
+	}
+}
+
+func TestServerEarlyHintsWriteErrorReleasesReader(t *testing.T) {
+	t.Parallel()
+
+	var handled *RequestCtx
+	s := &Server{Handler: func(ctx *RequestCtx) {
+		handled = ctx
+		if ctx.br == nil {
+			t.Fatal("expected a reader with the next request buffered")
+		}
+		ctx.Response.Header.Add(HeaderLink, "</a.css>; rel=preload")
+		if err := ctx.EarlyHints(); err == nil {
+			t.Fatal("expected EarlyHints to fail")
+		}
+	}}
+
+	rw := &failingWriteConn{}
+	rw.r.WriteString("GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /next HTTP/1.1\r\nHost: a\r\n\r\n")
+	if err := s.ServeConn(rw); err == nil {
+		t.Fatal("expected ServeConn to fail")
+	}
+	// This server serves just one connection, so the context cannot be reused.
+	if handled == nil || handled.br != nil {
+		t.Fatal("expected the released context to drop the reader")
 	}
 }
 
@@ -5472,6 +5748,89 @@ func TestServeConnBufferedBodyWithTrailer(t *testing.T) {
 	}
 }
 
+func TestServeConnBodyStreamHTTP10(t *testing.T) {
+	t.Parallel()
+
+	setStream := func(size int) RequestHandler {
+		return func(ctx *RequestCtx) {
+			ctx.SetBodyStream(strings.NewReader("data"), size)
+		}
+	}
+
+	// The size doesn't fit in an int on 32-bit platforms, so it is unknown there.
+	largeHeader := "Content-Length: 2147483648\r\nConnection: keep-alive\r\n"
+	if strconv.IntSize == 32 {
+		largeHeader = "Connection: close\r\n"
+	}
+
+	for _, tc := range []struct {
+		name    string
+		req     string
+		handler RequestHandler
+		header  string
+		body    string
+	}{
+		{"unknown size", "GET / HTTP/1.0\r\n", setStream(-1), "Connection: close\r\n", "data"},
+		{"unknown size, keep-alive", "GET / HTTP/1.0\r\nConnection: keep-alive\r\n", setStream(-1), "Connection: close\r\n", "data"},
+		{"HEAD", "HEAD / HTTP/1.0\r\nConnection: keep-alive\r\n", setStream(-1), "Connection: close\r\n", ""},
+		{"stream writer", "GET / HTTP/1.0\r\n", func(ctx *RequestCtx) {
+			ctx.SetBodyStreamWriter(func(w *bufio.Writer) {
+				w.WriteString("da") //nolint:errcheck
+				w.Flush()
+				w.WriteString("ta") //nolint:errcheck
+			})
+		}, "Connection: close\r\n", "data"},
+		{"proxied HTTP/1.0 response", "GET / HTTP/1.1\r\nHost: a\r\n", func(ctx *RequestCtx) {
+			br := bufio.NewReader(strings.NewReader("HTTP/1.0 200 OK\r\n\r\n"))
+			if err := ctx.Response.Header.Read(br); err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			ctx.Response.Header.ResetConnectionClose()
+			ctx.SetBodyStream(strings.NewReader("data"), -1)
+		}, "Connection: close\r\n", "data"},
+		{"HTTP/1.0 set by the handler", "GET / HTTP/1.1\r\nHost: a\r\n", func(ctx *RequestCtx) {
+			ctx.Response.Header.SetProtocol([]byte("HTTP/1.0"))
+			ctx.SetBodyStream(strings.NewReader("data"), -1)
+		}, "Connection: close\r\n", "data"},
+		{"known size", "GET / HTTP/1.0\r\nConnection: keep-alive\r\n", setStream(4), "Content-Length: 4\r\nConnection: keep-alive\r\n", "data"},
+		{"limited reader", "GET / HTTP/1.0\r\nConnection: keep-alive\r\n", func(ctx *RequestCtx) {
+			ctx.SetBodyStream(io.LimitReader(strings.NewReader("data"), 4), -1)
+		}, "Content-Length: 4\r\nConnection: keep-alive\r\n", "data"},
+		{"large limited reader", "HEAD / HTTP/1.0\r\nConnection: keep-alive\r\n", func(ctx *RequestCtx) {
+			ctx.SetBodyStream(io.LimitReader(strings.NewReader("data"), 1<<31), -1)
+		}, largeHeader, ""},
+		{"HTTP/1.1", "GET / HTTP/1.1\r\nHost: a\r\n", setStream(-1), "Transfer-Encoding: chunked\r\n", "4\r\ndata\r\n0\r\n\r\n"},
+		{"proxied HTTP/1.0 response sent as HTTP/1.1", "GET / HTTP/1.1\r\nHost: a\r\n", func(ctx *RequestCtx) {
+			br := bufio.NewReader(strings.NewReader("HTTP/1.0 200 OK\r\n\r\n"))
+			if err := ctx.Response.Header.Read(br); err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			ctx.Response.Header.ResetConnectionClose()
+			ctx.Response.Header.SetProtocol([]byte("HTTP/1.1"))
+			ctx.SetBodyStream(strings.NewReader("data"), -1)
+		}, "Transfer-Encoding: chunked\r\n", "4\r\ndata\r\n0\r\n\r\n"},
+	} {
+		rw := &readWriter{}
+		rw.r.WriteString(tc.req + "\r\n")
+		if err := ServeConn(rw, tc.handler); err != nil {
+			t.Fatalf("%s: unexpected error in ServeConn: %v", tc.name, err)
+		}
+
+		wire := rw.w.String()
+		header, body, _ := strings.Cut(wire, "\r\n\r\n")
+		if !strings.Contains(header+"\r\n", tc.header) || body != tc.body {
+			t.Errorf("%s: expected header %q and body %q, got:\n%q", tc.name, tc.header, tc.body, wire)
+		}
+		chunked := strings.HasPrefix(tc.header, "Transfer-Encoding")
+		if strings.Contains(header, "Transfer-Encoding") != chunked {
+			t.Errorf("%s: unexpected Transfer-Encoding, got:\n%q", tc.name, wire)
+		}
+		if chunked && strings.Contains(header, "Connection: close") {
+			t.Errorf("%s: unexpected Connection: close, got:\n%q", tc.name, wire)
+		}
+	}
+}
+
 func TestServeConnTimeoutErrorWithResponseBufferedBodyWithTrailer(t *testing.T) {
 	t.Parallel()
 
@@ -5808,6 +6167,26 @@ func TestRequestCtxIfModifiedSince(t *testing.T) {
 		ctx.Request.Header.Set("If-Modified-Since", lastModified.UTC().Format(layout))
 		if ctx.IfModifiedSince(lastModified) {
 			t.Fatalf("If-Modified-Since %q must return false", ctx.Request.Header.Peek("If-Modified-Since"))
+		}
+	}
+}
+
+func TestRequestCtxIfModifiedSinceDisableNormalizing(t *testing.T) {
+	t.Parallel()
+
+	lastModified := time.Date(2025, time.January, 15, 12, 30, 0, 0, time.UTC)
+	for _, name := range []string{"If-Modified-Since", "if-modified-since", "IF-MODIFIED-SINCE", "If-Modified-since"} {
+		var ctx RequestCtx
+		ctx.Request.Header.DisableNormalizing()
+		wire := "GET /news HTTP/1.1\r\nHost: example.org\r\n" + name + ": Wed, 15 Jan 2025 12:30:00 GMT\r\n\r\n"
+		if err := ctx.Request.Read(bufio.NewReader(strings.NewReader(wire))); err != nil {
+			t.Fatal(err)
+		}
+		if ctx.IfModifiedSince(lastModified) {
+			t.Errorf("%s: unchanged resource reported as modified", name)
+		}
+		if !ctx.IfModifiedSince(lastModified.Add(time.Second)) {
+			t.Errorf("%s: modified resource reported as unchanged", name)
 		}
 	}
 }
@@ -6310,6 +6689,60 @@ func TestRequestCtxHijackNoResponse(t *testing.T) {
 
 	if got := rw.w.String(); got != "test" {
 		t.Errorf(`expected "test", got %q`, got)
+	}
+}
+
+type hijackFlushErrorConn struct {
+	readWriter
+
+	writes      int
+	deadlineSet bool
+}
+
+func (c *hijackFlushErrorConn) Write(p []byte) (int, error) {
+	c.writes++
+	return 0, io.ErrClosedPipe
+}
+
+func (c *hijackFlushErrorConn) SetDeadline(time.Time) error {
+	c.deadlineSet = true
+	return nil
+}
+
+func TestRequestCtxHijackFlushError(t *testing.T) {
+	t.Parallel()
+
+	// Even with no response to the hijacking request, a pipelined
+	// response may be waiting for the writer to be flushed.
+	c := &hijackFlushErrorConn{}
+	c.r.WriteString("GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHost: a\r\n\r\n")
+	var state ConnState
+	var calls, cleanups int
+	s := &Server{
+		ConnState: func(_ net.Conn, st ConnState) { state = st },
+		Handler: func(ctx *RequestCtx) {
+			calls++
+			if calls == 1 {
+				ctx.SetBodyString("first")
+				return
+			}
+			ctx.SetUserValue("cleanup", &closerWithRequestCtx{ctx: ctx, closeFunc: func(*RequestCtx) error {
+				cleanups++
+				return nil
+			}})
+			ctx.HijackSetNoResponse(true)
+			ctx.Hijack(func(net.Conn) { t.Error("hijacked after a failed flush") })
+		},
+	}
+
+	if err := s.ServeConn(c); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("ServeConn returned %v, want io.ErrClosedPipe", err)
+	}
+	if calls != 2 || c.writes != 1 || c.deadlineSet {
+		t.Fatalf("got %d requests, %d writes, deadline set %t", calls, c.writes, c.deadlineSet)
+	}
+	if state != StateClosed || cleanups != 1 {
+		t.Fatalf("got state %v and %d cleanups, want StateClosed and 1", state, cleanups)
 	}
 }
 
@@ -8241,6 +8674,56 @@ func TestServerShutdownWaitsForFirstRequestBodyUpload(t *testing.T) {
 	if err := <-served; err != nil {
 		t.Fatalf("Serve() error: %v", err)
 	}
+}
+
+// The first byte makes the connection active before the hook runs. A
+// stalled header is still subject to the original grace period afterwards.
+func TestServerFirstHeaderGraceAcrossStateActive(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		conn := newNextRequestOnCloseConn("GET / HTTP/1.1\r\nHost: a\r\n", "\r\n")
+		s := &Server{
+			// Keep the date updater out of the test if the handler runs.
+			NoDefaultDate: true,
+			Handler: func(*RequestCtx) {
+				t.Error("handled a request after Shutdown claimed its connection")
+			},
+		}
+		s.ConnState = func(_ net.Conn, state ConnState) {
+			if state != StateActive {
+				return
+			}
+			time.Sleep(6 * time.Second)
+			s.closeIdleConns()
+			select {
+			case <-conn.closed:
+				t.Error("closed the connection during StateActive")
+			default:
+			}
+		}
+
+		served := make(chan error, 1)
+		go func() { served <- s.ServeConn(conn) }()
+		select {
+		case <-conn.waitingForNextRequest:
+		case err := <-served:
+			t.Fatalf("connection ended before the first header read: %v", err)
+		}
+
+		// The original grace period has passed. Close supplies the final
+		// CRLF, so the header can still parse successfully.
+		s.closeIdleConns()
+		select {
+		case <-conn.closed:
+		default:
+			t.Error("first header read started a new grace period")
+			_ = conn.Close()
+		}
+		if err := <-served; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // If Shutdown claims and closes a connection while its first request is
@@ -12245,8 +12728,8 @@ func TestServerTimeoutHandlerConcurrentAddressesAndDeadlines(t *testing.T) {
 }
 
 func TestServerKeepBodyBufferWithPoolSizeLimit(t *testing.T) {
-	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
-	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
 	SetBodySizePoolLimit(1024, 1024)
 	t.Cleanup(func() {
 		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
@@ -12326,9 +12809,59 @@ func TestServerKeepBodyBufferWithPoolSizeLimit(t *testing.T) {
 	})
 }
 
+func TestServerBodyBufferOverridesEndWithRequest(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		reduce bool
+	}{
+		{"reuse", false}, {"reduce memory", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cleanups int
+			s := &Server{
+				ReduceMemoryUsage: tc.reduce,
+				Handler: func(ctx *RequestCtx) {
+					if ctx.Request.KeepBodyBuffer || ctx.Response.KeepBodyBuffer {
+						t.Error("inherited a previous handler's KeepBodyBuffer")
+					}
+					if ctx.UserValue("check") != nil || ctx.Response.Header.Peek("X-Previous") != nil {
+						t.Error("inherited a user value or response header")
+					}
+					ctx.Response.Header.Set("X-Previous", "yes")
+					ctx.Request.KeepBodyBuffer = true
+					ctx.Response.KeepBodyBuffer = true
+					ctx.SetBodyString("response")
+					ctx.SetUserValue("check", &closerWithRequestCtx{ctx: ctx, closeFunc: func(c *RequestCtx) error {
+						cleanups++
+						if c.Request.KeepBodyBuffer || c.Response.KeepBodyBuffer {
+							t.Error("KeepBodyBuffer still set during request cleanup")
+						}
+						if string(c.PostBody()) != "abc" || string(c.Response.Body()) != "response" {
+							t.Error("body reset before user values were closed")
+						}
+						return nil
+					}})
+				},
+			}
+			// An empty reader between requests exercises the fallback that
+			// releases the context with ReduceMemoryUsage.
+			c := &oneByteReadWriter{}
+			const head = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n"
+			c.r.WriteString(head + "\r\nabc" + head + "Connection: close\r\n\r\nabc")
+			if err := s.ServeConn(c); err != nil {
+				t.Fatal(err)
+			}
+			if cleanups != 2 {
+				t.Fatalf("got %d cleanups, want 2", cleanups)
+			}
+		})
+	}
+}
+
 func TestServerKeepBodyBufferClearedBetweenRequests(t *testing.T) {
-	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
-	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
 	SetBodySizePoolLimit(1024, 1024)
 	t.Cleanup(func() {
 		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
@@ -12372,8 +12905,8 @@ func TestServerKeepBodyBufferClearedBetweenRequests(t *testing.T) {
 // Not parallel: SetBodySizePoolLimit is global, and other tests would take the
 // buffer from the pool.
 func TestServerPoolLimitForBufferOfStream(t *testing.T) {
-	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
-	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
 	SetBodySizePoolLimit(1024, int(oldResponseLimit))
 	t.Cleanup(func() {
 		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
@@ -13188,8 +13721,8 @@ func TestServerSetsBufferOfCompressedBodyAside(t *testing.T) {
 // Not parallel: SetBodySizePoolLimit is global, and other tests would take the
 // buffer from the pool.
 func TestServerPoolLimitForBufferSetAside(t *testing.T) {
-	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
-	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
 	SetBodySizePoolLimit(int(oldRequestLimit), 1024)
 	t.Cleanup(func() {
 		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
@@ -13285,7 +13818,7 @@ func TestServerReduceMemoryUsagePoolsBuffersOfReplacedBodies(t *testing.T) {
 	defer upstream.Close()
 	go (&Server{Handler: func(ctx *RequestCtx) { ctx.SetBody(replacement) }}).Serve(upstream) //nolint:errcheck
 	pipeline := &PipelineClient{Addr: "upstream", Dial: func(string) (net.Conn, error) { return upstream.Dial() }}
-	keepsBuffer := func(pool *bytebufferpool.Pool) bool {
+	keepsBuffer := func(pool *bodyPool) bool {
 		// A pool keeps a buffer where only the P that has put it back finds it.
 		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 		b := &bytebufferpool.ByteBuffer{B: make([]byte, bodySize)}
@@ -13380,7 +13913,8 @@ func TestServerResetBodySizeGoesWithBuffer(t *testing.T) {
 		},
 		"released, pooled": func(req *Request, resp *Response) {
 			req.ReleaseBody(0)
-			resp.poolBody()
+			resp.keepBodyBuffer = false
+			resp.ResetBody()
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

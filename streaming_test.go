@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -516,6 +517,81 @@ func BenchmarkRequestStreamSmallReads(b *testing.B) {
 	}
 }
 
+func TestRequestStreamClonePrefetchedBytes(t *testing.T) {
+	t.Parallel()
+
+	const prefix = "abcdef"
+	const tail = "gh"
+	for _, consumed := range []int{0, 2, len(prefix), len(prefix) + 1} {
+		t.Run(strconv.Itoa(consumed), func(t *testing.T) {
+			var h RequestHeader
+			h.SetContentLength(len(prefix + tail))
+			b := &bytebufferpool.ByteBuffer{B: []byte(prefix)}
+			br := bufio.NewReader(strings.NewReader(tail + "next"))
+			rs := acquireRequestStream(b, br, &h)
+			defer releaseRequestStream(rs)
+
+			if _, err := io.ReadFull(rs, make([]byte, consumed)); err != nil {
+				t.Fatal(err)
+			}
+			rs.clonePrefetchedBytes()
+			clear(b.B) // The caller can now reuse the original buffer.
+			if got, want := rs.prefetchedBytes.Size(), int64(max(0, len(prefix)-consumed)); got != want {
+				t.Fatalf("copied %d bytes, want %d", got, want)
+			}
+			var first [1]byte
+			if _, err := io.ReadFull(rs, first[:]); err != nil {
+				t.Fatal(err)
+			}
+			rs.clonePrefetchedBytes()
+			rest, err := io.ReadAll(rs)
+			if got, want := string(first[:])+string(rest), (prefix + tail)[consumed:]; err != nil || got != want {
+				t.Fatalf("got %q, %v, want %q", got, err, want)
+			}
+			if rest, err := io.ReadAll(br); err != nil || string(rest) != "next" {
+				t.Fatalf("remaining input %q, error %v", rest, err)
+			}
+		})
+	}
+}
+
+func BenchmarkRequestStreamPrefetch(b *testing.B) {
+	const size = 8 * 1024
+	for _, tc := range []struct {
+		name   string
+		chunk  int
+		detach bool
+	}{
+		{"one read", size, false},
+		{"small reads", 32, false},
+		{"detach last 16 bytes", size - 16, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var h RequestHeader
+			buf := &bytebufferpool.ByteBuffer{B: make([]byte, size)}
+			br := bufio.NewReader(strings.NewReader(""))
+			dst := make([]byte, tc.chunk)
+			b.ReportAllocs()
+			for b.Loop() {
+				var rs requestStream
+				rs.init(buf, br, &h, size)
+				n, err := rs.Read(dst)
+				if tc.detach {
+					rs.clonePrefetchedBytes()
+				}
+				for err == nil {
+					var m int
+					m, err = rs.Read(dst)
+					n += m
+				}
+				if n != size || err != io.EOF {
+					b.Fatalf("read %d bytes, error %v", n, err)
+				}
+			}
+		})
+	}
+}
+
 func TestRequestStreamDiscard(t *testing.T) {
 	t.Parallel()
 
@@ -524,15 +600,18 @@ func TestRequestStreamDiscard(t *testing.T) {
 	for _, tc := range []struct {
 		name                   string
 		size, prefix, consumed int
-		chunked                bool
+		chunked, detached      bool
 	}{
-		{"prefetched", 4, 4, 1, false},
-		{"partly prefetched", 8, 4, 1, false},
-		{"beyond prefetch", 8, 4, 5, false},
-		{"fixed at limit", limit + 1, 4, 1, false},
-		{"fixed over limit", limit + 1, 4, 0, false},
-		{"chunked at limit", limit, 0, 0, true},
-		{"chunked over limit", limit + 2, 0, 0, true},
+		{"prefetched", 4, 4, 1, false, false},
+		{"fully read", 4, 4, 4, false, false},
+		{"partly prefetched", 8, 4, 1, false, false},
+		{"detached prefix", 8, 4, 1, false, true},
+		{"beyond prefetch", 8, 4, 5, false, false},
+		{"fixed at limit", limit + 1, 4, 1, false, false},
+		{"fixed over limit", limit + 1, 4, 0, false, false},
+		{"chunk data read, trailers pending", 4, 0, 4, true, false},
+		{"chunked at limit", limit, 0, 0, true, false},
+		{"chunked over limit", limit + 2, 0, 0, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var h RequestHeader
@@ -547,6 +626,13 @@ func TestRequestStreamDiscard(t *testing.T) {
 			rs.prefetchedBytes.Reset([]byte(body[:tc.prefix]))
 			if _, err := io.ReadFull(rs, make([]byte, tc.consumed)); err != nil {
 				t.Fatal(err)
+			}
+			if tc.detached {
+				rs.clonePrefetchedBytes()
+				// The tail and the next request are already in the reader.
+				if _, err := rs.reader.Peek(len(wire) + len(next)); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.size-tc.consumed > limit {
 				if rs.discard() {
@@ -564,6 +650,9 @@ func TestRequestStreamDiscard(t *testing.T) {
 			if !rs.discard() || rs.totalBytesRead != tc.size || !rs.eof {
 				t.Fatalf("did not finish the body: read %d bytes, EOF %t", rs.totalBytesRead, rs.eof)
 			}
+			if !rs.discard() {
+				t.Fatal("discard rejected a completed body")
+			}
 			if tc.chunked && string(h.PeekTrailer("X-End")) != "done" {
 				t.Fatal("missing trailer")
 			}
@@ -571,5 +660,31 @@ func TestRequestStreamDiscard(t *testing.T) {
 				t.Fatalf("remaining input %q, error %v", rest, err)
 			}
 		})
+	}
+}
+
+func TestRequestStreamDiscardPendingError(t *testing.T) {
+	t.Parallel()
+
+	// The first read leaves an error pending in br. A drain must observe
+	// it before attempting to read any further bytes from the connection.
+	var reads int
+	br := bufio.NewReader(bodyReadFunc(func(p []byte) (int, error) {
+		reads++
+		if reads == 1 {
+			return copy(p, "a"), io.ErrClosedPipe
+		}
+		return copy(p, "bc"), nil
+	}))
+	rs := requestStream{reader: br, contentLength: 3}
+	var b [1]byte
+	if _, err := io.ReadFull(&rs, b[:]); err != nil {
+		t.Fatal(err)
+	}
+	if rs.discard() || !rs.failed || reads != 1 {
+		t.Fatalf("missed pending read error, failed=%t, reads=%d", rs.failed, reads)
+	}
+	if rs.discard() || reads != 1 {
+		t.Fatalf("retried a failed stream, reads=%d", reads)
 	}
 }

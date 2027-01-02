@@ -561,8 +561,8 @@ func TestClientByteReturningHelpersHonorMaxResponseBodySizeWithStreamingEnabled(
 }
 
 func TestClientByteReturningHelperPreservesBodyWithPoolLimit(t *testing.T) {
-	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
-	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
 	SetBodySizePoolLimit(int(oldRequestLimit), 1)
 	t.Cleanup(func() {
 		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
@@ -8569,6 +8569,55 @@ func TestClientQueuedTLSHandshakeDeadline(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+func TestClientConfigureClientBufferPools(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		c := &Client{
+			ConfigureClient: func(hc *HostClient) error {
+				hc.ReadBufferSize = defaultReadBufferSize
+				hc.WriteBufferSize = defaultWriteBufferSize
+				if hc.IsTLS {
+					hc.ReadBufferSize *= 2
+				} else {
+					hc.WriteBufferSize *= 2
+				}
+				return nil
+			},
+		}
+		t.Cleanup(func() {
+			time.Sleep(time.Second)
+			synctest.Wait() // Let both mCleaners exit.
+		})
+		// Simulate a hit in each shared pool even if the GC drops its contents.
+		c.readerPool.New = func() any { return bufio.NewReaderSize(nil, defaultReadBufferSize) }
+		c.writerPool.New = func() any { return bufio.NewWriterSize(nil, defaultWriteBufferSize) }
+
+		for _, isTLS := range []bool{false, true} {
+			hc, err := c.hostClient([]byte("example.com"), isTLS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			atomic.AddInt32(&hc.pendingClientRequests, -1)
+
+			br, bw := hc.AcquireReader(nil), hc.AcquireWriter(nil)
+			if br.Size() != hc.ReadBufferSize || bw.Size() != hc.WriteBufferSize {
+				t.Errorf("tls=%t: got buffer sizes %d/%d, want %d/%d",
+					isTLS, br.Size(), bw.Size(), hc.ReadBufferSize, hc.WriteBufferSize)
+			}
+			hc.ReleaseReader(br)
+			hc.ReleaseWriter(bw)
+
+			if hc.ReadBufferSize == defaultReadBufferSize && hc.clientReaderPool != &c.readerPool {
+				t.Error("default-sized reader pool was not shared")
+			}
+			if hc.WriteBufferSize == defaultWriteBufferSize && hc.clientWriterPool != &c.writerPool {
+				t.Error("default-sized writer pool was not shared")
+			}
+		}
+	})
 }
 
 func TestClientConfigureClientFailed(t *testing.T) {

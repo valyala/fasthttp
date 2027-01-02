@@ -537,6 +537,7 @@ type FS struct {
 	//
 	// Files with an unknown modification time, such as files from embed.FS,
 	// get no ETag, since a size-only tag cannot reliably detect changes.
+	// If-None-Match also honors an ETag already set on the response before FS runs.
 	//
 	// ETag generation is disabled by default.
 	GenerateETag bool
@@ -1593,6 +1594,8 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		ctx.SetStatusCode(StatusPreconditionFailed)
 		return
 	case StatusNotModified:
+		// NotModified drops trailers, so get the ETag before it.
+		etag := fsResponseETag(&ctx.Response.Header, ff)
 		ctx.NotModified()
 		// The 200 response sets its Vary and ETag below, so add them
 		// here as well.
@@ -1602,6 +1605,8 @@ func (h *fsHandler) handleRequest(ctx *RequestCtx) {
 		}
 		if len(ff.etag) > 0 {
 			ctx.Response.Header.SetBytesV(HeaderETag, ff.etag)
+		} else if len(etag) > 0 && len(fsResponseETag(&ctx.Response.Header, ff)) == 0 {
+			ctx.Response.Header.SetBytesV(HeaderETag, etag)
 		}
 		ff.decReadersCount()
 		return
@@ -1858,10 +1863,14 @@ func (h *fsHandler) checkPreconditions(ctx *RequestCtx, ff *fsFile) int {
 	}
 
 	ifNoneMatch, ifModifiedSince := fsConditions(&ctx.Request.Header, strIfNoneMatch, strIfModifiedSince)
-	if h.generateETag && len(ifNoneMatch) > 0 {
+	var etag []byte
+	if len(ifNoneMatch) > 0 {
+		etag = fsResponseETag(&ctx.Response.Header, ff)
+	}
+	if len(ifNoneMatch) > 0 && (h.generateETag || len(etag) > 0) {
 		// If-Modified-Since is ignored even when If-None-Match doesn't match.
 		// See https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3
-		if !fsETagMatch(ifNoneMatch, ff.etag, false) {
+		if !fsETagMatch(ifNoneMatch, etag, false) {
 			return StatusOK
 		}
 		// Only GET and HEAD get 304, other methods get 412.
@@ -2202,13 +2211,15 @@ func (h *fsHandler) openUncompressed(ctx *RequestCtx, filePath, fileEncoding str
 
 func (h *fsHandler) openIndexFile(ctx *RequestCtx, dirPath string, mustCompress bool, fileEncoding string) (*fsFile, error) {
 	indexDir := dirPath
-	if _, ok := h.filesystem.(*osFS); ok {
+	_, isOSFS := h.filesystem.(*osFS)
+	if isOSFS {
 		// A root directory, such as "/" or `C:\`, ends in a separator.
 		indexDir = strings.TrimSuffix(dirPath, string(filepath.Separator))
 	}
 	for _, indexName := range h.indexNames {
 		indexFilePath := indexName
-		if dirPath != "" {
+		// On an io/fs.FS, the "." root must open "index.html", not "./index.html".
+		if dirPath != "" && (isOSFS || dirPath != ".") {
 			indexFilePath = indexDir + "/" + indexName
 		}
 
@@ -2590,8 +2601,9 @@ func (h *fsHandler) newCompressedFSFile(f fs.File, fileInfo fs.FileInfo, filePat
 }
 
 func (h *fsHandler) openFSFile(filePath string, mustCompress bool, fileEncoding string) (*fsFile, error) {
-	// The empty path is the root directory, which has no compressed copy.
-	mustCompress = mustCompress && filePath != ""
+	_, isOSFS := h.filesystem.(*osFS)
+	// The empty path (and "." on an fs.FS) is the root directory, which has no compressed copy.
+	mustCompress = mustCompress && filePath != "" && (isOSFS || filePath != ".")
 	filePathOriginal := filePath
 	if mustCompress {
 		filePath += h.compressedFileSuffixes[fileEncoding]
@@ -2764,12 +2776,12 @@ func readFileHeader(f io.Reader, compressed bool, fileEncoding string) ([]byte, 
 		N: 512,
 	}
 	data, err := io.ReadAll(lr)
-	seeker, ok := f.(io.Seeker)
-	if !ok {
-		return nil, errors.New("must implement seek")
-	}
-	if _, err := seeker.Seek(0, io.SeekStart); err != nil {
-		return nil, err
+	// A file without Seek is opened again for every reader, so the part read
+	// here isn't missing from the response.
+	if seeker, ok := f.(io.Seeker); ok {
+		if _, err := seeker.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
 	}
 
 	if br != nil {

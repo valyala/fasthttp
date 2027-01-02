@@ -28,27 +28,22 @@ type StreamWriter func(w *bufio.Writer)
 // See also Response.SetBodyStreamWriter.
 func NewStreamReader(sw StreamWriter) io.ReadCloser {
 	pc := fasthttputil.NewPipeConns()
-	pw := pc.Conn1()
-	pr := pc.Conn2()
-
-	var bw *bufio.Writer
-	v := streamWriterBufPool.Get()
-	if v == nil {
-		bw = bufio.NewWriter(pw)
-	} else {
-		bw = v.(*bufio.Writer) //nolint:forcetypeassert
-		bw.Reset(pw)
-	}
-
-	go func() {
-		sw(bw)
-		bw.Flush()
-		pw.Close()
-
-		streamWriterBufPool.Put(bw)
-	}()
-
-	return pr
+	go writeStream(sw, pc.Conn1())
+	return pc.Conn2()
 }
 
-var streamWriterBufPool sync.Pool
+var streamWriterBufPool = sync.Pool{
+	New: func() any { return bufio.NewWriter(nil) },
+}
+
+func writeStream(sw StreamWriter, w io.WriteCloser) {
+	bw := streamWriterBufPool.Get().(*bufio.Writer) //nolint:forcetypeassert
+	bw.Reset(w)
+	sw(bw)
+	bw.Flush()
+	w.Close()
+
+	// Don't keep the pipe and its unread data alive through the pool.
+	bw.Reset(nil)
+	streamWriterBufPool.Put(bw)
+}

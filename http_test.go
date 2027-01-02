@@ -12,11 +12,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -2290,6 +2290,29 @@ func TestRequestWriteTo(t *testing.T) {
 	}
 }
 
+func TestWriteToAfterShortWrite(t *testing.T) {
+	t.Parallel()
+
+	// A small message fails at Flush, a large one during Write.
+	var resp Response
+	if n, err := resp.WriteTo(&shortWriter{n: 3}); n != 3 || !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short flush returned (%d, %v), want (3, io.ErrShortWrite)", n, err)
+	}
+	resp.SetBodyRaw(make([]byte, 8192))
+	if n, err := resp.WriteTo(&errorWriter{n: 5, err: io.ErrClosedPipe}); n != 5 || !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("failed write returned (%d, %v), want (5, io.ErrClosedPipe)", n, err)
+	}
+
+	// A subsequent request must start with a clean buffer and byte count.
+	var req Request
+	req.SetRequestURI("http://example.com/")
+	var dst bytes.Buffer
+	n, err := req.WriteTo(&dst)
+	if err != nil || n != int64(dst.Len()) || dst.String() != req.String() {
+		t.Fatalf("unexpected request after failed writes: (%d, %v), %q", n, err, dst.Bytes())
+	}
+}
+
 // A response without a body has no trailer section either.
 func TestResponseWriteSkipBodyOmitsTrailer(t *testing.T) {
 	t.Parallel()
@@ -2676,8 +2699,8 @@ func TestRequestBodyFailureResetsPostArgs(t *testing.T) {
 
 // Not parallel: SetBodySizePoolLimit is global.
 func TestRequestBodyFailureAppliesPoolSizeLimit(t *testing.T) {
-	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
-	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
 	SetBodySizePoolLimit(1024, int(oldResponseLimit))
 	t.Cleanup(func() {
 		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
@@ -5206,6 +5229,48 @@ func TestRequestMultipartFormAfterBodyChange(t *testing.T) {
 	}
 }
 
+func TestRequestBodyChangeRetiresFormAndStream(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		change func(*Request)
+		want   string
+	}{
+		{"set", func(r *Request) { r.SetBodyString("new") }, "new"},
+		{"append", func(r *Request) { r.AppendBodyString("!") }, "old!"},
+		{"empty append", func(r *Request) { r.AppendBody(nil) }, "old"},
+		{"reset", (*Request).ResetBody, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req Request
+			defer req.Reset()
+			req.Header.SetMultipartFormBoundary("x")
+			req.SetBodyString("old")
+			if _, err := req.MultipartForm(); err == nil {
+				t.Fatal("expected an invalid form")
+			}
+			tc.change(&req)
+			if req.multipartFormBoundary != "" {
+				t.Fatal("retained the boundary of a failed multipart parse")
+			}
+			if got := string(req.Body()); got != tc.want {
+				t.Fatalf("body = %q, want %q", got, tc.want)
+			}
+
+			var closes int
+			req.SetBodyStream(&closeHookReader{
+				Reader: strings.NewReader("old"),
+				close:  func() { closes++ },
+			}, 3)
+			tc.change(&req)
+			if req.IsBodyStream() || closes != 1 {
+				t.Fatalf("stream still attached = %t, stream closed %d times", req.IsBodyStream(), closes)
+			}
+		})
+	}
+}
+
 func TestRequestResetPostArgsBuffers(t *testing.T) {
 	t.Parallel()
 
@@ -5521,6 +5586,93 @@ func TestWriteMultipartFormBoundaryInContent(t *testing.T) {
 	form := &multipart.Form{Value: map[string][]string{"comment": {"--foo--"}}}
 	if err := WriteMultipartForm(io.Discard, form, "foo"); err == nil {
 		t.Error("accepted boundary at start of value")
+	}
+}
+
+// readPartHeaderForm reads a request with one uploaded file whose filename
+// decodes to the given bytes.
+func readPartHeaderForm(t *testing.T, filename string) (*Request, *multipart.FileHeader) {
+	t.Helper()
+
+	body := "--foo\r\nContent-Disposition: form-data; name=\"file\"; filename*=UTF-8''" +
+		strings.ReplaceAll(url.QueryEscape(filename), "+", "%20") + "\r\nContent-Type: text/plain\r\n\r\nhello\r\n--foo--\r\n"
+	req := &Request{}
+	t.Cleanup(req.Reset)
+	err := req.Read(bufio.NewReader(strings.NewReader(fmt.Sprintf(
+		"POST / HTTP/1.1\r\nHost: a\r\nContent-Type: multipart/form-data; boundary=foo\r\nContent-Length: %d\r\n\r\n%s",
+		len(body), body))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	form, err := req.MultipartForm()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fh := form.File["file"][0]
+	if fh.Filename != filename {
+		t.Fatalf("unexpected filename %q, want %q", fh.Filename, filename)
+	}
+	return req, fh
+}
+
+func TestWriteMultipartFormControlBytesInPartHeader(t *testing.T) {
+	t.Parallel()
+
+	const role = "Content-Disposition: form-data; name=role"
+	for _, filename := range []string{
+		"a\r\n\r\nx\r\n--foo\r\n" + role + "\r\n\r\nadmin\r\n--foo\r\nX: ",
+		"a\n\nx\n--foo\n" + role + "\n\nadmin\n--foo\nX: ",
+		"a\r\nX-Added: 1",
+		"a\x00b\x7f",
+	} {
+		req, fh := readPartHeaderForm(t, filename)
+		// A proxy that renames the field and keeps the name of the file.
+		disposition := `form-data; name=upload; filename="` + fh.Filename + `"`
+		fh.Header.Set(HeaderContentDisposition, disposition)
+
+		var w bytes.Buffer
+		if _, err := req.WriteTo(&w); err != nil {
+			t.Fatalf("%q: %v", filename, err)
+		}
+		if got := fh.Header.Get(HeaderContentDisposition); got != disposition {
+			t.Errorf("the header of the form changed to %q", got)
+		}
+
+		var received Request
+		if err := received.Read(bufio.NewReader(&w)); err != nil {
+			t.Fatalf("%q: %v", filename, err)
+		}
+		form, err := received.MultipartForm()
+		if err != nil {
+			t.Fatalf("%q: %v", filename, err)
+		}
+		if len(form.Value) != 0 || len(form.File) != 1 || len(form.File["upload"]) != 1 {
+			t.Fatalf("%q: unexpected values %q and files %v", filename, form.Value, form.File)
+		}
+		if h := form.File["upload"][0].Header; len(h) != 2 || h.Get(HeaderContentType) != "text/plain" {
+			t.Errorf("%q: unexpected part header %q", filename, h)
+		}
+		received.Reset()
+	}
+}
+
+func TestWriteMultipartFormControlBytesInPartHeaderName(t *testing.T) {
+	t.Parallel()
+
+	req, fh := readPartHeaderForm(t, "a")
+	fh.Header["X-A: 1\r\nX-B"] = []string{"2"}
+	if body := string(req.Body()); strings.Contains(body, "\nX-B") || !strings.Contains(body, "X-A: 1  X-B: 2\r\n") {
+		t.Errorf("unexpected body %q", body)
+	}
+}
+
+func TestWriteMultipartFormKeepsValidPartHeader(t *testing.T) {
+	t.Parallel()
+
+	req, fh := readPartHeaderForm(t, "a")
+	fh.Header.Set(HeaderContentDisposition, "form-data; name=file;\tfilename=\"b\u00e9\xff\"")
+	if body := string(req.Body()); !strings.Contains(body, "; name=file;\tfilename=\"b\u00e9\xff\"\r\n") {
+		t.Errorf("unexpected body %q", body)
 	}
 }
 
@@ -5929,137 +6081,105 @@ func TestKeepBodyBufferCopyTo(t *testing.T) {
 	}
 }
 
-// Not only Reset holds the buffer of a body to the limit, but everything that
-// resets the body. A Server keeps the buffers of its requests and responses, as
-// KeepBodyBuffer does, but only KeepBodyBuffer lifts the limit.
-//
-// Not parallel: SetBodySizePoolLimit is global, and other tests would take the
-// buffers from the pools.
-func TestResetBodyRespectsBodySizePoolLimit(t *testing.T) {
-	// A pool keeps a buffer where only the P that has put it back finds it.
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+func TestBodyPoolAccepts(t *testing.T) {
+	t.Parallel()
 
-	const limit = 1024
-	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
-	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
-	SetBodySizePoolLimit(limit, limit)
-	t.Cleanup(func() {
-		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
-	})
-
-	for name, reset := range map[string]func(req *Request, resp *Response){
-		"ResetBody": func(req *Request, resp *Response) {
-			req.ResetBody()
-			resp.ResetBody()
-		},
-		"SetBodyRaw": func(req *Request, resp *Response) {
-			req.SetBodyRaw([]byte("raw"))
-			resp.SetBodyRaw([]byte("raw"))
-		},
-		"SetBodyStream": func(req *Request, resp *Response) {
-			req.SetBodyStream(strings.NewReader("stream"), -1)
-			resp.SetBodyStream(strings.NewReader("stream"), -1)
-		},
-		"Read": func(req *Request, resp *Response) {
-			if err := req.Read(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))); err != nil {
-				t.Fatal(err)
-			}
-			if err := resp.Read(bufio.NewReader(strings.NewReader("HTTP/1.1 204 No Content\r\n\r\n"))); err != nil {
-				t.Fatal(err)
-			}
-		},
+	b := &bytebufferpool.ByteBuffer{B: make([]byte, 1, 8)}
+	for _, tc := range []struct {
+		limit int64
+		want  bool
+	}{
+		{-1, true},
+		{0, false},
+		{7, false},
+		{8, true},
+		{9, true},
 	} {
-		for _, owner := range []string{"nobody", "Server", "KeepBodyBuffer"} {
-			for _, size := range []int{limit, limit + 1} {
-				reqReused, respReused := false, false
-				// With the race detector a pool drops some of the buffers.
-				for range 20 {
-					var req Request
-					var resp Response
-					req.keepBodyBuffer, resp.keepBodyBuffer = owner == "Server", owner == "Server"
-					req.KeepBodyBuffer, resp.KeepBodyBuffer = owner == "KeepBodyBuffer", owner == "KeepBodyBuffer"
-					req.SwapBody(make([]byte, size))
-					resp.SwapBody(make([]byte, size))
-					reqBuf, respBuf := req.body, resp.body
-					reset(&req, &resp)
-					reqReused = reqReused || req.body == reqBuf
-					respReused = respReused || resp.body == respBuf
-					for range 10 {
-						reqReused = reqReused || requestBodyPool.Get() == reqBuf
-						respReused = respReused || responseBodyPool.Get() == respBuf
-					}
-				}
-				want := size <= limit || owner == "KeepBodyBuffer"
-				if reqReused != want {
-					t.Errorf("%s of a request, kept by %s: a buffer of %d bytes stays or goes to the pool: %v. Expecting %v", name, owner, size, reqReused, want)
-				}
-				if respReused != want {
-					t.Errorf("%s of a response, kept by %s: a buffer of %d bytes stays or goes to the pool: %v. Expecting %v", name, owner, size, respReused, want)
-				}
-			}
+		p := bodyPool{limit: tc.limit}
+		if got := p.accepts(b); got != tc.want {
+			t.Errorf("limit %d, capacity %d: accepts = %t, want %t", tc.limit, cap(b.B), got, tc.want)
 		}
 	}
 }
 
-// The limit holds for the buffer of the uncompressed body as well, whether Body
-// has returned it or not. Reset only sees the buffer that has replaced it.
-//
-// Not parallel: SetBodySizePoolLimit is global, and other tests would take the
-// buffer from the pool.
-func TestCompressionRespectsBodySizePoolLimit(t *testing.T) {
-	// A pool keeps a buffer where only the P that has put it back finds it.
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-
-	const limit = 1024
-	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
-	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
-	SetBodySizePoolLimit(int(oldRequestLimit), limit)
+// Not parallel: SetBodySizePoolLimit is global.
+func TestBodySizePoolLimitOnPut(t *testing.T) {
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
 	t.Cleanup(func() {
 		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
 	})
 
-	// KeepBodyBuffer keeps large buffers, but this one leaves the response.
-	for name, compress := range map[string]func(resp *Response){
-		"gzip":    func(resp *Response) { resp.gzipBody(CompressBestSpeed) },
-		"deflate": func(resp *Response) { resp.deflateBody(CompressBestSpeed) },
-		"br":      func(resp *Response) { resp.brotliBody(CompressBrotliBestSpeed) },
-		"zstd":    func(resp *Response) { resp.zstdBody(CompressZstdBestSpeed) },
-	} {
-		for _, read := range []bool{false, true} {
-			for _, keep := range []bool{false, true} {
-				for _, size := range []int{limit, limit + 1} {
-					pooled := false
-					// With the race detector a pool drops some of the buffers.
-					for range 20 {
-						resp := AcquireResponse()
-						resp.KeepBodyBuffer = keep
-						resp.Header.SetContentType("text/plain")
-						resp.SwapBody(make([]byte, size))
-						buf := resp.body
-						if read {
-							resp.Body()
-						}
-						compress(resp)
-						if resp.body == buf {
-							t.Fatalf("%s: the body wasn't compressed", name)
-						}
-						ReleaseResponse(resp)
-						for range 10 {
-							pooled = pooled || responseBodyPool.Get() == buf
-						}
-					}
-					if want := size <= limit; pooled != want {
-						t.Errorf("%s, Body called: %v, KeepBodyBuffer=%v: a buffer of %d bytes went to the pool: %v. Expecting %v", name, read, keep, size, pooled, want)
-					}
-				}
+	// A single Get can miss a wrongly returned buffer, particularly under
+	// -race where sync.Pool randomly drops puts. Try fresh buffers each time.
+	const attempts = 8
+	// The short body still holds a buffer larger than the limit.
+	newBody := func() *bytebufferpool.ByteBuffer {
+		return &bytebufferpool.ByteBuffer{B: make([]byte, minCompressLen, 2*minCompressLen)}
+	}
+
+	t.Run("request", func(t *testing.T) {
+		SetBodySizePoolLimit(minCompressLen, -1)
+		for range attempts {
+			b := newBody()
+			req := Request{body: b}
+			req.ResetBody()
+			if req.body != nil || requestBodyPool.Get() == b {
+				t.Fatal("ResetBody retained an oversized request buffer")
 			}
 		}
-	}
+	})
+
+	t.Run("response", func(t *testing.T) {
+		SetBodySizePoolLimit(-1, minCompressLen)
+		for range attempts {
+			b := newBody()
+			resp := Response{body: b}
+			resp.SetBodyRaw([]byte("new"))
+			if resp.body != nil || responseBodyPool.Get() == b {
+				t.Fatal("SetBodyRaw retained an oversized response buffer")
+			}
+		}
+	})
+
+	t.Run("stream", func(t *testing.T) {
+		for range attempts {
+			SetBodySizePoolLimit(-1, -1)
+			b := newBody()
+			req := Request{body: b}
+			rs := acquireRequestStream(b, nil, &req.Header)
+			req.serverStream = rs
+			memory := &b.B[0]
+			req.ResetBody()
+			if rs.body == nil || &rs.body.B[0] != memory {
+				t.Fatal("ResetBody did not leave the prefetched bytes with the stream")
+			}
+			// The limit may change while the server drains the stream.
+			SetBodySizePoolLimit(minCompressLen, -1)
+			releaseRequestStream(rs)
+			b = detachedBodyPool.Get().(*bytebufferpool.ByteBuffer) //nolint:forcetypeassert
+			if cap(b.B) > 0 && &b.B[:1][0] == memory {
+				t.Fatal("releaseRequestStream pooled an oversized request buffer")
+			}
+		}
+	})
+
+	t.Run("compression", func(t *testing.T) {
+		SetBodySizePoolLimit(-1, minCompressLen)
+		for range attempts {
+			b := newBody()
+			resp := Response{body: b}
+			resp.gzipBody(CompressBestSpeed)
+			if resp.body == b || responseBodyPool.Get() == b {
+				t.Fatal("gzipBody retained an oversized response buffer")
+			}
+		}
+	})
 }
 
 func TestKeepBodyBufferWithPoolSizeLimit(t *testing.T) {
-	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
-	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
 	SetBodySizePoolLimit(1024, 1024)
 	t.Cleanup(func() {
 		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))

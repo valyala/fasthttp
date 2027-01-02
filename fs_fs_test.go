@@ -1,6 +1,7 @@
 package fasthttp
 
 import (
+	"archive/zip"
 	"bufio"
 	"bytes"
 	"embed"
@@ -1642,6 +1643,50 @@ func TestServeFSNonSeekableFile(t *testing.T) {
 	}
 }
 
+// Files in a zip archive have no Seek method.
+func TestFSZipFileWithoutKnownExtension(t *testing.T) {
+	t.Parallel()
+
+	body := "<html>" + strings.Repeat("0123456789", 1000)
+	var archive bytes.Buffer
+	zw := zip.NewWriter(&archive)
+	w, err := zw.Create("page")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.WriteString(w, body); err != nil {
+		t.Fatal(err)
+	}
+	if err = zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fsys, err := zip.NewReader(bytes.NewReader(archive.Bytes()), int64(archive.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, compress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compress=%t", compress), func(t *testing.T) {
+			h := (&FS{FS: fsys, Compress: compress, SkipCache: true}).NewRequestHandler()
+			var ctx RequestCtx
+			ctx.Init(&Request{}, nil, TestLogger{t: t})
+			ctx.Request.SetRequestURI("/page")
+			ctx.Request.Header.Set(HeaderAcceptEncoding, "gzip")
+			h(&ctx)
+
+			if ctx.Response.StatusCode() != StatusOK {
+				t.Fatalf("got status %d, want %d", ctx.Response.StatusCode(), StatusOK)
+			}
+			if ct := string(ctx.Response.Header.ContentType()); ct != "text/html; charset=utf-8" {
+				t.Fatalf("unexpected content type %q", ct)
+			}
+			if got := string(ctx.Response.Body()); got != body {
+				t.Fatalf("got %d bytes, want the %d bytes of the file", len(got), len(body))
+			}
+		})
+	}
+}
+
 // TestFSCustomFSOpenFiles checks how often files of a custom FS.FS are opened,
 // and that each one is closed exactly once.
 func TestFSCustomFSOpenFiles(t *testing.T) {
@@ -2238,8 +2283,8 @@ func TestFSKeepHeadersOnErrorReusedByAnotherClient(t *testing.T) {
 
 // Not parallel: SetBodySizePoolLimit is global.
 func TestFSKeepHeadersOnErrorOversizedBody(t *testing.T) {
-	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
-	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
 	SetBodySizePoolLimit(-1, 1024)
 	t.Cleanup(func() { SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit)) })
 
@@ -2384,5 +2429,122 @@ func TestFSFSRootDirectoryCompressed(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestFSFSRootDotIndexAndDirListing(t *testing.T) {
+	t.Parallel()
+
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	indexData := bytes.Repeat([]byte("hello root "), 32)
+	mapFS := fstest.MapFS{
+		"index.html":     {Data: indexData},
+		"..fasthttp.gz":  {Data: []byte("not the root")},
+		"..fasthttp.br":  {Data: []byte("not the root")},
+		"..fasthttp.zst": {Data: []byte("not the root")},
+	}
+	noIndexFS := fstest.MapFS{
+		"visible.txt": {Data: []byte("file body")},
+	}
+
+	tests := []struct {
+		name               string
+		fsys               fs.FS
+		root               string
+		indexNames         []string
+		generateIndexPages bool
+		acceptEncoding     string
+		wantContains       []byte
+	}{
+		{
+			name:         "mapfs dot root index",
+			fsys:         mapFS,
+			root:         ".",
+			indexNames:   []string{"index.html"},
+			wantContains: indexData,
+		},
+		{
+			name:         "mapfs dot slash root index fallback",
+			fsys:         mapFS,
+			root:         "./",
+			indexNames:   []string{"missing.html", "index.html"},
+			wantContains: indexData,
+		},
+		{
+			name:           "mapfs dot root index gzip",
+			fsys:           mapFS,
+			root:           ".",
+			indexNames:     []string{"index.html"},
+			acceptEncoding: "gzip",
+			wantContains:   indexData,
+		},
+		{
+			name:               "mapfs dot root listing fallback",
+			fsys:               noIndexFS,
+			root:               ".",
+			indexNames:         []string{"index.html"},
+			generateIndexPages: true,
+			wantContains:       []byte(`href="/visible.txt"`),
+		},
+		{
+			name:               "dirfs dot root listing fallback",
+			fsys:               dirTestFilesystem,
+			root:               ".",
+			indexNames:         []string{"nonexistent-index.html"},
+			generateIndexPages: true,
+			wantContains:       []byte(`href="/README.md"`),
+		},
+		{
+			name:         "dirfs dot root index",
+			fsys:         dirTestFilesystem,
+			root:         ".",
+			indexNames:   []string{"README.md"},
+			wantContains: readme,
+		},
+		{
+			name:         "embedfs dot root index",
+			fsys:         fsTestFilesystem,
+			root:         ".",
+			indexNames:   []string{"README.md"},
+			wantContains: readme,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := (&FS{
+				FS:                 tt.fsys,
+				Root:               tt.root,
+				IndexNames:         tt.indexNames,
+				GenerateIndexPages: tt.generateIndexPages,
+				Compress:           true,
+			}).NewRequestHandler()
+
+			var ctx RequestCtx
+			ctx.Init(&Request{}, nil, TestLogger{t: t})
+			ctx.Request.SetRequestURI("http://foobar.com/")
+			if tt.acceptEncoding != "" {
+				ctx.Request.Header.Set(HeaderAcceptEncoding, tt.acceptEncoding)
+			}
+			h(&ctx)
+
+			resp := readResponseFromCtx(t, &ctx, false)
+			if resp.StatusCode() != StatusOK {
+				t.Fatalf("unexpected status code %d (%q), want %d", resp.StatusCode(), resp.Body(), StatusOK)
+			}
+			body, err := resp.BodyUncompressed()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(body, tt.wantContains) {
+				t.Fatalf("unexpected body %q, want it to contain %q", body, tt.wantContains)
+			}
+		})
 	}
 }
