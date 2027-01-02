@@ -2026,7 +2026,7 @@ func (ctx *RequestCtx) SendFileBytes(path []byte) {
 //
 // The function returns true also 'If-Modified-Since' request header is missing.
 func (ctx *RequestCtx) IfModifiedSince(lastModified time.Time) bool {
-	ifModStr := ctx.Request.Header.peek(strIfModifiedSince)
+	ifModStr := fsHeader(&ctx.Request.Header, strIfModifiedSince)
 	if len(ifModStr) == 0 {
 		return true
 	}

@@ -6035,6 +6035,26 @@ func TestRequestCtxIfModifiedSince(t *testing.T) {
 	}
 }
 
+func TestRequestCtxIfModifiedSinceDisableNormalizing(t *testing.T) {
+	t.Parallel()
+
+	lastModified := time.Date(2025, time.January, 15, 12, 30, 0, 0, time.UTC)
+	for _, name := range []string{"If-Modified-Since", "if-modified-since", "IF-MODIFIED-SINCE", "If-Modified-since"} {
+		var ctx RequestCtx
+		ctx.Request.Header.DisableNormalizing()
+		wire := "GET /news HTTP/1.1\r\nHost: example.org\r\n" + name + ": Wed, 15 Jan 2025 12:30:00 GMT\r\n\r\n"
+		if err := ctx.Request.Read(bufio.NewReader(strings.NewReader(wire))); err != nil {
+			t.Fatal(err)
+		}
+		if ctx.IfModifiedSince(lastModified) {
+			t.Errorf("%s: unchanged resource reported as modified", name)
+		}
+		if !ctx.IfModifiedSince(lastModified.Add(time.Second)) {
+			t.Errorf("%s: modified resource reported as unchanged", name)
+		}
+	}
+}
+
 func TestRequestCtxSendFileNotModified(t *testing.T) {
 	t.Parallel()
 
